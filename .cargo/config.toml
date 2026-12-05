@@ -1,11 +1,17 @@
 [unstable]
 json-target-spec = true
-build-std-features = ["compiler-builtins-mem"]
-build-std = ["core", "compiler_builtins"]
-panic-abort-tests = true
 
 [build]
-target = "x86_64-halos.json"
+rustflags = ["-Znext-solver=globally"]
 
 [target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+runner = "/mnt/9904TB/dev/halos-dev/scripts/qemu_pvh_runner.sh"
+rustflags = [
+    "-Znext-solver=globally",
+    "-C", "link-arg=-T/mnt/9904TB/dev/halos-dev/linker/pvh.ld",
+]
+
+[alias]
+kernel-build = "build --target x86_64-halos.json -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem"
+kernel-run   = "run --target x86_64-halos.json -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem"
+kernel-test  = "test --target x86_64-halos.json -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -Z panic-abort-tests"

@@ -1,0 +1,12 @@
+[package]
+name = "halos-rt"
+version = "0.5.0-spike.1"
+edition = "2024"
+
+[lib]
+name = "halos_rt"
+path = "src/lib.rs"
+
+[[example]]
+name = "bitmap_viz"
+path = "examples/bitmap_viz.rs"
