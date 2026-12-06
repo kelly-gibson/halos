@@ -8,6 +8,7 @@ set -euo pipefail
 KERNEL_ELF="${1:?Usage: qemu_pvh_runner.sh <kernel-elf>}"
 TIMEOUT_S="${HALOS_QEMU_TIMEOUT_S:-30}"
 MEM_MB="${HALOS_QEMU_MEM_MB:-256}"
+SMP_CPUS="${HALOS_QEMU_SMP:-1}"
 
 ACCEL="tcg"
 CPU="max"
@@ -20,6 +21,12 @@ EXTRA_ARGS=()
 if [ -n "${HALOS_INITRD:-}" ]; then
   EXTRA_ARGS+=(-initrd "$HALOS_INITRD")
 fi
+if [ -n "${HALOS_DISK:-}" ]; then
+  EXTRA_ARGS+=(
+    -drive "file=${HALOS_DISK},if=none,id=d0,format=raw"
+    -device "virtio-blk-pci,drive=d0,disable-legacy=on"
+  )
+fi
 
 set +e
 timeout "${TIMEOUT_S}" qemu-system-x86_64 \
@@ -27,6 +34,7 @@ timeout "${TIMEOUT_S}" qemu-system-x86_64 \
   "${EXTRA_ARGS[@]}" \
   -machine "q35,accel=${ACCEL}" \
   -cpu "${CPU}" \
+  -smp "${SMP_CPUS}" \
   -m "${MEM_MB}M" \
   -serial stdio \
   -monitor none \

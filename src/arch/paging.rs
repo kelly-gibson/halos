@@ -13,7 +13,7 @@
 
 use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use halos_abi::{FRAME_SIZE, PhysFrame, Protection, VirtAddr};
 use halos_mem::{MemError, PageMapper, USER_VA_MIN};
 use halos_rt::FrameAllocator;
@@ -66,9 +66,9 @@ unsafe extern "C" {
 /// Static physical frame bitmap (`1` = reserved/allocated, `0` = free).
 /// Initialized to all `1`s so only explicitly discovered free PVH RAM frames are released.
 static PHYS_BITMAP: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(u64::MAX) }; BITMAP_WORDS];
-static PHYS_HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+static PHYS_HINTS: [AtomicUsize; crate::arch::acpi::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; crate::arch::acpi::MAX_CPUS];
 static PHYS_ALLOC: Once<FrameAllocator> = Once::new();
-static PHYS_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static BOOT_CR3_PHYS: AtomicU64 = AtomicU64::new(0);
 static MASTER_CR3_ONCE: Once<u64> = Once::new();
 
@@ -343,16 +343,12 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
             kernel_phys_end.saturating_sub(kernel_phys_start),
         );
 
-        PHYS_INITIALIZED.store(true, Ordering::Release);
         FrameAllocator::new(&PHYS_BITMAP, MAX_PHYS_FRAMES, &PHYS_HINTS)
     })
 }
 
 /// Access the globally published physical [`FrameAllocator`], if initialized.
 pub fn phys_frame_allocator() -> Option<&'static FrameAllocator> {
-    if !PHYS_INITIALIZED.load(Ordering::Acquire) {
-        return None;
-    }
     PHYS_ALLOC.r#try()
 }
 
@@ -908,6 +904,70 @@ impl X86PageMapper {
         }
         Ok(Some((e2.addr().as_u64(), p1)))
     }
+
+    /// Map a 4 KiB physical PCIe/MMIO BAR page into a Ring-3 process's isolated
+    /// `X86PageTableRoot` with strong-uncacheable user flags:
+    /// `PRESENT | WRITABLE | USER_ACCESSIBLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH`.
+    ///
+    /// Device MMIO physical addresses lie outside RAM `FrameAllocator` bounds and
+    /// MUST be unmapped via [`Self::unmap_user_mmio_page`] (never freed to `FrameAllocator`).
+    pub fn map_user_mmio_page(
+        &mut self,
+        root: &mut X86PageTableRoot,
+        virt: VirtAddr,
+        phys_addr: u64,
+    ) -> Result<(), MemError> {
+        if !phys_addr.is_multiple_of(FRAME_SIZE as u64) {
+            return Err(MemError::UnalignedAddress(virt));
+        }
+        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
+        let pdpt_phys = self.get_or_create_next_table(root, root.pml4_phys(), p4)?;
+        let pd_phys = self.get_or_create_next_table(root, pdpt_phys, p3)?;
+        let pt_phys = self.get_or_create_next_table(root, pd_phys, p2)?;
+
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        if !pt[p1].is_unused() {
+            return Err(MemError::AlreadyMapped(virt));
+        }
+
+        let flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE
+            | PageTableFlags::NO_CACHE
+            | PageTableFlags::WRITE_THROUGH;
+        pt[p1].set_addr(PhysAddr::new(phys_addr), flags);
+        if active_cr3_phys() == root.pml4_phys() {
+            tlb::flush(X86VirtAddr::new(virt.0 as u64));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn shootdown_root_page(root: &X86PageTableRoot, virt: VirtAddr) {
+        if crate::arch::smp::online_cpu_count() > 1 || active_cr3_phys() == root.pml4_phys() {
+            crate::arch::tlb::shootdown_page(virt.0 as u64);
+        }
+    }
+
+    /// Unmap a user MMIO BAR page from `root` with synchronous cross-core TLB
+    /// shootdown, without returning a `PhysFrame` (device BARs are never RAM frames).
+    pub fn unmap_user_mmio_page(
+        &mut self,
+        root: &mut X86PageTableRoot,
+        virt: VirtAddr,
+    ) -> Result<bool, MemError> {
+        let Some((pt_phys, p1)) = Self::walk_to_leaf_pt(root, virt)? else {
+            return Ok(false);
+        };
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        if pt[p1].is_unused() {
+            return Ok(false);
+        }
+        pt[p1].set_unused();
+        Self::shootdown_root_page(root, virt);
+        Ok(true)
+    }
 }
 
 impl PageMapper for X86PageMapper {
@@ -943,6 +1003,9 @@ impl PageMapper for X86PageMapper {
             root.pml4_phys(),
             "cannot destroy active CR3"
         );
+        // Synchronously shoot down any stale paging-structure / TLB entries across
+        // all online cores BEFORE freeing intermediate PT frames and the PML4 frame.
+        crate::arch::tlb::shootdown_all();
         // Free every intermediate PDPT/PD/PT frame allocated for this root.
         for slot in &mut root.pt_frames[..root.pt_count] {
             if let Some(frame) = slot.take() {
@@ -995,9 +1058,7 @@ impl PageMapper for X86PageMapper {
         }
         let addr = pt[p1].addr();
         pt[p1].set_addr(addr, prot_to_x86_flags(prot));
-        if active_cr3_phys() == root.pml4_phys() {
-            tlb::flush(X86VirtAddr::new(virt.0 as u64));
-        }
+        Self::shootdown_root_page(root, virt);
         Ok(())
     }
 
@@ -1015,9 +1076,7 @@ impl PageMapper for X86PageMapper {
         }
         let prev_phys = pt[p1].addr().as_u64();
         pt[p1].set_unused();
-        if active_cr3_phys() == root.pml4_phys() {
-            tlb::flush(X86VirtAddr::new(virt.0 as u64));
-        }
+        Self::shootdown_root_page(root, virt);
         Ok(Some(PhysFrame(prev_phys / (FRAME_SIZE as u64))))
     }
 

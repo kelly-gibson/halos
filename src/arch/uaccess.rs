@@ -10,10 +10,13 @@
 //! the caller to derive the exact faulting virtual address statelessly from registers
 //! (`user_va + (len - uncopied)`).
 
-use core::arch::{asm, global_asm};
+use core::arch::global_asm;
+use halos_abi::FRAME_SIZE;
 use halos_mem::USER_VA_MIN;
 
+use crate::arch::IrqSavedGuard;
 use crate::arch::paging;
+use crate::kernel::io_caps::{MAX_MMIO_BAR_PAGES, USER_IO_MMIO_BASE};
 
 /// Error returned by [`copy_from_user`] / [`copy_to_user`] and their `*_in_cr3` variants.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -73,7 +76,8 @@ pub fn lookup_fixup(fault_rip: u64) -> Option<u64> {
 }
 
 /// Strictly validate `[user_va, user_va + len)` against canonical user bounds
-/// `[USER_VA_MIN, halos_abi::USER_VA_LIMIT)` with overflow checking.
+/// `[USER_VA_MIN, halos_abi::USER_VA_LIMIT)` with overflow checking, rejecting
+/// any overlap with the live user PCIe MMIO BAR window (`[MF-3]`).
 #[inline]
 pub fn validate_user_range(user_va: u64, len: usize) -> Result<(), UaccessError> {
     let len_u64 = len as u64;
@@ -84,6 +88,16 @@ pub fn validate_user_range(user_va: u64, len: usize) -> Result<(), UaccessError>
         || user_va >= halos_abi::USER_VA_LIMIT
         || end > halos_abi::USER_VA_LIMIT
     {
+        return Err(UaccessError::OutOfUserRange);
+    }
+    let mmio_start = USER_IO_MMIO_BASE;
+    let mmio_end = USER_IO_MMIO_BASE + (MAX_MMIO_BAR_PAGES * FRAME_SIZE) as u64;
+    let overlaps_mmio = if len == 0 {
+        user_va >= mmio_start && user_va < mmio_end
+    } else {
+        user_va < mmio_end && end > mmio_start
+    };
+    if overlaps_mmio {
         return Err(UaccessError::OutOfUserRange);
     }
     Ok(())
@@ -124,17 +138,13 @@ pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), UaccessError> {
 struct Cr3IrqGuard {
     prev_cr3: u64,
     switched: bool,
-    irq_was_enabled: bool,
+    _irq: IrqSavedGuard,
 }
 
 impl Cr3IrqGuard {
     /// Mask local IRQs and switch `CR3` to `target_cr3` until drop.
     unsafe fn enter(target_cr3: u64) -> Self {
-        let rflags: u64;
-        unsafe {
-            asm!("pushfq; pop {}; cli", out(reg) rflags);
-        }
-        let irq_was_enabled = (rflags & (1 << 9)) != 0;
+        let irq = IrqSavedGuard::new();
         let prev_cr3 = paging::active_cr3_phys();
         let switched = target_cr3 != prev_cr3;
         if switched {
@@ -145,7 +155,7 @@ impl Cr3IrqGuard {
         Self {
             prev_cr3,
             switched,
-            irq_was_enabled,
+            _irq: irq,
         }
     }
 }
@@ -157,11 +167,7 @@ impl Drop for Cr3IrqGuard {
                 paging::write_cr3_phys(self.prev_cr3);
             }
         }
-        if self.irq_was_enabled {
-            unsafe {
-                asm!("sti", options(nostack));
-            }
-        }
+        // `_irq` drops immediately after `Drop::drop`, restoring `RFLAGS.IF`.
     }
 }
 

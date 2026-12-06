@@ -7,7 +7,7 @@
 use halos_abi::{CapSlot, Capability, DomainId, Epoch, Protection, RegionId};
 use halos_cap::{
     CSpace, CSpaceEntry, CapAuthority, CapClass, CapDomainTable, CapError, CapSecret,
-    MAX_CAP_DOMAINS,
+    DeviceIoGrant, IoClass, MAX_CAP_DOMAINS,
 };
 
 const SECRET_A: CapSecret = CapSecret::new([
@@ -642,4 +642,146 @@ fn domain_epoch_exhaustion_uses_checked_next_and_never_wraps_or_corrupts() {
         table.check_access(DomainId(2), CapClass::OBSERVE, e2),
         Ok(())
     );
+}
+
+// ── 7. Domain-separated DeviceIo capability tests (M4) ─────────────────────
+
+#[test]
+fn device_io_cross_domain_cryptographic_separation() {
+    let auth = CapAuthority::new(SECRET_A);
+    let id = 0x0000_0000_0000_0000u64;
+    let epoch = Epoch(1);
+
+    // Same target, epoch, and identical rights byte (0x01 == ReadWrite / PROC_LIFECYCLE / MMIO)
+    // must produce distinct MACs and strictly fail cross-domain decode.
+    let io_cap = auth.mint_device_io(id, epoch, IoClass::MMIO);
+    let mem_cap = auth.mint_memory(RegionId(id), epoch, Protection::ReadWrite);
+    let auth_cap = auth.mint_authority(id, epoch, CapClass::PROC_LIFECYCLE);
+
+    assert_ne!(io_cap, mem_cap);
+    assert_ne!(io_cap, auth_cap);
+    assert_ne!(mem_cap, auth_cap);
+
+    assert_eq!(auth.decode_memory(io_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_authority(io_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_device_io(mem_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_device_io(auth_cap), Err(CapError::InvalidMac));
+
+    assert_eq!(
+        auth.decode_device_io(io_cap),
+        Ok(DeviceIoGrant {
+            device_id: id,
+            epoch,
+            rights: IoClass::MMIO,
+        })
+    );
+}
+
+#[test]
+fn flipping_any_single_bit_of_device_io_capability_fails_validation() {
+    let auth = CapAuthority::new(SECRET_A);
+    let dev_id = 0x0000_0000_0000_0042u64;
+    let epoch = Epoch(7);
+    let rights = IoClass::MMIO.union(IoClass::DMA);
+
+    let cap = auth.mint_device_io(dev_id, epoch, rights);
+    assert!(auth.validate_device_io(cap, dev_id, epoch, IoClass::MMIO).is_ok());
+
+    for bit in 0u32..128u32 {
+        let corrupted = Capability(cap.0 ^ (1u128 << bit));
+        assert_eq!(
+            auth.decode_device_io(corrupted),
+            Err(CapError::InvalidMac),
+            "single-bit flip at bit {bit} must fail DeviceIo MAC verification"
+        );
+    }
+}
+
+#[test]
+fn device_io_rights_subset_attenuation_stale_epoch_and_cspace() {
+    let mut auth = CapAuthority::new(SECRET_A);
+    let dev_id = 0u64;
+    let e1 = Epoch(1);
+    let e2 = Epoch(2);
+
+    assert_eq!(IoClass::from_bits(0x08), None);
+    assert_eq!(IoClass::from_bits(0xFF), None);
+    assert_eq!(IoClass::from_bits(0x07), Some(IoClass::ALL));
+
+    let cap_mmio_dma = auth.mint_device_io(dev_id, e1, IoClass::MMIO.union(IoClass::DMA));
+
+    // Subset checks
+    assert!(
+        auth.validate_device_io(cap_mmio_dma, dev_id, e1, IoClass::MMIO)
+            .is_ok()
+    );
+    assert!(
+        auth.validate_device_io(cap_mmio_dma, dev_id, e1, IoClass::DMA)
+            .is_ok()
+    );
+    assert_eq!(
+        auth.validate_device_io(cap_mmio_dma, dev_id, e1, IoClass::IRQ),
+        Err(CapError::InsufficientRights)
+    );
+    assert_eq!(
+        auth.validate_device_io(cap_mmio_dma, dev_id, e1, IoClass::ALL),
+        Err(CapError::InsufficientRights)
+    );
+
+    // Stale epoch & target mismatch rejection
+    assert_eq!(
+        auth.validate_device_io(cap_mmio_dma, dev_id, e2, IoClass::MMIO),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        auth.validate_device_io(cap_mmio_dma, 1, e1, IoClass::MMIO),
+        Err(CapError::TargetMismatch)
+    );
+
+    // Monotonic attenuation
+    let narrowed = auth
+        .attenuate_device_io(cap_mmio_dma, e1, IoClass::MMIO)
+        .unwrap();
+    assert!(auth.validate_device_io(narrowed, dev_id, e1, IoClass::MMIO).is_ok());
+    assert_eq!(
+        auth.validate_device_io(narrowed, dev_id, e1, IoClass::DMA),
+        Err(CapError::InsufficientRights)
+    );
+    assert_eq!(
+        auth.attenuate_device_io(narrowed, e1, IoClass::ALL),
+        Err(CapError::RightsEscalation)
+    );
+
+    // CSpace kind enforcement & restart rebinding
+    let mut cspace = CSpace::new();
+    let io_slot = cspace.insert(CSpaceEntry::device_io(cap_mmio_dma)).unwrap();
+    assert!(
+        cspace
+            .validate_slot_device_io(&auth, io_slot, dev_id, e1, IoClass::DMA)
+            .is_ok()
+    );
+    assert_eq!(
+        cspace.validate_slot_authority(&auth, io_slot, dev_id, e1, CapClass::NONE),
+        Err(CapError::KindMismatch)
+    );
+    assert_eq!(
+        cspace.validate_slot_memory(&auth, io_slot, RegionId(dev_id), e1, Protection::ReadOnly),
+        Err(CapError::KindMismatch)
+    );
+
+    // Restart rebind preserves slot & rights under Epoch(2)
+    assert_eq!(cspace.rebind_all_for_restart(&auth, e2), Ok(1));
+    assert_eq!(
+        cspace.validate_slot_device_io(&auth, io_slot, dev_id, e1, IoClass::MMIO),
+        Err(CapError::StaleEpoch)
+    );
+    assert!(
+        cspace
+            .validate_slot_device_io(&auth, io_slot, dev_id, e2, IoClass::DMA)
+            .is_ok()
+    );
+
+    // Secret reseeding invalidates old DeviceIo tokens
+    auth.reseed_secret(SECRET_B);
+    assert_eq!(auth.decode_device_io(cap_mmio_dma), Err(CapError::InvalidMac));
 }

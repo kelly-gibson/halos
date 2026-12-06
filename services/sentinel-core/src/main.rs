@@ -25,8 +25,9 @@ use halos_abi::{
     GroupId, HandleKind, KernelEvent, LOGIC_DECISION_REPLY_TAG, LOGIC_FAULT_TRIGGER_TAG,
     LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicDecisionReply,
     LogicLoadReply, LogicLoadReq, LogicPolicyReq, LogicProposalKind, LogicVmStatus, OpSelector,
-    PolicyEvent, ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceLevel, WireCodec,
-    WireWriter,
+    PolicyEvent, ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceLevel, VFS_CMD_TAG,
+    VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply,
+    WireCodec, WireWriter,
 };
 use halos_rt::{
     SingleThreadStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_cap_invoke,
@@ -47,6 +48,8 @@ const WORKER_B_PID: ProcessId = ProcessId(6);
 const SURVIVOR_PID: ProcessId = ProcessId(7);
 const RUNE_SL_PID: ProcessId = ProcessId(8);
 const RUNE_SF_PID: ProcessId = ProcessId(9);
+const VIRTIO_BLK_PID: ProcessId = ProcessId(10);
+const VFS_SVC_PID: ProcessId = ProcessId(11);
 
 const CORE_DOMAIN: u64 = 1;
 const BERTH_DOMAIN: u64 = 2;
@@ -56,6 +59,8 @@ const GROUP2_DOMAIN: u64 = 5;
 const SURVIVOR_DOMAIN: u64 = 7;
 const RUNE_SL_DOMAIN: u64 = 8;
 const RUNE_SF_DOMAIN: u64 = 9;
+const VIRTIO_BLK_DOMAIN: u64 = 10;
+const VFS_SVC_DOMAIN: u64 = 11;
 
 const BERTH_CMD_EP: EndpointId = EndpointId(20);
 const BERTH_REPLY_EP: EndpointId = EndpointId(21);
@@ -73,6 +78,10 @@ const RUNE_SL_CMD_EP: EndpointId = EndpointId(60);
 const RUNE_SL_REPLY_EP: EndpointId = EndpointId(61);
 const RUNE_SF_CMD_EP: EndpointId = EndpointId(62);
 const RUNE_SF_REPLY_EP: EndpointId = EndpointId(63);
+const VFS_CMD_EP: EndpointId = EndpointId(70);
+const VFS_REPLY_EP: EndpointId = EndpointId(71);
+const BLK_REQ_EP: EndpointId = EndpointId(72);
+const BLK_REPLY_EP: EndpointId = EndpointId(73);
 
 const BERTH_PARSE_REQ_TAG: u32 = 0xB001;
 const BERTH_PARSE_REPLY_TAG: u32 = 0xB002;
@@ -104,8 +113,15 @@ const TRACE_M3_STEP3_LIVE_REBIND_HOTSWAP: u32 = 0x5300;
 const TRACE_M3_STEP3_HOTSWAP_PASSED: u32 = 0x5301;
 const TRACE_M3_STEP4_STACKLESS_OK: u32 = 0x5401;
 const TRACE_M3_STEP4_STACKFUL_OK: u32 = 0x5402;
+const TRACE_M4_SERVICES_READY: u32 = 0x6001;
+const TRACE_M4_MERKLE_ROOT: u32 = 0x6010;
+const TRACE_M4_BOOT1_FORMATTED: u32 = 0x6011;
+const TRACE_M4_GATE2_BLK_CRASH_RECOVERED: u32 = 0x6020;
+const TRACE_M4_BOOT2_RECOVERED: u32 = 0x6030;
+const TRACE_M4_SCRUB_AND_FILES_OK: u32 = 0x6040;
 const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
 const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
+const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
 const TRACE_CORE_ABORT: u32 = 0x1FFF;
 
 const BERTH_BUDGET: ResourceBudget = ResourceBudget {
@@ -140,6 +156,8 @@ static MANIFEST_SCRATCH: SingleThreadStatic<ManifestBuf> = SingleThreadStatic::n
 static ECHO_MANIFEST_SAVED: SingleThreadStatic<ManifestBuf> =
     SingleThreadStatic::new(EMPTY_MANIFEST);
 static LOGIC_MANIFEST_SAVED: SingleThreadStatic<ManifestBuf> =
+    SingleThreadStatic::new(EMPTY_MANIFEST);
+static VBLK_MANIFEST_SAVED: SingleThreadStatic<ManifestBuf> =
     SingleThreadStatic::new(EMPTY_MANIFEST);
 static BULK_TX: SingleThreadStatic<[u8; 1024]> = SingleThreadStatic::new([0u8; 1024]);
 static BULK_RX: SingleThreadStatic<[u8; 1028]> = SingleThreadStatic::new([0u8; 1028]);
@@ -261,6 +279,26 @@ fn mint_image_cap(auth: CapSlot, target_pid: ProcessId, target_epoch: Epoch, mod
     ) {
         Ok(slot) => CapSlot(slot as u32),
         Err(st) => abort_step(14, st as u64),
+    }
+}
+
+fn mint_device_io_cap(
+    auth: CapSlot,
+    target_pid: ProcessId,
+    target_epoch: Epoch,
+    device_id: u64,
+    io_rights: u64,
+) -> CapSlot {
+    match syscall_cap_invoke5(
+        auth,
+        cap_invoke::MINT_DEVICE_IO_CAP,
+        target_pid.0,
+        target_epoch.0,
+        device_id,
+        io_rights,
+    ) {
+        Ok(slot) => CapSlot(slot as u32),
+        Err(st) => abort_step(14, 0x100 | (st as u64)),
     }
 }
 
@@ -1530,6 +1568,283 @@ fn run_m3_supervision_gates(auth: CapSlot, logic_elf_mod: u64) -> ! {
     }
 }
 
+fn try_send_vfs_cmd(vfs_send: CapSlot, vfs_recv: CapSlot, cmd: &VfsClientCmd) -> VfsReply {
+    let mut tx = [0u8; 128];
+    let len = cmd
+        .encode_to_slice(&mut tx)
+        .unwrap_or_else(|_| abort_step(110, 1));
+    if let Err(st) = syscall_send(vfs_send, VFS_CMD_TAG, &tx[..len]) {
+        abort_step(111, st as u64);
+    }
+    let mut rx = [0u8; VFS_REPLY_WIRE_SIZE];
+    let (tag, rlen) = match syscall_recv(vfs_recv, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(112, st as u64),
+    };
+    if tag != VFS_REPLY_TAG || rlen != VFS_REPLY_WIRE_SIZE {
+        abort_step(113, ((tag as u64) << 32) | (rlen as u64));
+    }
+    VfsReply::decode_exact(&rx).unwrap_or_else(|_| abort_step(114, 1))
+}
+
+fn send_vfs_cmd(vfs_send: CapSlot, vfs_recv: CapSlot, cmd: &VfsClientCmd) -> VfsReply {
+    let reply = try_send_vfs_cmd(vfs_send, vfs_recv, cmd);
+    if reply.status != 0 {
+        abort_step(115, ((reply.status as u64) << 32) | (reply.aux1 & 0xFFFF_FFFF));
+    }
+    reply
+}
+
+fn spawn_virtio_blk(auth: CapSlot, epoch: Epoch, manifest: &ManifestBuf, elf_mod_id: u64) {
+    cmd_create_process(auth, VIRTIO_BLK_PID, epoch, VIRTIO_BLK_DOMAIN);
+    cmd_construct_process(
+        auth,
+        VIRTIO_BLK_PID,
+        epoch,
+        manifest,
+        LOGIC_BUDGET,
+        &[BLK_REQ_EP, BLK_REPLY_EP],
+        elf_mod_id,
+    );
+    // Grant capability-scoped `IoClass::MMIO | IoClass::DMA` (`0x03`) for device_id=0.
+    // Slot 0 = HEAP, slot 1 = BLK_REQ_EP, slot 2 = BLK_REPLY_EP -> slot 3 = DeviceIo.
+    let io_slot = mint_device_io_cap(auth, VIRTIO_BLK_PID, epoch, 0, 0x03);
+    if io_slot.0 != 3 {
+        abort_step(116, io_slot.0 as u64);
+    }
+    cmd_activate_process(auth, VIRTIO_BLK_PID, epoch, BLK_REQ_EP);
+}
+
+fn merkle_words(root: &[u8; 32]) -> [u64; 4] {
+    [
+        read_u64_le(root, 0),
+        read_u64_le(root, 8),
+        read_u64_le(root, 16),
+        read_u64_le(root, 24),
+    ]
+}
+
+fn expected_m4_file(prefix: &[u8], fill: u8) -> [u8; VFS_FILE_BLOCK_SIZE] {
+    let mut out = [fill; VFS_FILE_BLOCK_SIZE];
+    let n = prefix.len().min(VFS_FILE_BLOCK_SIZE);
+    out[..n].copy_from_slice(&prefix[..n]);
+    out
+}
+
+fn verify_m4_files_and_scrub(vfs_send: CapSlot, vfs_recv: CapSlot, expected_root: &[u8; 32]) {
+    let f1_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 1 });
+    let exp1 = expected_m4_file(b"HALOS-M4-FILE1-PERSISTENT-MERKLE-LEAF-V1", 0x11);
+    if f1_rep.file_data != exp1 || &f1_rep.merkle_root != expected_root {
+        abort_step(125, 1);
+    }
+
+    let f2_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 2 });
+    let exp2 = expected_m4_file(b"HALOS-M4-FILE2-COW-OVERWRITTEN-V2", 0x22);
+    if f2_rep.file_data != exp2 || &f2_rep.merkle_root != expected_root {
+        abort_step(125, 2);
+    }
+
+    // Verify deleted File 3 and uncommitted crash File 99 are absent (`[MF-6]`).
+    let f3_rep = try_send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 3 });
+    let f99_rep = try_send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 99 });
+    if f3_rep.status == 0 || f99_rep.status == 0 {
+        abort_step(125, 4);
+    }
+
+    let scrub_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ScrubAndAudit);
+    if &scrub_rep.merkle_root != expected_root || scrub_rep.aux0 == 0 || scrub_rep.aux1 != 2 {
+        abort_step(125, 3);
+    }
+
+    let _ = syscall_trace(
+        TRACE_M4_SCRUB_AND_FILES_OK,
+        TraceLevel::Info,
+        &[
+            scrub_rep.aux0,
+            scrub_rep.aux1,
+            read_u64_le(&f1_rep.file_data, 0),
+            read_u64_le(&f2_rep.file_data, 0),
+        ],
+    );
+}
+
+fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
+    let core_epoch = Epoch(1);
+
+    let berth_elf_mod = find_module(auth, "berth.elf");
+    let berth_manifest_mod = find_module(auth, "berth.manifest");
+    let vfs_elf_mod = find_module(auth, "vfs-svc.elf");
+
+    // 1. Bootstrap Ring-3 Berth (`Epoch(1)`).
+    let (berth_cmd, berth_reply, _man_len) =
+        bootstrap_berth(auth, core_epoch, berth_elf_mod, berth_manifest_mod);
+
+    // 2. Parse `virtio-blk.elf` and `vfs-svc.elf` through unprivileged Ring-3 Berth.
+    let vblk_manifest = unsafe { VBLK_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        VIRTIO_BLK_PID,
+        vblk_elf_mod,
+        vblk_manifest,
+    );
+    if validate_manifest(vblk_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
+        abort_step(120, 1);
+    }
+
+    let vfs_manifest = unsafe { MANIFEST_SCRATCH.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        VFS_SVC_PID,
+        vfs_elf_mod,
+        vfs_manifest,
+    );
+    if validate_manifest(vfs_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
+        abort_step(120, 2);
+    }
+
+    // 3. Wire isolated IPC endpoints and spawn Ring-3 `virtio-blk` (Epoch 1) & `vfs-svc` (Epoch 1).
+    create_bridged_ep(auth, VFS_CMD_EP, VFS_SVC_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, VFS_REPLY_EP, CORE_DOMAIN, VFS_SVC_DOMAIN);
+    create_bridged_ep(auth, BLK_REQ_EP, VIRTIO_BLK_DOMAIN, VFS_SVC_DOMAIN);
+    create_bridged_ep(auth, BLK_REPLY_EP, VFS_SVC_DOMAIN, VIRTIO_BLK_DOMAIN);
+
+    spawn_virtio_blk(auth, Epoch(1), vblk_manifest, vblk_elf_mod);
+
+    cmd_create_process(auth, VFS_SVC_PID, Epoch(1), VFS_SVC_DOMAIN);
+    cmd_construct_process(
+        auth,
+        VFS_SVC_PID,
+        Epoch(1),
+        vfs_manifest,
+        LOGIC_BUDGET,
+        &[VFS_CMD_EP, VFS_REPLY_EP],
+        vfs_elf_mod,
+    );
+    let blk_req_slot = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REQ_EP, 1);
+    let blk_reply_slot = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REPLY_EP, 2);
+    if blk_req_slot.0 != 3 || blk_reply_slot.0 != 4 {
+        abort_step(121, ((blk_req_slot.0 as u64) << 16) | (blk_reply_slot.0 as u64));
+    }
+    cmd_activate_process(auth, VFS_SVC_PID, Epoch(1), VFS_CMD_EP);
+
+    let vfs_send = mint_ep_cap(auth, CORE_PID, core_epoch, VFS_CMD_EP, 1);
+    let vfs_recv = mint_ep_cap(auth, CORE_PID, core_epoch, VFS_REPLY_EP, 2);
+
+    let _ = syscall_trace(
+        TRACE_M4_SERVICES_READY,
+        TraceLevel::Info,
+        &[VIRTIO_BLK_PID.0, VFS_SVC_PID.0, 1, 1],
+    );
+
+    // 4. Send `InitOrRecover`: Boot 1 formats & flushes WAL; Boot 2 replays WAL & sweeps torn tail!
+    let init_reply = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::InitOrRecover);
+    let root_words = merkle_words(&init_reply.merkle_root);
+    let _ = syscall_trace(TRACE_M4_MERKLE_ROOT, TraceLevel::Info, &root_words);
+
+    if init_reply.boot_mode == VfsBootMode::Formatted as u32 {
+        // ── BOOT 1: Cold Disk Format + Flush + Exit Gate #2 Driver Crash & Epoch(2) Recovery ──
+        let _ = syscall_trace(
+            TRACE_M4_BOOT1_FORMATTED,
+            TraceLevel::Info,
+            &[init_reply.boot_mode as u64, init_reply.aux0, init_reply.aux1, 0],
+        );
+
+        // Trigger deliberate `#UD` crash inside Ring-3 `virtio-blk` (`Epoch(1)`).
+        let _ = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::TriggerBlkFault);
+        let (fault_kind, _fault_ip) = wait_for_fault_event(auth, VIRTIO_BLK_PID, Epoch(1));
+        if fault_kind != FaultKind::IllegalInstruction {
+            abort_step(122, fault_kind as u64);
+        }
+
+        // Destroy faulted `virtio-blk` Epoch(1), close & recreate block endpoints at Epoch(2).
+        cmd_destroy_process(auth, VIRTIO_BLK_PID, Epoch(1));
+        close_ep(auth, BLK_REQ_EP);
+        close_ep(auth, BLK_REPLY_EP);
+        create_bridged_ep(auth, BLK_REQ_EP, VIRTIO_BLK_DOMAIN, VFS_SVC_DOMAIN);
+        create_bridged_ep(auth, BLK_REPLY_EP, VFS_SVC_DOMAIN, VIRTIO_BLK_DOMAIN);
+
+        // Restart Ring-3 `virtio-blk` at `Epoch(2)` with fresh `DeviceIo` cap + fresh DMA frames.
+        vblk_manifest.epoch = Epoch(2);
+        spawn_virtio_blk(auth, Epoch(2), vblk_manifest, vblk_elf_mod);
+
+        // Mint fresh Epoch(2) endpoint caps into live `vfs-svc`, verify stale Epoch(1) rejection,
+        // rebind, and reload & verify persisted disk blocks through restarted `virtio-blk` Epoch(2)!
+        let new_blk_req = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REQ_EP, 1);
+        let new_blk_reply = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REPLY_EP, 2);
+        let rebind_rep = send_vfs_cmd(
+            vfs_send,
+            vfs_recv,
+            &VfsClientCmd::RebindBlockDriver {
+                blk_req_slot: new_blk_req,
+                blk_reply_slot: new_blk_reply,
+            },
+        );
+        if rebind_rep.aux1 != SyscallStatus::StaleEpoch as u64 || rebind_rep.aux0 < 16 {
+            abort_step(123, rebind_rep.aux1);
+        }
+
+        let reload_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::VerifyDiskReload);
+        if reload_rep.merkle_root != init_reply.merkle_root {
+            abort_step(124, 1);
+        }
+        let _ = syscall_trace(
+            TRACE_M4_GATE2_BLK_CRASH_RECOVERED,
+            TraceLevel::Info,
+            &[fault_kind as u64, 2, rebind_rep.aux1, reload_rep.aux0],
+        );
+
+        verify_m4_files_and_scrub(vfs_send, vfs_recv, &init_reply.merkle_root);
+
+        let _ = syscall_trace(
+            CORE_M4_ALL_GATES_PASSED,
+            TraceLevel::Info,
+            &[1, root_words[0], root_words[1], 2],
+        );
+    } else if init_reply.boot_mode == VfsBootMode::Recovered as u32 {
+        // ── BOOT 2: Cold-Reboot WAL Replay + Torn-Tail Sweep + Exact Merkle Verification ──
+        let committed_txs = init_reply.aux0;
+        let discarded_uncommitted = init_reply.aux1 >> 32;
+        let truncated_tail_bytes = init_reply.aux1 & 0xFFFF_FFFF;
+        if committed_txs != 4 || discarded_uncommitted != 1 || truncated_tail_bytes == 0 {
+            abort_step(126, (committed_txs << 16) | truncated_tail_bytes);
+        }
+        let _ = syscall_trace(
+            TRACE_M4_BOOT2_RECOVERED,
+            TraceLevel::Info,
+            &[
+                init_reply.boot_mode as u64,
+                committed_txs,
+                discarded_uncommitted,
+                truncated_tail_bytes,
+            ],
+        );
+
+        verify_m4_files_and_scrub(vfs_send, vfs_recv, &init_reply.merkle_root);
+
+        // Compact WAL cleanly (sweeping torn tail on disk) while preserving exact Merkle root.
+        let ckpt_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::Checkpoint);
+        if ckpt_rep.merkle_root != init_reply.merkle_root {
+            abort_step(127, 1);
+        }
+
+        let _ = syscall_trace(
+            CORE_M4_ALL_GATES_PASSED,
+            TraceLevel::Info,
+            &[2, root_words[0], root_words[1], truncated_tail_bytes],
+        );
+    } else {
+        abort_step(128, init_reply.boot_mode as u64);
+    }
+
+    loop {
+        let _ = syscall_yield();
+    }
+}
+
 extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         abort_step(1, 0);
@@ -1562,7 +1877,9 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     );
 
     if count <= 1 {
-        if let Some(logic_elf_mod) = try_find_module(core_auth_slot, "sentinel-logic.elf") {
+        if let Some(vblk_elf_mod) = try_find_module(core_auth_slot, "virtio-blk.elf") {
+            run_m4_storage_gates(core_auth_slot, vblk_elf_mod)
+        } else if let Some(logic_elf_mod) = try_find_module(core_auth_slot, "sentinel-logic.elf") {
             run_m3_supervision_gates(core_auth_slot, logic_elf_mod)
         } else {
             run_fresh_boot_gates(core_auth_slot)

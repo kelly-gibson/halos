@@ -74,6 +74,28 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 hw.free_phys_frames,
                 hw.total_phys_frames,
             );
+            serial_println!(
+                "SMP OK (online={}/{} CPUs)",
+                hw.online_cpus,
+                hw.discovered_cpus,
+            );
+            if let Some(vblk) = hw.virtio_blk_pci {
+                serial_println!(
+                    "PCIe VirtIO-Blk OK (bdf={:02x}:{:02x}.{}, vid={:#06x}, did={:#06x}, bar{}={:#x} size={} KiB, common={:#x}, notify={:#x}x{}, dev={:#x})",
+                    vblk.bus,
+                    vblk.dev,
+                    vblk.func,
+                    vblk.vendor_id,
+                    vblk.device_id,
+                    vblk.bar_index,
+                    vblk.bar_phys_base,
+                    vblk.bar_size / 1024,
+                    vblk.common_cfg_off,
+                    vblk.notify_cfg_off,
+                    vblk.notify_off_multiplier,
+                    vblk.device_cfg_off,
+                );
+            }
             match boot::modules::init_boot_modules(&boot_info) {
                 Ok(mods) => {
                     if !mods.is_empty() {

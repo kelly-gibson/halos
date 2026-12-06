@@ -26,7 +26,7 @@ use halos_abi::{
     Protection, RecvMode, ResourceBudget, SyscallStatus, VirtAddr, WireCodec, WireError,
     WireReader, WireWriter,
 };
-use halos_cap::{CSpaceEntry, CSpaceKind, CapClass};
+use halos_cap::{CSpaceEntry, CSpaceKind, CapClass, DeviceIoGrant, IoClass};
 use halos_ipc::{
     EvictedWaiters, IpcMessage, MAX_MSG_BYTES, MAX_PROCESSES, Priority, ProcessSnapshot,
     ProcessState, RecvOutcome,
@@ -43,6 +43,7 @@ use crate::boot::modules::{BootModuleRegistry, boot_modules};
 use crate::kernel::core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, RecoveredCore, recover_sentinel_core,
 };
+use crate::kernel::io_caps::{IoResourceTracker, VIRTIO_BLK_DEVICE_ID};
 use crate::kernel::{KernelCoordinator, KernelError};
 use crate::serial::IrqSpinLock;
 
@@ -522,10 +523,11 @@ pub struct LiveKernelSession<'a, const MAX_PROCS: usize> {
     current_epoch: Epoch,
     reschedule_needed: bool,
     trace_logging: bool,
-    completion_trace_ids: [Option<u32>; 2],
+    completion_trace_ids: [Option<u32>; 4],
     completion_observed: bool,
     parked_recvs: [Option<PendingRecv>; MAX_PROCESSES],
     stackless_poll_stacks: [Option<StacklessPollStack>; MAX_PROCS],
+    io_tracker: IoResourceTracker,
 }
 
 impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
@@ -552,10 +554,11 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             current_epoch: Epoch::INITIAL,
             reschedule_needed: false,
             trace_logging: false,
-            completion_trace_ids: [None, None],
+            completion_trace_ids: [None; 4],
             completion_observed: false,
             parked_recvs: [None; MAX_PROCESSES],
             stackless_poll_stacks: [None; MAX_PROCS],
+            io_tracker: IoResourceTracker::new(),
         }
     }
 
@@ -601,19 +604,42 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         self.bulk
     }
 
+    /// Borrow the per-session hardware I/O resource tracker (`CAP_MMIO` / `CAP_DMA`).
+    #[inline]
+    pub fn io_tracker(&self) -> &IoResourceTracker {
+        &self.io_tracker
+    }
+
+    /// Revoke MMIO BAR access (resetting VirtIO + clearing Bus Master) and
+    /// reclaim 100% of DMA physical frames owned by `(pid, epoch)`. Idempotent.
+    pub fn cleanup_process_io(&mut self, pid: ProcessId, epoch: Epoch) {
+        self.io_tracker.cleanup_process(
+            pid,
+            epoch,
+            self.coord.memory_mut(),
+            self.mapper,
+            self.frame_alloc,
+        );
+    }
+
     /// Configure an optional `OpSelector::Trace` event ID that triggers a clean
     /// cooperative exit back to the Ring-0 supervisor loop when observed.
     #[inline]
     pub fn watch_completion_trace(&mut self, event_id: Option<u32>) {
-        self.completion_trace_ids = [event_id, None];
+        self.completion_trace_ids = [event_id, None, None, None];
         self.completion_observed = false;
     }
 
-    /// Configure up to two `OpSelector::Trace` event IDs (e.g., M2 `0x10FF` and
-    /// M3 `0x50FF`) that trigger a clean cooperative exit when observed.
+    /// Configure up to four `OpSelector::Trace` event IDs (e.g., M2 `0x10FF`,
+    /// M3 `0x50FF`, M4 `0x60FF`) that trigger a clean cooperative exit when observed.
     #[inline]
     pub fn watch_completion_traces(&mut self, event_ids: &[u32]) {
-        self.completion_trace_ids = [event_ids.first().copied(), event_ids.get(1).copied()];
+        self.completion_trace_ids = [
+            event_ids.first().copied(),
+            event_ids.get(1).copied(),
+            event_ids.get(2).copied(),
+            event_ids.get(3).copied(),
+        ];
         self.completion_observed = false;
     }
 
@@ -739,6 +765,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         staging: &mut [StagedFrame],
         manifest_scratch: &mut ManifestBuf,
     ) -> Result<RecoveredCore, CoreRecoveryError> {
+        self.cleanup_process_io(faulted_pid, faulted_epoch);
         self.reclaim_delivered_bulk(faulted_pid, faulted_epoch);
         let _ = self.take_pending_recv(faulted_pid, faulted_epoch);
         self.release_stackless_poll_stack(faulted_pid, faulted_epoch);
@@ -764,13 +791,14 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         res
     }
 
-    /// Tear down `(pid, epoch)`, reclaiming any undelivered bulk frames, stale
-    /// parked recv record, and transient stackless poll stack frames first.
+    /// Tear down `(pid, epoch)`, revoking any MMIO/DMA resources and reclaiming
+    /// undelivered bulk frames, stale parked recv record, and stackless poll stack first.
     pub fn destroy_process_and_clear(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
     ) -> Result<Epoch, KernelError> {
+        self.cleanup_process_io(pid, epoch);
         self.reclaim_delivered_bulk(pid, epoch);
         let _ = self.take_pending_recv(pid, epoch);
         self.release_stackless_poll_stack(pid, epoch);
@@ -959,6 +987,43 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             .decode_authority(entry.cap)
             .map_err(|e| e.to_syscall_status())?;
         if !required.is_subset_of(grant.class) {
+            return Err(SyscallStatus::PermissionDenied);
+        }
+        Ok(grant)
+    }
+
+    /// Validate a hardware `DeviceIo` capability from caller's `CSpace[slot]`,
+    /// checking `CSpaceKind::DeviceIo`, BLAKE3 IO-domain MAC, caller's live epoch,
+    /// and required [`IoClass`] rights.
+    fn validate_caller_device_io(
+        &self,
+        slot_raw: u64,
+        required: IoClass,
+    ) -> Result<DeviceIoGrant, SyscallStatus> {
+        let Ok(slot_u32) = u32::try_from(slot_raw) else {
+            return Err(SyscallStatus::InvalidCapability);
+        };
+        let cspace = self
+            .coord
+            .runtime()
+            .cspace(self.current_pid, self.current_epoch)
+            .map_err(|e| e.to_syscall_status())?;
+        let entry = cspace
+            .get(CapSlot(slot_u32))
+            .map_err(|e| e.to_syscall_status())?;
+        if entry.kind != CSpaceKind::DeviceIo {
+            return Err(SyscallStatus::InvalidCapability);
+        }
+        let grant = self
+            .coord
+            .runtime()
+            .authority()
+            .decode_device_io(entry.cap)
+            .map_err(|e| e.to_syscall_status())?;
+        if grant.epoch.low32() != self.current_epoch.low32() {
+            return Err(SyscallStatus::StaleEpoch);
+        }
+        if !required.is_subset_of(grant.rights) {
             return Err(SyscallStatus::PermissionDenied);
         }
         Ok(grant)
@@ -1360,6 +1425,104 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     None => (0, SyscallStatus::NotFound),
                 }
             }
+            cap_invoke::MINT_DEVICE_IO_CAP => {
+                if let Err(status) = self.validate_caller_authority(
+                    slot_raw,
+                    self.current_pid.0,
+                    self.current_epoch,
+                    CapClass::SENTINEL_CORE,
+                ) {
+                    return (0, status);
+                }
+                let target_pid = ProcessId(frame.arg2);
+                let target_epoch = Epoch(frame.arg3);
+                let device_id = frame.arg4;
+                let Ok(rights_u8) = u8::try_from(frame.arg5) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let Some(rights) = IoClass::from_bits(rights_u8) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                if rights.is_empty() {
+                    return (0, SyscallStatus::InvalidArgument);
+                }
+                if device_id != VIRTIO_BLK_DEVICE_ID
+                    || crate::arch::pci::virtio_blk_device().is_none()
+                {
+                    return (0, SyscallStatus::NotFound);
+                }
+                let target_proc = match self
+                    .coord
+                    .runtime()
+                    .processes()
+                    .get_live(target_pid, target_epoch)
+                {
+                    Ok(p) => p,
+                    Err(err) => return (0, err.to_syscall_status()),
+                };
+                if matches!(
+                    target_proc.state,
+                    ProcessState::Faulted | ProcessState::Destroyed
+                ) {
+                    return (0, SyscallStatus::InvalidArgument);
+                }
+                let (authority, cspace) = match self
+                    .coord
+                    .runtime_mut()
+                    .authority_and_cspace_mut(target_pid, target_epoch)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => return (0, err.to_syscall_status()),
+                };
+                let cap = authority.mint_device_io(device_id, target_epoch, rights);
+                match cspace.insert(CSpaceEntry::device_io(cap)) {
+                    Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
+                    Err(err) => (0, err.to_syscall_status()),
+                }
+            }
+            cap_invoke::IO_MAP_MMIO => {
+                let grant = match self.validate_caller_device_io(slot_raw, IoClass::MMIO) {
+                    Ok(g) => g,
+                    Err(status) => return (0, status),
+                };
+                let user_info_ptr = frame.arg2;
+                let Ok(user_info_cap) = usize::try_from(frame.arg3) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                match self.io_tracker.map_mmio(
+                    (self.current_pid, self.current_epoch, grant.device_id),
+                    (user_info_ptr, user_info_cap),
+                    self.coord.memory_mut(),
+                    self.mapper,
+                ) {
+                    Ok(va) => (va, SyscallStatus::Ok),
+                    Err(status) => (0, status),
+                }
+            }
+            cap_invoke::IO_ALLOC_DMA => {
+                let grant = match self.validate_caller_device_io(slot_raw, IoClass::DMA) {
+                    Ok(g) => g,
+                    Err(status) => return (0, status),
+                };
+                let user_out_ptr = frame.arg2;
+                let Ok(user_out_cap) = usize::try_from(frame.arg3) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let num_pages = frame.arg4;
+                if num_pages != 1 {
+                    return (0, SyscallStatus::InvalidArgument);
+                }
+                match self.io_tracker.alloc_dma_page(
+                    (self.current_pid, self.current_epoch, grant.device_id),
+                    (user_out_ptr, user_out_cap),
+                    self.coord.memory_mut(),
+                    self.mapper,
+                    self.frame_alloc,
+                ) {
+                    Ok(va) => (va, SyscallStatus::Ok),
+                    Err(status) => (0, status),
+                }
+            }
             _ => (0, SyscallStatus::InvalidArgument),
         }
     }
@@ -1565,7 +1728,37 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     .runtime_mut()
                     .rebind_capabilities(cmd.pid, cmd.epoch, cmd.new_caps())
                 {
-                    Ok(n) => (n as u64, SyscallStatus::Ok),
+                    Ok(n) => {
+                        // Enforce immediate hardware MMIO/DMA revocation if the rebound
+                        // CSpace no longer retains the required IoClass rights (`[MF-4]`).
+                        if let Some((dev_id, required_rights)) =
+                            self.io_tracker.active_requirements(cmd.pid, cmd.epoch)
+                        {
+                            let retained = self
+                                .coord
+                                .runtime()
+                                .cspace(cmd.pid, cmd.epoch)
+                                .ok()
+                                .is_some_and(|cs| {
+                                    let auth = self.coord.runtime().authority();
+                                    let mut granted = IoClass::NONE;
+                                    for (_, entry) in cs.iter() {
+                                        if entry.kind == CSpaceKind::DeviceIo
+                                            && let Ok(g) = auth.decode_device_io(entry.cap)
+                                            && g.device_id == dev_id
+                                            && g.epoch.low32() == cmd.epoch.low32()
+                                        {
+                                            granted = granted.union(g.rights);
+                                        }
+                                    }
+                                    required_rights.is_subset_of(granted)
+                                });
+                            if !retained {
+                                self.cleanup_process_io(cmd.pid, cmd.epoch);
+                            }
+                        }
+                        (n as u64, SyscallStatus::Ok)
+                    }
                     Err(err) => (0, err.to_syscall_status()),
                 }
             }

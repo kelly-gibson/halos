@@ -11,16 +11,19 @@
 use halos_abi::{CapSlot, Capability, Epoch, MAX_CSPACE_SLOTS, MemoryGrant, Protection, RegionId};
 
 use crate::error::CapError;
-use crate::token::{AuthorityGrant, CapAuthority, CapClass};
+use crate::token::{AuthorityGrant, CapAuthority, CapClass, DeviceIoGrant, IoClass};
 
-/// Discriminant distinguishing memory-region capabilities from non-memory
-/// kernel authority capabilities stored inside a [`CSpace`].
+/// Discriminant distinguishing memory-region capabilities, non-memory kernel
+/// authority capabilities, and hardware device I/O capabilities stored inside
+/// a [`CSpace`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum CSpaceKind {
     /// Memory-region grant validated via [`CapAuthority::validate_memory`].
     Memory,
     /// Non-memory authority grant validated via [`CapAuthority::validate_authority`].
     Authority,
+    /// Hardware device I/O grant validated via [`CapAuthority::validate_device_io`].
+    DeviceIo,
 }
 
 /// Single kernel-held capability slot entry inside a process's [`CSpace`].
@@ -46,6 +49,15 @@ impl CSpaceEntry {
         Self {
             cap,
             kind: CSpaceKind::Authority,
+        }
+    }
+
+    /// Construct a [`CSpaceEntry`] holding a hardware device I/O capability.
+    #[inline]
+    pub const fn device_io(cap: Capability) -> Self {
+        Self {
+            cap,
+            kind: CSpaceKind::DeviceIo,
         }
     }
 }
@@ -159,6 +171,15 @@ impl CSpace {
             .filter_map(|(idx, entry)| entry.as_ref().map(|e| (CapSlot(idx as u32), e)))
     }
 
+    #[inline]
+    fn entry_of_kind(&self, slot: CapSlot, kind: CSpaceKind) -> Result<CSpaceEntry, CapError> {
+        let entry = *self.get(slot)?;
+        if entry.kind != kind {
+            return Err(CapError::KindMismatch);
+        }
+        Ok(entry)
+    }
+
     /// Validate a memory capability held at `slot` against
     /// `(expected_region, live_epoch, required)`.
     pub fn validate_slot_memory(
@@ -169,10 +190,7 @@ impl CSpace {
         live_epoch: Epoch,
         required: Protection,
     ) -> Result<MemoryGrant, CapError> {
-        let entry = self.get(slot)?;
-        if entry.kind != CSpaceKind::Memory {
-            return Err(CapError::KindMismatch);
-        }
+        let entry = self.entry_of_kind(slot, CSpaceKind::Memory)?;
         authority.validate_memory(entry.cap, expected_region, live_epoch, required)
     }
 
@@ -186,11 +204,22 @@ impl CSpace {
         live_epoch: Epoch,
         required: CapClass,
     ) -> Result<AuthorityGrant, CapError> {
-        let entry = self.get(slot)?;
-        if entry.kind != CSpaceKind::Authority {
-            return Err(CapError::KindMismatch);
-        }
+        let entry = self.entry_of_kind(slot, CSpaceKind::Authority)?;
         authority.validate_authority(entry.cap, expected_subject, live_epoch, required)
+    }
+
+    /// Validate a hardware device I/O capability held at `slot` against
+    /// `(expected_device, live_epoch, required)`.
+    pub fn validate_slot_device_io(
+        &self,
+        authority: &CapAuthority,
+        slot: CapSlot,
+        expected_device: u64,
+        live_epoch: Epoch,
+        required: IoClass,
+    ) -> Result<DeviceIoGrant, CapError> {
+        let entry = self.entry_of_kind(slot, CSpaceKind::DeviceIo)?;
+        authority.validate_device_io(entry.cap, expected_device, live_epoch, required)
     }
 
     /// Attenuate a memory capability in-place at `slot`, strictly forbidding
@@ -202,10 +231,7 @@ impl CSpace {
         live_epoch: Epoch,
         new_rights: Protection,
     ) -> Result<(), CapError> {
-        let entry = *self.get(slot)?;
-        if entry.kind != CSpaceKind::Memory {
-            return Err(CapError::KindMismatch);
-        }
+        let entry = self.entry_of_kind(slot, CSpaceKind::Memory)?;
         let attenuated = authority.attenuate_memory(entry.cap, live_epoch, new_rights)?;
         self.slots[slot.0 as usize] = Some(CSpaceEntry::memory(attenuated));
         Ok(())
@@ -220,12 +246,24 @@ impl CSpace {
         live_epoch: Epoch,
         new_class: CapClass,
     ) -> Result<(), CapError> {
-        let entry = *self.get(slot)?;
-        if entry.kind != CSpaceKind::Authority {
-            return Err(CapError::KindMismatch);
-        }
+        let entry = self.entry_of_kind(slot, CSpaceKind::Authority)?;
         let attenuated = authority.attenuate_authority(entry.cap, live_epoch, new_class)?;
         self.slots[slot.0 as usize] = Some(CSpaceEntry::authority(attenuated));
+        Ok(())
+    }
+
+    /// Attenuate a hardware device I/O capability in-place at `slot`, strictly
+    /// forbidding rights widening.
+    pub fn attenuate_slot_device_io(
+        &mut self,
+        authority: &CapAuthority,
+        slot: CapSlot,
+        live_epoch: Epoch,
+        new_rights: IoClass,
+    ) -> Result<(), CapError> {
+        let entry = self.entry_of_kind(slot, CSpaceKind::DeviceIo)?;
+        let attenuated = authority.attenuate_device_io(entry.cap, live_epoch, new_rights)?;
+        self.slots[slot.0 as usize] = Some(CSpaceEntry::device_io(attenuated));
         Ok(())
     }
 
@@ -332,6 +370,9 @@ impl CSpace {
                     }
                     CSpaceKind::Authority => {
                         CSpaceEntry::authority(authority.remint_authority(entry.cap, new_epoch)?)
+                    }
+                    CSpaceKind::DeviceIo => {
+                        CSpaceEntry::device_io(authority.remint_device_io(entry.cap, new_epoch)?)
                     }
                 };
                 staged[idx] = Some(reminted);

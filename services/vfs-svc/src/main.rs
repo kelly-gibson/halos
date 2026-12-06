@@ -1,0 +1,984 @@
+//! Unprivileged Ring-3 HALOS **Persistent CoW Merkle VFS Service** (`services/vfs-svc`).
+//!
+//! Runs strictly in Ring 3 inside its own isolated `CR3` and `DomainId` with
+//! ZERO hardware I/O capabilities (`CAP_MMIO`/`CAP_DMA`) — all disk persistence
+//! goes exclusively over copy-only Tier-A/Tier-B IPC to the unprivileged Ring-3
+//! `services/virtio-blk` driver!
+//!
+//! # On-Disk Layout (4 KiB blocks on QEMU `disk.img`)
+//! - **Block 0 (Superblock, 60 bytes + zero padding):**
+//!   - `magic = *b"HALOSVFS"` (8 B)
+//!   - `version = 1u32` (4 B)
+//!   - `wal_start_block: u32` (4 B: `1` = Slot A blocks `1..=4`, `5` = Slot B blocks `5..=8`)
+//!   - `wal_bytes_len: u32` (4 B)
+//!   - `wal_blocks: u32` (4 B)
+//!   - `expected_merkle_root: [u8; 32]` (32 B)
+//!   - `superblock_crc32c: u32` (4 B, Castagnoli CRC-32C over bytes `0..56`)
+//! - **Ping-Pong WAL Slots (`1..=4` and `5..=8`, CRC-32C Framed WAL):**
+//!   - Every WAL write/compaction targets the **inactive** slot + `BlkOp::Flush`
+//!     (`VIRTIO_BLK_T_FLUSH`) BEFORE flipping Block 0 Superblock + `Flush`.
+
+#![no_std]
+#![no_main]
+
+use core::arch::asm;
+use core::panic::PanicInfo;
+
+use halos_abi::{
+    BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
+    BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, Epoch, HandleKind, RecvMode, RegionId,
+    SyscallStatus, TraceLevel, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG,
+    VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec,
+};
+use halos_rt::{
+    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, syscall_recv, syscall_send,
+    syscall_trace, syscall_yield,
+};
+use halos_vfs_svc::wal::{WalRecord, decode_frame};
+use halos_vfs_svc::{
+    DomainVolume, FileId, SnapshotId, WalLog, WalOp, crc32c, recover_domain,
+};
+
+halos_rt::halos_note_stackful!();
+halos_rt::halos_entry_stackful!(vfs_svc_main);
+
+/// Initial CSpace slots where Sentinel-Core installs `BLK_REQ_EP` (Send) and
+/// `BLK_REPLY_EP` (Recv) right after `ConstructAddressSpace(&[VFS_CMD_EP, VFS_REPLY_EP])`.
+const INITIAL_BLK_REQ_SLOT: CapSlot = CapSlot(3);
+const INITIAL_BLK_REPLY_SLOT: CapSlot = CapSlot(4);
+
+const SUPERBLOCK_MAGIC: [u8; 8] = *b"HALOSVFS";
+const SUPERBLOCK_VERSION: u32 = 1;
+const SUPERBLOCK_LEN: usize = 60;
+const WAL_REGION: RegionId = RegionId(1);
+const WAL_SLOT_A_START: u32 = 1;
+const WAL_SLOT_B_START: u32 = 5;
+const MAX_WAL_BLOCKS: usize = 4;
+const MAX_WAL_BYTES: usize = MAX_WAL_BLOCKS * BLK_BLOCK_SIZE; // 16 KiB
+
+const TORN_TAIL_GARBAGE: [u8; 24] = *b"HWAL\xff\x00\x00\x00\xde\xad\xbe\xefHALOS_TORN12";
+
+const TRACE_VFS_READY: u32 = 0x7101;
+const TRACE_VFS_FORMATTED: u32 = 0x7110;
+const TRACE_VFS_RECOVERED: u32 = 0x7120;
+const TRACE_VFS_REBOUND_BLK: u32 = 0x7130;
+const TRACE_VFS_VERIFIED_RELOAD: u32 = 0x7140;
+const TRACE_VFS_CHECKPOINTED: u32 = 0x7150;
+
+const BLK_IPC_BUF_SIZE: usize = BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE;
+
+// Static `.bss` storage keeping Ring-3 stack usage tiny.
+static VOLUME: SingleThreadStatic<DomainVolume<64, 64, 16, 4>> =
+    SingleThreadStatic::new(DomainVolume::new(WAL_REGION, Epoch(1)));
+static VERIFY_VOLUME: SingleThreadStatic<DomainVolume<64, 64, 16, 4>> =
+    SingleThreadStatic::new(DomainVolume::new(WAL_REGION, Epoch(1)));
+static WAL_BUF: SingleThreadStatic<[u8; MAX_WAL_BYTES]> =
+    SingleThreadStatic::new([0u8; MAX_WAL_BYTES]);
+static VERIFY_WAL_BUF: SingleThreadStatic<[u8; MAX_WAL_BYTES]> =
+    SingleThreadStatic::new([0u8; MAX_WAL_BYTES]);
+static BLK_TX_BUF: SingleThreadStatic<[u8; BLK_IPC_BUF_SIZE]> =
+    SingleThreadStatic::new([0u8; BLK_IPC_BUF_SIZE]);
+static BLK_RX_BUF: SingleThreadStatic<[u8; BLK_IPC_BUF_SIZE]> =
+    SingleThreadStatic::new([0u8; BLK_IPC_BUF_SIZE]);
+static BLOCK0_BUF: SingleThreadStatic<[u8; BLK_BLOCK_SIZE]> =
+    SingleThreadStatic::new([0u8; BLK_BLOCK_SIZE]);
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    unsafe { asm!("ud2", options(noreturn)) }
+}
+
+fn make_tagged_block(prefix: &[u8], fill: u8) -> [u8; VFS_FILE_BLOCK_SIZE] {
+    let mut out = [fill; VFS_FILE_BLOCK_SIZE];
+    let n = prefix.len().min(VFS_FILE_BLOCK_SIZE);
+    out[..n].copy_from_slice(&prefix[..n]);
+    out
+}
+
+fn expected_file1() -> [u8; VFS_FILE_BLOCK_SIZE] {
+    make_tagged_block(b"HALOS-M4-FILE1-PERSISTENT-MERKLE-LEAF-V1", 0x11)
+}
+
+fn expected_file2_v1() -> [u8; VFS_FILE_BLOCK_SIZE] {
+    make_tagged_block(b"HALOS-M4-FILE2-SNAPSHOT-ORIGIN-V1", 0x21)
+}
+
+fn expected_file2_v2() -> [u8; VFS_FILE_BLOCK_SIZE] {
+    make_tagged_block(b"HALOS-M4-FILE2-COW-OVERWRITTEN-V2", 0x22)
+}
+
+fn expected_file3() -> [u8; VFS_FILE_BLOCK_SIZE] {
+    make_tagged_block(b"HALOS-M4-FILE3-EPHEMERAL-DELETED", 0x33)
+}
+
+#[derive(Copy, Clone)]
+struct Superblock {
+    wal_start_block: u32,
+    wal_bytes_len: u32,
+    wal_blocks: u32,
+    expected_merkle_root: [u8; 32],
+}
+
+#[inline]
+const fn inactive_wal_slot(active: u32) -> u32 {
+    if active == WAL_SLOT_A_START {
+        WAL_SLOT_B_START
+    } else {
+        WAL_SLOT_A_START
+    }
+}
+
+fn encode_superblock(sb: &Superblock, block0: &mut [u8; BLK_BLOCK_SIZE]) {
+    block0.fill(0);
+    block0[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
+    block0[8..12].copy_from_slice(&SUPERBLOCK_VERSION.to_le_bytes());
+    block0[12..16].copy_from_slice(&sb.wal_start_block.to_le_bytes());
+    block0[16..20].copy_from_slice(&sb.wal_bytes_len.to_le_bytes());
+    block0[20..24].copy_from_slice(&sb.wal_blocks.to_le_bytes());
+    block0[24..56].copy_from_slice(&sb.expected_merkle_root);
+    let crc = crc32c(&block0[0..56]);
+    block0[56..SUPERBLOCK_LEN].copy_from_slice(&crc.to_le_bytes());
+}
+
+fn decode_superblock(block0: &[u8; BLK_BLOCK_SIZE]) -> Option<Superblock> {
+    if block0[0..8] != SUPERBLOCK_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes([block0[8], block0[9], block0[10], block0[11]]);
+    if version != SUPERBLOCK_VERSION {
+        return None;
+    }
+    let stored_crc = u32::from_le_bytes([block0[56], block0[57], block0[58], block0[59]]);
+    if crc32c(&block0[0..56]) != stored_crc {
+        return None;
+    }
+    let wal_start_block = u32::from_le_bytes([block0[12], block0[13], block0[14], block0[15]]);
+    if wal_start_block != WAL_SLOT_A_START && wal_start_block != WAL_SLOT_B_START {
+        return None;
+    }
+    let wal_bytes_len = u32::from_le_bytes([block0[16], block0[17], block0[18], block0[19]]);
+    let wal_blocks = u32::from_le_bytes([block0[20], block0[21], block0[22], block0[23]]);
+    if wal_bytes_len == 0 || (wal_bytes_len as usize) > MAX_WAL_BYTES {
+        return None;
+    }
+    let expected_blocks = wal_bytes_len.div_ceil(BLK_BLOCK_SIZE as u32);
+    if wal_blocks != expected_blocks || (wal_blocks as usize) > MAX_WAL_BLOCKS {
+        return None;
+    }
+    let mut expected_merkle_root = [0u8; 32];
+    expected_merkle_root.copy_from_slice(&block0[24..56]);
+    Some(Superblock {
+        wal_start_block,
+        wal_bytes_len,
+        wal_blocks,
+        expected_merkle_root,
+    })
+}
+
+struct BlkClient {
+    req_slot: CapSlot,
+    reply_slot: CapSlot,
+}
+
+impl BlkClient {
+    fn recv_ack(&self, err_base: u32) -> Result<BlkRespHeader, u32> {
+        let mut resp_buf = [0u8; BLK_RESP_HEADER_WIRE_SIZE];
+        let (tag, len) = syscall_recv(self.reply_slot, RecvMode::Blocking, &mut resp_buf)
+            .map_err(|_| err_base + 2)?;
+        if tag != BLK_RESP_TAG || len != BLK_RESP_HEADER_WIRE_SIZE {
+            return Err(err_base + 3);
+        }
+        let resp = BlkRespHeader::decode_exact(&resp_buf).map_err(|_| err_base + 4)?;
+        if resp.status != 0 {
+            return Err(err_base + 5);
+        }
+        Ok(resp)
+    }
+
+    fn call_nodata(&self, op: BlkOp, block_idx: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
+        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+        let req = BlkReqHeader { op, block_idx };
+        req.encode_to_slice(&mut req_buf).map_err(|_| err_base)?;
+        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf).map_err(|_| err_base + 1)?;
+        self.recv_ack(err_base)
+    }
+
+    fn capacity(&self) -> Result<u64, u32> {
+        Ok(self.call_nodata(BlkOp::Capacity, 0, 101)?.capacity_blocks)
+    }
+
+    fn read_block(&self, block_idx: u64, dst: &mut [u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
+        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+        let req = BlkReqHeader {
+            op: BlkOp::Read,
+            block_idx,
+        };
+        req.encode_to_slice(&mut req_buf).map_err(|_| 110u32)?;
+        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf).map_err(|_| 111u32)?;
+
+        let rx = unsafe { BLK_RX_BUF.get_mut() };
+        let (tag, len) =
+            syscall_recv(self.reply_slot, RecvMode::Blocking, rx).map_err(|_| 112u32)?;
+        if tag != BLK_RESP_TAG || len != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE {
+            return Err(113);
+        }
+        let resp =
+            BlkRespHeader::decode_exact(&rx[..BLK_RESP_HEADER_WIRE_SIZE]).map_err(|_| 114u32)?;
+        if resp.status != 0 {
+            return Err(115);
+        }
+        dst.copy_from_slice(
+            &rx[BLK_RESP_HEADER_WIRE_SIZE..BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE],
+        );
+        Ok(())
+    }
+
+    fn write_block(&self, block_idx: u64, src: &[u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
+        let tx = unsafe { BLK_TX_BUF.get_mut() };
+        let req = BlkReqHeader {
+            op: BlkOp::Write,
+            block_idx,
+        };
+        req.encode_to_slice(&mut tx[..BLK_REQ_HEADER_WIRE_SIZE])
+            .map_err(|_| 120u32)?;
+        tx[BLK_REQ_HEADER_WIRE_SIZE..BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE]
+            .copy_from_slice(src);
+        syscall_send(self.req_slot, BLK_REQ_TAG, tx).map_err(|_| 121u32)?;
+        let _ = self.recv_ack(120)?;
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), u32> {
+        let _ = self.call_nodata(BlkOp::Flush, 0, 130)?;
+        Ok(())
+    }
+
+    fn send_fault_trigger(&self) -> Result<(), u32> {
+        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+        let req = BlkReqHeader {
+            op: BlkOp::FaultTrigger,
+            block_idx: 0,
+        };
+        req.encode_to_slice(&mut req_buf).map_err(|_| 140u32)?;
+        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf).map_err(|_| 141u32)?;
+        Ok(())
+    }
+}
+
+fn read_wal_blocks(
+    blk: &BlkClient,
+    start_block: u32,
+    wal_blocks: u32,
+    dst: &mut [u8; MAX_WAL_BYTES],
+) -> Result<(), u32> {
+    dst.fill(0);
+    let mut page = [0u8; BLK_BLOCK_SIZE];
+    for b in 0..(wal_blocks as usize) {
+        blk.read_block((start_block as u64) + (b as u64), &mut page)?;
+        let off = b * BLK_BLOCK_SIZE;
+        dst[off..off + BLK_BLOCK_SIZE].copy_from_slice(&page);
+    }
+    Ok(())
+}
+
+/// Persist `wal_bytes` into the **inactive** ping-pong WAL slot (`1..=4` or
+/// `5..=8`), flush to disk, then flip Block 0 Superblock to point at the newly
+/// flushed slot and flush again (`[MF-6]`). Returns the newly active `wal_start_block`.
+fn persist_wal_and_superblock(
+    blk: &BlkClient,
+    active_slot: u32,
+    wal_bytes: &[u8],
+    merkle_root: [u8; 32],
+) -> Result<u32, u32> {
+    let wal_len = wal_bytes.len();
+    if wal_len == 0 || wal_len > MAX_WAL_BYTES {
+        return Err(200);
+    }
+    let wal_blocks = wal_len.div_ceil(BLK_BLOCK_SIZE);
+    let target_slot = inactive_wal_slot(active_slot);
+
+    let mut page = [0u8; BLK_BLOCK_SIZE];
+    for b in 0..wal_blocks {
+        page.fill(0);
+        let start = b * BLK_BLOCK_SIZE;
+        let end = (start + BLK_BLOCK_SIZE).min(wal_len);
+        page[..end - start].copy_from_slice(&wal_bytes[start..end]);
+        blk.write_block((target_slot as u64) + (b as u64), &page)?;
+    }
+    // Durability barrier #1: inactive WAL slot MUST hit disk before updating Block 0!
+    blk.flush()?;
+
+    let sb = Superblock {
+        wal_start_block: target_slot,
+        wal_bytes_len: wal_len as u32,
+        wal_blocks: wal_blocks as u32,
+        expected_merkle_root: merkle_root,
+    };
+    let block0 = unsafe { BLOCK0_BUF.get_mut() };
+    encode_superblock(&sb, block0);
+    blk.write_block(0, block0)?;
+    // Durability barrier #2: Superblock flip commit flush (`VIRTIO_BLK_T_FLUSH`).
+    blk.flush()?;
+
+    Ok(target_slot)
+}
+
+fn send_reply(reply_ep: CapSlot, reply: &VfsReply) {
+    let mut wire = [0u8; VFS_REPLY_WIRE_SIZE];
+    if reply.encode_to_slice(&mut wire).is_ok() {
+        let _ = syscall_send(reply_ep, VFS_REPLY_TAG, &wire);
+    }
+}
+
+fn root_u64_pair(root: &[u8; 32]) -> (u64, u64) {
+    let lo = u64::from_le_bytes([
+        root[0], root[1], root[2], root[3], root[4], root[5], root[6], root[7],
+    ]);
+    let hi = u64::from_le_bytes([
+        root[8], root[9], root[10], root[11], root[12], root[13], root[14], root[15],
+    ]);
+    (lo, hi)
+}
+
+struct VfsState {
+    mounted: bool,
+    active_wal_slot: u32,
+    wal_valid_len: usize,
+    next_tx_id: u64,
+}
+
+/// Copy only complete committed `BeginTx..CommitTx` spans from `src` into `dst`,
+/// stripping any uncommitted transactions or torn tail bytes while preserving
+/// every live file AND every CoW snapshot (`[MF-6]`).
+fn compact_committed_wal(
+    src: &[u8],
+    dst: &mut [u8; MAX_WAL_BYTES],
+) -> Result<(usize, u64), u32> {
+    dst.fill(0);
+    let mut out_len = 0usize;
+    let mut last_tx_id = 0u64;
+    let mut offset = 0usize;
+
+    while offset < src.len() {
+        let Ok((record, next_offset)) = decode_frame::<VFS_FILE_BLOCK_SIZE>(src, offset) else {
+            break;
+        };
+        match record {
+            WalRecord::BeginTx { tx_id, region } => {
+                let tx_start = offset;
+                let mut scan = next_offset;
+                let mut committed_end = None;
+                let mut restarted_at = None;
+
+                while scan < src.len() {
+                    let Ok((inner, inner_next)) = decode_frame::<VFS_FILE_BLOCK_SIZE>(src, scan)
+                    else {
+                        break;
+                    };
+                    match inner {
+                        WalRecord::CommitTx {
+                            tx_id: c_id,
+                            region: c_reg,
+                        } if c_id == tx_id && c_reg == region => {
+                            committed_end = Some(inner_next);
+                            break;
+                        }
+                        WalRecord::BeginTx { .. } => {
+                            restarted_at = Some(scan);
+                            break;
+                        }
+                        _ => {
+                            scan = inner_next;
+                        }
+                    }
+                }
+
+                if let Some(after_commit) = committed_end {
+                    let span = &src[tx_start..after_commit];
+                    if out_len + span.len() > dst.len() {
+                        return Err(503);
+                    }
+                    dst[out_len..out_len + span.len()].copy_from_slice(span);
+                    out_len += span.len();
+                    last_tx_id = tx_id;
+                    offset = after_commit;
+                } else if let Some(new_begin) = restarted_at {
+                    offset = new_begin;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                offset = next_offset;
+            }
+        }
+    }
+
+    if out_len == 0 {
+        return Err(504);
+    }
+    Ok((out_len, last_tx_id))
+}
+
+fn restore_volume_from_durable_wal(state: &VfsState) {
+    let volume = unsafe { VOLUME.get_mut() };
+    let wal_buf = unsafe { WAL_BUF.get_mut() };
+    *volume = DomainVolume::new(WAL_REGION, Epoch(1));
+    let _ = recover_domain(volume, &wal_buf[..state.wal_valid_len]);
+}
+
+/// Stage a single-op WAL transaction into `VERIFY_WAL_BUF`, flush to the
+/// inactive ping-pong disk slot + Superblock, and swap into `WAL_BUF` ONLY
+/// after Block 0 `Flush` succeeds. On failure, restores `VOLUME` from durable
+/// `WAL_BUF[..state.wal_valid_len]` so memory never diverges from disk (`[MF-6]`).
+fn persist_staged_tx(
+    blk: &BlkClient,
+    state: &mut VfsState,
+    op: WalOp<VFS_FILE_BLOCK_SIZE>,
+) -> Result<(usize, [u8; 32]), u32> {
+    let wal_buf = unsafe { WAL_BUF.get_mut() };
+    let vwal = unsafe { VERIFY_WAL_BUF.get_mut() };
+    vwal.fill(0);
+    vwal[..state.wal_valid_len].copy_from_slice(&wal_buf[..state.wal_valid_len]);
+
+    let append_res = WalLog::from_existing(vwal, state.wal_valid_len, state.next_tx_id)
+        .and_then(|mut w| {
+            w.append_tx(WAL_REGION, &[op])?;
+            Ok((w.len(), w.next_tx_id()))
+        });
+    let (new_len, new_tx) = match append_res {
+        Ok(pair) => pair,
+        Err(_) => {
+            restore_volume_from_durable_wal(state);
+            return Err(602);
+        }
+    };
+
+    let root = unsafe { VOLUME.get_mut() }.merkle_root();
+    match persist_wal_and_superblock(blk, state.active_wal_slot, &vwal[..new_len], root) {
+        Ok(new_slot) => {
+            wal_buf[..new_len].copy_from_slice(&vwal[..new_len]);
+            wal_buf[new_len..].fill(0);
+            state.active_wal_slot = new_slot;
+            state.wal_valid_len = new_len;
+            state.next_tx_id = new_tx;
+            Ok((new_len, root))
+        }
+        Err(e) => {
+            restore_volume_from_durable_wal(state);
+            Err(e)
+        }
+    }
+}
+
+fn handle_init_or_recover(blk: &BlkClient, state: &mut VfsState) -> VfsReply {
+    let cap_blocks = match blk.capacity() {
+        Ok(c) if c >= 16 => c,
+        Ok(_) => return VfsReply { status: 301, ..Default::default() },
+        Err(e) => return VfsReply { status: e, ..Default::default() },
+    };
+
+    let block0 = unsafe { BLOCK0_BUF.get_mut() };
+    if let Err(e) = blk.read_block(0, block0) {
+        return VfsReply { status: e, ..Default::default() };
+    }
+
+    let volume = unsafe { VOLUME.get_mut() };
+    let wal_buf = unsafe { WAL_BUF.get_mut() };
+
+    if let Some(sb) = decode_superblock(block0) {
+        // ── Boot 2+: Generic Cold-Reboot WAL Replay + Torn-Tail Recovery ──
+        *volume = DomainVolume::new(WAL_REGION, Epoch(1));
+        if let Err(e) = read_wal_blocks(blk, sb.wal_start_block, sb.wal_blocks, wal_buf) {
+            return VfsReply { status: e, ..Default::default() };
+        }
+
+        let report = match recover_domain(volume, &wal_buf[..sb.wal_bytes_len as usize]) {
+            Ok(r) => r,
+            Err(_) => return VfsReply { status: 310, ..Default::default() },
+        };
+        let recovered_root = volume.merkle_root();
+        if recovered_root != sb.expected_merkle_root {
+            return VfsReply { status: 311, ..Default::default() };
+        }
+        if !volume.scrub().is_clean() || volume.verify_invariants().is_err() {
+            return VfsReply { status: 312, ..Default::default() };
+        }
+
+        state.mounted = true;
+        state.active_wal_slot = sb.wal_start_block;
+        state.wal_valid_len = report.valid_bytes;
+        state.next_tx_id = report.last_tx_id.saturating_add(1);
+
+        let (r0, r1) = root_u64_pair(&recovered_root);
+        let _ = syscall_trace(
+            TRACE_VFS_RECOVERED,
+            TraceLevel::Info,
+            &[
+                report.committed_txs as u64,
+                ((report.discarded_uncommitted as u64) << 32) | (report.truncated_tail_bytes as u64),
+                r0,
+                r1,
+            ],
+        );
+
+        return VfsReply {
+            status: 0,
+            boot_mode: VfsBootMode::Recovered as u32,
+            merkle_root: recovered_root,
+            aux0: report.committed_txs as u64,
+            aux1: ((report.discarded_uncommitted as u64) << 32)
+                | (report.truncated_tail_bytes as u64),
+            file_data: [0u8; VFS_FILE_BLOCK_SIZE],
+        };
+    }
+
+    // Fail closed if Block 0 is non-zero yet fails Superblock validation (`[MF-6]`):
+    // NEVER wipe a potentially corrupt disk!
+    if !block0.iter().all(|&b| b == 0) {
+        return VfsReply { status: 302, ..Default::default() };
+    }
+
+    // ── Boot 1: Blank Disk Format, CoW Transactions, Torn-Tail Injection, & Flush ──
+    *volume = DomainVolume::new(WAL_REGION, Epoch(1));
+    wal_buf.fill(0);
+
+    let f1 = expected_file1();
+    let f2_v1 = expected_file2_v1();
+    let f2_v2 = expected_file2_v2();
+    let f3 = expected_file3();
+
+    let (valid_len, total_len, next_tx) = {
+        let mut wal = WalLog::new(wal_buf);
+
+        // Tx 1: Write File 1 + File 2 (v1).
+        if volume.write_file(FileId(1), &f1).is_err()
+            || volume.write_file(FileId(2), &f2_v1).is_err()
+            || wal
+                .append_tx(
+                    WAL_REGION,
+                    &[
+                        WalOp::WriteFile {
+                            file_id: FileId(1),
+                            data: f1,
+                        },
+                        WalOp::WriteFile {
+                            file_id: FileId(2),
+                            data: f2_v1,
+                        },
+                    ],
+                )
+                .is_err()
+        {
+            return VfsReply { status: 320, ..Default::default() };
+        }
+
+        // Tx 2: CoW Snapshot 1.
+        if volume.create_snapshot(SnapshotId(1)).is_err()
+            || wal
+                .append_tx::<VFS_FILE_BLOCK_SIZE>(
+                    WAL_REGION,
+                    &[WalOp::CreateSnapshot {
+                        snap_id: SnapshotId(1),
+                    }],
+                )
+                .is_err()
+        {
+            return VfsReply { status: 321, ..Default::default() };
+        }
+
+        // Tx 3: CoW overwrite File 2 -> v2 + write ephemeral File 3.
+        if volume.write_file(FileId(2), &f2_v2).is_err()
+            || volume.write_file(FileId(3), &f3).is_err()
+            || wal
+                .append_tx(
+                    WAL_REGION,
+                    &[
+                        WalOp::WriteFile {
+                            file_id: FileId(2),
+                            data: f2_v2,
+                        },
+                        WalOp::WriteFile {
+                            file_id: FileId(3),
+                            data: f3,
+                        },
+                    ],
+                )
+                .is_err()
+        {
+            return VfsReply { status: 322, ..Default::default() };
+        }
+
+        // Tx 4: Delete File 3.
+        if volume.delete_file(FileId(3)).is_err()
+            || wal
+                .append_tx::<VFS_FILE_BLOCK_SIZE>(
+                    WAL_REGION,
+                    &[WalOp::DeleteFile { file_id: FileId(3) }],
+                )
+                .is_err()
+        {
+            return VfsReply { status: 323, ..Default::default() };
+        }
+
+        let clean_len = wal.len();
+        let next_tx_id = wal.next_tx_id();
+
+        // Append simulated uncommitted crash transaction + torn-tail garbage
+        // (proving two-pass torn-tail recovery on Boot 2 cold reboot!).
+        if wal
+            .append_uncommitted_tx(
+                WAL_REGION,
+                &[WalOp::WriteFile {
+                    file_id: FileId(99),
+                    data: [0xEE; VFS_FILE_BLOCK_SIZE],
+                }],
+            )
+            .is_err()
+        {
+            return VfsReply { status: 324, ..Default::default() };
+        }
+        let after_uncommitted = wal.len();
+        (clean_len, after_uncommitted, next_tx_id)
+    };
+
+    if total_len + TORN_TAIL_GARBAGE.len() > MAX_WAL_BYTES {
+        return VfsReply { status: 325, ..Default::default() };
+    }
+    wal_buf[total_len..total_len + TORN_TAIL_GARBAGE.len()].copy_from_slice(&TORN_TAIL_GARBAGE);
+    let wal_disk_len = total_len + TORN_TAIL_GARBAGE.len();
+
+    if !volume.scrub().is_clean() || volume.verify_invariants().is_err() {
+        return VfsReply { status: 326, ..Default::default() };
+    }
+    let merkle_root = volume.merkle_root();
+
+    let new_slot = match persist_wal_and_superblock(blk, 0, &wal_buf[..wal_disk_len], merkle_root) {
+        Ok(slot) => slot,
+        Err(e) => return VfsReply { status: e, ..Default::default() },
+    };
+
+    state.mounted = true;
+    state.active_wal_slot = new_slot;
+    state.wal_valid_len = valid_len;
+    state.next_tx_id = next_tx;
+
+    let (r0, r1) = root_u64_pair(&merkle_root);
+    let _ = syscall_trace(
+        TRACE_VFS_FORMATTED,
+        TraceLevel::Info,
+        &[cap_blocks, wal_disk_len as u64, r0, r1],
+    );
+
+    VfsReply {
+        status: 0,
+        boot_mode: VfsBootMode::Formatted as u32,
+        merkle_root,
+        aux0: 4,
+        aux1: wal_disk_len as u64,
+        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
+    }
+}
+
+fn handle_verify_disk_reload(blk: &BlkClient) -> VfsReply {
+    let block0 = unsafe { BLOCK0_BUF.get_mut() };
+    if let Err(e) = blk.read_block(0, block0) {
+        return VfsReply { status: e, ..Default::default() };
+    }
+    let Some(sb) = decode_superblock(block0) else {
+        return VfsReply { status: 401, ..Default::default() };
+    };
+
+    let vwal = unsafe { VERIFY_WAL_BUF.get_mut() };
+    if let Err(e) = read_wal_blocks(blk, sb.wal_start_block, sb.wal_blocks, vwal) {
+        return VfsReply { status: e, ..Default::default() };
+    }
+
+    let vvol = unsafe { VERIFY_VOLUME.get_mut() };
+    *vvol = DomainVolume::new(WAL_REGION, Epoch(1));
+    let report = match recover_domain(vvol, &vwal[..sb.wal_bytes_len as usize]) {
+        Ok(r) => r,
+        Err(_) => return VfsReply { status: 402, ..Default::default() },
+    };
+
+    let reloaded_root = vvol.merkle_root();
+    let live_vol = unsafe { VOLUME.get_mut() };
+    if reloaded_root != sb.expected_merkle_root || reloaded_root != live_vol.merkle_root() {
+        return VfsReply { status: 403, ..Default::default() };
+    }
+    if !vvol.scrub().is_clean() || vvol.verify_invariants().is_err() {
+        return VfsReply { status: 404, ..Default::default() };
+    }
+
+    let (r0, r1) = root_u64_pair(&reloaded_root);
+    let _ = syscall_trace(
+        TRACE_VFS_VERIFIED_RELOAD,
+        TraceLevel::Info,
+        &[report.committed_txs as u64, report.truncated_tail_bytes as u64, r0, r1],
+    );
+
+    VfsReply {
+        status: 0,
+        boot_mode: VfsBootMode::None as u32,
+        merkle_root: reloaded_root,
+        aux0: report.committed_txs as u64,
+        aux1: report.truncated_tail_bytes as u64,
+        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
+    }
+}
+
+fn handle_checkpoint(blk: &BlkClient, state: &mut VfsState) -> VfsReply {
+    if !state.mounted {
+        return VfsReply { status: 500, ..Default::default() };
+    }
+    let volume = unsafe { VOLUME.get_mut() };
+    let wal_buf = unsafe { WAL_BUF.get_mut() };
+    let vwal = unsafe { VERIFY_WAL_BUF.get_mut() };
+
+    // Stage compacted WAL in `VERIFY_WAL_BUF` (NEVER wiping `WAL_BUF` in place!),
+    // stripping any uncommitted/torn tail while preserving ALL live files & snapshots.
+    let (compact_len, last_tx_id) = match compact_committed_wal(&wal_buf[..state.wal_valid_len], vwal) {
+        Ok(pair) => pair,
+        Err(e) => return VfsReply { status: e, ..Default::default() },
+    };
+    let next_tx = last_tx_id.saturating_add(1);
+
+    // Self-verify staged WAL reproduces the exact live Merkle root AND snapshot count.
+    let vvol = unsafe { VERIFY_VOLUME.get_mut() };
+    *vvol = DomainVolume::new(WAL_REGION, Epoch(1));
+    let Ok(verify_rep) = recover_domain(vvol, &vwal[..compact_len]) else {
+        return VfsReply { status: 505, ..Default::default() };
+    };
+    let live_root = volume.merkle_root();
+    if vvol.merkle_root() != live_root
+        || vvol.snapshot_count() != volume.snapshot_count()
+        || verify_rep.discarded_uncommitted != 0
+        || verify_rep.truncated_tail_bytes != 0
+    {
+        return VfsReply { status: 506, ..Default::default() };
+    }
+
+    // Ping-pong flush to inactive slot + Block 0 Superblock flip + Flush!
+    let new_slot = match persist_wal_and_superblock(
+        blk,
+        state.active_wal_slot,
+        &vwal[..compact_len],
+        live_root,
+    ) {
+        Ok(slot) => slot,
+        Err(e) => return VfsReply { status: e, ..Default::default() },
+    };
+
+    // Swap staged compacted WAL into `WAL_BUF` ONLY AFTER Block 0 `Flush` succeeds.
+    wal_buf[..compact_len].copy_from_slice(&vwal[..compact_len]);
+    wal_buf[compact_len..].fill(0);
+    state.active_wal_slot = new_slot;
+    state.wal_valid_len = compact_len;
+    state.next_tx_id = next_tx;
+
+    let (r0, r1) = root_u64_pair(&live_root);
+    let _ = syscall_trace(
+        TRACE_VFS_CHECKPOINTED,
+        TraceLevel::Info,
+        &[compact_len as u64, next_tx, r0, r1],
+    );
+
+    VfsReply {
+        status: 0,
+        boot_mode: VfsBootMode::None as u32,
+        merkle_root: live_root,
+        aux0: compact_len as u64,
+        aux1: next_tx,
+        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
+    }
+}
+
+extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
+    let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
+        unsafe { asm!("ud2", options(noreturn)) }
+    };
+
+    let Some(cmd_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+        unsafe { asm!("ud2", options(noreturn)) }
+    };
+    let Some(reply_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+        unsafe { asm!("ud2", options(noreturn)) }
+    };
+
+    let mut blk = BlkClient {
+        req_slot: INITIAL_BLK_REQ_SLOT,
+        reply_slot: INITIAL_BLK_REPLY_SLOT,
+    };
+    let mut state = VfsState {
+        mounted: false,
+        active_wal_slot: 0,
+        wal_valid_len: 0,
+        next_tx_id: 1,
+    };
+
+    let _ = syscall_trace(
+        TRACE_VFS_READY,
+        TraceLevel::Info,
+        &[
+            cmd_ep.0 as u64,
+            reply_ep.0 as u64,
+            blk.req_slot.0 as u64,
+            blk.reply_slot.0 as u64,
+        ],
+    );
+
+    let mut cmd_buf = [0u8; 256];
+    loop {
+        let Ok((tag, len)) = syscall_recv(cmd_ep, RecvMode::Blocking, &mut cmd_buf) else {
+            let _ = syscall_yield();
+            continue;
+        };
+        if tag != VFS_CMD_TAG {
+            continue;
+        }
+        let Ok(cmd) = VfsClientCmd::decode_exact(&cmd_buf[..len]) else {
+            send_reply(reply_ep, &VfsReply { status: 1, ..Default::default() });
+            continue;
+        };
+
+        let reply = match cmd {
+            VfsClientCmd::InitOrRecover => handle_init_or_recover(&blk, &mut state),
+            VfsClientCmd::WriteFile { file_id, data } => {
+                let volume = unsafe { VOLUME.get_mut() };
+                if !state.mounted || volume.write_file(FileId(file_id), &data).is_err() {
+                    VfsReply { status: 601, ..Default::default() }
+                } else {
+                    match persist_staged_tx(
+                        &blk,
+                        &mut state,
+                        WalOp::WriteFile {
+                            file_id: FileId(file_id),
+                            data,
+                        },
+                    ) {
+                        Ok((new_len, root)) => VfsReply {
+                            status: 0,
+                            merkle_root: root,
+                            aux0: new_len as u64,
+                            ..Default::default()
+                        },
+                        Err(e) => VfsReply { status: e, ..Default::default() },
+                    }
+                }
+            }
+            VfsClientCmd::ReadFile { file_id } => {
+                let volume = unsafe { VOLUME.get_mut() };
+                match volume.read_file(FileId(file_id)) {
+                    Ok(bytes) => VfsReply {
+                        status: 0,
+                        merkle_root: volume.merkle_root(),
+                        aux0: file_id as u64,
+                        file_data: bytes,
+                        ..Default::default()
+                    },
+                    Err(_) => VfsReply { status: 603, ..Default::default() },
+                }
+            }
+            VfsClientCmd::CreateSnapshot { snap_id } => {
+                let volume = unsafe { VOLUME.get_mut() };
+                if !state.mounted || volume.create_snapshot(SnapshotId(snap_id)).is_err() {
+                    VfsReply { status: 604, ..Default::default() }
+                } else {
+                    match persist_staged_tx(
+                        &blk,
+                        &mut state,
+                        WalOp::CreateSnapshot {
+                            snap_id: SnapshotId(snap_id),
+                        },
+                    ) {
+                        Ok((new_len, root)) => VfsReply {
+                            status: 0,
+                            merkle_root: root,
+                            aux0: snap_id as u64,
+                            aux1: new_len as u64,
+                            ..Default::default()
+                        },
+                        Err(e) => VfsReply { status: e, ..Default::default() },
+                    }
+                }
+            }
+            VfsClientCmd::ScrubAndAudit => {
+                let volume = unsafe { VOLUME.get_mut() };
+                let scrub = volume.scrub();
+                let inv_ok = volume.verify_invariants().is_ok();
+                if scrub.is_clean() && inv_ok {
+                    VfsReply {
+                        status: 0,
+                        merkle_root: volume.merkle_root(),
+                        aux0: scrub.checked_extents as u64,
+                        aux1: volume.file_count() as u64,
+                        ..Default::default()
+                    }
+                } else {
+                    VfsReply { status: 605, ..Default::default() }
+                }
+            }
+            VfsClientCmd::Checkpoint => handle_checkpoint(&blk, &mut state),
+            VfsClientCmd::TriggerBlkFault => match blk.send_fault_trigger() {
+                Ok(()) => VfsReply {
+                    status: 0,
+                    merkle_root: unsafe { VOLUME.get_mut() }.merkle_root(),
+                    ..Default::default()
+                },
+                Err(e) => VfsReply { status: e, ..Default::default() },
+            },
+            VfsClientCmd::RebindBlockDriver {
+                blk_req_slot,
+                blk_reply_slot,
+            } => {
+                // First prove old Epoch(1) endpoint cap is strictly rejected with StaleEpoch!
+                let mut probe = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+                let _ = (BlkReqHeader {
+                    op: BlkOp::Capacity,
+                    block_idx: 0,
+                })
+                .encode_to_slice(&mut probe);
+                let stale_status = match syscall_send(blk.req_slot, BLK_REQ_TAG, &probe) {
+                    Err(SyscallStatus::StaleEpoch) => SyscallStatus::StaleEpoch as u64,
+                    Ok(_) => 0xFFFF,
+                    Err(other) => other as u64,
+                };
+                if stale_status != SyscallStatus::StaleEpoch as u64 {
+                    VfsReply {
+                        status: 610,
+                        aux1: stale_status,
+                        ..Default::default()
+                    }
+                } else {
+                    blk.req_slot = blk_req_slot;
+                    blk.reply_slot = blk_reply_slot;
+                    match blk.capacity() {
+                        Ok(cap) => {
+                            let _ = syscall_trace(
+                                TRACE_VFS_REBOUND_BLK,
+                                TraceLevel::Info,
+                                &[
+                                    blk_req_slot.0 as u64,
+                                    blk_reply_slot.0 as u64,
+                                    stale_status,
+                                    cap,
+                                ],
+                            );
+                            VfsReply {
+                                status: 0,
+                                merkle_root: unsafe { VOLUME.get_mut() }.merkle_root(),
+                                aux0: cap,
+                                aux1: stale_status,
+                                ..Default::default()
+                            }
+                        }
+                        Err(e) => VfsReply { status: e, ..Default::default() },
+                    }
+                }
+            }
+            VfsClientCmd::VerifyDiskReload => handle_verify_disk_reload(&blk),
+        };
+
+        send_reply(reply_ep, &reply);
+    }
+}

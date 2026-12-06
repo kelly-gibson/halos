@@ -11,12 +11,32 @@ use halos_abi::PhysFrame;
 /// Identity of the executing core, for hint-slot selection. Best-effort by
 /// contract: a wrong answer degrades scan locality, never correctness.
 ///
-/// On the target this reads the per-CPU identity the kernel establishes at
-/// bring-up (RDPID / IA32_TSC_AUX, or a per-CPU struct via GS). Host tests
-/// drive [`FrameAllocator::alloc_frame_from`] directly, because the core id is
-/// ambient input and inputs are parameters at the seam.
-fn core_id() -> usize {
-    todo!("kernel bring-up: per-CPU identity (RDPID / IA32_TSC_AUX)")
+/// On bare-metal x86_64 targets (`not(test)`), executes `RDTSCP` to read
+/// `IA32_TSC_AUX` programmed by the BSP and every AP during per-CPU bring-up.
+/// Host tests and non-x86_64 targets return `0` (host tests drive
+/// [`FrameAllocator::alloc_frame_from`] directly).
+#[inline]
+pub fn core_id() -> usize {
+    #[cfg(all(target_arch = "x86_64", not(test), not(miri)))]
+    {
+        let aux: u32;
+        // SAFETY: `rdtscp` is universally supported on x86_64 KVM/TCG targets and
+        // reads `IA32_TSC_AUX` initialized per core without touching memory or flags.
+        unsafe {
+            core::arch::asm!(
+                "rdtscp",
+                out("eax") _,
+                out("edx") _,
+                out("ecx") aux,
+                options(nomem, nostack, preserves_flags),
+            );
+        }
+        aux as usize
+    }
+    #[cfg(any(test, miri, not(target_arch = "x86_64")))]
+    {
+        0
+    }
 }
 
 /// Lock-free physical frame allocator: one bit per frame, per-core hints

@@ -1683,6 +1683,9 @@ impl KernelRuntime {
         if self.authority.decode_memory(cap).is_ok() {
             return Ok(CSpaceEntry::memory(cap));
         }
+        if self.authority.decode_device_io(cap).is_ok() {
+            return Ok(CSpaceEntry::device_io(cap));
+        }
         Err(IpcError::Cap(CapError::InvalidMac))
     }
 

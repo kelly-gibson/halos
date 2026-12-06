@@ -1015,8 +1015,19 @@ fn x86_m1_uaccess_copy_and_pf_fixup() {
     );
     assert_eq!(active_cr3_phys(), master_cr3);
 
-    // 4. Reject out-of-range / wraparound VAs pre-copy.
-    for bad_va in [0u64, 0x100u64, halos_abi::USER_VA_LIMIT, KERNEL_VMA_BASE, PHYS_MAP_BASE, u64::MAX - 8] {
+    // 4. Reject out-of-range / wraparound / user PCIe MMIO BAR VAs pre-copy (`[MF-3]`).
+    let mmio_va = crate::kernel::io_caps::USER_IO_MMIO_BASE;
+    for bad_va in [
+        0u64,
+        0x100u64,
+        mmio_va - 8,
+        mmio_va,
+        mmio_va + 0x14,
+        halos_abi::USER_VA_LIMIT,
+        KERNEL_VMA_BASE,
+        PHYS_MAP_BASE,
+        u64::MAX - 8,
+    ] {
         assert_eq!(unsafe { copy_from_user_in_cr3(user_cr3, bad_va, &mut scratch) }, Err(UaccessError::OutOfUserRange));
         assert_eq!(unsafe { copy_to_user_in_cr3(user_cr3, bad_va, &scratch) }, Err(UaccessError::OutOfUserRange));
     }
@@ -1590,4 +1601,203 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
     assert!(coord.verify_invariants().is_ok());
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!("[ok] (HALOS_BUNDLE BLAKE3 + tamper fail-closed + Tier-A 300B + Tier-B 8192B + #PF rollback + close reclaim + IMAGE_READ + ep.epoch stamp = 0 leaks)");
+}
+
+const M4_FRAMES_PER_CORE: usize = 64;
+
+static M4_CORE_SEEN: [core::sync::atomic::AtomicBool; crate::arch::acpi::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::arch::acpi::MAX_CPUS];
+
+static M4_ALLOCATED_FRAMES: [[core::sync::atomic::AtomicU64; M4_FRAMES_PER_CORE];
+    crate::arch::acpi::MAX_CPUS] = [const {
+    [const { core::sync::atomic::AtomicU64::new(0) }; M4_FRAMES_PER_CORE]
+}; crate::arch::acpi::MAX_CPUS];
+
+#[inline]
+const fn m4_frame_canary(core_id: usize, slot: usize) -> u64 {
+    0x4D34_0000_0000_0000u64 | ((core_id as u64) << 32) | (slot as u64)
+}
+
+fn m4_parallel_alloc_worker(core_id: usize) {
+    use core::sync::atomic::Ordering;
+
+    assert_eq!(
+        crate::arch::gdt::active_core_id(),
+        core_id,
+        "core_id mismatch in gdt::active_core_id()"
+    );
+    assert_eq!(
+        halos_rt::frame::core_id(),
+        core_id,
+        "core_id mismatch in halos_rt::frame::core_id()"
+    );
+
+    let phys_alloc = phys_frame_allocator().expect("FrameAllocator must be visible on every core");
+    M4_CORE_SEEN[core_id].store(true, Ordering::Release);
+
+    for (i, slot) in M4_ALLOCATED_FRAMES[core_id].iter().enumerate() {
+        let frame = phys_alloc
+            .alloc_frame()
+            .expect("parallel FrameAllocator::alloc_frame() exhausted");
+        let phys = frame.0 * (FRAME_SIZE as u64);
+        let ptr = crate::arch::paging::phys_to_virt(phys) as usize as *mut u64;
+        unsafe {
+            ptr.write_volatile(m4_frame_canary(core_id, i));
+        }
+        slot.store(frame.0, Ordering::Release);
+    }
+}
+
+fn m4_parallel_free_worker(core_id: usize) {
+    use core::sync::atomic::Ordering;
+
+    let phys_alloc = phys_frame_allocator().expect("FrameAllocator must be visible on every core");
+    for (i, slot) in M4_ALLOCATED_FRAMES[core_id].iter().enumerate() {
+        let f = slot.swap(0, Ordering::AcqRel);
+        assert!(f != 0, "expected non-zero frame on core {} slot {}", core_id, i);
+        phys_alloc.free_frame(halos_abi::PhysFrame(f));
+    }
+}
+
+#[test_case]
+fn x86_m4_smp_multicore_bringup_frame_storm_and_tlb_shootdown() {
+    use core::sync::atomic::Ordering;
+
+    serial_print!("x86_m4_smp_multicore_bringup_frame_storm_and_tlb_shootdown... ");
+
+    let acpi = crate::arch::acpi::acpi_info().expect("ACPI MADT must be discovered on QEMU q35");
+    assert!(acpi.rsdp_phys != 0, "RSDP physical address must be non-zero");
+    assert!(acpi.lapic_phys_base != 0, "LAPIC physical base must be non-zero");
+    assert!(acpi.cpu_count >= 1, "MADT must report at least BSP");
+
+    let online = crate::arch::smp::online_cpu_count();
+    assert!(online >= 1, "at least 1 core must be online");
+    assert_eq!(
+        online, acpi.cpu_count,
+        "all MADT-discovered CPUs must be online"
+    );
+    for (c, seen) in M4_CORE_SEEN.iter().enumerate().take(online) {
+        assert!(
+            crate::arch::smp::is_cpu_online(c),
+            "core {} must report online",
+            c
+        );
+        seen.store(false, Ordering::Release);
+    }
+
+    let phys_alloc = phys_frame_allocator().expect("FrameAllocator initialized");
+    let free_before = phys_alloc.free_frame_count();
+
+    // 1. Parallel 64-frames-per-core allocation storm using real halos_rt::frame::core_id().
+    crate::arch::smp::run_on_all_aps(m4_parallel_alloc_worker);
+
+    let total_frames = online * M4_FRAMES_PER_CORE;
+    let mut all_frames = [0u64; crate::arch::acpi::MAX_CPUS * M4_FRAMES_PER_CORE];
+    let mut idx = 0usize;
+
+    for (c, seen) in M4_CORE_SEEN.iter().enumerate().take(online) {
+        assert!(
+            seen.load(Ordering::Acquire),
+            "core {} did not execute parallel worker",
+            c
+        );
+        for (i, slot) in M4_ALLOCATED_FRAMES[c].iter().enumerate() {
+            let f = slot.load(Ordering::Acquire);
+            assert!(f != 0, "zero frame recorded for core {} slot {}", c, i);
+            let phys = f * (FRAME_SIZE as u64);
+            let ptr = crate::arch::paging::phys_to_virt(phys) as usize as *const u64;
+            let observed = unsafe { ptr.read_volatile() };
+            assert_eq!(
+                observed,
+                m4_frame_canary(c, i),
+                "canary mismatch on core {} slot {} (frame {})",
+                c,
+                i,
+                f
+            );
+            all_frames[idx] = f;
+            idx += 1;
+        }
+    }
+    assert_eq!(idx, total_frames);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before - total_frames,
+        "exact frame accounting after parallel allocation"
+    );
+
+    // Sort and verify 100% distinctness (ZERO double allocations across all cores).
+    let used = &mut all_frames[..total_frames];
+    used.sort_unstable();
+    for pair in used.windows(2) {
+        assert_ne!(
+            pair[0], pair[1],
+            "duplicate frame {} allocated across SMP cores!",
+            pair[0]
+        );
+    }
+
+    // 2. Concurrent free across all cores -> exact 0 leaked frames.
+    crate::arch::smp::run_on_all_aps(m4_parallel_free_worker);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "parallel free must leak zero frames"
+    );
+
+    // 3. Synchronous cross-core TLB shootdown IPIs (4x shootdown_page + 4x shootdown_all).
+    let acks_before = crate::arch::tlb::total_shootdown_acks();
+    let probe_va = kernel_text_start_va();
+    for _ in 0..4 {
+        crate::arch::tlb::shootdown_page(probe_va);
+        crate::arch::tlb::shootdown_all();
+    }
+    let acks_after_direct = crate::arch::tlb::total_shootdown_acks();
+    let expected_direct_acks = 8u64 * (online as u64 - 1);
+    assert_eq!(
+        acks_after_direct - acks_before,
+        expected_direct_acks,
+        "expected {} direct TLB shootdown acks across {} cores",
+        expected_direct_acks,
+        online
+    );
+
+    // 4. Real X86PageTableRoot map -> reseal -> unmap -> destroy_root automatic TLB shootdown (0 leaks).
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut root = mapper.create_root().expect("create_root");
+    let data_frame = phys_alloc.alloc_frame().expect("alloc user page");
+    let test_va = VirtAddr(0x0000_0000_0040_0000);
+    mapper
+        .map_page(&mut root, test_va, data_frame, Protection::ReadWrite)
+        .expect("map_page");
+    mapper
+        .reseal_page(&mut root, test_va, Protection::ReadOnly)
+        .expect("reseal_page triggers shootdown_page");
+    let unmapped = mapper
+        .unmap_page(&mut root, test_va)
+        .expect("unmap_page triggers shootdown_page");
+    assert_eq!(unmapped, Some(data_frame));
+    phys_alloc.free_frame(data_frame);
+    mapper.destroy_root(root);
+
+    let acks_after_mapper = crate::arch::tlb::total_shootdown_acks();
+    let expected_mapper_acks = 3u64 * (online as u64 - 1);
+    assert_eq!(
+        acks_after_mapper - acks_after_direct,
+        expected_mapper_acks,
+        "reseal + unmap + destroy_root must trigger 3 automatic cross-core TLB shootdowns"
+    );
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "X86PageTableRoot lifecycle must leak zero frames"
+    );
+
+    serial_println!(
+        "[ok] (online={}/{} CPUs, {} unique parallel frames, 0 dupes, 0 leaks, +{} TLB shootdown acks)",
+        online,
+        acpi.cpu_count,
+        total_frames,
+        acks_after_mapper - acks_before,
+    );
 }

@@ -4,25 +4,71 @@
 //! 1. [`paging::enable_hw_wx_enforcement`] (`IA32_EFER.NXE`, `CR0.WP`, boot `CR3`)
 //! 2. [`context::init_fpu`] (`CR0.MP=1`, `CR0.EM=0`, `CR4.OSFXSR=1` for Ring-3 SSE + `FXSAVE`/`FXRSTOR`)
 //! 3. [`gdt::init`] (SYSCALL-compatible 64-bit GDT + TSS `RSP0`/`IST1` + `KERNEL_GS_BASE` + `TSC_AUX`)
-//! 4. [`idt::init`] (`#PF` + uaccess fixup, `#UD`, `#GP`, `#DF(IST1)`, `#BP`, LAPIC timer `0x20` & spurious `0xFF`)
+//! 4. [`idt::init`] (`#PF` + uaccess fixup, `#UD`, `#GP`, `#DF(IST1)`, `#BP`, LAPIC timer `0x20`, IPIs `0x40`/`0x41`, spurious `0xFF`)
 //! 5. [`syscall::init`] (`IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`)
 //! 6. [`entropy::init_boot_entropy`] (`RDSEED` -> `RDRAND` -> `RDTSC` jitter -> BLAKE3 `CapSecret`)
 //! 7. [`paging::init_phys_memory`] (platform-neutral [`BootInfo`] RAM -> `halos_rt::FrameAllocator`)
 //! 8. [`paging::finalize_kernel_page_tables`] (4 KiB strict W^X higher-half PML4 + guard page + pre-allocated `PML4[384]`/`PML4[416]` + drop `PML4[0]`)
 //! 9. [`apic::init`] (legacy 8259 PIC mask + LAPIC MMIO remap + timer divider setup)
+//! 10. [`acpi::discover`] (RSDP -> XSDT/RSDT -> MADT `APIC` + optional `DMAR` discovery)
+//! 11. [`smp::init`] (16->32->64 AP trampoline + INIT-SIPI-SIPI multi-core bring-up)
 
+pub mod acpi;
 pub mod apic;
 pub mod context;
 pub mod entropy;
 pub mod gdt;
 pub mod idt;
 pub mod paging;
+pub mod pci;
+pub mod smp;
 pub mod syscall;
+pub mod tlb;
 pub mod uaccess;
+
+use core::arch::asm;
 
 use crate::arch::entropy::EntropySource;
 use crate::boot::boot_info::BootInfo;
 use halos_rt::FrameAllocator;
+
+/// RAII guard that saves `RFLAGS.IF`, masks local interrupts (`cli`) without
+/// `nomem` (preventing compiler reordering across the critical section), and
+/// restores `sti` on drop iff interrupts were previously enabled.
+pub struct IrqSavedGuard {
+    irq_was_enabled: bool,
+}
+
+impl IrqSavedGuard {
+    #[inline]
+    pub fn new() -> Self {
+        let rflags: u64;
+        unsafe {
+            asm!("pushfq; pop {}; cli", out(reg) rflags);
+        }
+        Self {
+            irq_was_enabled: (rflags & (1 << 9)) != 0,
+        }
+    }
+}
+
+impl Default for IrqSavedGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for IrqSavedGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.irq_was_enabled {
+            unsafe {
+                asm!("sti", options(nostack));
+            }
+        }
+    }
+}
 
 /// Summary of x86_64 hardware bring-up state.
 #[derive(Copy, Clone, Debug)]
@@ -33,11 +79,15 @@ pub struct HardwareBringupInfo {
     pub entropy_source: EntropySource,
     pub lapic_id: u32,
     pub lapic_mmio_va: u64,
+    pub online_cpus: usize,
+    pub discovered_cpus: usize,
+    pub virtio_blk_pci: Option<pci::VirtioBlkPciDevice>,
 }
 
 /// Initialize all x86_64 hardware tables, W^X enforcement, FPU/SSE context state,
-/// IDT fault/IRQ bridge, `SYSCALL`/`SYSRETQ` MSRs, hardware entropy, physical RAM
-/// frame allocator, strict 4 KiB W^X higher-half master kernel PML4, and Local APIC.
+/// IDT fault/IRQ/IPI bridge, `SYSCALL`/`SYSRETQ` MSRs, hardware entropy, physical RAM
+/// frame allocator, strict 4 KiB W^X higher-half master kernel PML4, Local APIC,
+/// ACPI MADT discovery, and multi-core SMP bring-up.
 pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let _initial_boot_cr3 = paging::enable_hw_wx_enforcement();
     context::init_fpu();
@@ -48,6 +98,15 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let phys_alloc = paging::init_phys_memory(boot);
     let boot_cr3_phys = paging::finalize_kernel_page_tables(phys_alloc);
     let lapic = apic::init(phys_alloc);
+    gdt::set_bsp_apic_id(lapic.lapic_id);
+    let acpi_info = acpi::discover(boot);
+    let smp_info = smp::init(acpi_info.as_ref(), phys_alloc);
+    let virtio_blk_pci = pci::discover_virtio_blk(
+        boot,
+        acpi_info.as_ref(),
+        lapic.phys_base,
+        phys_alloc,
+    );
 
     let info = HardwareBringupInfo {
         boot_cr3_phys,
@@ -56,6 +115,9 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
         entropy_source,
         lapic_id: lapic.lapic_id,
         lapic_mmio_va: lapic.mmio_va,
+        online_cpus: smp_info.online_cpus,
+        discovered_cpus: smp_info.discovered_cpus,
+        virtio_blk_pci,
     };
     (info, phys_alloc)
 }

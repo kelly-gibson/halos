@@ -11,9 +11,9 @@
 //! bits 104..128  integrity MAC            (24-bit keyed BLAKE3 truncation)
 //! ```
 //!
-//! Memory capabilities and non-memory authority capabilities use distinct
-//! BLAKE3-derived 256-bit subkeys so that a token of one kind can never
-//! validate as the other.
+//! Memory capabilities, non-memory authority capabilities, and hardware
+//! device I/O capabilities use three distinct BLAKE3-derived 256-bit subkeys
+//! so that a token of one kind can never validate as another.
 
 use core::fmt;
 
@@ -41,6 +41,9 @@ const MEM_KEY_CONTEXT: &str = "HALOS v0.5.0 capability memory MAC";
 
 /// BLAKE3 KDF domain-separation context for authority capability MAC subkeys.
 const AUTH_KEY_CONTEXT: &str = "HALOS v0.5.0 capability authority MAC";
+
+/// BLAKE3 KDF domain-separation context for hardware Device I/O capability MAC subkeys.
+const IO_KEY_CONTEXT: &str = "HALOS-v0.5.0-CAP-MAC-IO";
 
 /// Kernel-private 256-bit secret key used to authenticate all minted
 /// [`Capability`] tokens.
@@ -187,9 +190,102 @@ pub struct AuthorityGrant {
     pub epoch: Epoch,
 }
 
+/// Hand-rolled `const fn` capability rights bitflags for hardware device I/O
+/// (`CAP_MMIO`, `CAP_DMA`, `CAP_IRQ`).
+///
+/// Authenticated under a dedicated domain-separated BLAKE3 MAC subkey
+/// (`"HALOS-v0.5.0-CAP-MAC-IO"`) so device I/O tokens can never validate as
+/// memory or non-memory authority tokens.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct IoClass(u8);
+
+impl IoClass {
+    /// Empty hardware I/O rights set.
+    pub const NONE: Self = Self(0);
+    /// Map device PCIe/MMIO BAR pages into the driver's isolated Ring-3 address space.
+    pub const MMIO: Self = Self(1 << 0);
+    /// Allocate and map driver-scoped physical DMA frames.
+    pub const DMA: Self = Self(1 << 1);
+    /// Receive hardware interrupt notifications bound to the device.
+    pub const IRQ: Self = Self(1 << 2);
+    /// All defined hardware device I/O rights (`MMIO | DMA | IRQ`).
+    pub const ALL: Self = Self(0x07);
+
+    /// Returns the raw underlying `u8` bitmask.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Construct from a raw `u8` bitmask, rejecting any undefined high bits.
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if (bits & !Self::ALL.0) != 0 {
+            None
+        } else {
+            Some(Self(bits))
+        }
+    }
+
+    /// Construct from a raw `u8` bitmask, truncating any undefined bits.
+    #[inline]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// Returns `true` if every flag bit in `other` is set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if `self` is a subset of `grant` (monotonic attenuation check).
+    #[inline]
+    pub const fn is_subset_of(self, grant: Self) -> bool {
+        grant.contains(self)
+    }
+
+    /// Bitwise union of two hardware I/O rights sets.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Bitwise intersection of two hardware I/O rights sets.
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Bitwise set difference (`self \ other`).
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Returns `true` if no hardware I/O rights bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Kernel-internal decoded view of a hardware device I/O capability.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct DeviceIoGrant {
+    /// Target hardware device identifier scoped by this capability.
+    pub device_id: u64,
+    /// Epoch tag (low 32 bits when returned by [`CapAuthority::decode_device_io`];
+    /// full live 64-bit `Epoch` when returned by [`CapAuthority::validate_device_io`]).
+    pub epoch: Epoch,
+    /// Granted [`IoClass`] bitmask (`MMIO`, `DMA`, `IRQ`).
+    pub rights: IoClass,
+}
+
 /// Kernel capability minting, validation, and attenuation authority.
 ///
-/// Pre-derives two domain-separated 256-bit BLAKE3 MAC subkeys from the
+/// Pre-derives three domain-separated 256-bit BLAKE3 MAC subkeys from the
 /// kernel-private [`CapSecret`] so every [`Capability`] mint/verify runs as a
 /// single 1-block keyed BLAKE3 compression.
 ///
@@ -199,6 +295,7 @@ pub struct AuthorityGrant {
 pub struct CapAuthority {
     mem_key: [u8; 32],
     auth_key: [u8; 32],
+    io_key: [u8; 32],
 }
 
 impl fmt::Debug for CapAuthority {
@@ -208,17 +305,18 @@ impl fmt::Debug for CapAuthority {
 }
 
 impl CapAuthority {
-    /// Create a new [`CapAuthority`] backed by domain-separated subkeys
+    /// Create a new [`CapAuthority`] backed by three domain-separated subkeys
     /// derived from the given kernel-private secret.
     #[inline]
     pub const fn new(secret: CapSecret) -> Self {
         Self {
             mem_key: halos_hash::derive_key(MEM_KEY_CONTEXT, secret.as_bytes()),
             auth_key: halos_hash::derive_key(AUTH_KEY_CONTEXT, secret.as_bytes()),
+            io_key: halos_hash::derive_key(IO_KEY_CONTEXT, secret.as_bytes()),
         }
     }
 
-    /// Replace the kernel-private 256-bit secret key by re-deriving both
+    /// Replace the kernel-private 256-bit secret key by re-deriving all three
     /// domain-separated MAC subkeys.
     ///
     /// Callers must ensure no live capabilities authenticated under the
@@ -229,31 +327,54 @@ impl CapAuthority {
         *self = Self::new(secret);
     }
 
+    #[inline]
+    fn mint_raw(key: &[u8; 32], target: u64, epoch: Epoch, rights: u8) -> Capability {
+        let epoch_lo32 = epoch.low32();
+        let low104 = pack_low104(target, epoch_lo32, rights);
+        let mac24 = Self::compute_mac24(key, &low104);
+        pack_token(target, epoch_lo32, rights, mac24)
+    }
+
+    #[inline]
+    fn verify_mac_and_unpack(key: &[u8; 32], cap: Capability) -> Result<(u64, u32, u8), CapError> {
+        let (target, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
+        let low104 = pack_low104(target, epoch_lo32, rights_byte);
+        let expected_mac = Self::compute_mac24(key, &low104);
+        if !ct_eq_mac24(token_mac, expected_mac) {
+            return Err(CapError::InvalidMac);
+        }
+        Ok((target, epoch_lo32, rights_byte))
+    }
+
+    #[inline]
+    fn check_target_and_epoch(
+        actual_target: u64,
+        expected_target: u64,
+        actual_epoch: Epoch,
+        live_epoch: Epoch,
+    ) -> Result<(), CapError> {
+        if !ct_eq_u64(actual_target, expected_target) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(actual_epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        Ok(())
+    }
+
     // ── Memory Capabilities (HALOS-MEMORY §6) ──────────────────────────────
 
     /// Mint an authenticated 128-bit memory capability for `(region, epoch, rights)`.
     pub fn mint_memory(&self, region: RegionId, epoch: Epoch, rights: Protection) -> Capability {
-        let epoch_lo32 = epoch.low32();
-        let rights_byte = rights as u8;
-        let low104 = pack_low104(region.0, epoch_lo32, rights_byte);
-        let mac24 = Self::compute_mac24(&self.mem_key, &low104);
-        pack_token(region.0, epoch_lo32, rights_byte, mac24)
+        Self::mint_raw(&self.mem_key, region.0, epoch, rights as u8)
     }
 
     /// Verify the MAC and decode a memory capability into a [`MemoryGrant`].
     ///
-    /// Note that the token carries only `Epoch::low32()`; the returned
-    /// `MemoryGrant.epoch` holds `Epoch(epoch_lo32 as u64)`.
-    ///
     /// MAC verification runs before rights decoding so forged tokens always
     /// fail with [`CapError::InvalidMac`].
     pub fn decode_memory(&self, cap: Capability) -> Result<MemoryGrant, CapError> {
-        let (region_id, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
-        let low104 = pack_low104(region_id, epoch_lo32, rights_byte);
-        let expected_mac = Self::compute_mac24(&self.mem_key, &low104);
-        if !ct_eq_mac24(token_mac, expected_mac) {
-            return Err(CapError::InvalidMac);
-        }
+        let (region_id, epoch_lo32, rights_byte) = Self::verify_mac_and_unpack(&self.mem_key, cap)?;
         let rights = Protection::from_u8(rights_byte).ok_or(CapError::InvalidRights)?;
         Ok(MemoryGrant {
             region: RegionId(region_id),
@@ -264,10 +385,6 @@ impl CapAuthority {
 
     /// Perform O(1) constant-time validation of a memory capability against
     /// `(expected_region, live_epoch, required)` per `HALOS-MEMORY §6`.
-    ///
-    /// Compares the token's 32-bit epoch field against `live_epoch.low32()` and
-    /// checks `required.is_subset_of(grant.rights)`. On success, returns the
-    /// decoded [`MemoryGrant`] populated with `live_epoch`.
     pub fn validate_memory(
         &self,
         cap: Capability,
@@ -276,28 +393,17 @@ impl CapAuthority {
         required: Protection,
     ) -> Result<MemoryGrant, CapError> {
         let grant = self.decode_memory(cap)?;
-        if !ct_eq_u64(grant.region.0, expected_region.0) {
-            return Err(CapError::TargetMismatch);
-        }
-        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
-            return Err(CapError::StaleEpoch);
-        }
+        Self::check_target_and_epoch(grant.region.0, expected_region.0, grant.epoch, live_epoch)?;
         if !required.is_subset_of(grant.rights) {
             return Err(CapError::InsufficientRights);
         }
         Ok(MemoryGrant {
-            region: grant.region,
-            rights: grant.rights,
             epoch: live_epoch,
+            ..grant
         })
     }
 
     /// Attenuate an existing live memory capability to `new_rights`.
-    ///
-    /// Verifies the token MAC, checks that its 32-bit epoch matches
-    /// `live_epoch`, and strictly enforces `new_rights.is_subset_of(grant.rights)`
-    /// (returning [`CapError::RightsEscalation`] on any attempt to widen or
-    /// switch incompatible rights such as `RX -> RW`).
     pub fn attenuate_memory(
         &self,
         cap: Capability,
@@ -314,10 +420,7 @@ impl CapAuthority {
         Ok(self.mint_memory(grant.region, live_epoch, new_rights))
     }
 
-    /// Re-mint a verified memory capability under `new_epoch`, preserving its
-    /// exact `RegionId` and `Protection`.
-    ///
-    /// Used during kernel-mediated restart rebinding (`CSpace::rebind_*`).
+    /// Re-mint a verified memory capability under `new_epoch`.
     pub fn remint_memory(&self, cap: Capability, new_epoch: Epoch) -> Result<Capability, CapError> {
         let grant = self.decode_memory(cap)?;
         Ok(self.mint_memory(grant.region, new_epoch, grant.rights))
@@ -327,26 +430,14 @@ impl CapAuthority {
 
     /// Mint an authenticated 128-bit non-memory authority capability for
     /// `(subject, epoch, class)`.
-    ///
-    /// Uses a distinct BLAKE3-derived MAC subkey from [`Self::mint_memory`] so
-    /// authority tokens can never be replayed as memory tokens or vice versa.
     pub fn mint_authority(&self, subject: u64, epoch: Epoch, class: CapClass) -> Capability {
-        let epoch_lo32 = epoch.low32();
-        let rights_byte = class.bits();
-        let low104 = pack_low104(subject, epoch_lo32, rights_byte);
-        let mac24 = Self::compute_mac24(&self.auth_key, &low104);
-        pack_token(subject, epoch_lo32, rights_byte, mac24)
+        Self::mint_raw(&self.auth_key, subject, epoch, class.bits())
     }
 
     /// Verify the MAC and decode a non-memory authority capability into an
     /// [`AuthorityGrant`].
     pub fn decode_authority(&self, cap: Capability) -> Result<AuthorityGrant, CapError> {
-        let (subject, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
-        let low104 = pack_low104(subject, epoch_lo32, rights_byte);
-        let expected_mac = Self::compute_mac24(&self.auth_key, &low104);
-        if !ct_eq_mac24(token_mac, expected_mac) {
-            return Err(CapError::InvalidMac);
-        }
+        let (subject, epoch_lo32, rights_byte) = Self::verify_mac_and_unpack(&self.auth_key, cap)?;
         let class = CapClass::from_bits(rights_byte).ok_or(CapError::InvalidRights)?;
         Ok(AuthorityGrant {
             subject,
@@ -363,12 +454,7 @@ impl CapAuthority {
         live_epoch: Epoch,
         required: CapClass,
     ) -> Result<(), CapError> {
-        if !ct_eq_u64(grant.subject, expected_subject) {
-            return Err(CapError::TargetMismatch);
-        }
-        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
-            return Err(CapError::StaleEpoch);
-        }
+        Self::check_target_and_epoch(grant.subject, expected_subject, grant.epoch, live_epoch)?;
         if !required.is_subset_of(grant.class) {
             return Err(CapError::InsufficientRights);
         }
@@ -387,16 +473,12 @@ impl CapAuthority {
         let grant = self.decode_authority(cap)?;
         Self::verify_decoded_authority(&grant, expected_subject, live_epoch, required)?;
         Ok(AuthorityGrant {
-            subject: grant.subject,
-            class: grant.class,
             epoch: live_epoch,
+            ..grant
         })
     }
 
     /// Attenuate an existing live authority capability to `new_class`.
-    ///
-    /// Verifies the token MAC, checks its 32-bit epoch against `live_epoch`,
-    /// and strictly enforces `new_class.is_subset_of(grant.class)`.
     pub fn attenuate_authority(
         &self,
         cap: Capability,
@@ -413,8 +495,7 @@ impl CapAuthority {
         Ok(self.mint_authority(grant.subject, live_epoch, new_class))
     }
 
-    /// Re-mint a verified authority capability under `new_epoch`, preserving
-    /// its exact `subject` and `CapClass`.
+    /// Re-mint a verified authority capability under `new_epoch`.
     pub fn remint_authority(
         &self,
         cap: Capability,
@@ -422,6 +503,73 @@ impl CapAuthority {
     ) -> Result<Capability, CapError> {
         let grant = self.decode_authority(cap)?;
         Ok(self.mint_authority(grant.subject, new_epoch, grant.class))
+    }
+
+    // ── Device I/O Capabilities (M4: CAP_MMIO / CAP_DMA / CAP_IRQ) ────────
+
+    /// Mint an authenticated 128-bit hardware device I/O capability for
+    /// `(device_id, epoch, rights)` under the `"HALOS-v0.5.0-CAP-MAC-IO"` subkey.
+    pub fn mint_device_io(&self, device_id: u64, epoch: Epoch, rights: IoClass) -> Capability {
+        Self::mint_raw(&self.io_key, device_id, epoch, rights.bits())
+    }
+
+    /// Verify the MAC and decode a hardware device I/O capability into a
+    /// [`DeviceIoGrant`].
+    pub fn decode_device_io(&self, cap: Capability) -> Result<DeviceIoGrant, CapError> {
+        let (device_id, epoch_lo32, rights_byte) = Self::verify_mac_and_unpack(&self.io_key, cap)?;
+        let rights = IoClass::from_bits(rights_byte).ok_or(CapError::InvalidRights)?;
+        Ok(DeviceIoGrant {
+            device_id,
+            epoch: Epoch(epoch_lo32 as u64),
+            rights,
+        })
+    }
+
+    /// Perform O(1) constant-time validation of a hardware device I/O
+    /// capability against `(expected_device, live_epoch, required)`.
+    pub fn validate_device_io(
+        &self,
+        cap: Capability,
+        expected_device: u64,
+        live_epoch: Epoch,
+        required: IoClass,
+    ) -> Result<DeviceIoGrant, CapError> {
+        let grant = self.decode_device_io(cap)?;
+        Self::check_target_and_epoch(grant.device_id, expected_device, grant.epoch, live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(DeviceIoGrant {
+            epoch: live_epoch,
+            ..grant
+        })
+    }
+
+    /// Attenuate an existing live hardware device I/O capability to `new_rights`.
+    pub fn attenuate_device_io(
+        &self,
+        cap: Capability,
+        live_epoch: Epoch,
+        new_rights: IoClass,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_device_io(cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        Ok(self.mint_device_io(grant.device_id, live_epoch, new_rights))
+    }
+
+    /// Re-mint a verified hardware device I/O capability under `new_epoch`.
+    pub fn remint_device_io(
+        &self,
+        cap: Capability,
+        new_epoch: Epoch,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_device_io(cap)?;
+        Ok(self.mint_device_io(grant.device_id, new_epoch, grant.rights))
     }
 
     /// Compute the 24-bit keyed integrity MAC:

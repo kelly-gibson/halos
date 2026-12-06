@@ -103,6 +103,15 @@ pub mod cap_invoke {
     /// Look up a BLAKE3-verified boot module ID by exact UTF-8 name (`CapClass::OBSERVE`;
     /// `rdx = name_ptr, r10 = name_len`).
     pub const FIND_BOOT_MODULE: u64 = 8;
+    /// Mint a `CSpaceEntry::device_io` capability into a target driver's CSpace
+    /// (`CapClass::SENTINEL_CORE`; `rdx = target_pid, r10 = target_epoch, r8 = device_id, r9 = io_rights_bits`).
+    pub const MINT_DEVICE_IO_CAP: u64 = 9;
+    /// Map a verified PCIe MMIO BAR into the calling driver's isolated Ring-3 CR3
+    /// (`IoClass::MMIO`; `rdx = info_dst_ptr, r10 = info_dst_cap`).
+    pub const IO_MAP_MMIO: u64 = 10;
+    /// Allocate and map a zeroed 4 KiB physical DMA frame into the calling driver's
+    /// isolated Ring-3 CR3 (`IoClass::DMA`; `rdx = out_info_ptr, r10 = out_info_cap, r8 = num_pages`).
+    pub const IO_ALLOC_DMA: u64 = 11;
 }
 
 /// Receive mode flag for [`OpSelector::EndpointRecv`] (SENTINEL §5.3.1,

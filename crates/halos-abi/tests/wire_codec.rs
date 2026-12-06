@@ -385,6 +385,87 @@ fn round_trip_logic_protocol_records() {
     }
 }
 
+#[test]
+fn round_trip_storage_protocol_records() {
+    use halos_abi::{
+        BLK_REQ_HEADER_WIRE_SIZE, BLK_RESP_HEADER_WIRE_SIZE, BlkOp, BlkReqHeader, BlkRespHeader,
+        CapSlot, DMA_ALLOC_INFO_WIRE_SIZE, DmaAllocInfo, VFS_FILE_BLOCK_SIZE, VFS_REPLY_WIRE_SIZE,
+        VIRTIO_PCI_INFO_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, VirtioPciInfo,
+    };
+    let mut buf = [0u8; 256];
+
+    let pci = VirtioPciInfo {
+        mmio_base_va: 0x0000_7FFF_E000_0000,
+        bar_size: 16384,
+        common_cfg_off: 0x0000,
+        notify_cfg_off: 0x3000,
+        notify_off_multiplier: 4,
+        isr_cfg_off: 0x1000,
+        device_cfg_off: 0x2000,
+        device_id: 0x1042,
+        vendor_id: 0x1AF4,
+    };
+    assert_eq!(pci.encode_to_slice(&mut buf).unwrap(), VIRTIO_PCI_INFO_WIRE_SIZE);
+    assert_round_trip_and_truncation(&pci, &mut buf);
+
+    let dma = DmaAllocInfo {
+        user_va: 0x0000_7FFF_D000_0000,
+        phys_addr: 0x0012_3000,
+    };
+    assert_eq!(dma.encode_to_slice(&mut buf).unwrap(), DMA_ALLOC_INFO_WIRE_SIZE);
+    assert_round_trip_and_truncation(&dma, &mut buf);
+
+    for op in [
+        BlkOp::Read,
+        BlkOp::Write,
+        BlkOp::Flush,
+        BlkOp::Capacity,
+        BlkOp::FaultTrigger,
+    ] {
+        let req = BlkReqHeader { op, block_idx: 42 };
+        assert_eq!(req.encode_to_slice(&mut buf).unwrap(), BLK_REQ_HEADER_WIRE_SIZE);
+        assert_round_trip_and_truncation(&req, &mut buf);
+    }
+
+    let resp = BlkRespHeader {
+        status: 0,
+        capacity_blocks: 256,
+    };
+    assert_eq!(resp.encode_to_slice(&mut buf).unwrap(), BLK_RESP_HEADER_WIRE_SIZE);
+    assert_round_trip_and_truncation(&resp, &mut buf);
+
+    for cmd in [
+        VfsClientCmd::InitOrRecover,
+        VfsClientCmd::WriteFile {
+            file_id: 1,
+            data: [0xAB; VFS_FILE_BLOCK_SIZE],
+        },
+        VfsClientCmd::ReadFile { file_id: 2 },
+        VfsClientCmd::CreateSnapshot { snap_id: 1 },
+        VfsClientCmd::ScrubAndAudit,
+        VfsClientCmd::Checkpoint,
+        VfsClientCmd::TriggerBlkFault,
+        VfsClientCmd::RebindBlockDriver {
+            blk_req_slot: CapSlot(4),
+            blk_reply_slot: CapSlot(5),
+        },
+        VfsClientCmd::VerifyDiskReload,
+    ] {
+        assert_round_trip_and_truncation(&cmd, &mut buf);
+    }
+
+    let vfs_reply = VfsReply {
+        status: 0,
+        boot_mode: VfsBootMode::Recovered as u32,
+        merkle_root: [0x5A; 32],
+        aux0: 4,
+        aux1: 24,
+        file_data: [0x33; VFS_FILE_BLOCK_SIZE],
+    };
+    assert_eq!(vfs_reply.encode_to_slice(&mut buf).unwrap(), VFS_REPLY_WIRE_SIZE);
+    assert_round_trip_and_truncation(&vfs_reply, &mut buf);
+}
+
 #[cfg(feature = "manifest")]
 mod manifest_wire_tests {
     use super::*;

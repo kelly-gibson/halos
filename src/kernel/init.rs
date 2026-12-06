@@ -45,6 +45,10 @@ pub const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
 /// 6 Milestone M3 Exit Gates pass.
 pub const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
 
+/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
+/// 3 Milestone M4 Exit Gates pass (VirtIO-Blk + Persistent VFS + Driver Crash Recovery).
+pub const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
+
 const CORE_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
     stack_bytes: 64 * 1024,
@@ -301,6 +305,7 @@ fn run_live_multiprocess_loop(
                     fault.cr2,
                 );
 
+                session.cleanup_process_io(notif.pid, notif.epoch);
                 session.reclaim_delivered_bulk(notif.pid, notif.epoch);
                 let _ = session.coord_mut().report_fault(
                     notif.pid,
@@ -451,7 +456,11 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
             &mut bulk,
         );
         session.set_trace_logging(true);
-        session.watch_completion_traces(&[CORE_M2_ALL_GATES_PASSED, CORE_M3_ALL_GATES_PASSED]);
+        session.watch_completion_traces(&[
+            CORE_M2_ALL_GATES_PASSED,
+            CORE_M3_ALL_GATES_PASSED,
+            CORE_M4_ALL_GATES_PASSED,
+        ]);
 
         let stats = run_live_multiprocess_loop(
             &mut session,
@@ -486,6 +495,11 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         if session.bulk().active_count() != 0 || session.bulk().held_frame_count() != 0 {
             return Err("Tier-B BulkTransferPool leaked frames on teardown");
         }
+        if session.io_tracker().has_active_resources()
+            || session.io_tracker().total_dma_frames() != 0
+        {
+            return Err("IoResourceTracker leaked MMIO/DMA resources on teardown");
+        }
         session
             .coord()
             .verify_invariants()
@@ -513,27 +527,32 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         return Err("physical frame leak after M2 teardown");
     }
 
-    let is_m3_bundle = mods.find_by_name("sentinel-logic.elf").is_some();
-    if is_m3_bundle {
-        serial_println!(
-            "[INIT] === MILESTONE M3 ALL 6 EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
-            stats.slices,
-            stats.preemptions,
-            stats.faults_handled,
-            stats.core_recoveries,
-            live_at_completion,
-            syscall::syscall_count(),
-        );
+    let (milestone, gates) = if mods.find_by_name("virtio-blk.elf").is_some() {
+        ("M4", 3)
+    } else if mods.find_by_name("sentinel-logic.elf").is_some() {
+        ("M3", 6)
     } else {
-        serial_println!(
-            "[INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
-            stats.slices,
-            stats.preemptions,
-            stats.faults_handled,
-            stats.core_recoveries,
-            live_at_completion,
-            syscall::syscall_count(),
-        );
-    }
+        ("M2", 4)
+    };
+    log_milestone_passed(milestone, gates, &stats, live_at_completion);
     Ok(())
+}
+
+fn log_milestone_passed(
+    milestone: &str,
+    gates: usize,
+    stats: &LiveLoopStats,
+    live_at_completion: usize,
+) {
+    serial_println!(
+        "[INIT] === MILESTONE {} ALL {} EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
+        milestone,
+        gates,
+        stats.slices,
+        stats.preemptions,
+        stats.faults_handled,
+        stats.core_recoveries,
+        live_at_completion,
+        syscall::syscall_count(),
+    );
 }

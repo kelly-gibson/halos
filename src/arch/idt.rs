@@ -27,6 +27,7 @@ use x86_64::PhysAddr;
 use crate::arch::apic;
 use crate::arch::context;
 use crate::arch::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS_RAW, KERNEL_SS_RAW};
+use crate::arch::tlb;
 use crate::arch::uaccess;
 use crate::serial::{IrqSpinLock, serial_panic_write};
 use crate::{QemuExitCode, exit_qemu};
@@ -153,6 +154,10 @@ lazy_static! {
                 .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
             idt[apic::LEGACY_PIC2_SPURIOUS_VECTOR]
                 .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
+            idt[apic::IPI_TLB_SHOOTDOWN_VECTOR]
+                .set_handler_fn(tlb::tlb_shootdown_ipi_handler);
+            idt[apic::IPI_WORK_WAKE_VECTOR]
+                .set_handler_fn(tlb::work_wake_ipi_handler);
         }
         idt
     };
