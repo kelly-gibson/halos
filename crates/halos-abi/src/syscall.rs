@@ -115,6 +115,35 @@ pub mod cap_invoke {
     /// Allocate and map a zeroed 4 KiB physical DMA frame into the calling driver's
     /// isolated Ring-3 CR3 (`IoClass::DMA`; `rdx = out_info_ptr, r10 = out_info_cap, r8 = num_pages`).
     pub const IO_ALLOC_DMA: u64 = 11;
+    /// Mint a `CSpaceEntry::trace` capability into a target process's CSpace
+    /// (`CapClass::SENTINEL_CORE`; `rdx = target_pid, r10 = target_epoch, r8 = scope_subject, r9 = trace_rights_bits`).
+    pub const MINT_TRACE_CAP: u64 = 12;
+    /// Enable, disable, or query global Ring-0 static HTrace probe providers
+    /// (`TraceClass::CONFIGURE` + `TraceScope::System`; `rdx = new_provider_mask` or `TRACE_CONFIGURE_QUERY`,
+    /// optional `r10 = out_status_ptr, r8 = out_status_cap`; returns active 32-bit mask in `RAX`).
+    pub const TRACE_CONFIGURE: u64 = 13;
+    /// Drain scope-confined 64-byte `ProbeEvent` wire records across online CPUs into Ring 3
+    /// (`TraceClass::READ_RING`; `rdx = dst_ptr, r10 = dst_cap_bytes, r8 = max_events (0 = buffer cap),
+    /// optional r9 = out_missed_ptr`; returns `(missed_clamped_u32 << 32) | events_written_u32` in `RAX`).
+    pub const TRACE_DRAIN: u64 = 14;
+
+    /// Sentinel `rdx` value for [`TRACE_CONFIGURE`] that queries the active mask without modifying it.
+    pub const TRACE_CONFIGURE_QUERY: u64 = u64::MAX;
+
+    /// Fixed little-endian byte size of the optional `TraceStatus` record written by [`TRACE_CONFIGURE`].
+    pub const TRACE_STATUS_WIRE_SIZE: usize = 24;
+
+    /// Pack `(events_written, missed_clamped)` into the `RAX` return word for [`TRACE_DRAIN`].
+    #[inline]
+    pub const fn pack_trace_drain_rax(events_written: u32, missed_clamped: u32) -> u64 {
+        ((missed_clamped as u64) << 32) | (events_written as u64)
+    }
+
+    /// Unpack `(events_written, missed_clamped)` from the `RAX` return word of [`TRACE_DRAIN`].
+    #[inline]
+    pub const fn unpack_trace_drain_rax(rax: u64) -> (u32, u32) {
+        (rax as u32, (rax >> 32) as u32)
+    }
 }
 
 /// Receive mode flag for [`OpSelector::EndpointRecv`] (SENTINEL §5.3.1,

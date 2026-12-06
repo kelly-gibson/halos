@@ -4,10 +4,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use halos_abi::{CapSlot, Capability, DomainId, Epoch, Protection, RegionId};
+use halos_abi::{CapSlot, Capability, DomainId, Epoch, ProcessId, Protection, RegionId};
 use halos_cap::{
     CSpace, CSpaceEntry, CapAuthority, CapClass, CapDomainTable, CapError, CapSecret,
-    DeviceIoGrant, IoClass, MAX_CAP_DOMAINS,
+    DeviceIoGrant, IoClass, MAX_CAP_DOMAINS, TRACE_SCOPE_PAYLOAD_MASK, TRACE_SCOPE_TAG_DOMAIN,
+    TRACE_SCOPE_TAG_PROCESS, TRACE_SCOPE_TAG_SHIFT, TraceClass, TraceGrant, TraceScope,
 };
 
 const SECRET_A: CapSecret = CapSecret::new([
@@ -889,4 +890,250 @@ fn full_64bit_cspace_epoch_rejects_32bit_wraparound_aliasing() {
     // Out-of-bounds CapSlot lookups cleanly fail with InvalidSlot (Spectre v1 clamped lookup).
     assert_eq!(cspace.get(CapSlot(64)), Err(CapError::InvalidSlot));
     assert_eq!(cspace.get(CapSlot(u32::MAX)), Err(CapError::InvalidSlot));
+}
+
+#[test]
+fn trace_scope_bijective_encoding_and_rejection() {
+    // System encodes to exact 0.
+    assert_eq!(TraceScope::System.checked_to_subject(), Some(0));
+    assert_eq!(TraceScope::System.to_subject(), 0);
+    assert_eq!(TraceScope::from_subject(0), Some(TraceScope::System));
+
+    // Sentinel Process(0) and Domain(0) are strictly rejected across encode, decode, and match.
+    let p0 = TraceScope::Process(ProcessId(0));
+    let d0 = TraceScope::Domain(DomainId(0));
+    assert_eq!(p0.checked_to_subject(), None);
+    assert_eq!(d0.checked_to_subject(), None);
+    assert_eq!(
+        TraceScope::from_subject(TRACE_SCOPE_TAG_PROCESS << TRACE_SCOPE_TAG_SHIFT),
+        None
+    );
+    assert_eq!(
+        TraceScope::from_subject(TRACE_SCOPE_TAG_DOMAIN << TRACE_SCOPE_TAG_SHIFT),
+        None
+    );
+    assert!(!p0.matches(ProcessId(0), DomainId(0)));
+    assert!(!d0.matches(ProcessId(0), DomainId(0)));
+
+    // Minimum valid non-zero Process(1) and Domain(1) are disjoint from System and each other.
+    let p1 = TraceScope::Process(ProcessId(1));
+    let d1 = TraceScope::Domain(DomainId(1));
+    assert_ne!(p1.to_subject(), TraceScope::System.to_subject());
+    assert_ne!(d1.to_subject(), TraceScope::System.to_subject());
+    assert_ne!(p1.to_subject(), d1.to_subject());
+    assert_eq!(TraceScope::from_subject(p1.to_subject()), Some(p1));
+    assert_eq!(TraceScope::from_subject(d1.to_subject()), Some(d1));
+
+    // Boundary 62-bit IDs round-trip cleanly.
+    let p_max = TraceScope::Process(ProcessId(TRACE_SCOPE_PAYLOAD_MASK));
+    let d_max = TraceScope::Domain(DomainId(TRACE_SCOPE_PAYLOAD_MASK));
+    assert_eq!(TraceScope::from_subject(p_max.to_subject()), Some(p_max));
+    assert_eq!(TraceScope::from_subject(d_max.to_subject()), Some(d_max));
+
+    // IDs exceeding 62 bits are rejected by checked_to_subject.
+    assert_eq!(
+        TraceScope::Process(ProcessId(1u64 << TRACE_SCOPE_TAG_SHIFT)).checked_to_subject(),
+        None
+    );
+    assert_eq!(
+        TraceScope::Domain(DomainId(u64::MAX)).checked_to_subject(),
+        None
+    );
+
+    // Invalid subjects: tag 00 with non-zero payload, or reserved tag 11.
+    assert_eq!(TraceScope::from_subject(1), None);
+    assert_eq!(TraceScope::from_subject(TRACE_SCOPE_PAYLOAD_MASK), None);
+    assert_eq!(TraceScope::from_subject(3u64 << TRACE_SCOPE_TAG_SHIFT), None);
+    assert_eq!(TraceScope::from_subject(u64::MAX), None);
+
+    // Scope matching semantics.
+    assert!(TraceScope::System.matches(ProcessId(7), DomainId(99)));
+    assert!(TraceScope::Process(ProcessId(7)).matches(ProcessId(7), DomainId(99)));
+    assert!(!TraceScope::Process(ProcessId(7)).matches(ProcessId(8), DomainId(99)));
+    assert!(TraceScope::Domain(DomainId(99)).matches(ProcessId(7), DomainId(99)));
+    assert!(!TraceScope::Domain(DomainId(99)).matches(ProcessId(7), DomainId(100)));
+}
+
+#[test]
+fn trace_capability_domain_separation_attenuation_and_revocation() {
+    let mut auth = CapAuthority::new(SECRET_A);
+    let e1 = Epoch(1);
+    let e2 = Epoch(2);
+    let e_wrapped = Epoch(1u64 + (1u64 << 32));
+
+    // TraceClass rejects undefined bits.
+    assert_eq!(TraceClass::from_bits(0x00), Some(TraceClass::NONE));
+    assert_eq!(TraceClass::from_bits(0x03), Some(TraceClass::ALL));
+    assert_eq!(TraceClass::from_bits(0x04), None);
+    assert_eq!(TraceClass::from_bits(0xFF), None);
+
+    let sys_scope = TraceScope::System;
+    let proc_scope = TraceScope::Process(ProcessId(42));
+    let dom_scope = TraceScope::Domain(DomainId(7));
+
+    let trace_sys = auth.mint_trace(sys_scope, e1, TraceClass::ALL);
+    let trace_proc = auth.mint_trace(proc_scope, e1, TraceClass::READ_RING);
+    let trace_dom = auth.mint_trace(dom_scope, e1, TraceClass::READ_RING);
+
+    // Cross-kind forgery rejection across all 4 capability domains.
+    let mem_cap = auth.mint_memory(RegionId(sys_scope.to_subject()), e1, Protection::ReadOnly);
+    let auth_cap = auth.mint_authority(sys_scope.to_subject(), e1, CapClass::OBSERVE);
+    let io_cap = auth.mint_device_io(sys_scope.to_subject(), e1, IoClass::MMIO);
+
+    assert_eq!(auth.decode_memory(trace_sys), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_authority(trace_sys), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_device_io(trace_sys), Err(CapError::InvalidMac));
+
+    assert_eq!(auth.decode_trace(mem_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_trace(auth_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_trace(io_cap), Err(CapError::InvalidMac));
+
+    // Bit-flip forgery detection across all 128 bits.
+    for bit in 0u32..128 {
+        let tampered = Capability(trace_sys.0 ^ (1u128 << bit));
+        assert_eq!(auth.decode_trace(tampered), Err(CapError::InvalidMac));
+    }
+
+    // Valid decode & validate.
+    assert_eq!(
+        auth.validate_trace(trace_sys, sys_scope, e1, TraceClass::CONFIGURE),
+        Ok(TraceGrant {
+            scope: sys_scope,
+            rights: TraceClass::ALL,
+            epoch: e1,
+        })
+    );
+    assert_eq!(
+        auth.validate_trace(trace_proc, sys_scope, e1, TraceClass::READ_RING),
+        Err(CapError::TargetMismatch)
+    );
+    assert_eq!(
+        auth.validate_trace(trace_proc, proc_scope, e1, TraceClass::CONFIGURE),
+        Err(CapError::InsufficientRights)
+    );
+    assert_eq!(
+        auth.validate_trace(trace_dom, dom_scope, e2, TraceClass::READ_RING),
+        Err(CapError::StaleEpoch)
+    );
+    // Out-of-range / sentinel-0 expected scopes return Err(TargetMismatch) without panicking!
+    assert_eq!(
+        auth.validate_trace(
+            trace_proc,
+            TraceScope::Process(ProcessId(u64::MAX)),
+            e1,
+            TraceClass::READ_RING
+        ),
+        Err(CapError::TargetMismatch)
+    );
+    assert_eq!(
+        auth.validate_trace(
+            trace_proc,
+            TraceScope::Process(ProcessId(0)),
+            e1,
+            TraceClass::READ_RING
+        ),
+        Err(CapError::TargetMismatch)
+    );
+
+    // Monotonic attenuation succeeds; escalation fails.
+    let read_only = auth
+        .attenuate_trace(trace_sys, e1, TraceClass::READ_RING)
+        .expect("narrowing ALL -> READ_RING must succeed");
+    assert_eq!(
+        auth.validate_trace(read_only, sys_scope, e1, TraceClass::CONFIGURE),
+        Err(CapError::InsufficientRights)
+    );
+    assert_eq!(
+        auth.attenuate_trace(read_only, e1, TraceClass::ALL),
+        Err(CapError::RightsEscalation)
+    );
+
+    // CSpace integration: kind mismatch, 64-bit wraparound rejection, slot attenuation, restart rebind.
+    let mut cspace = CSpace::new();
+    let slot_sys = cspace
+        .insert(CSpaceEntry::trace_with_epoch(trace_sys, e1))
+        .unwrap();
+    let slot_proc = cspace
+        .insert(CSpaceEntry::trace_with_epoch(trace_proc, e1))
+        .unwrap();
+
+    assert_eq!(
+        cspace.validate_slot_authority(&auth, slot_sys, 0, e1, CapClass::NONE),
+        Err(CapError::KindMismatch)
+    );
+    assert_eq!(
+        cspace.validate_slot_memory(&auth, slot_sys, RegionId(0), e1, Protection::ReadOnly),
+        Err(CapError::KindMismatch)
+    );
+    assert_eq!(
+        cspace.validate_slot_device_io(&auth, slot_sys, 0, e1, IoClass::MMIO),
+        Err(CapError::KindMismatch)
+    );
+
+    // 64-bit epoch wraparound aliasing strictly rejected even though low32 matches!
+    assert_eq!(
+        cspace.validate_slot_trace(&auth, slot_sys, sys_scope, e_wrapped, TraceClass::READ_RING),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.validate_slot_trace(
+            &auth,
+            slot_proc,
+            TraceScope::Process(ProcessId(u64::MAX)),
+            e1,
+            TraceClass::READ_RING
+        ),
+        Err(CapError::TargetMismatch)
+    );
+    assert_eq!(
+        cspace.validate_slot_trace(
+            &auth,
+            slot_proc,
+            TraceScope::Domain(DomainId(0)),
+            e1,
+            TraceClass::READ_RING
+        ),
+        Err(CapError::TargetMismatch)
+    );
+    assert_eq!(
+        cspace.decode_slot_trace(&auth, slot_proc, e_wrapped, TraceClass::READ_RING),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.attenuate_slot_trace(&auth, slot_sys, e_wrapped, TraceClass::READ_RING),
+        Err(CapError::StaleEpoch)
+    );
+
+    // In-place slot attenuation works and blocks escalation.
+    assert_eq!(
+        cspace.attenuate_slot_trace(&auth, slot_sys, e1, TraceClass::READ_RING),
+        Ok(())
+    );
+    assert_eq!(
+        cspace.validate_slot_trace(&auth, slot_sys, sys_scope, e1, TraceClass::CONFIGURE),
+        Err(CapError::InsufficientRights)
+    );
+    assert_eq!(
+        cspace.attenuate_slot_trace(&auth, slot_sys, e1, TraceClass::ALL),
+        Err(CapError::RightsEscalation)
+    );
+
+    // RebindCapabilities (rebind_all_for_restart) rebinds Trace slots under new 64-bit epoch & revokes old epoch.
+    assert_eq!(cspace.rebind_all_for_restart(&auth, e_wrapped), Ok(2));
+    assert_eq!(
+        cspace.validate_slot_trace(&auth, slot_sys, sys_scope, e1, TraceClass::READ_RING),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.decode_slot_trace(&auth, slot_proc, e_wrapped, TraceClass::READ_RING),
+        Ok(TraceGrant {
+            scope: proc_scope,
+            rights: TraceClass::READ_RING,
+            epoch: e_wrapped,
+        })
+    );
+
+    // Secret reseeding invalidates old Trace tokens.
+    auth.reseed_secret(SECRET_B);
+    assert_eq!(auth.decode_trace(trace_sys), Err(CapError::InvalidMac));
 }

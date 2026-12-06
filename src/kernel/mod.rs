@@ -1,6 +1,7 @@
 //! Core kernel process coordination subsystems.
 
 pub mod core_recovery;
+pub mod htrace;
 pub mod init;
 pub mod io_caps;
 pub mod ipc_bridge;

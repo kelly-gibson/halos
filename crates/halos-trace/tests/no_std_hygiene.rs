@@ -1,0 +1,162 @@
+//! `#![no_std]` + `#![forbid(unsafe_code)]` hygiene, layout, and wire codec
+//! tests for `halos-trace`.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::mem::{align_of, size_of};
+
+use halos_abi::syscall::cap_invoke::{
+    TRACE_STATUS_WIRE_SIZE, pack_trace_drain_rax, unpack_trace_drain_rax,
+};
+use halos_abi::{DomainId, ProcessId};
+use halos_trace::{
+    AGG_ENTRY_WIRE_SIZE, AGG_SUMMARY_WIRE_SIZE, AggEntry, AggregationTable, MAX_AGG_KEYS,
+    PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider, QUANTIZE_BUCKETS,
+    TraceScope, TraceStatus, probe_id, quantize_bucket, quantize_bucket_bounds,
+};
+
+#[test]
+fn layout_and_constants_match_spec() {
+    assert_eq!(size_of::<ProbeEvent>(), 64);
+    assert_eq!(align_of::<ProbeEvent>(), 64);
+    assert_eq!(PROBE_EVENT_WIRE_SIZE, 64);
+    assert_eq!(TRACE_STATUS_WIRE_SIZE, 24);
+    assert_eq!(MAX_AGG_KEYS, 32);
+    assert_eq!(QUANTIZE_BUCKETS, 64);
+    assert_eq!(AGG_SUMMARY_WIRE_SIZE, 40);
+    assert_eq!(AGG_ENTRY_WIRE_SIZE, 552);
+    assert_eq!(size_of::<ProbeProvider>(), size_of::<u32>());
+}
+
+#[test]
+fn provider_bitflags_and_probe_id_mapping() {
+    const ALL_INDIVIDUAL: [ProbeProvider; 7] = [
+        ProbeProvider::SYSCALL,
+        ProbeProvider::IPC,
+        ProbeProvider::SCHED,
+        ProbeProvider::CAP,
+        ProbeProvider::FAULT,
+        ProbeProvider::LIFECYCLE,
+        ProbeProvider::USDT,
+    ];
+    let mut combined = ProbeProvider::NONE;
+    for p in ALL_INDIVIDUAL {
+        assert!(!p.is_empty());
+        assert_eq!(p.bits().count_ones(), 1);
+        assert!(combined.intersection(p).is_empty());
+        combined = combined.union(p);
+    }
+    assert_eq!(combined, ProbeProvider::ALL);
+    assert_eq!(ProbeProvider::from_bits(0x7F), Some(ProbeProvider::ALL));
+    assert_eq!(ProbeProvider::from_bits(0x80), None);
+    assert_eq!(ProbeProvider::from_bits(u32::MAX), None);
+
+    assert_eq!(probe_id::provider_for(probe_id::SYSCALL_EXIT), ProbeProvider::SYSCALL);
+    assert_eq!(probe_id::provider_for(probe_id::IPC_SEND), ProbeProvider::IPC);
+    assert_eq!(probe_id::provider_for(probe_id::SCHED_SWITCH), ProbeProvider::SCHED);
+    assert_eq!(probe_id::provider_for(probe_id::CAP_DENY), ProbeProvider::CAP);
+    assert_eq!(probe_id::provider_for(probe_id::FAULT_RING3), ProbeProvider::FAULT);
+    assert_eq!(probe_id::provider_for(probe_id::LIFECYCLE_CREATE), ProbeProvider::LIFECYCLE);
+    assert_eq!(probe_id::provider_for(probe_id::USDT_USER), ProbeProvider::USDT);
+    assert_eq!(probe_id::name(probe_id::SYSCALL_EXIT), "syscall:exit");
+    assert_eq!(probe_id::name(probe_id::USDT_USER), "usdt:user");
+}
+
+#[test]
+fn probe_event_and_trace_status_wire_roundtrip() {
+    let mut evt = ProbeEvent::new(
+        ProbeProvider::IPC,
+        probe_id::IPC_SEND,
+        ProcessId(17),
+        DomainId(3),
+        [0x11, 0x22, 0x33, 0x44],
+    );
+    evt.timestamp_tsc = 0x1234_5678_9ABC_DEF0;
+    evt.cpu_id = 3;
+    evt.flags = 0xBEEF;
+
+    let words = evt.to_words();
+    assert_eq!(ProbeEvent::from_words(words), evt);
+
+    let mut buf = [0u8; 64];
+    assert_eq!(evt.encode_bytes(&mut buf[..63]), None);
+    assert_eq!(evt.encode_bytes(&mut buf), Some(64));
+    assert_eq!(ProbeEvent::decode_bytes(&buf[..63]), None);
+    assert_eq!(ProbeEvent::decode_bytes(&buf), Some(evt));
+
+    // Unknown provider bit in wire bytes is rejected.
+    let mut bad = buf;
+    bad[26] = 0x80;
+    assert_eq!(ProbeEvent::decode_bytes(&bad), None);
+
+    // Scope matching via unified TraceScope (including sentinel-0 rejection).
+    assert!(evt.matches_scope(TraceScope::System));
+    assert!(evt.matches_scope(TraceScope::Process(ProcessId(17))));
+    assert!(!evt.matches_scope(TraceScope::Process(ProcessId(18))));
+    assert!(!evt.matches_scope(TraceScope::Process(ProcessId(0))));
+    assert!(evt.matches_scope(TraceScope::Domain(DomainId(3))));
+    assert!(!evt.matches_scope(TraceScope::Domain(DomainId(4))));
+    assert!(!evt.matches_scope(TraceScope::Domain(DomainId(0))));
+    let zero_evt = ProbeEvent::new(
+        ProbeProvider::FAULT,
+        probe_id::FAULT_RING3,
+        ProcessId(0),
+        DomainId(0),
+        [0; 4],
+    );
+    assert!(!zero_evt.matches_scope(TraceScope::Process(ProcessId(0))));
+    assert!(!zero_evt.matches_scope(TraceScope::Domain(DomainId(0))));
+    assert!(zero_evt.matches_scope(TraceScope::System));
+
+    // TraceStatus wire roundtrip.
+    let status = TraceStatus {
+        active_mask: ProbeProvider::SYSCALL.union(ProbeProvider::USDT).bits(),
+        online_cpus: 4,
+        total_emitted: 12_345,
+        ring_capacity_per_cpu: 64,
+    };
+    let mut sbuf = [0u8; 24];
+    assert_eq!(status.encode_bytes(&mut sbuf[..23]), None);
+    assert_eq!(status.encode_bytes(&mut sbuf), Some(24));
+    assert_eq!(TraceStatus::decode_bytes(&sbuf), Some(status));
+
+    // RAX drain packing roundtrip.
+    let packed = pack_trace_drain_rax(19, 42);
+    assert_eq!(unpack_trace_drain_rax(packed), (19, 42));
+}
+
+#[test]
+fn no_std_ring_and_agg_smoke() {
+    let ring = PerCpuTraceRing::<16>::new();
+    let e = ProbeEvent::new(
+        ProbeProvider::SYSCALL,
+        probe_id::SYSCALL_EXIT,
+        ProcessId(1),
+        DomainId(1),
+        [1, 0, 500, 0],
+    );
+    ring.push(e);
+    let mut cursor = 0u64;
+    let mut out = [ProbeEvent::default(); 4];
+    let st = ring.drain_all(&mut cursor, &mut out);
+    assert_eq!(st.read, 1);
+    assert_eq!(st.overwritten_missed, 0);
+    assert_eq!(out[0], e);
+
+    let mut agg = AggregationTable::new();
+    assert!(agg.record(1, 0));
+    assert!(agg.record(1, 4));
+    assert_eq!(quantize_bucket(0), 0);
+    assert_eq!(quantize_bucket(4), 3);
+    assert_eq!(quantize_bucket_bounds(0), Some((0, 0)));
+    assert_eq!(quantize_bucket_bounds(3), Some((4, 7)));
+
+    let entry = AggEntry {
+        key: 1,
+        stats: *agg.get(1).unwrap(),
+    };
+    let mut full = [0u8; AGG_ENTRY_WIRE_SIZE];
+    assert_eq!(entry.encode_full(&mut full), Some(AGG_ENTRY_WIRE_SIZE));
+    assert_eq!(AggEntry::decode_full(&full), Some(entry));
+}

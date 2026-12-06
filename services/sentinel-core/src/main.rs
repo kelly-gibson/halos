@@ -25,14 +25,15 @@ use halos_abi::{
     GroupId, HandleKind, KernelEvent, LOGIC_DECISION_REPLY_TAG, LOGIC_FAULT_TRIGGER_TAG,
     LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicDecisionReply,
     LogicLoadReply, LogicLoadReq, LogicPolicyReq, LogicProposalKind, LogicVmStatus, OpSelector,
-    PolicyEvent, ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceLevel, VFS_CMD_TAG,
-    VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply,
-    WireCodec, WireWriter,
+    PolicyEvent, ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceClass, TraceLevel,
+    TraceScope, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode,
+    VfsClientCmd, VfsReply, WireCodec, WireWriter,
 };
 use halos_rt::{
     SingleThreadStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_cap_invoke,
-    syscall_cap_invoke5, syscall_capture_frame, syscall_construct_rehydrated, syscall_privileged,
-    syscall_query_process_table, syscall_recv, syscall_send, syscall_trace, syscall_yield,
+    syscall_cap_invoke5, syscall_capture_frame, syscall_construct_rehydrated,
+    syscall_mint_trace_cap, syscall_privileged, syscall_query_process_table, syscall_recv,
+    syscall_send, syscall_trace, syscall_trace_configure, syscall_yield,
 };
 use halos_sentinel_core::{CorePolicyBounds, Topology, validate_manifest};
 
@@ -50,6 +51,7 @@ const RUNE_SL_PID: ProcessId = ProcessId(8);
 const RUNE_SF_PID: ProcessId = ProcessId(9);
 const VIRTIO_BLK_PID: ProcessId = ProcessId(10);
 const VFS_SVC_PID: ProcessId = ProcessId(11);
+const TRACE_SVC_PID: ProcessId = ProcessId(12);
 
 const CORE_DOMAIN: u64 = 1;
 const BERTH_DOMAIN: u64 = 2;
@@ -61,6 +63,7 @@ const RUNE_SL_DOMAIN: u64 = 8;
 const RUNE_SF_DOMAIN: u64 = 9;
 const VIRTIO_BLK_DOMAIN: u64 = 10;
 const VFS_SVC_DOMAIN: u64 = 11;
+const TRACE_SVC_DOMAIN: u64 = 12;
 
 const BERTH_CMD_EP: EndpointId = EndpointId(20);
 const BERTH_REPLY_EP: EndpointId = EndpointId(21);
@@ -82,12 +85,24 @@ const VFS_CMD_EP: EndpointId = EndpointId(70);
 const VFS_REPLY_EP: EndpointId = EndpointId(71);
 const BLK_REQ_EP: EndpointId = EndpointId(72);
 const BLK_REPLY_EP: EndpointId = EndpointId(73);
+const TRACE_CMD_EP: EndpointId = EndpointId(80);
+const TRACE_REPLY_EP: EndpointId = EndpointId(81);
 
 const BERTH_PARSE_REQ_TAG: u32 = 0xB001;
 const BERTH_PARSE_REPLY_TAG: u32 = 0xB002;
 const ECHO_PING_TAG: u32 = 0xE001;
 const ECHO_PONG_TAG: u32 = 0xE002;
+const ECHO_SCOPE_PROOF_TAG: u32 = 0xE007;
+const ECHO_SCOPE_PROOF_REPLY_TAG: u32 = 0xE008;
 const ECHO_FAULT_TAG: u32 = 0xE0FF;
+const TRACE_CMD_LOAD_UNIT: u32 = 0x7A01;
+const TRACE_CMD_CONFIGURE: u32 = 0x7A02;
+const TRACE_CMD_DRAIN_AND_EVAL: u32 = 0x7A03;
+const TRACE_CMD_PROBE_REVOKED: u32 = 0x7A04;
+const TRACE_REPLY_LOAD: u32 = 0x7A11;
+const TRACE_REPLY_CONFIGURE: u32 = 0x7A12;
+const TRACE_REPLY_DRAIN: u32 = 0x7A13;
+const TRACE_REPLY_REVOKED: u32 = 0x7A14;
 const RUNE_SL_RUN_TAG: u32 = 0xC001;
 const RUNE_SL_REPLY_TAG: u32 = 0xC002;
 const RUNE_STEP_ONCE_TAG: u32 = 0xA002;
@@ -130,7 +145,15 @@ const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
 const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
 const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
 const CORE_M5_ALL_GATES_PASSED: u32 = 0x70FF;
+const CORE_M7_ALL_GATES_PASSED: u32 = 0x80FF;
+const HTRACE_EVENT_GATE1: u32 = 0x8100;
+const HTRACE_EVENT_SCOPE_PROOF: u32 = 0x8104;
+const HTRACE_EVENT_REVOCATION: u32 = 0x8105;
+const TRACE_M7_WORKLOAD_USDT: u32 = 0x7050;
 const TRACE_CORE_ABORT: u32 = 0x1FFF;
+
+// HTrace provider bitmask (`HTRACE-SPEC-v0_5_0`: SYSCALL | IPC | CAP | LIFECYCLE | USDT).
+const HTRACE_M7_PROVIDER_MASK: u32 = 0x01 | 0x02 | 0x08 | 0x20 | 0x40;
 
 const BERTH_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
@@ -2279,6 +2302,462 @@ fn run_m5_rehydration_gates(auth: CapSlot, vblk_elf_mod: u64, rune_sl_elf_mod: u
     }
 }
 
+struct TraceDrainReply {
+    status: u32,
+    drained_total: u32,
+    matched_total: u32,
+    agg_keys: u32,
+    syscall_matches: u32,
+    usdt_matches: u32,
+    ipc_matches: u32,
+    cap_matches: u32,
+    lifecycle_matches: u32,
+    non_zero_buckets: u32,
+}
+
+fn trace_svc_load_unit(
+    cmd_ep: CapSlot,
+    reply_ep: CapSlot,
+    unit_slot: CapSlot,
+    script_ver: u32,
+) -> (u32, u32, u32, u32) {
+    let mut tx = [0u8; 16];
+    tx[0..4].copy_from_slice(&unit_slot.0.to_le_bytes());
+    tx[4..8].copy_from_slice(&script_ver.to_le_bytes());
+    tx[8..16].copy_from_slice(&TRACE_SVC_PID.0.to_le_bytes());
+    if let Err(st) = syscall_send(cmd_ep, TRACE_CMD_LOAD_UNIT, &tx) {
+        abort_step(150, st as u64);
+    }
+    let mut rx = [0u8; 32];
+    let (tag, len) = match syscall_recv(reply_ep, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(151, st as u64),
+    };
+    if tag != TRACE_REPLY_LOAD || len < 16 {
+        abort_step(151, ((tag as u64) << 32) | (len as u64));
+    }
+    (
+        read_u32_le(&rx, 0),
+        read_u32_le(&rx, 4),
+        read_u32_le(&rx, 8),
+        read_u32_le(&rx, 12),
+    )
+}
+
+fn trace_svc_configure(
+    cmd_ep: CapSlot,
+    reply_ep: CapSlot,
+    trace_slot: CapSlot,
+    mask: u32,
+    is_query: bool,
+) -> (u32, u32, u32, u32) {
+    let mut tx = [0u8; 12];
+    tx[0..4].copy_from_slice(&trace_slot.0.to_le_bytes());
+    tx[4..8].copy_from_slice(&mask.to_le_bytes());
+    tx[8..12].copy_from_slice(&u32::from(is_query).to_le_bytes());
+    if let Err(st) = syscall_send(cmd_ep, TRACE_CMD_CONFIGURE, &tx) {
+        abort_step(152, st as u64);
+    }
+    let mut rx = [0u8; 32];
+    let (tag, len) = match syscall_recv(reply_ep, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(153, st as u64),
+    };
+    if tag != TRACE_REPLY_CONFIGURE || len < 32 {
+        abort_step(153, ((tag as u64) << 32) | (len as u64));
+    }
+    (
+        read_u32_le(&rx, 0),
+        read_u32_le(&rx, 4),
+        read_u32_le(&rx, 8),
+        read_u32_le(&rx, 12),
+    )
+}
+
+fn trace_svc_drain(
+    cmd_ep: CapSlot,
+    reply_ep: CapSlot,
+    trace_slot: CapSlot,
+    max_rounds: u32,
+    emit_summary: bool,
+) -> TraceDrainReply {
+    let mut tx = [0u8; 12];
+    tx[0..4].copy_from_slice(&trace_slot.0.to_le_bytes());
+    tx[4..8].copy_from_slice(&max_rounds.to_le_bytes());
+    tx[8..12].copy_from_slice(&u32::from(emit_summary).to_le_bytes());
+    if let Err(st) = syscall_send(cmd_ep, TRACE_CMD_DRAIN_AND_EVAL, &tx) {
+        abort_step(154, st as u64);
+    }
+    let mut rx = [0u8; 64];
+    let (tag, len) = match syscall_recv(reply_ep, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(155, st as u64),
+    };
+    if tag != TRACE_REPLY_DRAIN || len < 48 {
+        abort_step(155, ((tag as u64) << 32) | (len as u64));
+    }
+    TraceDrainReply {
+        status: read_u32_le(&rx, 0),
+        drained_total: read_u32_le(&rx, 4),
+        matched_total: read_u32_le(&rx, 8),
+        agg_keys: read_u32_le(&rx, 12),
+        syscall_matches: read_u32_le(&rx, 24),
+        usdt_matches: read_u32_le(&rx, 28),
+        ipc_matches: read_u32_le(&rx, 32),
+        cap_matches: read_u32_le(&rx, 36),
+        lifecycle_matches: read_u32_le(&rx, 40),
+        non_zero_buckets: read_u32_le(&rx, 44),
+    }
+}
+
+fn trace_svc_probe_revoked(
+    cmd_ep: CapSlot,
+    reply_ep: CapSlot,
+    revoked_slot: CapSlot,
+) -> (u32, u32) {
+    if let Err(st) = syscall_send(cmd_ep, TRACE_CMD_PROBE_REVOKED, &revoked_slot.0.to_le_bytes()) {
+        abort_step(156, st as u64);
+    }
+    let mut rx = [0u8; 32];
+    let (tag, len) = match syscall_recv(reply_ep, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(157, st as u64),
+    };
+    if tag != TRACE_REPLY_REVOKED || len < 16 {
+        abort_step(157, ((tag as u64) << 32) | (len as u64));
+    }
+    (read_u32_le(&rx, 0), read_u32_le(&rx, 4))
+}
+
+fn run_m7_htrace_gates(auth: CapSlot, trace_svc_elf_mod: u64) -> ! {
+    let core_epoch = Epoch(1);
+
+    let berth_elf_mod = find_module(auth, "berth.elf");
+    let berth_manifest_mod = find_module(auth, "berth.manifest");
+    let echo_elf_mod = find_module(auth, "echo-stackless.elf");
+    let trace_v1_mod = find_module(auth, "trace_v1.unit");
+    let trace_v2_mod = find_module(auth, "trace_v2.unit");
+
+    // Bootstrap Berth and parse `trace-svc.elf` & `echo-stackless.elf` in Ring 3.
+    let (berth_cmd, berth_reply, _man_len) =
+        bootstrap_berth(auth, core_epoch, berth_elf_mod, berth_manifest_mod);
+
+    let trace_manifest = unsafe { LOGIC_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        TRACE_SVC_PID,
+        trace_svc_elf_mod,
+        trace_manifest,
+    );
+    if validate_manifest(trace_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default()).is_err()
+    {
+        abort_step(160, 1);
+    }
+
+    let echo_manifest = unsafe { ECHO_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        ECHO_PID,
+        echo_elf_mod,
+        echo_manifest,
+    );
+    if validate_manifest(echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
+        abort_step(160, 2);
+    }
+
+    // ── M7 GATE 1: Dynamic Enable & Strict W^X (Zero Runtime `.text` Patching) ──
+    create_bridged_ep(auth, TRACE_CMD_EP, TRACE_SVC_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, TRACE_REPLY_EP, CORE_DOMAIN, TRACE_SVC_DOMAIN);
+    let (trace_cmd, trace_reply) = spawn_parsed_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: TRACE_SVC_PID,
+            epoch: Epoch(1),
+            domain: TRACE_SVC_DOMAIN,
+            manifest: trace_manifest,
+            budget: LOGIC_BUDGET,
+            req_ep: TRACE_CMD_EP,
+            reply_ep: TRACE_REPLY_EP,
+            elf_mod_id: trace_svc_elf_mod,
+        },
+    );
+
+    let trace_cap_slot = match syscall_mint_trace_cap(
+        auth,
+        TRACE_SVC_PID,
+        Epoch(1),
+        TraceScope::System,
+        TraceClass::ALL,
+    ) {
+        Ok(slot) => slot,
+        Err(st) => abort_step(161, st as u64),
+    };
+    let v1_unit_slot = mint_image_cap(auth, TRACE_SVC_PID, Epoch(1), trace_v1_mod);
+
+    // Confirm boot default `HTRACE_ENABLED_MASK == 0` via `TRACE_CONFIGURE_QUERY`.
+    let (q_st, initial_mask, _q_cpus, _q_cap) =
+        trace_svc_configure(trace_cmd, trace_reply, trace_cap_slot, 0, true);
+    if q_st != 0 || initial_mask != 0 {
+        abort_step(162, ((q_st as u64) << 32) | (initial_mask as u64));
+    }
+
+    // Load & BLAKE3-verify `trace_v1.unit` in Ring-3 `trace-svc`.
+    let (l1_st, l1_len, l1_ver, l1_hs) =
+        trace_svc_load_unit(trace_cmd, trace_reply, v1_unit_slot, 1);
+    if l1_st != 0 || l1_len == 0 || l1_ver != 1 || l1_hs != 0 {
+        abort_step(163, ((l1_st as u64) << 32) | (l1_len as u64));
+    }
+
+    // Dynamically enable SYSCALL | IPC | CAP | LIFECYCLE | USDT (`0x6B`).
+    let (cfg_st, active_mask, online_cpus, ring_cap) = trace_svc_configure(
+        trace_cmd,
+        trace_reply,
+        trace_cap_slot,
+        HTRACE_M7_PROVIDER_MASK,
+        false,
+    );
+    if cfg_st != 0 || active_mask != HTRACE_M7_PROVIDER_MASK || online_cpus == 0 || ring_cap == 0 {
+        abort_step(164, ((cfg_st as u64) << 32) | (active_mask as u64));
+    }
+    let _ = syscall_trace(
+        HTRACE_EVENT_GATE1,
+        TraceLevel::Info,
+        &[
+            initial_mask as u64,
+            active_mask as u64,
+            online_cpus as u64,
+            ring_cap as u64,
+        ],
+    );
+
+    // ── M7 GATE 2: Ring-3 Rune `trace_v1.unit` Profiling + Log2 `quantize` ──
+    create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
+    let (echo_send, echo_recv) = spawn_parsed_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: ECHO_PID,
+            epoch: Epoch(1),
+            domain: ECHO_DOMAIN,
+            manifest: echo_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: ECHO_REQ_EP,
+            reply_ep: ECHO_REPLY_EP,
+            elf_mod_id: echo_elf_mod,
+        },
+    );
+
+    // Drive real Ring-3 IPC + syscall + USDT traffic across two drain waves.
+    let _ = echo_ping_pong(echo_send, echo_recv, b"HALOS-M7-PING-1", 2);
+    let _ = echo_ping_pong(echo_send, echo_recv, b"HALOS-M7-PING-2-LONGER-PAYLOAD!!", 3);
+    let _ = syscall_trace(TRACE_M7_WORKLOAD_USDT, TraceLevel::Info, &[24, 1, 0, 0]);
+    let _ = syscall_trace(TRACE_M7_WORKLOAD_USDT, TraceLevel::Info, &[192, 2, 0, 0]);
+    let w1 = trace_svc_drain(trace_cmd, trace_reply, trace_cap_slot, 4, false);
+    if w1.status != 0 {
+        abort_step(165, w1.status as u64);
+    }
+
+    let _ = echo_ping_pong(echo_send, echo_recv, b"HALOS-M7-PING-3", 4);
+    let bulk_tx = unsafe { BULK_TX.get_mut() };
+    for (i, b) in bulk_tx.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(37) ^ 0xA5) & 0xFF) as u8;
+    }
+    let _ = echo_ping_pong(echo_send, echo_recv, bulk_tx, 5);
+    let _ = syscall_trace(TRACE_M7_WORKLOAD_USDT, TraceLevel::Info, &[1024, 3, 0, 0]);
+
+    let v1_rep = trace_svc_drain(trace_cmd, trace_reply, trace_cap_slot, 4, true);
+    if v1_rep.status != 0
+        || v1_rep.drained_total == 0
+        || v1_rep.matched_total == 0
+        || v1_rep.agg_keys < 2
+        || v1_rep.syscall_matches == 0
+        || v1_rep.usdt_matches == 0
+        || v1_rep.ipc_matches != 0
+        || v1_rep.non_zero_buckets == 0
+    {
+        abort_step(
+            166,
+            ((v1_rep.syscall_matches as u64) << 32)
+                | ((v1_rep.usdt_matches as u64) << 16)
+                | (v1_rep.non_zero_buckets as u64),
+        );
+    }
+
+    // ── M7 GATE 3a: Live Zero-Restart Hot-Swap (`trace_v1.unit` -> `trace_v2.unit`) ──
+    let v2_unit_slot = mint_image_cap(auth, TRACE_SVC_PID, Epoch(1), trace_v2_mod);
+    let (l2_st, l2_len, l2_ver, l2_hs) =
+        trace_svc_load_unit(trace_cmd, trace_reply, v2_unit_slot, 2);
+    if l2_st != 0 || l2_len == 0 || l2_ver != 2 || l2_hs != 1 {
+        abort_step(167, ((l2_st as u64) << 32) | (l2_hs as u64));
+    }
+
+    // Mint Process-scoped TraceCap into `echo-stackless` (emits `CAP_MINT` probe!)
+    // Deliberately include `TraceClass::ALL` to prove Ring 0 rejects `TRACE_CONFIGURE`
+    // strictly on `grant.scope != TraceScope::System`.
+    let echo_trace_slot = match syscall_mint_trace_cap(
+        auth,
+        ECHO_PID,
+        Epoch(1),
+        TraceScope::Process(ECHO_PID),
+        TraceClass::ALL,
+    ) {
+        Ok(slot) => slot,
+        Err(st) => abort_step(168, st as u64),
+    };
+
+    // Drive fresh IPC + LIFECYCLE probes under `trace_v2.unit`.
+    let _ = echo_ping_pong(echo_send, echo_recv, b"HALOS-M7-V2-IPC-1", 6);
+    let _ = echo_ping_pong(echo_send, echo_recv, b"HALOS-M7-V2-IPC-2-AUDIT-BYTES", 7);
+    cmd_create_process(auth, WORKER_A_PID, Epoch(1), GROUP2_DOMAIN);
+    cmd_destroy_process(auth, WORKER_A_PID, Epoch(1));
+
+    let v2_rep = trace_svc_drain(trace_cmd, trace_reply, trace_cap_slot, 4, true);
+    if v2_rep.status != 0
+        || v2_rep.matched_total == 0
+        || v2_rep.ipc_matches == 0
+        || v2_rep.cap_matches == 0
+        || v2_rep.lifecycle_matches == 0
+        || v2_rep.syscall_matches != 0
+        || v2_rep.usdt_matches != 0
+        || v2_rep.non_zero_buckets == 0
+    {
+        abort_step(
+            169,
+            ((v2_rep.ipc_matches as u64) << 32)
+                | ((v2_rep.cap_matches as u64) << 16)
+                | (v2_rep.lifecycle_matches as u64),
+        );
+    }
+
+    // ── M7 GATE 3b: Process-Scoped Isolation Proof (`ECHO_PID`, `foreign_leaks == 0`) ──
+    // Emit concurrent foreign-PID (`pid=1`) probes right before `echo-stackless` drains.
+    let _ = syscall_trace(TRACE_M7_WORKLOAD_USDT, TraceLevel::Info, &[0xBEEF, 99, 0, 0]);
+    let mut scope_req = [0u8; 12];
+    scope_req[0..4].copy_from_slice(&echo_trace_slot.0.to_le_bytes());
+    scope_req[4..12].copy_from_slice(&ECHO_PID.0.to_le_bytes());
+    if let Err(st) = syscall_send(echo_send, ECHO_SCOPE_PROOF_TAG, &scope_req) {
+        abort_step(170, st as u64);
+    }
+    let mut scope_rx = [0u8; 32];
+    let (sp_tag, sp_len) = match syscall_recv(echo_recv, RecvMode::Blocking, &mut scope_rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(171, st as u64),
+    };
+    if sp_tag != ECHO_SCOPE_PROOF_REPLY_TAG || sp_len < 20 {
+        abort_step(171, ((sp_tag as u64) << 32) | (sp_len as u64));
+    }
+    let sp_drain_st = read_u32_le(&scope_rx, 0);
+    let sp_cfg_st = read_u32_le(&scope_rx, 4);
+    let sp_own_events = read_u32_le(&scope_rx, 8);
+    let sp_foreign_leaks = read_u32_le(&scope_rx, 12);
+    if sp_drain_st != SyscallStatus::Ok as u32
+        || sp_cfg_st != SyscallStatus::PermissionDenied as u32
+        || sp_own_events == 0
+        || sp_foreign_leaks != 0
+    {
+        abort_step(
+            172,
+            ((sp_cfg_st as u64) << 32)
+                | ((sp_foreign_leaks as u64) << 16)
+                | (sp_own_events as u64),
+        );
+    }
+    let _ = syscall_trace(
+        HTRACE_EVENT_SCOPE_PROOF,
+        TraceLevel::Info,
+        &[
+            ECHO_PID.0,
+            sp_own_events as u64,
+            sp_foreign_leaks as u64,
+            1,
+        ],
+    );
+
+    // ── M7 GATE 4: Instant `RebindCapabilities` Revocation & Zero-Leak Teardown ──
+    // Atomically wipe `trace-svc`'s CSpace (revoking `trace_cap_slot` and purging
+    // its kernel consumer cursors), then re-mint only slot 0 (`trace_v2_mod`) and
+    // its control IPC endpoints (slots 1 & 2) so it can report the exact fail-closed errors.
+    cmd_rebind_empty_caps(auth, TRACE_SVC_PID, Epoch(1));
+    let _re_v2_slot = mint_image_cap(auth, TRACE_SVC_PID, Epoch(1), trace_v2_mod);
+    let re_cmd_slot = mint_ep_cap(auth, TRACE_SVC_PID, Epoch(1), TRACE_CMD_EP, 3);
+    let re_reply_slot = mint_ep_cap(auth, TRACE_SVC_PID, Epoch(1), TRACE_REPLY_EP, 3);
+    if re_cmd_slot != CapSlot(1) || re_reply_slot != CapSlot(2) || trace_cap_slot.0 <= 2 {
+        abort_step(
+            173,
+            ((re_cmd_slot.0 as u64) << 16)
+                | ((re_reply_slot.0 as u64) << 8)
+                | (trace_cap_slot.0 as u64),
+        );
+    }
+
+    let (rev_drain_st, rev_cfg_st) =
+        trace_svc_probe_revoked(trace_cmd, trace_reply, trace_cap_slot);
+    let valid_revoked = |st: u32| {
+        st == SyscallStatus::InvalidCapability as u32 || st == SyscallStatus::StaleEpoch as u32
+    };
+    if !valid_revoked(rev_drain_st) || !valid_revoked(rev_cfg_st) {
+        abort_step(174, ((rev_drain_st as u64) << 32) | (rev_cfg_st as u64));
+    }
+
+    // Cleanly reset global `HTRACE_ENABLED_MASK = 0` via a temporary Core TraceCap.
+    let core_trace_slot = match syscall_mint_trace_cap(
+        auth,
+        CORE_PID,
+        core_epoch,
+        TraceScope::System,
+        TraceClass::CONFIGURE,
+    ) {
+        Ok(slot) => slot,
+        Err(st) => abort_step(175, st as u64),
+    };
+    if let Err(st) = syscall_trace_configure(core_trace_slot, 0, None) {
+        abort_step(176, st as u64);
+    }
+    let final_mask = match syscall_trace_configure(
+        core_trace_slot,
+        cap_invoke::TRACE_CONFIGURE_QUERY,
+        None,
+    ) {
+        Ok(m) => m,
+        Err(st) => abort_step(177, st as u64),
+    };
+    if final_mask != 0 {
+        abort_step(178, final_mask as u64);
+    }
+
+    let _ = syscall_trace(
+        HTRACE_EVENT_REVOCATION,
+        TraceLevel::Info,
+        &[
+            TRACE_SVC_PID.0,
+            rev_drain_st as u64,
+            rev_cfg_st as u64,
+            final_mask as u64,
+        ],
+    );
+
+    let _ = syscall_trace(
+        CORE_M7_ALL_GATES_PASSED,
+        TraceLevel::Info,
+        &[
+            v1_rep.matched_total as u64,
+            v2_rep.matched_total as u64,
+            sp_own_events as u64,
+            final_mask as u64,
+        ],
+    );
+
+    loop {
+        let _ = syscall_yield();
+    }
+}
+
 extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         abort_step(1, 0);
@@ -2311,7 +2790,9 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     );
 
     if count <= 1 {
-        if let Some(vblk_elf_mod) = try_find_module(core_auth_slot, "virtio-blk.elf") {
+        if let Some(trace_svc_elf_mod) = try_find_module(core_auth_slot, "trace-svc.elf") {
+            run_m7_htrace_gates(core_auth_slot, trace_svc_elf_mod)
+        } else if let Some(vblk_elf_mod) = try_find_module(core_auth_slot, "virtio-blk.elf") {
             if let Some(rune_sl_elf_mod) = try_find_module(core_auth_slot, "rune-stackless.elf") {
                 run_m5_rehydration_gates(core_auth_slot, vblk_elf_mod, rune_sl_elf_mod)
             } else {

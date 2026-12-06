@@ -27,6 +27,7 @@ halos-rt = { path = "crates/halos-rt", features = ["kernel-frame-alloc"] }
 halos-cap = { path = "crates/halos-cap" }
 halos-mem = { path = "crates/halos-mem" }
 halos-ipc = { path = "crates/halos-ipc" }
+halos-trace = { path = "crates/halos-trace" }
 spin = { version = "0.5.2" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
 

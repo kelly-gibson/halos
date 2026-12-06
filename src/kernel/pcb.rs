@@ -332,7 +332,24 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
     /// Pop the highest-priority runnable process in O(1) from `BitmapRunQueue`.
     #[inline]
     pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
-        self.runtime.dispatch_next()
+        let dispatched = self.runtime.dispatch_next();
+        if let Some((pid, epoch, _, is_stackless)) = dispatched
+            && crate::kernel::htrace::is_provider_enabled(halos_trace::ProbeProvider::SCHED)
+        {
+            let domain = self
+                .runtime
+                .processes()
+                .get_live(pid, epoch)
+                .map_or(DomainId(0), |p| p.domain);
+            crate::kernel::htrace::emit_probe(halos_trace::ProbeEvent::new(
+                halos_trace::ProbeProvider::SCHED,
+                halos_trace::probe_id::SCHED_SWITCH,
+                pid,
+                domain,
+                [epoch.0, u64::from(is_stackless), 0, 0],
+            ));
+        }
+        dispatched
     }
 
     /// Yield a `Running` process back to the FIFO tail of its priority queue in O(1).
@@ -360,6 +377,7 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
     ) -> Result<Epoch, KernelError> {
         let next_epoch = epoch.checked_next().ok_or(MemError::EpochExhausted)?;
         self.runtime.destroy_process(pid, epoch)?;
+        crate::kernel::htrace::reset_process_cursors(pid);
 
         if self.memory.get(pid, epoch).is_some() {
             let mem_next = self

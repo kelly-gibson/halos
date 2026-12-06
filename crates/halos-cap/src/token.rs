@@ -18,6 +18,10 @@
 use core::fmt;
 
 use halos_abi::{Capability, Epoch, MemoryGrant, Protection, RegionId};
+pub use halos_abi::{
+    TRACE_SCOPE_PAYLOAD_MASK, TRACE_SCOPE_TAG_DOMAIN, TRACE_SCOPE_TAG_PROCESS,
+    TRACE_SCOPE_TAG_SHIFT, TRACE_SCOPE_TAG_SYSTEM, TraceClass, TraceScope,
+};
 
 use crate::error::CapError;
 
@@ -44,6 +48,9 @@ const AUTH_KEY_CONTEXT: &str = "HALOS v0.5.0 capability authority MAC";
 
 /// BLAKE3 KDF domain-separation context for hardware Device I/O capability MAC subkeys.
 const IO_KEY_CONTEXT: &str = "HALOS-v0.5.0-CAP-MAC-IO";
+
+/// BLAKE3 KDF domain-separation context for HTrace observability capability MAC subkeys.
+const TRACE_KEY_CONTEXT: &str = "HALOS-v0.5.0-CAP-MAC-TRACE";
 
 /// Kernel-private 256-bit secret key used to authenticate all minted
 /// [`Capability`] tokens.
@@ -117,64 +124,9 @@ impl CapClass {
 
     /// All 8 capability class bits set.
     pub const ALL: Self = Self(0xFF);
-
-    /// Returns the raw underlying `u8` bitmask.
-    #[inline]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Construct from a raw `u8` bitmask.
-    ///
-    /// All 8 bits correspond to defined [`CapClass`] flags, so every byte is a
-    /// valid bitmask.
-    #[inline]
-    pub const fn from_bits(bits: u8) -> Option<Self> {
-        Some(Self(bits))
-    }
-
-    /// Construct from a raw `u8` bitmask, truncating any unknown bits.
-    #[inline]
-    pub const fn from_bits_truncate(bits: u8) -> Self {
-        Self(bits & Self::ALL.0)
-    }
-
-    /// Returns `true` if every flag bit in `other` is set in `self`.
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns `true` if `self` is a subset of `grant` (monotonic attenuation check).
-    #[inline]
-    pub const fn is_subset_of(self, grant: Self) -> bool {
-        grant.contains(self)
-    }
-
-    /// Bitwise union of two capability class sets.
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Bitwise intersection of two capability class sets.
-    #[inline]
-    pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
-    /// Bitwise set difference (`self \ other`).
-    #[inline]
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Returns `true` if no class bits are set.
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
 }
+
+halos_abi::impl_u8_bitflags!(CapClass);
 
 /// Kernel-internal decoded view of a non-memory authority capability
 /// (`SENTINEL-SPEC §5.2`).
@@ -211,65 +163,9 @@ impl IoClass {
     pub const IRQ: Self = Self(1 << 2);
     /// All defined hardware device I/O rights (`MMIO | DMA | IRQ`).
     pub const ALL: Self = Self(0x07);
-
-    /// Returns the raw underlying `u8` bitmask.
-    #[inline]
-    pub const fn bits(self) -> u8 {
-        self.0
-    }
-
-    /// Construct from a raw `u8` bitmask, rejecting any undefined high bits.
-    #[inline]
-    pub const fn from_bits(bits: u8) -> Option<Self> {
-        if (bits & !Self::ALL.0) != 0 {
-            None
-        } else {
-            Some(Self(bits))
-        }
-    }
-
-    /// Construct from a raw `u8` bitmask, truncating any undefined bits.
-    #[inline]
-    pub const fn from_bits_truncate(bits: u8) -> Self {
-        Self(bits & Self::ALL.0)
-    }
-
-    /// Returns `true` if every flag bit in `other` is set in `self`.
-    #[inline]
-    pub const fn contains(self, other: Self) -> bool {
-        (self.0 & other.0) == other.0
-    }
-
-    /// Returns `true` if `self` is a subset of `grant` (monotonic attenuation check).
-    #[inline]
-    pub const fn is_subset_of(self, grant: Self) -> bool {
-        grant.contains(self)
-    }
-
-    /// Bitwise union of two hardware I/O rights sets.
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Bitwise intersection of two hardware I/O rights sets.
-    #[inline]
-    pub const fn intersection(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
-    /// Bitwise set difference (`self \ other`).
-    #[inline]
-    pub const fn difference(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Returns `true` if no hardware I/O rights bits are set.
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
 }
+
+halos_abi::impl_u8_bitflags!(IoClass);
 
 /// Kernel-internal decoded view of a hardware device I/O capability.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -283,9 +179,21 @@ pub struct DeviceIoGrant {
     pub rights: IoClass,
 }
 
+/// Kernel-internal decoded view of an HTrace observability capability.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct TraceGrant {
+    /// Confinement scope (`System`, `Process(pid)`, or `Domain(domain)`).
+    pub scope: TraceScope,
+    /// Granted [`TraceClass`] bitmask (`READ_RING`, `CONFIGURE`).
+    pub rights: TraceClass,
+    /// Epoch tag (low 32 bits when returned by [`CapAuthority::decode_trace`];
+    /// full live 64-bit `Epoch` when returned by [`CapAuthority::validate_trace`]).
+    pub epoch: Epoch,
+}
+
 /// Kernel capability minting, validation, and attenuation authority.
 ///
-/// Pre-derives three domain-separated 256-bit BLAKE3 MAC subkeys from the
+/// Pre-derives four domain-separated 256-bit BLAKE3 MAC subkeys from the
 /// kernel-private [`CapSecret`] so every [`Capability`] mint/verify runs as a
 /// single 1-block keyed BLAKE3 compression.
 ///
@@ -296,6 +204,7 @@ pub struct CapAuthority {
     mem_key: [u8; 32],
     auth_key: [u8; 32],
     io_key: [u8; 32],
+    trace_key: [u8; 32],
 }
 
 impl fmt::Debug for CapAuthority {
@@ -305,7 +214,7 @@ impl fmt::Debug for CapAuthority {
 }
 
 impl CapAuthority {
-    /// Create a new [`CapAuthority`] backed by three domain-separated subkeys
+    /// Create a new [`CapAuthority`] backed by four domain-separated subkeys
     /// derived from the given kernel-private secret.
     #[inline]
     pub const fn new(secret: CapSecret) -> Self {
@@ -313,10 +222,11 @@ impl CapAuthority {
             mem_key: halos_hash::derive_key(MEM_KEY_CONTEXT, secret.as_bytes()),
             auth_key: halos_hash::derive_key(AUTH_KEY_CONTEXT, secret.as_bytes()),
             io_key: halos_hash::derive_key(IO_KEY_CONTEXT, secret.as_bytes()),
+            trace_key: halos_hash::derive_key(TRACE_KEY_CONTEXT, secret.as_bytes()),
         }
     }
 
-    /// Replace the kernel-private 256-bit secret key by re-deriving all three
+    /// Replace the kernel-private 256-bit secret key by re-deriving all four
     /// domain-separated MAC subkeys.
     ///
     /// Callers must ensure no live capabilities authenticated under the
@@ -570,6 +480,77 @@ impl CapAuthority {
     ) -> Result<Capability, CapError> {
         let grant = self.decode_device_io(cap)?;
         Ok(self.mint_device_io(grant.device_id, new_epoch, grant.rights))
+    }
+
+    // ── HTrace Observability Capabilities (M7: READ_RING / CONFIGURE) ─────
+
+    /// Mint an authenticated 128-bit HTrace capability for `(scope, epoch, rights)`
+    /// under the `"HALOS-v0.5.0-CAP-MAC-TRACE"` subkey.
+    pub fn mint_trace(&self, scope: TraceScope, epoch: Epoch, rights: TraceClass) -> Capability {
+        Self::mint_raw(&self.trace_key, scope.to_subject(), epoch, rights.bits())
+    }
+
+    /// Verify the MAC and decode an HTrace capability into a [`TraceGrant`].
+    pub fn decode_trace(&self, cap: Capability) -> Result<TraceGrant, CapError> {
+        let (subject, epoch_lo32, rights_byte) =
+            Self::verify_mac_and_unpack(&self.trace_key, cap)?;
+        let rights = TraceClass::from_bits(rights_byte).ok_or(CapError::InvalidRights)?;
+        let scope = TraceScope::from_subject(subject).ok_or(CapError::TargetMismatch)?;
+        Ok(TraceGrant {
+            scope,
+            rights,
+            epoch: Epoch(epoch_lo32 as u64),
+        })
+    }
+
+    /// Perform O(1) constant-time validation of an HTrace capability against
+    /// `(expected_scope, live_epoch, required)`.
+    pub fn validate_trace(
+        &self,
+        cap: Capability,
+        expected_scope: TraceScope,
+        live_epoch: Epoch,
+        required: TraceClass,
+    ) -> Result<TraceGrant, CapError> {
+        let grant = self.decode_trace(cap)?;
+        let grant_subject = grant
+            .scope
+            .checked_to_subject()
+            .ok_or(CapError::TargetMismatch)?;
+        let expected_subject = expected_scope
+            .checked_to_subject()
+            .ok_or(CapError::TargetMismatch)?;
+        Self::check_target_and_epoch(grant_subject, expected_subject, grant.epoch, live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(TraceGrant {
+            epoch: live_epoch,
+            ..grant
+        })
+    }
+
+    /// Attenuate an existing live HTrace capability to `new_rights`.
+    pub fn attenuate_trace(
+        &self,
+        cap: Capability,
+        live_epoch: Epoch,
+        new_rights: TraceClass,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_trace(cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        Ok(self.mint_trace(grant.scope, live_epoch, new_rights))
+    }
+
+    /// Re-mint a verified HTrace capability under `new_epoch`.
+    pub fn remint_trace(&self, cap: Capability, new_epoch: Epoch) -> Result<Capability, CapError> {
+        let grant = self.decode_trace(cap)?;
+        Ok(self.mint_trace(grant.scope, new_epoch, grant.rights))
     }
 
     /// Compute the 24-bit keyed integrity MAC:

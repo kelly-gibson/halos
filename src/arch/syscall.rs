@@ -9,8 +9,8 @@
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use halos_abi::{
-    CapPair, Capability, Epoch, FaultKind, FaultNotification, OpSelector, ProcessId, RecvMode,
-    SyscallStatus, TraceLevel, TraceRecord,
+    CapPair, Capability, DomainId, Epoch, FaultKind, FaultNotification, OpSelector, ProcessId,
+    RecvMode, SyscallStatus, TraceLevel, TraceRecord,
 };
 use halos_cap::CapClass;
 use halos_ipc::{AuditRing, ProcessSnapshot};
@@ -55,6 +55,7 @@ pub struct SyscallFrame {
 
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 static YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
+static PENDING_FAULT_DOMAIN: AtomicU64 = AtomicU64::new(0);
 static LAST_CAP_PAIR: IrqSpinLock<Option<CapPair>> = IrqSpinLock::new(None);
 static KERNEL_TRACE_RING: IrqSpinLock<AuditRing<TraceRecord, 32>> =
     IrqSpinLock::new(AuditRing::new());
@@ -299,6 +300,7 @@ pub extern "C" fn halos_syscall_dispatch(
 pub unsafe fn run_ring3_until_fault(
     pid: ProcessId,
     epoch: Epoch,
+    domain: DomainId,
     user_cr3: u64,
     kernel_cr3: u64,
     user_rip: u64,
@@ -318,6 +320,7 @@ pub unsafe fn run_ring3_until_fault(
             from_ring3: true,
         });
     }
+    PENDING_FAULT_DOMAIN.store(domain.0, Ordering::Release);
     unsafe {
         _halos_enter_ring3_catch_fault(
             pid.0,
@@ -340,9 +343,11 @@ extern "C" fn halos_arm_ring3_fault_ctx(
     recover_rsp: u64,
     kernel_cr3: u64,
 ) {
+    let domain = DomainId(PENDING_FAULT_DOMAIN.swap(0, Ordering::AcqRel));
     idt::arm_exec_context(ArmedExecContext {
         pid: ProcessId(pid_raw),
         epoch: Epoch(epoch_raw),
+        domain,
         recover_rip,
         recover_rsp,
         kernel_cr3,

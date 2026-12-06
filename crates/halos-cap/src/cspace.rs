@@ -12,8 +12,8 @@ use halos_abi::{CapSlot, Capability, Epoch, MAX_CSPACE_SLOTS, MemoryGrant, Prote
 
 use crate::error::CapError;
 use crate::token::{
-    AuthorityGrant, CapAuthority, CapClass, DeviceIoGrant, EPOCH_SHIFT, IoClass, ct_eq_u32,
-    ct_eq_u64,
+    AuthorityGrant, CapAuthority, CapClass, DeviceIoGrant, EPOCH_SHIFT, IoClass, TraceClass,
+    TraceGrant, TraceScope, ct_eq_u32, ct_eq_u64,
 };
 
 const _: () = {
@@ -21,8 +21,8 @@ const _: () = {
 };
 
 /// Discriminant distinguishing memory-region capabilities, non-memory kernel
-/// authority capabilities, and hardware device I/O capabilities stored inside
-/// a [`CSpace`].
+/// authority capabilities, hardware device I/O capabilities, and HTrace
+/// observability capabilities stored inside a [`CSpace`].
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum CSpaceKind {
     /// Memory-region grant validated via [`CapAuthority::validate_memory`].
@@ -31,6 +31,8 @@ pub enum CSpaceKind {
     Authority,
     /// Hardware device I/O grant validated via [`CapAuthority::validate_device_io`].
     DeviceIo,
+    /// HTrace observability grant validated via [`CapAuthority::validate_trace`].
+    Trace,
 }
 
 /// Single kernel-held capability slot entry inside a process's [`CSpace`].
@@ -96,6 +98,22 @@ impl CSpaceEntry {
         Self {
             cap,
             kind: CSpaceKind::DeviceIo,
+            full_epoch: epoch,
+        }
+    }
+
+    /// Construct a [`CSpaceEntry`] holding an HTrace observability capability (low-32 epoch extracted from token).
+    #[inline]
+    pub const fn trace(cap: Capability) -> Self {
+        Self::trace_with_epoch(cap, Self::cap_epoch_lo32(cap))
+    }
+
+    /// Construct a [`CSpaceEntry`] holding an HTrace observability capability with an authoritative full 64-bit [`Epoch`].
+    #[inline]
+    pub const fn trace_with_epoch(cap: Capability, epoch: Epoch) -> Self {
+        Self {
+            cap,
+            kind: CSpaceKind::Trace,
             full_epoch: epoch,
         }
     }
@@ -326,6 +344,69 @@ impl CSpace {
         })
     }
 
+    /// Validate an HTrace capability held at `slot` against
+    /// `(expected_scope, live_epoch, required)`, enforcing both the 24-bit
+    /// keyed MAC + low-32 epoch and the full 64-bit internal `CSpaceEntry` epoch
+    /// in constant time.
+    pub fn validate_slot_trace(
+        &self,
+        authority: &CapAuthority,
+        slot: CapSlot,
+        expected_scope: TraceScope,
+        live_epoch: Epoch,
+        required: TraceClass,
+    ) -> Result<TraceGrant, CapError> {
+        let entry = self.entry_of_kind(slot, CSpaceKind::Trace)?;
+        let grant = authority.decode_trace(entry.cap)?;
+        let grant_subject = grant
+            .scope
+            .checked_to_subject()
+            .ok_or(CapError::TargetMismatch)?;
+        let expected_subject = expected_scope
+            .checked_to_subject()
+            .ok_or(CapError::TargetMismatch)?;
+        if !ct_eq_u64(grant_subject, expected_subject) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(TraceGrant {
+            epoch: live_epoch,
+            ..grant
+        })
+    }
+
+    /// Decode and authenticate an HTrace capability held at `slot` against
+    /// `(live_epoch, required)` without restricting to a single expected scope,
+    /// returning the authenticated [`TraceGrant`] so the kernel can enforce
+    /// `grant.scope` directly (e.g., `TRACE_DRAIN`).
+    pub fn decode_slot_trace(
+        &self,
+        authority: &CapAuthority,
+        slot: CapSlot,
+        live_epoch: Epoch,
+        required: TraceClass,
+    ) -> Result<TraceGrant, CapError> {
+        let entry = self.entry_of_kind(slot, CSpaceKind::Trace)?;
+        let grant = authority.decode_trace(entry.cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(TraceGrant {
+            epoch: live_epoch,
+            ..grant
+        })
+    }
+
     /// Attenuate a memory capability in-place at `slot`, strictly forbidding
     /// rights widening.
     pub fn attenuate_slot_memory(
@@ -398,6 +479,29 @@ impl CSpace {
             slot,
             CSpaceEntry::device_io_with_epoch(attenuated, live_epoch),
         );
+        Ok(())
+    }
+
+    /// Attenuate an HTrace observability capability in-place at `slot`, strictly
+    /// forbidding rights widening.
+    pub fn attenuate_slot_trace(
+        &mut self,
+        authority: &CapAuthority,
+        slot: CapSlot,
+        live_epoch: Epoch,
+        new_rights: TraceClass,
+    ) -> Result<(), CapError> {
+        let entry = self.entry_of_kind(slot, CSpaceKind::Trace)?;
+        let grant = authority.decode_trace(entry.cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        let attenuated = authority.mint_trace(grant.scope, live_epoch, new_rights);
+        self.set_clamped_slot(slot, CSpaceEntry::trace_with_epoch(attenuated, live_epoch));
         Ok(())
     }
 
@@ -509,6 +613,10 @@ impl CSpace {
                     ),
                     CSpaceKind::DeviceIo => CSpaceEntry::device_io_with_epoch(
                         authority.remint_device_io(entry.cap, new_epoch)?,
+                        new_epoch,
+                    ),
+                    CSpaceKind::Trace => CSpaceEntry::trace_with_epoch(
+                        authority.remint_trace(entry.cap, new_epoch)?,
                         new_epoch,
                     ),
                 };

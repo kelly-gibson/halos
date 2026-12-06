@@ -15,7 +15,7 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use halos_abi::{Epoch, FaultKind, FaultNotification, ProcessId};
+use halos_abi::{DomainId, Epoch, FaultKind, FaultNotification, ProcessId};
 use lazy_static::lazy_static;
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr2, Cr3, Cr3Flags};
@@ -47,6 +47,7 @@ pub struct HardwareFaultRecord {
 pub struct ArmedExecContext {
     pub pid: ProcessId,
     pub epoch: Epoch,
+    pub domain: DomainId,
     /// Ring-0 recovery RIP to redirect `IRETQ` to on fault (stops offending process immediately).
     pub recover_rip: u64,
     /// Ring-0 recovery RSP paired with `recover_rip`.
@@ -97,12 +98,13 @@ pub fn disarm_exec_context() {
     *ARMED_CTX.lock() = None;
 }
 
-/// Update `(pid, epoch)` on the currently armed execution context during a preemptive switch.
+/// Update `(pid, epoch, domain)` on the currently armed execution context during a preemptive switch.
 #[inline]
-pub fn update_armed_identity(pid: ProcessId, epoch: Epoch) {
+pub fn update_armed_identity(pid: ProcessId, epoch: Epoch, domain: DomainId) {
     if let Some(ctx) = ARMED_CTX.lock().as_mut() {
         ctx.pid = pid;
         ctx.epoch = epoch;
+        ctx.domain = domain;
     }
 }
 
@@ -213,13 +215,26 @@ fn dispatch_hardware_fault(
     apic::stop_timer();
 
     let rip = stack_frame.instruction_pointer.as_u64();
+    let ts = read_tsc();
     let notification = FaultNotification {
         pid: ctx.pid,
         epoch: ctx.epoch,
         fault: kind,
         instruction_pointer: rip,
-        timestamp: read_tsc(),
+        timestamp: ts,
     };
+
+    if crate::kernel::htrace::is_provider_enabled(halos_trace::ProbeProvider::FAULT) {
+        let mut evt = halos_trace::ProbeEvent::new(
+            halos_trace::ProbeProvider::FAULT,
+            halos_trace::probe_id::FAULT_RING3,
+            ctx.pid,
+            ctx.domain,
+            [kind as u64, rip, cr2, error_code],
+        );
+        evt.timestamp_tsc = ts;
+        crate::kernel::htrace::emit_probe(evt);
+    }
 
     *LAST_FAULT.lock() = Some(HardwareFaultRecord {
         notification,

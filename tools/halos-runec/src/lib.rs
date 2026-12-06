@@ -532,4 +532,162 @@ mod tests {
         let depth_err = compile_source(&deep).expect_err("deep nesting must be rejected");
         assert!(matches!(depth_err, CompileError::Parse(_)));
     }
+
+    #[test]
+    fn compile_and_execute_htrace_v1_and_v2_probe_scripts() {
+        let v1 = compile_source(&repo_file("policy/trace_syscall_latency.rn"))
+            .expect("trace_syscall_latency.rn must compile");
+        let v2 = compile_source(&repo_file("policy/trace_ipc_audit.rn"))
+            .expect("trace_ipc_audit.rn must compile");
+        assert_eq!(v1.kind, UnitKind::Policy);
+        assert_eq!(v2.kind, UnitKind::Policy);
+        assert_ne!(v1.blake3, v2.blake3);
+
+        let u1 = Unit::parse(&v1.bytes).expect("trace_v1.unit must verify");
+        let u2 = Unit::parse(&v2.bytes).expect("trace_v2.unit must verify");
+
+        let mut vm = Vm::new();
+        let mut host = HarnessHost::default();
+
+        // v1 matches SYSCALL (0x0101) with elapsed TSC in timestamp (arg2 = 512)
+        let sc_ev = PolicyEvent {
+            kind: 1,
+            pid: ProcessId(3),
+            epoch: Epoch(0),
+            group_id: GroupId(0),
+            fault_kind: 0x0101,
+            timestamp: 512,
+        };
+        assert_eq!(
+            vm.call_on_event(&u1, &mut host, sc_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0101),
+                reason: 1
+            })
+        );
+        assert_eq!(host.traces.len(), 1);
+        assert_eq!(host.traces[0].event_id, 0x9001);
+        assert_eq!(host.traces[0].args[0], 0x0101);
+        assert_eq!(host.traces[0].args[1], 512);
+
+        // v1 matches non-internal USDT (0x0700, arg0=0x3002, arg1=42)
+        let usdt_ev = PolicyEvent {
+            kind: 64,
+            pid: ProcessId(3),
+            epoch: Epoch(0x3002),
+            group_id: GroupId(42),
+            fault_kind: 0x0700,
+            timestamp: 0,
+        };
+        assert_eq!(
+            vm.call_on_event(&u1, &mut host, usdt_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0700),
+                reason: 1
+            })
+        );
+        assert_eq!(host.traces.len(), 2);
+        assert_eq!(host.traces[1].args[1], 42);
+
+        // v1 ignores internal HTrace summary USDT (arg0 = 0x8101) and IPC (provider = 2)
+        let internal_usdt = PolicyEvent {
+            kind: 64,
+            pid: ProcessId(12),
+            epoch: Epoch(0x8101),
+            group_id: GroupId(99),
+            fault_kind: 0x0700,
+            timestamp: 0,
+        };
+        assert_eq!(
+            vm.call_on_event(&u1, &mut host, internal_usdt, 5_000),
+            Ok(Decision::Ignore)
+        );
+        let ipc_ev = PolicyEvent {
+            kind: 2,
+            pid: ProcessId(3),
+            epoch: Epoch(1),
+            group_id: GroupId(128),
+            fault_kind: 0x0200,
+            timestamp: 0xE001,
+        };
+        assert_eq!(
+            vm.call_on_event(&u1, &mut host, ipc_ev, 5_000),
+            Ok(Decision::Ignore)
+        );
+
+        // Hot-swap to v2: resets globals, ignores SYSCALL & USDT, captures IPC/CAP/LIFECYCLE!
+        vm.reset_globals();
+        host.traces.clear();
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, sc_ev, 5_000),
+            Ok(Decision::Ignore)
+        );
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, usdt_ev, 5_000),
+            Ok(Decision::Ignore)
+        );
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, ipc_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0200),
+                reason: 2
+            })
+        );
+        assert_eq!(host.traces.len(), 1);
+        assert_eq!(host.traces[0].event_id, 0x9002);
+        assert_eq!(host.traces[0].args[0], 0x0200);
+        assert_eq!(host.traces[0].args[1], 128);
+
+        // IPC_RECV uses arg1 directly as bytes_copied (with high tag in arg2, never packed).
+        let ipc_recv_ev = PolicyEvent {
+            kind: 2,
+            pid: ProcessId(3),
+            epoch: Epoch(0),
+            group_id: GroupId(1024),
+            fault_kind: 0x0201,
+            timestamp: 0xE002_FFFF,
+        };
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, ipc_recv_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0201),
+                reason: 2
+            })
+        );
+        assert_eq!(host.traces.len(), 2);
+        assert_eq!(host.traces[1].args[0], 0x0201);
+        assert_eq!(host.traces[1].args[1], 1024);
+
+        let cap_ev = PolicyEvent {
+            kind: 8,
+            pid: ProcessId(1),
+            epoch: Epoch(12),
+            group_id: GroupId(3),
+            fault_kind: 0x0400,
+            timestamp: 1,
+        };
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, cap_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0400),
+                reason: 2
+            })
+        );
+        let lc_ev = PolicyEvent {
+            kind: 32,
+            pid: ProcessId(5),
+            epoch: Epoch(1),
+            group_id: GroupId(1),
+            fault_kind: 0x0600,
+            timestamp: 0,
+        };
+        assert_eq!(
+            vm.call_on_event(&u2, &mut host, lc_ev, 5_000),
+            Ok(Decision::Restart {
+                pid: ProcessId(0x0600),
+                reason: 2
+            })
+        );
+        assert_eq!(host.traces.len(), 4);
+    }
 }

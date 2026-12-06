@@ -13,7 +13,7 @@ env:
 
 jobs:
   verify:
-    name: Full 10-Gate Verification (Workspace, Tools, Miri, PVH SMP, M3-M6)
+    name: Full 11-Gate Verification (Workspace, Tools, Miri, PVH SMP, M3-M7)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -41,5 +41,5 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86
 
-      - name: Run full 10-gate HALOS verification harness
+      - name: Run full 11-gate HALOS verification harness
         run: HALOS_QEMU_SMP=2 ./scripts/verify_halos_env.sh

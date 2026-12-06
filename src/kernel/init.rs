@@ -55,6 +55,10 @@ pub const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
 /// 3 Milestone M5 Exit Gates pass (Cross-ASLR Producer-Agnostic Rehydration + VFS Checkpoint).
 pub const CORE_M5_ALL_GATES_PASSED: u32 = 0x70FF;
 
+/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
+/// 4 Milestone M7 Exit Gates pass (HTrace Observability, Rune Hot-Swap, Scope Confinement & Revocation).
+pub const CORE_M7_ALL_GATES_PASSED: u32 = 0x80FF;
+
 const CORE_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
     stack_bytes: 64 * 1024,
@@ -75,6 +79,7 @@ struct ProcContext {
     active: bool,
     pid: ProcessId,
     epoch: Epoch,
+    domain: DomainId,
     cr3_phys: u64,
     regs: SavedRegs,
     fpu: FxSaveArea,
@@ -85,6 +90,7 @@ impl ProcContext {
         active: false,
         pid: ProcessId(0),
         epoch: Epoch::INITIAL,
+        domain: DomainId(0),
         cr3_phys: 0,
         regs: SavedRegs::new_user(0, 0),
         fpu: FxSaveArea::new_clean(),
@@ -192,10 +198,18 @@ fn get_or_init_context<'c>(
         .or_else(|| ctxs.iter().position(|c| !c.active))
         .ok_or("ProcContext table full")?;
 
+    let domain = session
+        .coord()
+        .runtime()
+        .processes()
+        .get_live(pid, epoch)
+        .map_or(DomainId(0), |p| p.domain);
+
     ctxs[target_idx] = ProcContext {
         active: true,
         pid,
         epoch,
+        domain,
         cr3_phys,
         regs,
         fpu: FxSaveArea::new_clean(),
@@ -277,6 +291,7 @@ fn run_live_multiprocess_loop(
                 context::run_live_slice(
                     pid,
                     epoch,
+                    ctx.domain,
                     cr3_phys,
                     &mut ctx.regs,
                     &mut ctx.fpu,
@@ -469,6 +484,7 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
                 CORE_M3_ALL_GATES_PASSED,
                 CORE_M4_ALL_GATES_PASSED,
                 CORE_M5_ALL_GATES_PASSED,
+                CORE_M7_ALL_GATES_PASSED,
             ],
         );
 
@@ -515,6 +531,8 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
             .verify_invariants()
             .map_err(|_| "KernelCoordinator invariant check failed after teardown")?;
 
+        let _ = crate::kernel::htrace::set_enabled_mask(halos_trace::ProbeProvider::NONE);
+
         Ok::<(LiveLoopStats, usize), &'static str>((stats, live_count))
     };
 
@@ -537,7 +555,9 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         return Err("physical frame leak after M2 teardown");
     }
 
-    let (milestone, gates) = if mods.find_by_name("virtio-blk.elf").is_some()
+    let (milestone, gates) = if mods.find_by_name("trace-svc.elf").is_some() {
+        ("M7", 4)
+    } else if mods.find_by_name("virtio-blk.elf").is_some()
         && mods.find_by_name("rune-stackless.elf").is_some()
     {
         ("M5", 3)

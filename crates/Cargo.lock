@@ -86,6 +86,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "halos-trace"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
 name = "halos-vfs-svc"
 version = "0.5.0"
 dependencies = [

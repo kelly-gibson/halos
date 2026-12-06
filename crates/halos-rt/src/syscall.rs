@@ -10,8 +10,8 @@ use core::arch::asm;
 
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
-    CapSlot, Epoch, FRAME_SIZE, OpSelector, ProcessId, RecvMode, SyscallStatus, TraceLevel,
-    TraceRecord,
+    CapSlot, Epoch, FRAME_SIZE, OpSelector, ProcessId, RecvMode, SyscallStatus, TraceClass,
+    TraceLevel, TraceRecord, TraceScope,
 };
 
 /// Exclusive upper bound for Ring-3 synthesized/fixed virtual address spaces,
@@ -142,6 +142,85 @@ pub fn syscall_cap_invoke(
     arg4: u64,
 ) -> Result<u64, SyscallStatus> {
     syscall_cap_invoke5(slot, sub_sel, arg2, arg3, arg4, 0)
+}
+
+/// Mint a `CSpaceKind::Trace` capability into `(target_pid, target_epoch)`'s CSpace
+/// (`cap_invoke::MINT_TRACE_CAP`, requires `CapClass::SENTINEL_CORE`).
+#[inline]
+pub fn syscall_mint_trace_cap(
+    auth_slot: CapSlot,
+    target_pid: ProcessId,
+    target_epoch: Epoch,
+    scope: TraceScope,
+    rights: TraceClass,
+) -> Result<CapSlot, SyscallStatus> {
+    let Some(scope_subject) = scope.checked_to_subject() else {
+        return Err(SyscallStatus::InvalidArgument);
+    };
+    let slot = syscall_cap_invoke5(
+        auth_slot,
+        cap_invoke::MINT_TRACE_CAP,
+        target_pid.0,
+        target_epoch.0,
+        scope_subject,
+        rights.bits() as u64,
+    )?;
+    Ok(CapSlot(slot as u32))
+}
+
+/// Configure or query global Ring-0 HTrace probe providers (`cap_invoke::TRACE_CONFIGURE`).
+///
+/// Pass `cap_invoke::TRACE_CONFIGURE_QUERY` in `provider_mask_or_query` to query
+/// without modifying the active mask. Optionally receives the 24-byte LE
+/// `TraceStatus` snapshot into `out_status`.
+#[inline]
+pub fn syscall_trace_configure(
+    trace_slot: CapSlot,
+    provider_mask_or_query: u64,
+    out_status: Option<&mut [u8; cap_invoke::TRACE_STATUS_WIRE_SIZE]>,
+) -> Result<u32, SyscallStatus> {
+    let (ptr, cap) = match out_status {
+        Some(buf) => (
+            buf.as_mut_ptr() as usize as u64,
+            cap_invoke::TRACE_STATUS_WIRE_SIZE as u64,
+        ),
+        None => (0u64, 0u64),
+    };
+    let active = syscall_cap_invoke(
+        trace_slot,
+        cap_invoke::TRACE_CONFIGURE,
+        provider_mask_or_query,
+        ptr,
+        cap,
+    )?;
+    Ok(active as u32)
+}
+
+/// Drain scope-confined 64-byte `ProbeEvent` records from Ring-0 per-CPU trace
+/// rings into `dst` (`cap_invoke::TRACE_DRAIN`).
+///
+/// Returns `Ok((events_written, missed_clamped))` unpacked from `RAX`, and
+/// optionally writes the full 64-bit missed count to `out_missed`.
+#[inline]
+pub fn syscall_trace_drain(
+    trace_slot: CapSlot,
+    dst: &mut [u8],
+    max_events: usize,
+    out_missed: Option<&mut u64>,
+) -> Result<(u32, u32), SyscallStatus> {
+    let missed_ptr = match out_missed {
+        Some(slot) => (slot as *mut u64) as usize as u64,
+        None => 0u64,
+    };
+    let rax = syscall_cap_invoke5(
+        trace_slot,
+        cap_invoke::TRACE_DRAIN,
+        dst.as_mut_ptr() as usize as u64,
+        dst.len() as u64,
+        max_events as u64,
+        missed_ptr,
+    )?;
+    Ok(cap_invoke::unpack_trace_drain_rax(rax))
 }
 
 /// Emit a structured audit trace record (`OpSelector::Trace`, zero authority).

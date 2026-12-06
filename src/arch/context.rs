@@ -12,7 +12,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, Ordering};
-use halos_abi::{Epoch, FRAME_SIZE, FaultKind, FaultNotification, ProcessId, RegionId};
+use halos_abi::{DomainId, Epoch, FRAME_SIZE, FaultKind, FaultNotification, ProcessId, RegionId};
 use halos_ipc::KernelRuntime;
 use halos_mem::SchedulerStack;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
@@ -337,6 +337,7 @@ enum LiveSliceExitKind {
 struct ActiveLiveSlice {
     pid: ProcessId,
     epoch: Epoch,
+    domain: DomainId,
     cr3_phys: u64,
     kernel_cr3: u64,
     timer_initial_count: u32,
@@ -415,6 +416,7 @@ pub(crate) fn live_slice_try_syscall_exit(
 pub unsafe fn run_live_slice(
     pid: ProcessId,
     epoch: Epoch,
+    domain: DomainId,
     cr3_phys: u64,
     regs: &mut SavedRegs,
     fpu: &mut FxSaveArea,
@@ -431,6 +433,7 @@ pub unsafe fn run_live_slice(
         *guard = Some(ActiveLiveSlice {
             pid,
             epoch,
+            domain,
             cr3_phys,
             kernel_cr3,
             timer_initial_count,
@@ -482,6 +485,7 @@ extern "C" fn halos_live_slice_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *
     idt::arm_exec_context(ArmedExecContext {
         pid: slice.pid,
         epoch: slice.epoch,
+        domain: slice.domain,
         recover_rip: exit_rip,
         recover_rsp: exit_rsp,
         kernel_cr3: slice.kernel_cr3,
@@ -679,9 +683,12 @@ extern "C" fn halos_preempt_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *con
         return core::ptr::null();
     }
 
+    let first_domain = unsafe { (*sess.runtime_ptr).processes().get_live(first.pid, first.epoch) }
+        .map_or(DomainId(0), |p| p.domain);
     idt::arm_exec_context(ArmedExecContext {
         pid: first.pid,
         epoch: first.epoch,
+        domain: first_domain,
         recover_rip: exit_rip,
         recover_rsp: exit_rsp,
         kernel_cr3: sess.kernel_cr3,
@@ -786,7 +793,11 @@ extern "C" fn halos_timer_irq_dispatch(regs: &mut SavedRegs) {
                     paging::write_cr3_phys(next_cr3);
                 }
             }
-            idt::update_armed_identity(next_pid, next_epoch);
+            let next_domain = rt
+                .processes()
+                .get_live(next_pid, next_epoch)
+                .map_or(DomainId(0), |p| p.domain);
+            idt::update_armed_identity(next_pid, next_epoch, next_domain);
             unsafe {
                 fxrstor(&mut next.fpu);
             }

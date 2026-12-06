@@ -2,8 +2,10 @@
 name = "halos-trace-replay"
 version = "0.5.0"
 edition = "2024"
-description = "Zero-dependency offline deterministic serial trace-replay and invariant audit CLI for HALOS v0.5.0"
+description = "Zero-dependency offline deterministic serial and binary HTrace trace-replay and invariant audit CLI for HALOS v0.5.0"
 
 [workspace]
 
 [dependencies]
+halos-abi = { path = "../../crates/halos-abi" }
+halos-trace = { path = "../../crates/halos-trace" }

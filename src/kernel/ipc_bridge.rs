@@ -22,11 +22,13 @@ use halos_abi::privileged::{
 };
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord, cap_invoke};
 use halos_abi::{
-    CapSlot, Capability, DomainId, EndpointId, Epoch, FRAME_SIZE, OpSelector, PhysFrame, ProcessId,
-    Protection, RecvMode, ResourceBudget, SyscallStatus, VirtAddr, WireCodec, WireError,
-    WireReader, WireWriter,
+    CapSlot, Capability, DomainId, EndpointId, Epoch, FRAME_SIZE, MAX_CSPACE_SLOTS, OpSelector,
+    PhysFrame, ProcessId, Protection, RecvMode, ResourceBudget, SyscallStatus, VirtAddr, WireCodec,
+    WireError, WireReader, WireWriter,
 };
-use halos_cap::{CSpaceEntry, CSpaceKind, CapClass, DeviceIoGrant, IoClass};
+use halos_cap::{
+    CSpaceEntry, CSpaceKind, CapClass, DeviceIoGrant, IoClass, TraceClass, TraceGrant, TraceScope,
+};
 use halos_ipc::{
     EvictedWaiters, IpcMessage, MAX_MSG_BYTES, MAX_PROCESSES, Priority, ProcessSnapshot,
     ProcessState, RecvOutcome,
@@ -35,7 +37,9 @@ use halos_mem::{
     ConstructRequest, DEFAULT_SYNTH_VA_BASE, PageMapper, StagedFrame, USER_VA_MIN,
 };
 use halos_rt::FrameAllocator;
+use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
 
+use crate::arch::idt;
 use crate::arch::paging::{DIRECT_MAP_LIMIT, X86PageMapper, phys_to_virt};
 use crate::arch::syscall::{self, SyscallFrame};
 use crate::arch::uaccess::{self, UaccessError};
@@ -43,6 +47,7 @@ use crate::boot::modules::{BootModuleRegistry, boot_modules};
 use crate::kernel::core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, RecoveredCore, recover_sentinel_core,
 };
+use crate::kernel::htrace::{self, TraceDrainRequest};
 use crate::kernel::io_caps::{IoResourceTracker, USER_IO_DMA_BASE, VIRTIO_BLK_DEVICE_ID};
 use crate::kernel::{KernelCoordinator, KernelError};
 use crate::serial::IrqSpinLock;
@@ -494,6 +499,7 @@ pub fn encode_process_snapshot_record(snap: &ProcessSnapshot, dst: &mut [u8]) {
 struct PendingRecv {
     pid: ProcessId,
     epoch: Epoch,
+    cap_slot: CapSlot,
     user_buf_ptr: u64,
     user_buf_cap: usize,
 }
@@ -529,7 +535,7 @@ pub struct LiveKernelSession<'a, const MAX_PROCS: usize> {
     reschedule_needed: bool,
     trace_logging: bool,
     completion_trace_pid: Option<ProcessId>,
-    completion_trace_ids: [Option<u32>; 4],
+    completion_trace_ids: [Option<u32>; 6],
     completion_observed: bool,
     parked_recvs: [Option<PendingRecv>; MAX_PROCESSES],
     stackless_poll_stacks: [Option<StacklessPollStack>; MAX_PROCS],
@@ -561,7 +567,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             reschedule_needed: false,
             trace_logging: false,
             completion_trace_pid: None,
-            completion_trace_ids: [None; 4],
+            completion_trace_ids: [None; 6],
             completion_observed: false,
             parked_recvs: [None; MAX_PROCESSES],
             stackless_poll_stacks: [None; MAX_PROCS],
@@ -633,13 +639,13 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
     /// cooperative exit back to the Ring-0 supervisor loop when observed.
     #[inline]
     pub fn watch_completion_trace(&mut self, event_id: Option<u32>) {
-        self.completion_trace_ids = [event_id, None, None, None];
+        self.completion_trace_ids = [event_id, None, None, None, None, None];
         self.completion_observed = false;
     }
 
-    /// Configure up to four `OpSelector::Trace` event IDs (e.g., M2 `0x10FF`,
-    /// M3 `0x50FF`, M4 `0x60FF`, M5 `0x70FF`) that trigger a clean cooperative
-    /// exit when observed.
+    /// Configure up to six `OpSelector::Trace` event IDs (e.g., M2 `0x10FF`,
+    /// M3 `0x50FF`, M4 `0x60FF`, M5 `0x70FF`, M7 `0x80FF`) that trigger a clean
+    /// cooperative exit when observed.
     #[inline]
     pub fn watch_completion_traces(&mut self, event_ids: &[u32]) {
         self.completion_trace_pid = None;
@@ -648,11 +654,13 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             event_ids.get(1).copied(),
             event_ids.get(2).copied(),
             event_ids.get(3).copied(),
+            event_ids.get(4).copied(),
+            event_ids.get(5).copied(),
         ];
         self.completion_observed = false;
     }
 
-    /// Configure up to four `OpSelector::Trace` event IDs scoped strictly to
+    /// Configure up to six `OpSelector::Trace` event IDs scoped strictly to
     /// `owner_pid` (preventing unprivileged workers or drivers from spoofing
     /// Sentinel-Core completion trace IDs).
     #[inline]
@@ -801,10 +809,27 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             priority,
             &mut ctx,
         );
-        if res.is_ok() {
+        if let Ok(ref recovered) = res {
             let _ = self
                 .bulk
                 .reclaim_for_endpoint(self.frame_alloc, measured.core_entry_ep);
+            if htrace::is_provider_enabled(ProbeProvider::FAULT) {
+                htrace::emit_probe(ProbeEvent::new(
+                    ProbeProvider::FAULT,
+                    probe_id::FAULT_CORE_RECOVERY,
+                    faulted_pid,
+                    measured.core_domain,
+                    [faulted_epoch.0, recovered.new_epoch.0, 1, 0],
+                ));
+            }
+        } else if htrace::is_provider_enabled(ProbeProvider::FAULT) {
+            htrace::emit_probe(ProbeEvent::new(
+                ProbeProvider::FAULT,
+                probe_id::FAULT_CORE_RECOVERY,
+                faulted_pid,
+                measured.core_domain,
+                [faulted_epoch.0, 0, 0, 0],
+            ));
         }
         res
     }
@@ -901,6 +926,21 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             .ok()
             .flatten();
         let Some(msg) = delivered else {
+            if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                let domain = self.process_domain(pid, epoch);
+                htrace::emit_probe(ProbeEvent::new(
+                    ProbeProvider::IPC,
+                    probe_id::IPC_RECV,
+                    pid,
+                    domain,
+                    [
+                        pending.cap_slot.0 as u64,
+                        0,
+                        0,
+                        SyscallStatus::NotFound as u64,
+                    ],
+                ));
+            }
             return Some((0, SyscallStatus::NotFound));
         };
 
@@ -916,6 +956,26 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         );
         if switched {
             unsafe { crate::arch::paging::write_cr3_phys(prev_cr3) };
+        }
+        if htrace::is_provider_enabled(ProbeProvider::IPC) {
+            let bytes_copied = if res.1 == SyscallStatus::Ok {
+                res.0 & 0xFFFF_FFFF
+            } else {
+                0
+            };
+            let domain = self.process_domain(pid, epoch);
+            htrace::emit_probe(ProbeEvent::new(
+                ProbeProvider::IPC,
+                probe_id::IPC_RECV,
+                pid,
+                domain,
+                [
+                    pending.cap_slot.0 as u64,
+                    bytes_copied,
+                    msg.tag as u64,
+                    res.1 as u64,
+                ],
+            ));
         }
         Some(res)
     }
@@ -947,6 +1007,35 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         None
     }
 
+    /// Look up the failure domain of `(pid, epoch)`, falling back to `DomainId(0)`.
+    #[inline]
+    fn process_domain(&self, pid: ProcessId, epoch: Epoch) -> DomainId {
+        self.coord
+            .runtime()
+            .processes()
+            .get_live(pid, epoch)
+            .map_or(DomainId(0), |p| p.domain)
+    }
+
+    /// Failure domain of the currently executing Ring-3 caller.
+    #[inline]
+    fn caller_domain(&self) -> DomainId {
+        self.process_domain(self.current_pid, self.current_epoch)
+    }
+
+    #[inline]
+    fn emit_cap_deny(&self, slot_raw: u64, status: SyscallStatus, op: u64) {
+        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+            htrace::emit_probe(ProbeEvent::new(
+                ProbeProvider::CAP,
+                probe_id::CAP_DENY,
+                self.current_pid,
+                self.caller_domain(),
+                [slot_raw, status as u64, op, 0],
+            ));
+        }
+    }
+
     /// Validate that caller's `CSpace[slot]` holds an authenticated authority
     /// capability matching `(expected_subject, expected_epoch, required)`.
     fn validate_caller_authority(
@@ -957,13 +1046,18 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         required: CapClass,
     ) -> Result<halos_cap::AuthorityGrant, SyscallStatus> {
         let Ok(slot_u32) = u32::try_from(slot_raw) else {
+            self.emit_cap_deny(slot_raw, SyscallStatus::InvalidCapability, 0);
             return Err(SyscallStatus::InvalidCapability);
         };
         let cspace = self
             .coord
             .runtime()
             .cspace(self.current_pid, self.current_epoch)
-            .map_err(|e| e.to_syscall_status())?;
+            .map_err(|e| {
+                let s = e.to_syscall_status();
+                self.emit_cap_deny(slot_raw, s, 0);
+                s
+            })?;
         cspace
             .validate_slot_authority(
                 self.coord.runtime().authority(),
@@ -972,7 +1066,11 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 expected_epoch,
                 required,
             )
-            .map_err(|e| e.to_syscall_status())
+            .map_err(|e| {
+                let s = e.to_syscall_status();
+                self.emit_cap_deny(slot_raw, s, 0);
+                s
+            })
     }
 
     /// Decode an authority capability from caller's `CSpace[slot]`, enforce
@@ -1051,9 +1149,48 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             .check_full_epoch(self.current_epoch)
             .map_err(|e| e.to_syscall_status())?;
         if !required.is_subset_of(grant.rights) {
+            self.emit_cap_deny(slot_raw, SyscallStatus::PermissionDenied, 0);
             return Err(SyscallStatus::PermissionDenied);
         }
         Ok(grant)
+    }
+
+    /// Validate an HTrace capability from caller's `CSpace[slot]`, checking
+    /// `CSpaceKind::Trace`, BLAKE3 trace-domain MAC, caller's live 64-bit epoch,
+    /// and required [`TraceClass`] rights.
+    fn validate_caller_trace(
+        &self,
+        slot_raw: u64,
+        required: TraceClass,
+        sub_sel: u64,
+    ) -> Result<(CapSlot, TraceGrant), SyscallStatus> {
+        let Ok(slot_u32) = u32::try_from(slot_raw) else {
+            self.emit_cap_deny(slot_raw, SyscallStatus::InvalidCapability, sub_sel);
+            return Err(SyscallStatus::InvalidCapability);
+        };
+        let slot = CapSlot(slot_u32);
+        let cspace = self
+            .coord
+            .runtime()
+            .cspace(self.current_pid, self.current_epoch)
+            .map_err(|e| {
+                let s = e.to_syscall_status();
+                self.emit_cap_deny(slot_raw, s, sub_sel);
+                s
+            })?;
+        let grant = cspace
+            .decode_slot_trace(
+                self.coord.runtime().authority(),
+                slot,
+                self.current_epoch,
+                required,
+            )
+            .map_err(|e| {
+                let s = e.to_syscall_status();
+                self.emit_cap_deny(slot_raw, s, sub_sel);
+                s
+            })?;
+        Ok((slot, grant))
     }
 
     fn deliver_message_to_active_user(
@@ -1128,8 +1265,31 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 tag_u32,
                 &inline_buf[..1 + user_len],
             ) {
-                Ok(_) => (user_len as u64, SyscallStatus::Ok),
-                Err(err) => (0, err.to_syscall_status()),
+                Ok(_) => {
+                    if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                        htrace::emit_probe(ProbeEvent::new(
+                            ProbeProvider::IPC,
+                            probe_id::IPC_SEND,
+                            self.current_pid,
+                            self.caller_domain(),
+                            [slot_u32 as u64, user_len as u64, tag_u32 as u64, 0],
+                        ));
+                    }
+                    (user_len as u64, SyscallStatus::Ok)
+                }
+                Err(err) => {
+                    let st = err.to_syscall_status();
+                    if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                        htrace::emit_probe(ProbeEvent::new(
+                            ProbeProvider::IPC,
+                            probe_id::IPC_SEND,
+                            self.current_pid,
+                            self.caller_domain(),
+                            [slot_u32 as u64, user_len as u64, tag_u32 as u64, st as u64],
+                        ));
+                    }
+                    (0, st)
+                }
             }
         } else {
             // Pre-validate caller's ENDPOINT_SEND capability + full 64-bit live
@@ -1197,11 +1357,32 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 tag_u32,
                 &envelope,
             ) {
-                Ok(_) => (user_len as u64, SyscallStatus::Ok),
+                Ok(_) => {
+                    if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                        htrace::emit_probe(ProbeEvent::new(
+                            ProbeProvider::IPC,
+                            probe_id::IPC_SEND,
+                            self.current_pid,
+                            self.caller_domain(),
+                            [slot_u32 as u64, user_len as u64, tag_u32 as u64, 0],
+                        ));
+                    }
+                    (user_len as u64, SyscallStatus::Ok)
+                }
                 Err(err) => {
                     // Roll back allocated bulk frames unconditionally -> 0 leaks.
                     let _ = self.bulk.free_slot(self.frame_alloc, bulk_slot, bulk_gen);
-                    (0, err.to_syscall_status())
+                    let st = err.to_syscall_status();
+                    if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                        htrace::emit_probe(ProbeEvent::new(
+                            ProbeProvider::IPC,
+                            probe_id::IPC_SEND,
+                            self.current_pid,
+                            self.caller_domain(),
+                            [slot_u32 as u64, user_len as u64, tag_u32 as u64, st as u64],
+                        ));
+                    }
+                    (0, st)
                 }
             }
         }
@@ -1229,20 +1410,68 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             mode,
         ) {
             Ok(RecvOutcome::Message(msg)) => {
-                self.deliver_message_to_active_user(&msg, user_buf_ptr, user_buf_cap)
+                let res = self.deliver_message_to_active_user(&msg, user_buf_ptr, user_buf_cap);
+                if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                    let bytes_copied = if res.1 == SyscallStatus::Ok {
+                        res.0 & 0xFFFF_FFFF
+                    } else {
+                        0
+                    };
+                    htrace::emit_probe(ProbeEvent::new(
+                        ProbeProvider::IPC,
+                        probe_id::IPC_RECV,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [slot_u32 as u64, bytes_copied, msg.tag as u64, res.1 as u64],
+                    ));
+                }
+                res
             }
-            Ok(RecvOutcome::WouldBlock) => (0, SyscallStatus::WouldBlock),
+            Ok(RecvOutcome::WouldBlock) => {
+                if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                    htrace::emit_probe(ProbeEvent::new(
+                        ProbeProvider::IPC,
+                        probe_id::IPC_RECV,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [slot_u32 as u64, 0, 0, SyscallStatus::WouldBlock as u64],
+                    ));
+                }
+                (0, SyscallStatus::WouldBlock)
+            }
             Ok(RecvOutcome::Parked) => {
                 self.record_pending_recv(PendingRecv {
                     pid: self.current_pid,
                     epoch: self.current_epoch,
+                    cap_slot: CapSlot(slot_u32),
                     user_buf_ptr,
                     user_buf_cap,
                 });
                 self.reschedule_needed = true;
+                if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                    htrace::emit_probe(ProbeEvent::new(
+                        ProbeProvider::IPC,
+                        probe_id::IPC_PARK,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [slot_u32 as u64, user_buf_cap as u64, 0, 0],
+                    ));
+                }
                 (0, SyscallStatus::WouldBlock)
             }
-            Err(err) => (0, err.to_syscall_status()),
+            Err(err) => {
+                let st = err.to_syscall_status();
+                if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                    htrace::emit_probe(ProbeEvent::new(
+                        ProbeProvider::IPC,
+                        probe_id::IPC_RECV,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [slot_u32 as u64, 0, 0, st as u64],
+                    ));
+                }
+                (0, st)
+            }
         }
     }
 
@@ -1385,7 +1614,23 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 };
                 let cap = authority.mint_authority(module_id, target_epoch, CapClass::IMAGE_READ);
                 match cspace.insert(CSpaceEntry::authority_with_epoch(cap, target_epoch)) {
-                    Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
+                    Ok(slot) => {
+                        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::CAP,
+                                probe_id::CAP_MINT,
+                                self.current_pid,
+                                self.caller_domain(),
+                                [
+                                    cap_invoke::MINT_IMAGE_CAP,
+                                    target_pid.0,
+                                    target_epoch.0,
+                                    slot.0 as u64,
+                                ],
+                            ));
+                        }
+                        (slot.0 as u64, SyscallStatus::Ok)
+                    }
                     Err(err) => (0, err.to_syscall_status()),
                 }
             }
@@ -1437,7 +1682,23 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 };
                 let cap = authority.mint_authority(ep_id.0, ep_epoch, class);
                 match cspace.insert(CSpaceEntry::authority_with_epoch(cap, ep_epoch)) {
-                    Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
+                    Ok(slot) => {
+                        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::CAP,
+                                probe_id::CAP_MINT,
+                                self.current_pid,
+                                self.caller_domain(),
+                                [
+                                    cap_invoke::MINT_ENDPOINT_CAP,
+                                    target_pid.0,
+                                    target_epoch.0,
+                                    slot.0 as u64,
+                                ],
+                            ));
+                        }
+                        (slot.0 as u64, SyscallStatus::Ok)
+                    }
                     Err(err) => (0, err.to_syscall_status()),
                 }
             }
@@ -1539,7 +1800,23 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 };
                 let cap = authority.mint_device_io(device_id, target_epoch, rights);
                 match cspace.insert(CSpaceEntry::device_io_with_epoch(cap, target_epoch)) {
-                    Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
+                    Ok(slot) => {
+                        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::CAP,
+                                probe_id::CAP_MINT,
+                                self.current_pid,
+                                self.caller_domain(),
+                                [
+                                    cap_invoke::MINT_DEVICE_IO_CAP,
+                                    target_pid.0,
+                                    target_epoch.0,
+                                    slot.0 as u64,
+                                ],
+                            ));
+                        }
+                        (slot.0 as u64, SyscallStatus::Ok)
+                    }
                     Err(err) => (0, err.to_syscall_status()),
                 }
             }
@@ -1583,6 +1860,179 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     self.frame_alloc,
                 ) {
                     Ok(va) => (va, SyscallStatus::Ok),
+                    Err(status) => (0, status),
+                }
+            }
+            cap_invoke::MINT_TRACE_CAP => {
+                if let Err(status) = self.validate_caller_authority(
+                    slot_raw,
+                    self.current_pid.0,
+                    self.current_epoch,
+                    CapClass::SENTINEL_CORE,
+                ) {
+                    return (0, status);
+                }
+                let target_pid = ProcessId(frame.arg2);
+                let target_epoch = Epoch(frame.arg3);
+                let Some(scope) = TraceScope::from_subject(frame.arg4) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let Ok(rights_u8) = u8::try_from(frame.arg5) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let Some(rights) = TraceClass::from_bits(rights_u8) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                if rights.is_empty() {
+                    return (0, SyscallStatus::InvalidArgument);
+                }
+                let target_proc = match self
+                    .coord
+                    .runtime()
+                    .processes()
+                    .get_live(target_pid, target_epoch)
+                {
+                    Ok(p) => p,
+                    Err(err) => return (0, err.to_syscall_status()),
+                };
+                if matches!(
+                    target_proc.state,
+                    ProcessState::Faulted | ProcessState::Destroyed
+                ) {
+                    return (0, SyscallStatus::InvalidArgument);
+                }
+                let (authority, cspace) = match self
+                    .coord
+                    .runtime_mut()
+                    .authority_and_cspace_mut(target_pid, target_epoch)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => return (0, err.to_syscall_status()),
+                };
+                let cap = authority.mint_trace(scope, target_epoch, rights);
+                match cspace.insert(CSpaceEntry::trace_with_epoch(cap, target_epoch)) {
+                    Ok(slot) => {
+                        if let Err(st) =
+                            htrace::register_consumer_cursor(target_pid, target_epoch, slot)
+                        {
+                            let _ = cspace.remove(slot);
+                            return (0, st);
+                        }
+                        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::CAP,
+                                probe_id::CAP_MINT,
+                                self.current_pid,
+                                self.caller_domain(),
+                                [
+                                    cap_invoke::MINT_TRACE_CAP,
+                                    target_pid.0,
+                                    target_epoch.0,
+                                    slot.0 as u64,
+                                ],
+                            ));
+                        }
+                        (slot.0 as u64, SyscallStatus::Ok)
+                    }
+                    Err(err) => (0, err.to_syscall_status()),
+                }
+            }
+            cap_invoke::TRACE_CONFIGURE => {
+                let (_, grant) = match self.validate_caller_trace(
+                    slot_raw,
+                    TraceClass::CONFIGURE,
+                    cap_invoke::TRACE_CONFIGURE,
+                ) {
+                    Ok(pair) => pair,
+                    Err(status) => return (0, status),
+                };
+                if grant.scope != TraceScope::System {
+                    self.emit_cap_deny(
+                        slot_raw,
+                        SyscallStatus::PermissionDenied,
+                        cap_invoke::TRACE_CONFIGURE,
+                    );
+                    return (0, SyscallStatus::PermissionDenied);
+                }
+                let new_mask_raw = frame.arg2;
+                let out_status_ptr = frame.arg3;
+                let Ok(out_status_cap) = usize::try_from(frame.arg4) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                if out_status_ptr != 0 {
+                    if out_status_cap < cap_invoke::TRACE_STATUS_WIRE_SIZE {
+                        return (0, SyscallStatus::CapacityExceeded);
+                    }
+                    if uaccess::validate_user_range(
+                        out_status_ptr,
+                        cap_invoke::TRACE_STATUS_WIRE_SIZE,
+                    )
+                    .is_err()
+                    {
+                        return (0, SyscallStatus::InvalidArgument);
+                    }
+                }
+                let target_mask = if new_mask_raw == cap_invoke::TRACE_CONFIGURE_QUERY {
+                    None
+                } else {
+                    let Ok(mask_u32) = u32::try_from(new_mask_raw) else {
+                        return (0, SyscallStatus::InvalidArgument);
+                    };
+                    let Some(new_mask) = ProbeProvider::from_bits(mask_u32) else {
+                        return (0, SyscallStatus::InvalidArgument);
+                    };
+                    Some(new_mask)
+                };
+                let mut st = htrace::status();
+                if let Some(new_mask) = target_mask {
+                    st.active_mask = new_mask.bits();
+                }
+                if out_status_ptr != 0 {
+                    let mut buf = [0u8; cap_invoke::TRACE_STATUS_WIRE_SIZE];
+                    let _ = st.encode_bytes(&mut buf);
+                    if uaccess::copy_to_user(out_status_ptr, &buf).is_err() {
+                        return (0, SyscallStatus::InvalidArgument);
+                    }
+                }
+                if let Some(new_mask) = target_mask {
+                    let _ = htrace::set_enabled_mask(new_mask);
+                }
+                (st.active_mask as u64, SyscallStatus::Ok)
+            }
+            cap_invoke::TRACE_DRAIN => {
+                let (cap_slot, grant) = match self.validate_caller_trace(
+                    slot_raw,
+                    TraceClass::READ_RING,
+                    cap_invoke::TRACE_DRAIN,
+                ) {
+                    Ok(pair) => pair,
+                    Err(status) => return (0, status),
+                };
+                let dst_ptr = frame.arg2;
+                let Ok(dst_cap_bytes) = usize::try_from(frame.arg3) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let Ok(max_events) = usize::try_from(frame.arg4) else {
+                    return (0, SyscallStatus::InvalidArgument);
+                };
+                let out_missed_ptr = frame.arg5;
+                match htrace::drain_to_user(TraceDrainRequest {
+                    pid: self.current_pid,
+                    epoch: self.current_epoch,
+                    cap_slot,
+                    scope: grant.scope,
+                    dst_ptr,
+                    dst_cap_bytes,
+                    max_events,
+                    out_missed_ptr,
+                }) {
+                    Ok((written, missed)) => {
+                        let missed_clamped = missed.min(u32::MAX as u64) as u32;
+                        (
+                            cap_invoke::pack_trace_drain_rax(written, missed_clamped),
+                            SyscallStatus::Ok,
+                        )
+                    }
                     Err(status) => (0, status),
                 }
             }
@@ -1659,6 +2109,16 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         if uaccess::copy_to_user(user_dst_ptr, &scratch[..captured_len]).is_err() {
             return (0, SyscallStatus::InvalidArgument);
         }
+        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+            let domain = self.process_domain(target_pid, target_epoch);
+            htrace::emit_probe(ProbeEvent::new(
+                ProbeProvider::LIFECYCLE,
+                probe_id::LIFECYCLE_CAPTURE,
+                target_pid,
+                domain,
+                [target_epoch.0, captured_len as u64, 0, 0],
+            ));
+        }
         (captured_len as u64, SyscallStatus::Ok)
     }
 
@@ -1715,11 +2175,56 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 } else {
                     DomainId(cmd.pid.0)
                 };
+                let trace_cap_count = {
+                    let auth = self.coord.runtime().authority();
+                    cmd.initial_caps()
+                        .iter()
+                        .filter(|&&c| auth.decode_trace(c).is_ok())
+                        .count()
+                };
+                if trace_cap_count > 0
+                    && !htrace::has_cursor_capacity_for(cmd.pid, trace_cap_count)
+                {
+                    return (0, SyscallStatus::CapacityExceeded);
+                }
                 match self
                     .coord
                     .create_process_shell(cmd.pid, cmd.epoch, domain, cmd.initial_caps())
                 {
-                    Ok(()) => (cmd.pid.0, SyscallStatus::Ok),
+                    Ok(()) => {
+                        if trace_cap_count > 0 {
+                            let mut trace_slots = [(CapSlot(0), false); MAX_CSPACE_SLOTS];
+                            let mut trace_len = 0usize;
+                            if let Ok(cs) = self.coord.runtime().cspace(cmd.pid, cmd.epoch) {
+                                for (slot, entry) in cs.iter() {
+                                    if entry.kind == CSpaceKind::Trace
+                                        && trace_len < MAX_CSPACE_SLOTS
+                                    {
+                                        trace_slots[trace_len] = (slot, false);
+                                        trace_len += 1;
+                                    }
+                                }
+                            }
+                            if let Err(st) = htrace::reconcile_process_cursors(
+                                cmd.pid,
+                                cmd.epoch,
+                                &trace_slots[..trace_len],
+                            ) {
+                                let _ = self.coord.runtime_mut().destroy_process(cmd.pid, cmd.epoch);
+                                return (0, st);
+                            }
+                        }
+                        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::LIFECYCLE,
+                                probe_id::LIFECYCLE_CREATE,
+                                cmd.pid,
+                                domain,
+                                [cmd.epoch.0, self.current_pid.0, 0, 0],
+                            ));
+                        }
+                        (cmd.pid.0, SyscallStatus::Ok)
+                    }
                     Err(KernelError::Ipc(e)) => (0, e.to_syscall_status()),
                     Err(KernelError::Mem(_)) => (0, SyscallStatus::InvalidArgument),
                 }
@@ -1809,7 +2314,36 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     self.frame_alloc,
                     &mut *staging,
                 ) {
-                    Ok(_) => (decoded.pid.0, SyscallStatus::Ok),
+                    Ok(_) => {
+                        let mut trace_slots = [CapSlot(0); MAX_CSPACE_SLOTS];
+                        let mut trace_len = 0usize;
+                        if let Ok(cs) = self.coord.runtime().cspace(decoded.pid, decoded.epoch) {
+                            for (slot, entry) in cs.iter() {
+                                if entry.kind == CSpaceKind::Trace && trace_len < MAX_CSPACE_SLOTS {
+                                    trace_slots[trace_len] = slot;
+                                    trace_len += 1;
+                                }
+                            }
+                        }
+                        if trace_len > 0 {
+                            let _ = htrace::ensure_process_trace_cursors(
+                                decoded.pid,
+                                decoded.epoch,
+                                &trace_slots[..trace_len],
+                            );
+                        }
+                        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                            let dom = self.process_domain(decoded.pid, decoded.epoch);
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::LIFECYCLE,
+                                probe_id::LIFECYCLE_CONSTRUCT,
+                                decoded.pid,
+                                dom,
+                                [decoded.epoch.0, frame.arg3, 0, 0],
+                            ));
+                        }
+                        (decoded.pid.0, SyscallStatus::Ok)
+                    }
                     Err(KernelError::Ipc(e)) => (0, e.to_syscall_status()),
                     Err(KernelError::Mem(e)) => (0, e.to_syscall_status()),
                 }
@@ -1830,7 +2364,19 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     .coord
                     .activate_process(cmd.pid, cmd.epoch, cmd.entry_endpoint, priority)
                 {
-                    Ok(()) => (cmd.pid.0, SyscallStatus::Ok),
+                    Ok(()) => {
+                        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                            let dom = self.process_domain(cmd.pid, cmd.epoch);
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::LIFECYCLE,
+                                probe_id::LIFECYCLE_ACTIVATE,
+                                cmd.pid,
+                                dom,
+                                [cmd.epoch.0, cmd.entry_endpoint.0, 0, 0],
+                            ));
+                        }
+                        (cmd.pid.0, SyscallStatus::Ok)
+                    }
                     Err(KernelError::Ipc(e)) => (0, e.to_syscall_status()),
                     Err(KernelError::Mem(_)) => (0, SyscallStatus::InvalidArgument),
                 }
@@ -1846,6 +2392,16 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                         if (cmd.pid, cmd.epoch) == (self.current_pid, self.current_epoch) {
                             self.reschedule_needed = true;
                         }
+                        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                            let dom = self.process_domain(cmd.pid, cmd.epoch);
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::LIFECYCLE,
+                                probe_id::LIFECYCLE_SUSPEND,
+                                cmd.pid,
+                                dom,
+                                [cmd.epoch.0, 0, 0, 0],
+                            ));
+                        }
                         (cmd.pid.0, SyscallStatus::Ok)
                     }
                     Err(err) => (0, err.to_syscall_status()),
@@ -1859,8 +2415,20 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 if cmd.pid == self.current_pid {
                     return (0, SyscallStatus::InvalidArgument);
                 }
+                let destroy_domain = self.process_domain(cmd.pid, cmd.epoch);
                 match self.destroy_process_and_clear(cmd.pid, cmd.epoch) {
-                    Ok(next_epoch) => (next_epoch.0, SyscallStatus::Ok),
+                    Ok(next_epoch) => {
+                        if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::LIFECYCLE,
+                                probe_id::LIFECYCLE_DESTROY,
+                                cmd.pid,
+                                destroy_domain,
+                                [cmd.epoch.0, next_epoch.0, 0, 0],
+                            ));
+                        }
+                        (next_epoch.0, SyscallStatus::Ok)
+                    }
                     Err(KernelError::Ipc(e)) => (0, e.to_syscall_status()),
                     Err(KernelError::Mem(_)) => (0, SyscallStatus::InvalidArgument),
                 }
@@ -1871,6 +2439,29 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 };
                 if !cmd.new_caps().is_empty() && cmd.epoch.0 >= (1u64 << 32) {
                     return (0, SyscallStatus::StaleEpoch);
+                }
+                let mut old_trace_grants: [Option<(TraceScope, TraceClass)>; MAX_CSPACE_SLOTS] =
+                    [None; MAX_CSPACE_SLOTS];
+                if let Ok(old_cs) = self.coord.runtime().cspace(cmd.pid, cmd.epoch) {
+                    let auth = self.coord.runtime().authority();
+                    for (slot, entry) in old_cs.iter() {
+                        if entry.kind == CSpaceKind::Trace
+                            && let Ok(g) = auth.decode_trace(entry.cap)
+                        {
+                            old_trace_grants[slot.0 as usize] = Some((g.scope, g.rights));
+                        }
+                    }
+                }
+                let new_trace_count = {
+                    let auth = self.coord.runtime().authority();
+                    cmd.new_caps()
+                        .iter()
+                        .filter(|&&c| auth.decode_trace(c).is_ok())
+                        .count()
+                };
+                if new_trace_count > 0 && !htrace::has_cursor_capacity_for(cmd.pid, new_trace_count)
+                {
+                    return (0, SyscallStatus::CapacityExceeded);
                 }
                 match self
                     .coord
@@ -1906,6 +2497,40 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                             if !retained {
                                 self.cleanup_process_io(cmd.pid, cmd.epoch);
                             }
+                        }
+                        let mut reconcile_slots = [(CapSlot(0), false); MAX_CSPACE_SLOTS];
+                        let mut reconcile_len = 0usize;
+                        if let Ok(new_cs) = self.coord.runtime().cspace(cmd.pid, cmd.epoch) {
+                            let auth = self.coord.runtime().authority();
+                            for (slot, entry) in new_cs.iter() {
+                                if entry.kind == CSpaceKind::Trace
+                                    && reconcile_len < MAX_CSPACE_SLOTS
+                                {
+                                    let preserve = auth.decode_trace(entry.cap).ok().is_some_and(
+                                        |g| {
+                                            old_trace_grants[slot.0 as usize]
+                                                == Some((g.scope, g.rights))
+                                        },
+                                    );
+                                    reconcile_slots[reconcile_len] = (slot, preserve);
+                                    reconcile_len += 1;
+                                }
+                            }
+                        }
+                        let _ = htrace::reconcile_process_cursors(
+                            cmd.pid,
+                            cmd.epoch,
+                            &reconcile_slots[..reconcile_len],
+                        );
+                        if htrace::is_provider_enabled(ProbeProvider::CAP) {
+                            let dom = self.process_domain(cmd.pid, cmd.epoch);
+                            htrace::emit_probe(ProbeEvent::new(
+                                ProbeProvider::CAP,
+                                probe_id::CAP_REBIND,
+                                cmd.pid,
+                                dom,
+                                [cmd.pid.0, cmd.epoch.0, n as u64, 0],
+                            ));
                         }
                         (n as u64, SyscallStatus::Ok)
                     }
@@ -1960,12 +2585,31 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
             return false;
         };
 
+        let is_trace_meta_op = selector == OpSelector::CapInvoke
+            && matches!(
+                frame.arg1,
+                cap_invoke::TRACE_DRAIN | cap_invoke::TRACE_CONFIGURE
+            );
+        let trace_syscall = !is_trace_meta_op && htrace::is_provider_enabled(ProbeProvider::SYSCALL);
+        let start_tsc = if trace_syscall { idt::read_tsc() } else { 0 };
+
         let (ret_val, status) = match selector {
             OpSelector::EndpointSend => self.handle_endpoint_send(frame),
             OpSelector::EndpointRecv => self.handle_endpoint_recv(frame),
             OpSelector::CapInvoke => self.handle_cap_invoke(frame),
             OpSelector::Trace => {
                 let event_id = syscall::emit_trace_from_frame(frame);
+                if htrace::is_provider_enabled(ProbeProvider::USDT) {
+                    let mut evt = ProbeEvent::new(
+                        ProbeProvider::USDT,
+                        probe_id::USDT_USER,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [event_id as u64, frame.arg2, frame.arg3, frame.arg4],
+                    );
+                    evt.flags = frame.arg1 as u16;
+                    htrace::emit_probe(evt);
+                }
                 if self.trace_logging {
                     crate::serial_println!(
                         "  [R3-TRACE] pid={} ep={} event={:#x} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
@@ -1993,6 +2637,15 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
             }
             OpSelector::Yield => {
                 let n = syscall::record_yield();
+                if htrace::is_provider_enabled(ProbeProvider::SCHED) {
+                    htrace::emit_probe(ProbeEvent::new(
+                        ProbeProvider::SCHED,
+                        probe_id::SCHED_YIELD,
+                        self.current_pid,
+                        self.caller_domain(),
+                        [self.current_epoch.0, 0, 0, 0],
+                    ));
+                }
                 let _ = self
                     .coord
                     .yield_running(self.current_pid, self.current_epoch);
@@ -2008,6 +2661,20 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
             | OpSelector::DestroyProcess
             | OpSelector::RebindCapabilities => self.handle_privileged_command(selector, frame),
         };
+
+        if trace_syscall {
+            let end_tsc = idt::read_tsc();
+            let elapsed = end_tsc.wrapping_sub(start_tsc);
+            let mut evt = ProbeEvent::new(
+                ProbeProvider::SYSCALL,
+                probe_id::SYSCALL_EXIT,
+                self.current_pid,
+                self.caller_domain(),
+                [frame.selector, status as u64, elapsed, ret_val],
+            );
+            evt.timestamp_tsc = end_tsc;
+            htrace::emit_probe(evt);
+        }
 
         frame.ret_val = ret_val;
         frame.ret_status = status as u64;

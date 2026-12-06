@@ -25,6 +25,7 @@ pub mod memory;
 pub mod privileged;
 pub mod storage;
 pub mod syscall;
+pub mod trace;
 pub mod types;
 pub mod wire;
 
@@ -34,5 +35,6 @@ pub use logic::*;
 pub use memory::*;
 pub use storage::*;
 pub use syscall::*;
+pub use trace::*;
 pub use types::*;
 pub use wire::*;

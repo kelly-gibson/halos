@@ -13,4 +13,5 @@ members = [
     "halos-vfs-svc",
     "halos-rune-vm",
     "halos-rune-host",
+    "halos-trace",
 ]

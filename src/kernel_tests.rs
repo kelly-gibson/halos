@@ -177,7 +177,18 @@ fn spawn_coord_worker<const MAX_PROCS: usize>(
 }
 
 fn run_r3_fault(pid: ProcessId, epoch: Epoch, user_cr3: u64, msg: &str) -> HardwareFaultRecord {
-    unsafe { run_ring3_until_fault(pid, epoch, user_cr3, boot_cr3_phys(), CODE_VA, STACK_TOP) }.expect(msg)
+    unsafe {
+        run_ring3_until_fault(
+            pid,
+            epoch,
+            DomainId(pid.0),
+            user_cr3,
+            boot_cr3_phys(),
+            CODE_VA,
+            STACK_TOP,
+        )
+    }
+    .expect(msg)
 }
 
 fn unmap_and_free(
@@ -720,13 +731,29 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
         session.set_current(ProcessId(98), Epoch(1));
         let guard = unsafe { attach_live_session(&mut session) };
         let exit1 = unsafe {
-            run_live_slice(ProcessId(98), Epoch(1), root.pml4_phys(), &mut nc_regs, &mut nc_fpu, 0)
+            run_live_slice(
+                ProcessId(98),
+                Epoch(1),
+                DomainId(98),
+                root.pml4_phys(),
+                &mut nc_regs,
+                &mut nc_fpu,
+                0,
+            )
         };
         assert!(matches!(exit1, LiveSliceExit::SyscallReschedule));
         assert_eq!(nc_regs.rsp, u64::MAX);
         assert_eq!(nc_regs.rip, CODE_VA + 16);
         let exit2 = unsafe {
-            run_live_slice(ProcessId(98), Epoch(1), root.pml4_phys(), &mut nc_regs, &mut nc_fpu, 0)
+            run_live_slice(
+                ProcessId(98),
+                Epoch(1),
+                DomainId(98),
+                root.pml4_phys(),
+                &mut nc_regs,
+                &mut nc_fpu,
+                0,
+            )
         };
         drop(guard);
         match exit2 {
@@ -1877,6 +1904,7 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
                 run_ring3_until_fault(
                     ProcessId(500),
                     Epoch(1),
+                    DomainId(500),
                     root.pml4_phys(),
                     boot_cr3_phys(),
                     CODE_VA,
@@ -1951,6 +1979,7 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
                 run_ring3_until_fault(
                     ProcessId(500),
                     Epoch(2),
+                    DomainId(500),
                     root.pml4_phys(),
                     boot_cr3_phys(),
                     CODE_VA + 0x20,
@@ -2485,11 +2514,11 @@ fn x86_m6_chaos_fault_injection_soak() {
                     session.set_current(pid_a, ep_cur);
                     let guard = unsafe { attach_live_session(&mut session) };
                     let ex1 = unsafe {
-                        run_live_slice(pid_a, ep_cur, user_cr3, &mut regs, &mut fpu, 0)
+                        run_live_slice(pid_a, ep_cur, domain, user_cr3, &mut regs, &mut fpu, 0)
                     };
                     assert!(matches!(ex1, LiveSliceExit::SyscallReschedule));
                     let ex2 = unsafe {
-                        run_live_slice(pid_a, ep_cur, user_cr3, &mut regs, &mut fpu, 0)
+                        run_live_slice(pid_a, ep_cur, domain, user_cr3, &mut regs, &mut fpu, 0)
                     };
                     drop(guard);
                     match ex2 {
@@ -2720,5 +2749,1045 @@ fn x86_m6_chaos_fault_injection_soak() {
         ipc_cycles,
         rehydrate_cycles,
         elapsed_tsc / CYCLES,
+    );
+}
+
+// ── M7 HTrace SMP Per-CPU Ring, Scope Confinement & Capability Revocation ──
+
+const M7_PID_A: ProcessId = ProcessId(701);
+const M7_PID_B: ProcessId = ProcessId(702);
+const M7_PID_C: ProcessId = ProcessId(703);
+const M7_DOM_A: DomainId = DomainId(11);
+const M7_DOM_B: DomainId = DomainId(22);
+
+const M7_PER_BUCKET_EVENTS: usize = 8; // 8 * 3 = 24 events/core (< 64 slots)
+const M7_OVERFLOW_EVENTS_PER_CORE: usize = 80; // > 64 slots -> exact 16 dropped/core
+
+static M7_DRAIN_BUF: Mutex<[halos_trace::ProbeEvent; crate::arch::acpi::MAX_CPUS * 64]> =
+    Mutex::new([const {
+        halos_trace::ProbeEvent {
+            timestamp_tsc: 0,
+            pid: 0,
+            domain: 0,
+            probe_id: 0,
+            provider: 0,
+            cpu_id: 0,
+            flags: 0,
+            arg0: 0,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+        }
+    }; crate::arch::acpi::MAX_CPUS * 64]);
+
+fn m7_parallel_probe_worker(core_id: usize) {
+    use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
+
+    assert_eq!(halos_rt::frame::core_id(), core_id);
+    for i in 0..M7_PER_BUCKET_EVENTS {
+        let seq = ((core_id as u64) << 16) | (i as u64);
+        crate::kernel::htrace::emit_probe(ProbeEvent::new(
+            ProbeProvider::SYSCALL,
+            probe_id::SYSCALL_EXIT,
+            M7_PID_A,
+            M7_DOM_A,
+            [seq, 100 + i as u64, 1u64 << (i % 6), core_id as u64],
+        ));
+        crate::kernel::htrace::emit_probe(ProbeEvent::new(
+            ProbeProvider::IPC,
+            probe_id::IPC_SEND,
+            M7_PID_B,
+            M7_DOM_B,
+            [seq, 200 + i as u64, 1u64 << (i % 6), core_id as u64],
+        ));
+        crate::kernel::htrace::emit_probe(ProbeEvent::new(
+            ProbeProvider::USDT,
+            probe_id::USDT_USER,
+            M7_PID_C,
+            M7_DOM_B,
+            [seq, 300 + i as u64, 1u64 << (i % 6), core_id as u64],
+        ));
+    }
+}
+
+fn m7_overflow_probe_worker(core_id: usize) {
+    use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
+
+    for i in 0..M7_OVERFLOW_EVENTS_PER_CORE {
+        crate::kernel::htrace::emit_probe(ProbeEvent::new(
+            ProbeProvider::SYSCALL,
+            probe_id::SYSCALL_EXIT,
+            M7_PID_B,
+            M7_DOM_B,
+            [i as u64, core_id as u64, 0, 0],
+        ));
+    }
+}
+
+#[test_case]
+fn x86_m7_htrace_per_cpu_ring_smp_and_scope_confinement() {
+    use crate::kernel::htrace;
+    use halos_trace::{AggregationTable, ProbeEvent, ProbeProvider, TraceScope, probe_id};
+
+    serial_print!("x86_m7_htrace_per_cpu_ring_smp_and_scope_confinement... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let online = crate::arch::smp::online_cpu_count();
+    assert!(online >= 1, "at least 1 CPU must be online");
+
+    // 1. Default boot state is disabled: emitting while disabled writes 0 events.
+    htrace::set_enabled_mask(ProbeProvider::NONE);
+    let seqs_before_disabled = htrace::snapshot_write_seqs();
+    htrace::emit_probe(ProbeEvent::new(
+        ProbeProvider::SYSCALL,
+        probe_id::SYSCALL_EXIT,
+        M7_PID_A,
+        M7_DOM_A,
+        [1, 2, 3, 4],
+    ));
+    assert_eq!(
+        htrace::snapshot_write_seqs(),
+        seqs_before_disabled,
+        "disabled provider must emit zero events"
+    );
+
+    // 2. Enable SYSCALL | IPC | USDT and emit across ALL online SMP cores in parallel.
+    let base_cursors = htrace::snapshot_write_seqs();
+    htrace::set_enabled_mask(
+        ProbeProvider::SYSCALL
+            .union(ProbeProvider::IPC)
+            .union(ProbeProvider::USDT),
+    );
+    crate::arch::smp::run_on_all_aps(m7_parallel_probe_worker);
+
+    let mut cur_sys = base_cursors;
+    let mut cur_pid_a = base_cursors;
+    let mut cur_dom_b = base_cursors;
+    let mut drain_buf = M7_DRAIN_BUF.lock();
+
+    // 3. System consumer drains exact 24 * online events across all CPUs with 0 missed.
+    let expected_total = 3 * M7_PER_BUCKET_EVENTS * online;
+    let st_sys = htrace::drain_with_cursors(&mut cur_sys, TraceScope::System, &mut *drain_buf);
+    assert_eq!(st_sys.overwritten_missed, 0);
+    assert_eq!(st_sys.read, expected_total);
+
+    let mut per_core_counts = [0usize; crate::arch::acpi::MAX_CPUS];
+    let mut agg = AggregationTable::new();
+    for evt in &drain_buf[..st_sys.read] {
+        let c = evt.cpu_id as usize;
+        assert!(c < online, "cpu_id {} out of range (online={})", c, online);
+        assert!(evt.timestamp_tsc != 0, "timestamp_tsc must be stamped");
+        per_core_counts[c] += 1;
+        assert!(agg.record(evt.probe_id as u64, evt.arg2));
+    }
+    for (c, &cnt) in per_core_counts.iter().enumerate().take(online) {
+        assert_eq!(
+            cnt,
+            3 * M7_PER_BUCKET_EVENTS,
+            "core {} expected {} probes, saw {}",
+            c,
+            3 * M7_PER_BUCKET_EVENTS,
+            cnt
+        );
+    }
+    assert_eq!(agg.len(), 3);
+    assert_eq!(
+        agg.get(probe_id::SYSCALL_EXIT as u64).unwrap().count,
+        (M7_PER_BUCKET_EVENTS * online) as u64
+    );
+
+    // 4. Independent non-destructive Process(M7_PID_A) drain: exact 8 * online, ZERO leakage!
+    let st_pid_a = htrace::drain_with_cursors(
+        &mut cur_pid_a,
+        TraceScope::Process(M7_PID_A),
+        &mut *drain_buf,
+    );
+    assert_eq!(st_pid_a.overwritten_missed, 0);
+    assert_eq!(st_pid_a.read, M7_PER_BUCKET_EVENTS * online);
+    for evt in &drain_buf[..st_pid_a.read] {
+        assert_eq!(evt.pid, M7_PID_A.0, "cross-PID event leaked!");
+        assert_eq!(evt.domain, M7_DOM_A.0);
+    }
+
+    // 5. Independent non-destructive Domain(M7_DOM_B) drain: exact 16 * online, ZERO leakage!
+    let st_dom_b = htrace::drain_with_cursors(
+        &mut cur_dom_b,
+        TraceScope::Domain(M7_DOM_B),
+        &mut *drain_buf,
+    );
+    assert_eq!(st_dom_b.overwritten_missed, 0);
+    assert_eq!(st_dom_b.read, 2 * M7_PER_BUCKET_EVENTS * online);
+    for evt in &drain_buf[..st_dom_b.read] {
+        assert_eq!(evt.domain, M7_DOM_B.0, "cross-domain event leaked!");
+        assert_ne!(evt.pid, M7_PID_A.0, "foreign domain PID leaked!");
+    }
+
+    // 6. SMP ring wraparound & exact overflow drop accounting.
+    crate::arch::smp::run_on_all_aps(m7_overflow_probe_worker);
+
+    let st_sys_ov = htrace::drain_with_cursors(&mut cur_sys, TraceScope::System, &mut *drain_buf);
+    let expected_ov_read = htrace::HTRACE_RING_SLOTS * online;
+    let expected_ov_missed = ((M7_OVERFLOW_EVENTS_PER_CORE - htrace::HTRACE_RING_SLOTS) * online) as u64;
+    assert_eq!(st_sys_ov.read, expected_ov_read);
+    assert_eq!(st_sys_ov.overwritten_missed, expected_ov_missed);
+
+    // Scoped Process(M7_PID_A) reader sees 0 M7_PID_A events and overwritten_missed == 0
+    // (eliminating the passive foreign-event-rate ring-wrap oracle!).
+    let st_pid_ov = htrace::drain_with_cursors(
+        &mut cur_pid_a,
+        TraceScope::Process(M7_PID_A),
+        &mut *drain_buf,
+    );
+    assert_eq!(st_pid_ov.read, 0);
+    assert_eq!(st_pid_ov.overwritten_missed, 0);
+
+    // 7. Restore disabled mask and verify 0 leaked frames.
+    htrace::set_enabled_mask(ProbeProvider::NONE);
+    assert_eq!(htrace::enabled_mask(), ProbeProvider::NONE);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "HTrace SMP test must leak zero physical frames"
+    );
+
+    serial_println!(
+        "[ok] (online={} CPUs, sys={}, pid_a={}, dom_b={}, overflow_missed={}, 0 leaks)",
+        online,
+        st_sys.read,
+        st_pid_a.read,
+        st_dom_b.read,
+        st_sys_ov.overwritten_missed,
+    );
+}
+
+#[test_case]
+fn x86_m7_htrace_cap_revocation_and_wx_intact() {
+    use crate::arch::paging::{active_cr3_phys, write_cr3_phys};
+    use crate::arch::security;
+    use crate::arch::syscall::SyscallFrame;
+    use crate::kernel::htrace;
+    use crate::kernel::ipc_bridge::SyscallSessionOps;
+    use halos_abi::OpSelector;
+    use halos_abi::syscall::cap_invoke;
+    use halos_cap::{
+        CSpace, CSpaceEntry, CapAuthority, CapClass, CapError, CapSecret, IoClass, TraceClass,
+        TraceScope,
+    };
+    use halos_trace::{PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, TraceStatus, probe_id};
+
+    serial_print!("x86_m7_htrace_cap_revocation_and_wx_intact... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let cr4_before = security::read_cr4_raw();
+
+    // 1. Direct CapAuthority domain separation & cross-kind forgery rejection.
+    let auth = CapAuthority::new(CapSecret::new([0x7Au8; 32]));
+    let e1 = Epoch(1);
+    let e2 = Epoch(2);
+    let sys_cap = auth.mint_trace(TraceScope::System, e1, TraceClass::ALL);
+    let proc_cap = auth.mint_trace(TraceScope::Process(ProcessId(2)), e1, TraceClass::ALL);
+    let auth_cap = auth.mint_authority(0, e1, CapClass::SENTINEL_CORE);
+    let mem_cap = auth.mint_memory(halos_abi::RegionId(0), e1, Protection::ReadOnly);
+    let io_cap = auth.mint_device_io(0, e1, IoClass::MMIO);
+
+    assert_eq!(auth.decode_authority(sys_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_memory(sys_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_device_io(sys_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_trace(auth_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_trace(mem_cap), Err(CapError::InvalidMac));
+    assert_eq!(auth.decode_trace(io_cap), Err(CapError::InvalidMac));
+
+    // Rebind under Epoch(2) immediately rejects stale Epoch(1) with StaleEpoch.
+    let mut cs_unit = CSpace::new();
+    let s_unit = cs_unit
+        .insert(CSpaceEntry::trace_with_epoch(proc_cap, e1))
+        .unwrap();
+    assert_eq!(cs_unit.rebind_all_for_restart(&auth, e2), Ok(1));
+    assert_eq!(
+        cs_unit.validate_slot_trace(
+            &auth,
+            s_unit,
+            TraceScope::Process(ProcessId(2)),
+            e1,
+            TraceClass::READ_RING,
+        ),
+        Err(CapError::StaleEpoch)
+    );
+    assert!(
+        cs_unit
+            .validate_slot_trace(
+                &auth,
+                s_unit,
+                TraceScope::Process(ProcessId(2)),
+                e2,
+                TraceClass::READ_RING,
+            )
+            .is_ok()
+    );
+
+    // 2. End-to-end LiveKernelSession syscall enforcement: MINT_TRACE_CAP,
+    //    TRACE_CONFIGURE scope gate, USDT auto-emission, TRACE_DRAIN uaccess copy,
+    //    and RebindCapabilities revocation.
+    static M7_STAGING: Mutex<[StagedFrame; 32]> = Mutex::new([StagedFrame::EMPTY; 32]);
+    static M7_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static M7_COORD: Mutex<KernelCoordinator<8>> =
+        Mutex::new(KernelCoordinator::new(CapSecret::new([0x7Bu8; 32])));
+    let mut coord = M7_COORD.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut bulk = BulkTransferPool::new();
+    let mut manifest = M7_MANIFEST.lock();
+    let mut staging = M7_STAGING.lock();
+
+    let pid_core = ProcessId(1);
+    let pid_worker = ProcessId(2);
+    let pid_tracer = ProcessId(3);
+    let dom_core = DomainId(10);
+    let dom_worker = DomainId(20);
+    let dom_tracer = DomainId(30);
+    let ep_core = EndpointId(701);
+    let ep_worker = EndpointId(702);
+    let ep_tracer = EndpointId(703);
+
+    coord.create_endpoint(ep_core, dom_core, e1).unwrap();
+    coord.create_endpoint(ep_worker, dom_worker, e1).unwrap();
+    coord.create_endpoint(ep_tracer, dom_tracer, e1).unwrap();
+
+    const CODE_VA: u64 = 0x0000_0000_0040_0000;
+    const BUF_VA: u64 = 0x0000_0000_0050_0000;
+    const STATUS_VA: u64 = BUF_VA + 2048;
+    const MISSED_VA: u64 = BUF_VA + 2112;
+    let nop_img: [u8; 4] = [0x90, 0x90, 0x0F, 0x0B];
+
+    let _core_cr3 = spawn_coord_worker(
+        &mut coord,
+        &mut mapper,
+        phys_alloc,
+        &mut manifest,
+        &mut *staging,
+        &WorkerSpec {
+            pid: pid_core,
+            epoch: e1,
+            domain: dom_core,
+            ep: ep_core,
+            priority: Priority::DEFAULT,
+            image: &nop_img,
+            rw_pages: &[BUF_VA],
+            create_ep: false,
+        },
+    );
+    let worker_cr3 = spawn_coord_worker(
+        &mut coord,
+        &mut mapper,
+        phys_alloc,
+        &mut manifest,
+        &mut *staging,
+        &WorkerSpec {
+            pid: pid_worker,
+            epoch: e1,
+            domain: dom_worker,
+            ep: ep_worker,
+            priority: Priority::DEFAULT,
+            image: &nop_img,
+            rw_pages: &[BUF_VA],
+            create_ep: false,
+        },
+    );
+    let tracer_cr3 = spawn_coord_worker(
+        &mut coord,
+        &mut mapper,
+        phys_alloc,
+        &mut manifest,
+        &mut *staging,
+        &WorkerSpec {
+            pid: pid_tracer,
+            epoch: e1,
+            domain: dom_tracer,
+            ep: ep_tracer,
+            priority: Priority::DEFAULT,
+            image: &nop_img,
+            rw_pages: &[BUF_VA],
+            create_ep: false,
+        },
+    );
+
+    // Install SENTINEL_CORE authority cap into pid_core.
+    let core_slot = {
+        let (k_auth, cspace) = coord
+            .runtime_mut()
+            .authority_and_cspace_mut(pid_core, e1)
+            .unwrap();
+        let cap = k_auth.mint_authority(pid_core.0, e1, CapClass::SENTINEL_CORE);
+        cspace
+            .insert(CSpaceEntry::authority_with_epoch(cap, e1))
+            .unwrap()
+    };
+
+    let make_frame = |sel: OpSelector, args: [u64; 6]| -> SyscallFrame {
+        SyscallFrame {
+            selector: sel as u64,
+            arg0: args[0],
+            arg1: args[1],
+            arg2: args[2],
+            arg3: args[3],
+            arg4: args[4],
+            arg5: args[5],
+            user_rip: CODE_VA,
+            user_rflags: 0x202,
+            ret_val: 0,
+            ret_status: 0,
+        }
+    };
+
+    htrace::set_enabled_mask(ProbeProvider::NONE);
+    htrace::reset_process_cursors(pid_worker);
+    htrace::reset_process_cursors(pid_tracer);
+
+    let boot_cr3 = active_cr3_phys();
+    {
+        let mut session = LiveKernelSession::new(
+            &mut coord,
+            &mut mapper,
+            phys_alloc,
+            None,
+            &mut bulk,
+        );
+
+        // 2a. Reject sentinel-0 Process(0) and Domain(0) in MINT_TRACE_CAP (`[MF-1]`).
+        session.set_current(pid_core, e1);
+        for &bad_subj in &[
+            halos_abi::TRACE_SCOPE_TAG_PROCESS << halos_abi::TRACE_SCOPE_TAG_SHIFT,
+            halos_abi::TRACE_SCOPE_TAG_DOMAIN << halos_abi::TRACE_SCOPE_TAG_SHIFT,
+        ] {
+            let mut f_bad = make_frame(
+                OpSelector::CapInvoke,
+                [
+                    core_slot.0 as u64,
+                    cap_invoke::MINT_TRACE_CAP,
+                    pid_worker.0,
+                    e1.0,
+                    bad_subj,
+                    TraceClass::READ_RING.bits() as u64,
+                ],
+            );
+            session.dispatch_syscall(&mut f_bad);
+            assert_eq!(
+                f_bad.ret_status,
+                SyscallStatus::InvalidArgument as u64,
+                "sentinel-0 TraceScope subject {bad_subj:#x} must be rejected"
+            );
+        }
+
+        // Core mints Process(pid_worker) TraceClass::ALL cap into worker,
+        // Domain(dom_worker) TraceClass::ALL cap into worker, and System TraceClass::ALL cap into tracer.
+        let mut f_mint_worker = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_worker.0,
+                e1.0,
+                TraceScope::Process(pid_worker).to_subject(),
+                TraceClass::ALL.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_mint_worker);
+        assert_eq!(f_mint_worker.ret_status, SyscallStatus::Ok as u64);
+        let worker_trace_slot = f_mint_worker.ret_val;
+
+        let mut f_mint_dom = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_worker.0,
+                e1.0,
+                TraceScope::Domain(dom_worker).to_subject(),
+                TraceClass::ALL.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_mint_dom);
+        assert_eq!(f_mint_dom.ret_status, SyscallStatus::Ok as u64);
+        let worker_dom_slot = f_mint_dom.ret_val;
+
+        let mut f_mint_tracer = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_tracer.0,
+                e1.0,
+                TraceScope::System.to_subject(),
+                TraceClass::ALL.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_mint_tracer);
+        assert_eq!(f_mint_tracer.ret_status, SyscallStatus::Ok as u64);
+        let tracer_trace_slot = f_mint_tracer.ret_val;
+
+        // 2b. Process-scoped AND Domain-scoped caps MUST be denied TRACE_CONFIGURE even with TraceClass::CONFIGURE!
+        session.set_current(pid_worker, e1);
+        for &scoped_slot in &[worker_trace_slot, worker_dom_slot] {
+            let mut f_deny_cfg = make_frame(
+                OpSelector::CapInvoke,
+                [
+                    scoped_slot,
+                    cap_invoke::TRACE_CONFIGURE,
+                    ProbeProvider::ALL.bits() as u64,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            session.dispatch_syscall(&mut f_deny_cfg);
+            assert_eq!(f_deny_cfg.ret_status, SyscallStatus::PermissionDenied as u64);
+            assert_eq!(htrace::enabled_mask(), ProbeProvider::NONE);
+        }
+
+        // 2b2. `[MF-5]` TRACE_CONFIGURE with faulting/unmapped out_status_ptr MUST fail with
+        //      InvalidArgument and leave HTRACE_ENABLED_MASK completely unchanged!
+        const UNMAPPED_USER_VA: u64 = 0x0000_0000_0099_0000;
+        unsafe { write_cr3_phys(tracer_cr3) };
+        session.set_current(pid_tracer, e1);
+        let mut f_cfg_fault = make_frame(
+            OpSelector::CapInvoke,
+            [
+                tracer_trace_slot,
+                cap_invoke::TRACE_CONFIGURE,
+                ProbeProvider::ALL.bits() as u64,
+                UNMAPPED_USER_VA,
+                cap_invoke::TRACE_STATUS_WIRE_SIZE as u64,
+                0,
+            ],
+        );
+        session.dispatch_syscall(&mut f_cfg_fault);
+        unsafe { write_cr3_phys(boot_cr3) };
+        assert_eq!(f_cfg_fault.ret_status, SyscallStatus::InvalidArgument as u64);
+        assert_eq!(
+            htrace::enabled_mask(),
+            ProbeProvider::NONE,
+            "TRACE_CONFIGURE fault must not mutate global HTRACE_ENABLED_MASK"
+        );
+
+        // 2c. System-scoped cap enables USDT + CAP + FAULT and writes 24-byte TraceStatus into tracer's Ring-3 page.
+        unsafe { write_cr3_phys(tracer_cr3) };
+        session.set_current(pid_tracer, e1);
+        let mask_want = ProbeProvider::USDT
+            .union(ProbeProvider::CAP)
+            .union(ProbeProvider::FAULT);
+        let mut f_cfg = make_frame(
+            OpSelector::CapInvoke,
+            [
+                tracer_trace_slot,
+                cap_invoke::TRACE_CONFIGURE,
+                mask_want.bits() as u64,
+                STATUS_VA,
+                cap_invoke::TRACE_STATUS_WIRE_SIZE as u64,
+                0,
+            ],
+        );
+        session.dispatch_syscall(&mut f_cfg);
+        assert_eq!(f_cfg.ret_status, SyscallStatus::Ok as u64);
+        assert_eq!(f_cfg.ret_val, mask_want.bits() as u64);
+        unsafe { write_cr3_phys(boot_cr3) };
+
+        let mut status_bytes = [0u8; cap_invoke::TRACE_STATUS_WIRE_SIZE];
+        unsafe { copy_from_user_in_cr3(tracer_cr3, STATUS_VA, &mut status_bytes).unwrap() };
+        let decoded_status = TraceStatus::decode_bytes(&status_bytes).expect("valid TraceStatus");
+        assert_eq!(decoded_status.active_mask, mask_want.bits());
+        assert_eq!(decoded_status.ring_capacity_per_cpu, htrace::HTRACE_RING_SLOTS as u64);
+
+        // 2d. Worker and Tracer each emit a Ring-3 USDT OpSelector::Trace event.
+        session.set_current(pid_worker, e1);
+        let mut f_usdt_w = make_frame(OpSelector::Trace, [0x7001, 2, 0xAAAA, 0xBBBB, 0xCCCC, 0]);
+        session.dispatch_syscall(&mut f_usdt_w);
+        assert_eq!(f_usdt_w.ret_status, SyscallStatus::Ok as u64);
+
+        session.set_current(pid_tracer, e1);
+        let mut f_usdt_t = make_frame(OpSelector::Trace, [0x7002, 2, 0xDDDD, 0xEEEE, 0xFFFF, 0]);
+        session.dispatch_syscall(&mut f_usdt_t);
+        assert_eq!(f_usdt_t.ret_status, SyscallStatus::Ok as u64);
+
+        // 2e0. `[MF-4]` TRACE_DRAIN rollback atomicity: faulting out_missed_ptr AND bad dst_ptr
+        //      must return InvalidArgument WITHOUT advancing the consumer cursor!
+        unsafe { write_cr3_phys(worker_cr3) };
+        session.set_current(pid_worker, e1);
+        let mut f_drain_bad_missed = make_frame(
+            OpSelector::CapInvoke,
+            [
+                worker_trace_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                UNMAPPED_USER_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_bad_missed);
+        assert_eq!(
+            f_drain_bad_missed.ret_status,
+            SyscallStatus::InvalidArgument as u64
+        );
+        let mut f_drain_bad_dst = make_frame(
+            OpSelector::CapInvoke,
+            [
+                worker_trace_slot,
+                cap_invoke::TRACE_DRAIN,
+                UNMAPPED_USER_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                MISSED_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_bad_dst);
+        assert_eq!(
+            f_drain_bad_dst.ret_status,
+            SyscallStatus::InvalidArgument as u64
+        );
+
+        // 2e. Now a valid worker TRACE_DRAIN MUST still receive exact 0x7001 (cursor preserved!),
+        //     and NEVER pid_tracer (0x7002)!
+        let mut f_drain_w = make_frame(
+            OpSelector::CapInvoke,
+            [
+                worker_trace_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                MISSED_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_w);
+        assert_eq!(f_drain_w.ret_status, SyscallStatus::Ok as u64);
+        let (w_count, _) = cap_invoke::unpack_trace_drain_rax(f_drain_w.ret_val);
+
+        // 2e2. `[MF-1]` Domain-scoped TRACE_DRAIN via worker_dom_slot sees ONLY dom_worker (never dom_tracer)!
+        let mut f_drain_dom = make_frame(
+            OpSelector::CapInvoke,
+            [
+                worker_dom_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                MISSED_VA,
+            ],
+        );
+        // Save worker_trace_slot bytes first before reusing BUF_VA!
+        unsafe { write_cr3_phys(boot_cr3) };
+
+        assert!(w_count >= 1, "worker must see its own USDT event after rollback");
+        let mut found_worker_usdt = false;
+        for i in 0..(w_count as usize) {
+            let mut raw = [0u8; PROBE_EVENT_WIRE_SIZE];
+            unsafe {
+                copy_from_user_in_cr3(worker_cr3, BUF_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64, &mut raw)
+                    .unwrap();
+            }
+            let evt = ProbeEvent::decode_bytes(&raw).expect("valid ProbeEvent wire");
+            assert_eq!(evt.pid, pid_worker.0, "worker TRACE_DRAIN leaked foreign PID!");
+            if evt.probe_id == probe_id::USDT_USER && evt.arg0 == 0x7001 {
+                found_worker_usdt = true;
+                assert_eq!(evt.arg1, 0xAAAA);
+            }
+        }
+        assert!(found_worker_usdt, "worker must observe its 0x7001 USDT probe");
+
+        unsafe { write_cr3_phys(worker_cr3) };
+        session.set_current(pid_worker, e1);
+        session.dispatch_syscall(&mut f_drain_dom);
+        assert_eq!(f_drain_dom.ret_status, SyscallStatus::Ok as u64);
+        let (dom_count, _) = cap_invoke::unpack_trace_drain_rax(f_drain_dom.ret_val);
+        unsafe { write_cr3_phys(boot_cr3) };
+        assert!(dom_count >= 1, "Domain(dom_worker) must observe dom_worker events");
+        let mut found_dom_usdt = false;
+        for i in 0..(dom_count as usize) {
+            let mut raw = [0u8; PROBE_EVENT_WIRE_SIZE];
+            unsafe {
+                copy_from_user_in_cr3(worker_cr3, BUF_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64, &mut raw)
+                    .unwrap();
+            }
+            let evt = ProbeEvent::decode_bytes(&raw).expect("valid ProbeEvent wire");
+            assert_eq!(evt.domain, dom_worker.0, "Domain TRACE_DRAIN leaked foreign domain!");
+            if evt.probe_id == probe_id::USDT_USER && evt.arg0 == 0x7001 {
+                found_dom_usdt = true;
+            }
+        }
+        assert!(found_dom_usdt, "Domain(dom_worker) must see worker's 0x7001 USDT probe");
+
+        // 2f. Tracer (System scope) drains via TRACE_DRAIN in tracer_cr3 and sees BOTH 0x7001 and 0x7002!
+        unsafe { write_cr3_phys(tracer_cr3) };
+        session.set_current(pid_tracer, e1);
+        let mut f_drain_t = make_frame(
+            OpSelector::CapInvoke,
+            [
+                tracer_trace_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (32 * PROBE_EVENT_WIRE_SIZE) as u64,
+                32,
+                MISSED_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_t);
+        assert_eq!(f_drain_t.ret_status, SyscallStatus::Ok as u64);
+        let (t_count, _) = cap_invoke::unpack_trace_drain_rax(f_drain_t.ret_val);
+        unsafe { write_cr3_phys(boot_cr3) };
+
+        let mut saw_w = false;
+        let mut saw_t = false;
+        for i in 0..(t_count as usize) {
+            let mut raw = [0u8; PROBE_EVENT_WIRE_SIZE];
+            unsafe {
+                copy_from_user_in_cr3(tracer_cr3, BUF_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64, &mut raw)
+                    .unwrap();
+            }
+            let evt = ProbeEvent::decode_bytes(&raw).expect("valid ProbeEvent wire");
+            if evt.probe_id == probe_id::USDT_USER && evt.arg0 == 0x7001 {
+                saw_w = true;
+            }
+            if evt.probe_id == probe_id::USDT_USER && evt.arg0 == 0x7002 {
+                saw_t = true;
+            }
+        }
+        assert!(saw_w && saw_t, "System tracer must see both worker and tracer USDT probes");
+
+        // 2g. Revoke tracer's Trace capability via RebindCapabilities, emit events during the
+        //     revoked window, re-mint a fresh System TraceCap, and verify ZERO revoked-window
+        //     events leak (`[MF-2]`)!
+        let rebind_count = session
+            .coord_mut()
+            .runtime_mut()
+            .rebind_capabilities(pid_tracer, e1, &[])
+            .unwrap();
+        assert_eq!(rebind_count, 0);
+        htrace::reset_process_cursors(pid_tracer);
+
+        session.set_current(pid_tracer, e1);
+        let mut f_revoked = make_frame(
+            OpSelector::CapInvoke,
+            [
+                tracer_trace_slot,
+                cap_invoke::TRACE_CONFIGURE,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        session.dispatch_syscall(&mut f_revoked);
+        assert_eq!(f_revoked.ret_status, SyscallStatus::InvalidCapability as u64);
+
+        // Emit a secret event during the revoked window!
+        session.set_current(pid_worker, e1);
+        let mut f_secret_window = make_frame(OpSelector::Trace, [0x7099, 2, 0xDEAD, 0, 0, 0]);
+        session.dispatch_syscall(&mut f_secret_window);
+        assert_eq!(f_secret_window.ret_status, SyscallStatus::Ok as u64);
+
+        // Re-mint System TraceCap into pid_tracer: cursor MUST be seeded at grant time, so
+        // 0x7099 from the revoked window MUST NOT be visible!
+        session.set_current(pid_core, e1);
+        let mut f_remint = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_tracer.0,
+                e1.0,
+                TraceScope::System.to_subject(),
+                TraceClass::ALL.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_remint);
+        assert_eq!(f_remint.ret_status, SyscallStatus::Ok as u64);
+        let reminted_slot = f_remint.ret_val;
+
+        unsafe { write_cr3_phys(tracer_cr3) };
+        session.set_current(pid_tracer, e1);
+        let mut f_drain_remint = make_frame(
+            OpSelector::CapInvoke,
+            [
+                reminted_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                MISSED_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_remint);
+        assert_eq!(f_drain_remint.ret_status, SyscallStatus::Ok as u64);
+        let (remint_count, _) = cap_invoke::unpack_trace_drain_rax(f_drain_remint.ret_val);
+        unsafe { write_cr3_phys(boot_cr3) };
+        for i in 0..(remint_count as usize) {
+            let mut raw = [0u8; PROBE_EVENT_WIRE_SIZE];
+            unsafe {
+                copy_from_user_in_cr3(tracer_cr3, BUF_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64, &mut raw)
+                    .unwrap();
+            }
+            let evt = ProbeEvent::decode_bytes(&raw).expect("valid ProbeEvent wire");
+            assert_ne!(
+                evt.arg0, 0x7099,
+                "re-minted TraceCap must never observe events from the revoked window"
+            );
+        }
+
+        // 2h. `[MF-3]` Fail-closed TRACE_DRAIN when cursor is missing + CONSUMER_CURSORS exhaustion
+        //     must return CapacityExceeded cleanly without mutating CSpace!
+        let unreg_slot = {
+            let (k_auth, cspace) = session
+                .coord_mut()
+                .runtime_mut()
+                .authority_and_cspace_mut(pid_tracer, e1)
+                .unwrap();
+            let raw_cap = k_auth.mint_trace(TraceScope::System, e1, TraceClass::READ_RING);
+            cspace
+                .insert(CSpaceEntry::trace_with_epoch(raw_cap, e1))
+                .unwrap()
+        };
+        unsafe { write_cr3_phys(tracer_cr3) };
+        session.set_current(pid_tracer, e1);
+        let mut f_unreg_drain = make_frame(
+            OpSelector::CapInvoke,
+            [
+                unreg_slot.0 as u64,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (4 * PROBE_EVENT_WIRE_SIZE) as u64,
+                4,
+                0,
+            ],
+        );
+        session.dispatch_syscall(&mut f_unreg_drain);
+        unsafe { write_cr3_phys(boot_cr3) };
+        assert_eq!(
+            f_unreg_drain.ret_status,
+            SyscallStatus::InvalidCapability as u64,
+            "TRACE_DRAIN must fail closed when no registered cursor exists"
+        );
+
+        // Exhaust CONSUMER_CURSORS and confirm MINT_TRACE_CAP rolls back CSpace cleanly!
+        let dummy_pid = ProcessId(9999);
+        let mut filled = 0u32;
+        while htrace::register_consumer_cursor(dummy_pid, Epoch(1), CapSlot(filled)).is_ok() {
+            filled += 1;
+        }
+        let cspace_len_before = session
+            .coord()
+            .runtime()
+            .cspace(pid_tracer, e1)
+            .unwrap()
+            .len();
+        session.set_current(pid_core, e1);
+        let mut f_full = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_tracer.0,
+                e1.0,
+                TraceScope::System.to_subject(),
+                TraceClass::READ_RING.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_full);
+        assert_eq!(f_full.ret_status, SyscallStatus::CapacityExceeded as u64);
+        assert_eq!(
+            session
+                .coord()
+                .runtime()
+                .cspace(pid_tracer, e1)
+                .unwrap()
+                .len(),
+            cspace_len_before,
+            "MINT_TRACE_CAP must roll back CSpace::insert on CONSUMER_CURSORS exhaustion"
+        );
+        htrace::reset_process_cursors(dummy_pid);
+
+        // 2i. `[MF-2]` PID reuse after destroy cannot read destroyed victim's residual ring events!
+        //     Emit secret victim USDT 0x70EE under (pid_worker, e1), destroy pid_worker, respawn
+        //     pid_worker at e2, mint Process(pid_worker), and verify 0x70EE is NEVER visible!
+        session.set_current(pid_worker, e1);
+        let mut f_victim_usdt = make_frame(OpSelector::Trace, [0x70EE, 2, 0xCAFE, 0, 0, 0]);
+        session.dispatch_syscall(&mut f_victim_usdt);
+        assert_eq!(f_victim_usdt.ret_status, SyscallStatus::Ok as u64);
+
+        let next_worker_ep = session
+            .destroy_process_and_clear(pid_worker, e1)
+            .expect("destroy victim worker");
+        assert_eq!(next_worker_ep, e2);
+    }
+
+    // Respawn pid_worker under Epoch(2) and verify PID reuse + FAULT_RING3 domain + StaleEpoch.
+    let worker_e2_cr3 = spawn_coord_worker(
+        &mut coord,
+        &mut mapper,
+        phys_alloc,
+        &mut manifest,
+        &mut *staging,
+        &WorkerSpec {
+            pid: pid_worker,
+            epoch: e2,
+            domain: dom_worker,
+            ep: ep_worker,
+            priority: Priority::DEFAULT,
+            image: &nop_img,
+            rw_pages: &[BUF_VA],
+            create_ep: false,
+        },
+    );
+    {
+        let mut session = LiveKernelSession::new(
+            &mut coord,
+            &mut mapper,
+            phys_alloc,
+            None,
+            &mut bulk,
+        );
+        session.set_current(pid_core, e1);
+        let mut f_mint_reused = make_frame(
+            OpSelector::CapInvoke,
+            [
+                core_slot.0 as u64,
+                cap_invoke::MINT_TRACE_CAP,
+                pid_worker.0,
+                e2.0,
+                TraceScope::Process(pid_worker).to_subject(),
+                TraceClass::READ_RING.bits() as u64,
+            ],
+        );
+        session.dispatch_syscall(&mut f_mint_reused);
+        assert_eq!(f_mint_reused.ret_status, SyscallStatus::Ok as u64);
+        let reused_slot = f_mint_reused.ret_val;
+
+        unsafe { write_cr3_phys(worker_e2_cr3) };
+        session.set_current(pid_worker, e2);
+        let mut f_drain_reused = make_frame(
+            OpSelector::CapInvoke,
+            [
+                reused_slot,
+                cap_invoke::TRACE_DRAIN,
+                BUF_VA,
+                (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+                16,
+                MISSED_VA,
+            ],
+        );
+        session.dispatch_syscall(&mut f_drain_reused);
+        assert_eq!(f_drain_reused.ret_status, SyscallStatus::Ok as u64);
+        let (reused_count, _) = cap_invoke::unpack_trace_drain_rax(f_drain_reused.ret_val);
+        unsafe { write_cr3_phys(boot_cr3) };
+        assert_eq!(
+            reused_count, 0,
+            "reused PID at Epoch(2) must observe ZERO residual events from destroyed Epoch(1) victim"
+        );
+
+        // 2j. `[MF-1]` Ring-3 hardware fault stamps `ctx.domain` on `FAULT_RING3` (never DomainId(0))!
+        let fault_cursor_before = htrace::snapshot_write_seqs();
+        let fault_rec = unsafe {
+            run_ring3_until_fault(
+                pid_worker,
+                e2,
+                dom_worker,
+                worker_e2_cr3,
+                boot_cr3,
+                CODE_VA,
+                BUF_VA + 2048,
+            )
+        }
+        .expect("nop_img ud2 must fault");
+        assert_eq!(fault_rec.notification.pid, pid_worker);
+        let mut fault_cur = fault_cursor_before;
+        let mut fault_buf = [ProbeEvent::default(); 8];
+        let st_fault = htrace::drain_with_cursors(
+            &mut fault_cur,
+            TraceScope::Domain(dom_worker),
+            &mut fault_buf,
+        );
+        assert!(
+            fault_buf[..st_fault.read]
+                .iter()
+                .any(|e| e.probe_id == probe_id::FAULT_RING3
+                    && e.pid == pid_worker.0
+                    && e.domain == dom_worker.0),
+            "FAULT_RING3 must carry ArmedExecContext.domain ({})",
+            dom_worker.0
+        );
+
+        // Install a stale-epoch Trace cap (Epoch(2) token inside Epoch(1) process)
+        // and verify syscall strictly returns SyscallStatus::StaleEpoch!
+        let stale_slot = {
+            let (k_auth, cspace) = session
+                .coord_mut()
+                .runtime_mut()
+                .authority_and_cspace_mut(pid_tracer, e1)
+                .unwrap();
+            let stale_cap = k_auth.mint_trace(TraceScope::System, e2, TraceClass::ALL);
+            cspace
+                .insert(CSpaceEntry::trace_with_epoch(stale_cap, e2))
+                .unwrap()
+        };
+        session.set_current(pid_tracer, e1);
+        let mut f_stale = make_frame(
+            OpSelector::CapInvoke,
+            [
+                stale_slot.0 as u64,
+                cap_invoke::TRACE_CONFIGURE,
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        session.dispatch_syscall(&mut f_stale);
+        assert_eq!(f_stale.ret_status, SyscallStatus::StaleEpoch as u64);
+    }
+
+    // 3. Cleanup, restore disabled mask, verify CR4/W^X intact and 0 leaked frames!
+    htrace::set_enabled_mask(ProbeProvider::NONE);
+    coord.destroy_process(pid_core, e1, &mut mapper, phys_alloc).unwrap();
+    coord.destroy_process(pid_worker, e2, &mut mapper, phys_alloc).unwrap();
+    coord.destroy_process(pid_tracer, e1, &mut mapper, phys_alloc).unwrap();
+    assert_eq!(htrace::registered_cursor_count(), 0);
+    let _ = coord.close_endpoint(ep_core).unwrap();
+    let _ = coord.close_endpoint(ep_worker).unwrap();
+    let _ = coord.close_endpoint(ep_tracer).unwrap();
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(bulk.active_count(), 0);
+    assert_eq!(bulk.held_frame_count(), 0);
+
+    // Hardware CR4 security bits & kernel .text strict RX W^X must be untouched!
+    assert_eq!(
+        security::read_cr4_raw(),
+        cr4_before,
+        "CR4 security hardening bits must remain intact"
+    );
+    let (_, text_flags) = lookup_kernel_pte(kernel_text_start_va()).expect(".text mapped");
+    assert!(
+        text_flags.contains(PageTableFlags::PRESENT)
+            && !text_flags.contains(
+                PageTableFlags::WRITABLE
+                    | PageTableFlags::NO_EXECUTE
+                    | PageTableFlags::USER_ACCESSIBLE
+            ),
+        "kernel .text must remain strict RX (W^X intact, zero runtime patching)"
+    );
+    let (_, ro_flags) = lookup_kernel_pte(kernel_rodata_start_va()).expect(".rodata mapped");
+    assert!(
+        !ro_flags.contains(PageTableFlags::WRITABLE)
+            && !ro_flags.contains(PageTableFlags::USER_ACCESSIBLE),
+        "kernel .rodata must remain strict RO"
+    );
+
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "HTrace capability/revocation test must leak zero physical frames"
+    );
+
+    serial_println!(
+        "[ok] (cross-kind forged=denied, proc-scope configure=denied, USDT+drain+rebind+stale=verified, W^X+CR4 intact, 0 leaks)"
     );
 }

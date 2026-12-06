@@ -10,7 +10,7 @@ use halos_abi::{
     CapSlot, Capability, DomainId, EndpointId, Epoch, ExecModel, FaultKind, FaultNotification,
     KernelEvent, ProcessId, RecvMode, ResumeContext, TraceLevel, TraceRecord,
 };
-use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapError, CapSecret};
+use halos_cap::{CSpace, CSpaceEntry, CSpaceKind, CapAuthority, CapError, CapSecret};
 
 use crate::audit::AuditRing;
 use crate::endpoint::{
@@ -768,11 +768,55 @@ impl KernelRuntime {
     ) -> Result<usize, IpcError> {
         let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
         for (_, entry) in cspace.iter() {
-            let verified = self.classify_cap_with_epoch(entry.cap, epoch)?;
-            if verified.kind != entry.kind {
-                return Err(IpcError::Cap(CapError::KindMismatch));
-            }
-            entry.check_full_epoch(verified.full_epoch)?;
+            let expected_epoch = match entry.kind {
+                CSpaceKind::Authority => {
+                    let grant = self.authority.decode_authority(entry.cap)?;
+                    let is_ep = !grant
+                        .class
+                        .intersection(
+                            halos_cap::CapClass::ENDPOINT_SEND
+                                .union(halos_cap::CapClass::ENDPOINT_RECV),
+                        )
+                        .is_empty();
+                    if is_ep {
+                        let ep = self
+                            .endpoints
+                            .get(EndpointId(grant.subject))
+                            .ok_or(IpcError::Cap(CapError::StaleEpoch))?;
+                        if grant.epoch.low32() != ep.epoch.low32() {
+                            return Err(IpcError::Cap(CapError::StaleEpoch));
+                        }
+                        ep.epoch
+                    } else {
+                        if grant.epoch.low32() != epoch.low32() {
+                            return Err(IpcError::Cap(CapError::StaleEpoch));
+                        }
+                        epoch
+                    }
+                }
+                CSpaceKind::Memory => {
+                    let grant = self.authority.decode_memory(entry.cap)?;
+                    if grant.epoch.low32() != epoch.low32() {
+                        return Err(IpcError::Cap(CapError::StaleEpoch));
+                    }
+                    epoch
+                }
+                CSpaceKind::DeviceIo => {
+                    let grant = self.authority.decode_device_io(entry.cap)?;
+                    if grant.epoch.low32() != epoch.low32() {
+                        return Err(IpcError::Cap(CapError::StaleEpoch));
+                    }
+                    epoch
+                }
+                CSpaceKind::Trace => {
+                    let grant = self.authority.decode_trace(entry.cap)?;
+                    if grant.epoch.low32() != epoch.low32() {
+                        return Err(IpcError::Cap(CapError::StaleEpoch));
+                    }
+                    epoch
+                }
+            };
+            entry.check_full_epoch(expected_epoch)?;
         }
         let count = cspace.len();
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
@@ -1716,6 +1760,12 @@ impl KernelRuntime {
         if let Ok(grant) = self.authority.decode_device_io(cap) {
             if grant.epoch.low32() == proc_epoch.low32() {
                 return Ok(CSpaceEntry::device_io_with_epoch(cap, proc_epoch));
+            }
+            return Err(IpcError::Cap(CapError::StaleEpoch));
+        }
+        if let Ok(grant) = self.authority.decode_trace(cap) {
+            if grant.epoch.low32() == proc_epoch.low32() {
+                return Ok(CSpaceEntry::trace_with_epoch(cap, proc_epoch));
             }
             return Err(IpcError::Cap(CapError::StaleEpoch));
         }

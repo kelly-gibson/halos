@@ -340,6 +340,25 @@ flowchart LR
 
 ---
 
+### Milestone M7 — Capability-Scoped DTrace Observability (`HTrace`)
+
+**Goal:** Deliver DTrace-class live production observability (static SDT/USDT probes, lock-free per-CPU capture, Rune predicates, and log2 `quantize` histograms) while strictly preserving hardware W^X (zero `.text` patching), zero Ring-0 bytecode execution, capability-scoped confinement, and `leaked_frames == 0`. See normative [HTRACE-SPEC-v0_5_0.md](HTRACE-SPEC-v0_5_0.md).
+
+| Deliverable | Crate / Module Owner | Dependencies |
+|---|---|---|
+| Wave 1 — Domain-Separated `CSpaceKind::Trace` Capability (`TraceClass`, bijective `TraceScope::{System, Process, Domain}`, 4th BLAKE3 subkey `"HALOS-v0.5.0-CAP-MAC-TRACE"`, 64-bit `full_epoch` & `RebindCapabilities`) | `crates/halos-cap/`, `crates/halos-ipc/` | M5 (64-bit epoch) |
+| Wave 1 — HTrace Syscall ABI (`cap_invoke::MINT_TRACE_CAP = 12`, `TRACE_CONFIGURE = 13`, `TRACE_DRAIN = 14`) & Pure Core Crate (`ProbeProvider`, 64 B `ProbeEvent`, lock-free SPMC `PerCpuTraceRing<SLOTS>`, DTrace `AggregationTable` with 64-bucket log2 `quantize`) | `crates/halos-abi/`, `crates/halos-trace/` | M0, M5 |
+| Wave 1 — Minimal Ring-0 HTrace Engine (static `.bss` per-CPU rings, `Ordering::Relaxed` disabled fast path, per-consumer non-destructive cursors, static SDT/USDT instrumentation across `SYSCALL`, `IPC`, `SCHED`, `CAP`, `FAULT`, `LIFECYCLE`, `USDT`, and 4-vCPU SMP kernel tests) | `src/kernel/htrace.rs`, `src/kernel/ipc_bridge.rs`, `src/kernel/pcb.rs`, `src/arch/idt.rs`, `src/kernel_tests.rs` | M4 (SMP), M5 (W^X/CR4) |
+| Wave 2 — Ring-3 `services/trace-svc` (drains via `TRACE_DRAIN`, evaluates fuel-bounded Rune predicates in Ring 3, computes `AggregationTable` histograms) & Offline `tools/halos-trace-replay` CLI | `services/trace-svc/`, `tools/halos-trace-replay/` | M3 (Rune VM), M7 Wave 1 |
+
+**M7 Exit Gates & Verification Proofs:**
+1. **Capability & Scope Confinement Gate:** Cross-kind MAC forgery rejected across all 4 domains (`Memory`, `Authority`, `DeviceIo`, `Trace`); `Process`/`Domain`-scoped caps denied `TRACE_CONFIGURE`; `TRACE_DRAIN` leaks zero cross-PID/cross-domain events; `RebindCapabilities` and 64-bit epochs immediately revoke stale `Trace` caps.
+2. **SMP Lock-Free Ring & Miri Gate:** `halos-trace` passes `cargo miri test` under concurrent SPMC wraparound with exact `read + missed == emitted` conservation; 4-vCPU bare-metal SMP QEMU tests verify parallel multi-core emission, independent non-destructive consumers, exact overflow drop accounting, and `leaked_frames == 0`.
+3. **Hardware W^X & Zero-Dependency Audit Gate:** Kernel `.text` stays strict RX and `CR4` hardening stays intact (zero runtime `.text` patching); `scripts/audit_tcb.sh` passes with 0 external crates and `#![forbid(unsafe_code)]` on `halos-trace`.
+4. **Ring-3 `trace-svc` & Offline Replay Gate (Wave 2):** Ring-3 Rune predicates and `quantize` histograms run end-to-end over live drained probe traffic and replay deterministically in `tools/halos-trace-replay`.
+
+---
+
 ## 4. Recommended Immediate Next 3 Sprints
 
 Ordered by **highest architectural leverage** and **lowest rework risk** (each 2 weeks):

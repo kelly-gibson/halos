@@ -1,18 +1,26 @@
 //! Zero-dependency offline deterministic trace-replay & invariant audit CLI
-//! for HALOS v0.5.0 serial telemetry logs.
+//! for HALOS v0.5.0 serial telemetry logs and binary HTrace streams.
 //!
 //! Usage:
 //! ```text
-//! halos-trace-replay [--log <path>] [--expect-milestone <M2|M3|M4|M5>] \
+//! halos-trace-replay [--log <path> | --binary <path> [--binary-kind <auto|events|summary|full>]] \
+//!                    [--expect-milestone <M2|M3|M4|M5|M7>] \
 //!                    [--expect-merkle <64-hex>] [--expect-signed] \
 //!                    [--format <json|text>]
 //! ```
 //!
-//! Reads from `--log <path>` (or stdin when omitted / `--log -`), parses
-//! `[R3-TRACE]`, `[INIT]`, `Security OK`, `SMP OK`, and `BootModuleRegistry OK`
-//! lines, validates strictly monotonic per-PID epochs, zero leaked physical
-//! frames, exact milestone gate banners, and optional 32-byte BLAKE3 Merkle
-//! root, and exits `0` on PASS or non-zero on any invariant violation.
+//! - **Serial log mode (`--log <path>` or stdin):** Parses `[R3-TRACE]`, `[INIT]`,
+//!   `Security OK`, `SMP OK`, and `BootModuleRegistry OK` lines, decodes M7 HTrace
+//!   events (`0x8100..=0x8105`) directly from authenticated `[R3-TRACE]` PID/event
+//!   records (`pid == 1` for `Sentinel-Core`, `pid == 12` for `trace-svc`), validates
+//!   strictly monotonic per-PID epochs, zero leaked physical frames, exact milestone
+//!   gate banners, M7 HTrace invariants (no duplicates, no bucket overflow, exact
+//!   `bucket_sum == count`, `min <= max`, valid provider mask & hot-swap), and
+//!   optional 32-byte BLAKE3 Merkle root.
+//! - **Binary replay mode (`--binary <path>`):** Decodes canonical little-endian
+//!   `halos_trace` wire streams (`ProbeEvent` 64 B, `AggEntry` summary 40 B,
+//!   `AggEntry` full 552 B, or `HTRACE01`-framed mixed records), aggregates raw
+//!   probe events into DTrace-style `quantize` histograms, and renders JSON/ASCII.
 
 #![forbid(unsafe_code)]
 
@@ -23,19 +31,223 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use halos_trace::{
+    AGG_ENTRY_WIRE_SIZE, AGG_SUMMARY_WIRE_SIZE, AggEntry, AggregationTable,
+    PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, QUANTIZE_BUCKETS, probe_id,
+    quantize_bucket_bounds,
+};
+
+const CORE_PID: u64 = 1;
+const TRACE_SVC_PID: u64 = 12;
+
+const HTRACE_EVENT_INIT: u64 = 0x8100;
+const HTRACE_EVENT_SUMMARY: u64 = 0x8101;
+const HTRACE_EVENT_QUANTIZE: u64 = 0x8102;
+const HTRACE_EVENT_HOTSWAP: u64 = 0x8103;
+const HTRACE_EVENT_SCOPE_PROOF: u64 = 0x8104;
+const HTRACE_EVENT_REVOCATION: u64 = 0x8105;
+
+const MAX_PROVIDER_MASK: u64 = ProbeProvider::ALL.bits() as u64;
+
+/// Optional 8-byte magic header for self-describing heterogeneous binary streams.
+/// Framed payload format: `b"HTRACE01"` followed by `[tag: u8, record_bytes...]`:
+/// - `tag == 1`: 64-byte `ProbeEvent`
+/// - `tag == 2`: 40-byte `AggEntry` summary
+/// - `tag == 3`: 552-byte `AggEntry` full
+const BINARY_FRAME_MAGIC: &[u8; 8] = b"HTRACE01";
+const BINARY_TAG_PROBE_EVENT: u8 = 1;
+const BINARY_TAG_AGG_SUMMARY: u8 = 2;
+const BINARY_TAG_AGG_FULL: u8 = 3;
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum OutputFormat {
     Json,
     Text,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum BinaryKind {
+    Auto,
+    Events,
+    Summary,
+    Full,
+}
+
 #[derive(Clone, Debug)]
 struct CliOptions {
     log_path: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
+    binary_kind: BinaryKind,
     expect_milestone: Option<String>,
     expect_merkle: Option<String>,
     expect_signed: bool,
     format: OutputFormat,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HTraceSummary {
+    script: String,
+    key: u64,
+    probe: String,
+    count: u64,
+    min: u64,
+    max: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct HTraceHistogram {
+    probe: String,
+    buckets: BTreeMap<usize, u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HTraceAudit {
+    seen: bool,
+    init_seen: bool,
+    hotswap_seen: bool,
+    scope_proof_seen: bool,
+    revocation_seen: bool,
+    initial_mask: Option<u64>,
+    active_mask: Option<u64>,
+    online_cpus: Option<u64>,
+    ring_cap: Option<u64>,
+    summaries: Vec<HTraceSummary>,
+    histograms: BTreeMap<(String, u64), HTraceHistogram>,
+    hotswap_from: Option<String>,
+    hotswap_to: Option<String>,
+    hotswap_unit_len: Option<u64>,
+    hotswap_ok: Option<bool>,
+    scope_pid: Option<u64>,
+    own_events: Option<u64>,
+    foreign_leaks: Option<u64>,
+    config_denied: Option<bool>,
+    revoked_pid: Option<u64>,
+    revoked_drain_status: Option<u64>,
+    revoked_config_status: Option<u64>,
+    final_mask: Option<u64>,
+}
+
+impl HTraceAudit {
+    fn render_json(&self) -> String {
+        if !self.seen {
+            return "null".to_owned();
+        }
+        let opt_u64 = |v: Option<u64>| v.map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let opt_bool = |v: Option<bool>| v.map_or_else(|| "null".to_owned(), |b| b.to_string());
+
+        let summaries_json = self
+            .summaries
+            .iter()
+            .map(|s| {
+                format!(
+                    "{{\"script\": \"{}\", \"key\": {}, \"probe\": \"{}\", \"count\": {}, \"min\": {}, \"max\": {}}}",
+                    json_escape(&s.script),
+                    s.key,
+                    json_escape(&s.probe),
+                    s.count,
+                    s.min,
+                    s.max
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let hists_json = self
+            .histograms
+            .iter()
+            .map(|((script, key), hist)| {
+                let buckets_json = hist
+                    .buckets
+                    .iter()
+                    .map(|(b, c)| format!("\"{b}\": {c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"script\": \"{}\", \"key\": {}, \"probe\": \"{}\", \"buckets\": {{{buckets_json}}}}}",
+                    json_escape(script),
+                    key,
+                    json_escape(&hist.probe)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        format!(
+            "{{\n    \"initial_mask\": {},\n    \"active_mask\": {},\n    \"online_cpus\": {},\n    \"ring_cap\": {},\n    \"hotswap_unit_len\": {},\n    \"hotswap_ok\": {},\n    \"scope_pid\": {},\n    \"own_events\": {},\n    \"foreign_leaks\": {},\n    \"config_denied\": {},\n    \"revoked_drain_status\": {},\n    \"revoked_config_status\": {},\n    \"final_mask\": {},\n    \"summaries\": [{summaries_json}],\n    \"histograms\": [{hists_json}]\n  }}",
+            opt_u64(self.initial_mask),
+            opt_u64(self.active_mask),
+            opt_u64(self.online_cpus),
+            opt_u64(self.ring_cap),
+            opt_u64(self.hotswap_unit_len),
+            opt_bool(self.hotswap_ok),
+            opt_u64(self.scope_pid),
+            opt_u64(self.own_events),
+            opt_u64(self.foreign_leaks),
+            opt_bool(self.config_denied),
+            opt_u64(self.revoked_drain_status),
+            opt_u64(self.revoked_config_status),
+            opt_u64(self.final_mask),
+        )
+    }
+
+    fn render_text(&self) -> String {
+        if !self.seen {
+            return String::new();
+        }
+        let v1_summaries = self.summaries.iter().filter(|s| s.script == "v1").count();
+        let v2_summaries = self.summaries.iter().filter(|s| s.script == "v2").count();
+        let mut out = format!(
+            "\nhtrace: v1_summaries={v1_summaries} v2_summaries={v2_summaries} hotswap_ok={} own_events={} foreign_leaks={} config_denied={} revoked_drain_status={} revoked_config_status={} final_mask={}",
+            self.hotswap_ok
+                .map_or_else(|| "unknown".to_owned(), |b| b.to_string()),
+            self.own_events
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+            self.foreign_leaks
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+            self.config_denied
+                .map_or_else(|| "unknown".to_owned(), |b| b.to_string()),
+            self.revoked_drain_status
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+            self.revoked_config_status
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string()),
+            self.final_mask
+                .map_or_else(|| "unknown".to_owned(), |v| format!("{v:#x}")),
+        );
+
+        for ((script, key), hist) in &self.histograms {
+            if hist.buckets.values().all(|&c| c == 0) {
+                continue;
+            }
+            let summary_meta = self
+                .summaries
+                .iter()
+                .find(|s| s.script == *script && s.key == *key);
+            if let Some(s) = summary_meta {
+                out.push_str(&format!(
+                    "\nquantize [{script}] {} (key={:#x}, count={}, min={}, max={}):",
+                    hist.probe, key, s.count, s.min, s.max
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nquantize [{script}] {} (key={:#x}):",
+                    hist.probe, key
+                ));
+            }
+            out.push_str("\n           value  ------------- Distribution ------------- count");
+            let max_cnt = hist.buckets.values().copied().max().unwrap_or(1).max(1);
+            for (&bucket_idx, &cnt) in &hist.buckets {
+                if cnt == 0 {
+                    continue;
+                }
+                let val_lo = quantize_bucket_bounds(bucket_idx).map_or(1u64 << 62, |(lo, _)| lo);
+                let bar_len = (((cnt as u128) * 40) / (max_cnt as u128)).clamp(1, 40) as usize;
+                let bar = "@".repeat(bar_len);
+                let pad = " ".repeat(40 - bar_len);
+                out.push_str(&format!("\n{val_lo:>16} |{bar}{pad} {cnt}"));
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +263,7 @@ struct AuditReport {
     security_line: Option<String>,
     smp_online: Option<(u64, u64)>,
     signed_boot: bool,
+    htrace: HTraceAudit,
     violations: Vec<String>,
 }
 
@@ -81,14 +294,14 @@ impl AuditReport {
             .merkle_root
             .as_ref()
             .map_or_else(|| "null".to_owned(), |m| format!("\"{}\"", json_escape(m)));
-        let smp_str = self.smp_online.map_or_else(
-            || "null".to_owned(),
-            |(on, tot)| format!("\"{on}/{tot}\""),
-        );
+        let smp_str = self
+            .smp_online
+            .map_or_else(|| "null".to_owned(), |(on, tot)| format!("\"{on}/{tot}\""));
         let security_str = self
             .security_line
             .as_ref()
             .map_or_else(|| "null".to_owned(), |s| format!("\"{}\"", json_escape(s)));
+        let htrace_str = self.htrace.render_json();
         let violations_str = self
             .violations
             .iter()
@@ -97,11 +310,8 @@ impl AuditReport {
             .join(", ");
 
         format!(
-            "{{\n  \"status\": \"{status}\",\n  \"events\": {},\n  \"pids\": [{pids_str}],\n  \"faults\": {},\n  \"core_recoveries\": {},\n  \"leaked_frames\": {leaked_str},\n  \"milestone\": {milestone_str},\n  \"milestone_gates\": {milestone_gates_str},\n  \"merkle_root\": {merkle_str},\n  \"smp\": {smp_str},\n  \"security\": {security_str},\n  \"signed_boot\": {},\n  \"violations\": [{violations_str}]\n}}",
-            self.events,
-            self.faults,
-            self.core_recoveries,
-            self.signed_boot,
+            "{{\n  \"status\": \"{status}\",\n  \"events\": {},\n  \"pids\": [{pids_str}],\n  \"faults\": {},\n  \"core_recoveries\": {},\n  \"leaked_frames\": {leaked_str},\n  \"milestone\": {milestone_str},\n  \"milestone_gates\": {milestone_gates_str},\n  \"merkle_root\": {merkle_str},\n  \"smp\": {smp_str},\n  \"security\": {security_str},\n  \"signed_boot\": {},\n  \"htrace\": {htrace_str},\n  \"violations\": [{violations_str}]\n}}",
+            self.events, self.faults, self.core_recoveries, self.signed_boot,
         )
     }
 
@@ -123,6 +333,7 @@ impl AuditReport {
         if let Some(r) = &self.merkle_root {
             out.push_str(&format!(" merkle_root={r}"));
         }
+        out.push_str(&self.htrace.render_text());
         if !self.violations.is_empty() {
             out.push_str("\nviolations:");
             for v in &self.violations {
@@ -149,8 +360,9 @@ fn json_escape(s: &str) -> String {
 }
 
 fn usage() -> &'static str {
-    "Usage: halos-trace-replay [--log <path>] [--expect-milestone <M2|M3|M4|M5>] \
-     [--expect-merkle <64-hex>] [--expect-signed] [--format <json|text>]"
+    "Usage: halos-trace-replay [--log <path> | --binary <path> [--binary-kind <auto|events|summary|full>]] \
+     [--expect-milestone <M2|M3|M4|M5|M7>] [--expect-merkle <64-hex>] [--expect-signed] \
+     [--format <json|text>]"
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, String> {
@@ -158,6 +370,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
     let _prog = iter.next();
 
     let mut log_path = None;
+    let mut binary_path = None;
+    let mut binary_kind = BinaryKind::Auto;
     let mut expect_milestone = None;
     let mut expect_merkle = None;
     let mut expect_signed = false;
@@ -173,13 +387,35 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                     log_path = Some(PathBuf::from(p));
                 }
             }
+            "--binary" | "-b" => {
+                let p = iter
+                    .next()
+                    .ok_or_else(|| format!("missing path after {arg}\n{}", usage()))?;
+                binary_path = Some(PathBuf::from(p));
+            }
+            "--binary-kind" => {
+                let k = iter
+                    .next()
+                    .ok_or_else(|| format!("missing kind after {arg}\n{}", usage()))?;
+                binary_kind = match k.as_str() {
+                    "auto" => BinaryKind::Auto,
+                    "events" => BinaryKind::Events,
+                    "summary" => BinaryKind::Summary,
+                    "full" => BinaryKind::Full,
+                    _ => {
+                        return Err(format!(
+                            "invalid --binary-kind '{k}' (expected auto, events, summary, or full)"
+                        ));
+                    }
+                };
+            }
             "--expect-milestone" => {
                 let m = iter
                     .next()
                     .ok_or_else(|| format!("missing milestone after {arg}\n{}", usage()))?;
-                if !matches!(m.as_str(), "M2" | "M3" | "M4" | "M5") {
+                if !matches!(m.as_str(), "M2" | "M3" | "M4" | "M5" | "M7") {
                     return Err(format!(
-                        "unsupported --expect-milestone '{m}' (expected M2, M3, M4, or M5)"
+                        "unsupported --expect-milestone '{m}' (expected M2, M3, M4, M5, or M7)"
                     ));
                 }
                 expect_milestone = Some(m);
@@ -214,8 +450,17 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
         }
     }
 
+    if log_path.is_some() && binary_path.is_some() {
+        return Err(format!(
+            "--log and --binary are mutually exclusive\n{}",
+            usage()
+        ));
+    }
+
     Ok(CliOptions {
         log_path,
+        binary_path,
+        binary_kind,
         expect_milestone,
         expect_merkle,
         expect_signed,
@@ -279,12 +524,390 @@ fn merkle_hex_from_words(words: [u64; 4]) -> String {
     out
 }
 
+/// Decode M7 HTrace telemetry events (`0x8100..=0x8105`) directly from
+/// Ring-0-emitted `[R3-TRACE]` records, enforcing strict sender-PID
+/// authentication, singleton uniqueness, checked bucket accumulation, and
+/// structural bounds.
+fn decode_htrace_r3_event(
+    line_no: usize,
+    pid: u64,
+    event_id: u64,
+    args: [u64; 4],
+    htrace: &mut HTraceAudit,
+    violations: &mut Vec<String>,
+) {
+    match event_id {
+        HTRACE_EVENT_INIT => {
+            if pid != CORE_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace init event (0x8100) from unauthorized pid={pid} (expected pid={CORE_PID})"
+                ));
+                return;
+            }
+            if htrace.init_seen {
+                violations.push(format!(
+                    "line {line_no}: duplicate HTrace init singleton (0x8100)"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            htrace.init_seen = true;
+            let [initial_mask, active_mask, online_cpus, ring_cap] = args;
+            htrace.initial_mask = Some(initial_mask);
+            htrace.active_mask = Some(active_mask);
+            htrace.online_cpus = Some(online_cpus);
+            htrace.ring_cap = Some(ring_cap);
+            if initial_mask > MAX_PROVIDER_MASK {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace initial_mask={initial_mask:#x} (> {MAX_PROVIDER_MASK:#x})"
+                ));
+            }
+            if active_mask > MAX_PROVIDER_MASK {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace active_mask={active_mask:#x} (> {MAX_PROVIDER_MASK:#x})"
+                ));
+            }
+            if online_cpus == 0 {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace online_cpus=0 (must be > 0)"
+                ));
+            }
+            if ring_cap == 0 {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace ring_cap=0 (must be > 0)"
+                ));
+            }
+        }
+        HTRACE_EVENT_SUMMARY => {
+            if pid != TRACE_SVC_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace summary event (0x8101) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            let ver = args[0] >> 32;
+            let key = args[0] & 0xFFFF_FFFF;
+            let count = args[1];
+            let min = args[2];
+            let max = args[3];
+            if ver == 0 {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace summary script version v0"
+                ));
+                return;
+            }
+            let script = format!("v{ver}");
+            let probe = probe_id::name(key as u16).to_owned();
+            if htrace
+                .summaries
+                .iter()
+                .any(|s| s.script == script && s.key == key)
+            {
+                violations.push(format!(
+                    "line {line_no}: duplicate HTrace summary record for script={script} key={key:#x}"
+                ));
+                return;
+            }
+            if count > 0 && min > max {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace summary min ({min}) > max ({max}) for script={script} key={key:#x}"
+                ));
+            } else if count == 0 && (min != 0 || max != 0) {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace zero-count summary with non-zero min/max ({min}, {max})"
+                ));
+            }
+            htrace.summaries.push(HTraceSummary {
+                script,
+                key,
+                probe,
+                count,
+                min,
+                max,
+            });
+        }
+        HTRACE_EVENT_QUANTIZE => {
+            if pid != TRACE_SVC_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace quantize event (0x8102) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            let ver = args[0] >> 32;
+            let key = args[0] & 0xFFFF_FFFF;
+            let bucket = args[1];
+            let bucket_count = args[2];
+            if ver == 0 || bucket >= QUANTIZE_BUCKETS as u64 {
+                violations.push(format!(
+                    "line {line_no}: malformed HTrace quantize record (ver={ver}, bucket={bucket})"
+                ));
+                return;
+            }
+            let script = format!("v{ver}");
+            let probe = probe_id::name(key as u16).to_owned();
+            let entry = htrace
+                .histograms
+                .entry((script.clone(), key))
+                .or_insert_with(|| HTraceHistogram {
+                    probe,
+                    buckets: BTreeMap::new(),
+                });
+            let slot = entry.buckets.entry(bucket as usize).or_insert(0);
+            match slot.checked_add(bucket_count) {
+                Some(sum) => *slot = sum,
+                None => violations.push(format!(
+                    "line {line_no}: HTrace quantize bucket count overflow for script={script} key={key:#x} bucket={bucket}"
+                )),
+            }
+        }
+        HTRACE_EVENT_HOTSWAP => {
+            if pid != TRACE_SVC_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace hotswap event (0x8103) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
+                ));
+                return;
+            }
+            if htrace.hotswap_seen {
+                violations.push(format!(
+                    "line {line_no}: duplicate HTrace hotswap singleton (0x8103)"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            htrace.hotswap_seen = true;
+            let [from_ver, to_ver, unit_len, ok_flag] = args;
+            htrace.hotswap_from = Some(format!("v{from_ver}"));
+            htrace.hotswap_to = Some(format!("v{to_ver}"));
+            htrace.hotswap_unit_len = Some(unit_len);
+            htrace.hotswap_ok = Some(ok_flag != 0);
+            if from_ver != 1 || to_ver != 2 || unit_len == 0 {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace hotswap record (from=v{from_ver}, to=v{to_ver}, unit_len={unit_len}; expected from=v1, to=v2, unit_len>0)"
+                ));
+            }
+        }
+        HTRACE_EVENT_SCOPE_PROOF => {
+            if pid != CORE_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace scope_proof event (0x8104) from unauthorized pid={pid} (expected pid={CORE_PID})"
+                ));
+                return;
+            }
+            if htrace.scope_proof_seen {
+                violations.push(format!(
+                    "line {line_no}: duplicate HTrace scope_proof singleton (0x8104)"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            htrace.scope_proof_seen = true;
+            let [scope_pid, own, leaks, denied_flag] = args;
+            htrace.scope_pid = Some(scope_pid);
+            htrace.own_events = Some(own);
+            htrace.foreign_leaks = Some(leaks);
+            htrace.config_denied = Some(denied_flag != 0);
+            if leaks != 0 {
+                violations.push(format!(
+                    "line {line_no}: HTrace process-scope leak detected (pid={scope_pid}, foreign_leaks={leaks})"
+                ));
+            }
+        }
+        HTRACE_EVENT_REVOCATION => {
+            if pid != CORE_PID {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace revocation event (0x8105) from unauthorized pid={pid} (expected pid={CORE_PID})"
+                ));
+                return;
+            }
+            if htrace.revocation_seen {
+                violations.push(format!(
+                    "line {line_no}: duplicate HTrace revocation singleton (0x8105)"
+                ));
+                return;
+            }
+            htrace.seen = true;
+            htrace.revocation_seen = true;
+            let [revoked_pid, drain_st, cfg_st, final_mask] = args;
+            htrace.revoked_pid = Some(revoked_pid);
+            htrace.revoked_drain_status = Some(drain_st);
+            htrace.revoked_config_status = Some(cfg_st);
+            htrace.final_mask = Some(final_mask);
+            if final_mask > MAX_PROVIDER_MASK {
+                violations.push(format!(
+                    "line {line_no}: invalid HTrace final_mask={final_mask:#x} (> {MAX_PROVIDER_MASK:#x})"
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate cross-record summary/histogram structural consistency whenever any
+/// HTrace telemetry was observed.
+fn validate_htrace_histogram_consistency(htrace: &HTraceAudit, violations: &mut Vec<String>) {
+    let mut summary_keys = BTreeSet::new();
+    for s in &htrace.summaries {
+        summary_keys.insert((s.script.clone(), s.key));
+        if s.count > 0 && s.min > s.max {
+            violations.push(format!(
+                "HTrace summary invariant violated: script={} key={:#x} min={} > max={}",
+                s.script, s.key, s.min, s.max
+            ));
+        }
+        if let Some(hist) = htrace.histograms.get(&(s.script.clone(), s.key)) {
+            let mut sum = 0u64;
+            let mut overflowed = false;
+            for &cnt in hist.buckets.values() {
+                match sum.checked_add(cnt) {
+                    Some(next) => sum = next,
+                    None => {
+                        overflowed = true;
+                        break;
+                    }
+                }
+            }
+            if overflowed {
+                violations.push(format!(
+                    "HTrace histogram bucket sum overflow for script={} key={:#x}",
+                    s.script, s.key
+                ));
+            } else if sum != s.count {
+                violations.push(format!(
+                    "HTrace bucket sum mismatch for script={} key={:#x}: bucket_sum={sum} != summary.count={}",
+                    s.script, s.key, s.count
+                ));
+            }
+        } else if s.count > 0 {
+            violations.push(format!(
+                "HTrace summary script={} key={:#x} has count={} but zero quantize buckets",
+                s.script, s.key, s.count
+            ));
+        }
+    }
+
+    for (script, key) in htrace.histograms.keys() {
+        if !summary_keys.contains(&(script.clone(), *key)) {
+            violations.push(format!(
+                "HTrace orphan quantize histogram for script={script} key={key:#x} without matching summary"
+            ));
+        }
+    }
+}
+
+fn validate_m7_htrace_invariants(htrace: &HTraceAudit, violations: &mut Vec<String>) {
+    if !htrace.seen {
+        violations
+            .push("M7 requires HTrace [R3-TRACE] telemetry records (0x8100..=0x8105), but none were observed".to_owned());
+        return;
+    }
+    if htrace.initial_mask != Some(0) {
+        violations.push(format!(
+            "M7 Gate 1 requires initial_mask=0, observed {:?}",
+            htrace.initial_mask
+        ));
+    }
+    match htrace.active_mask {
+        Some(m) if m > 0 && m <= MAX_PROVIDER_MASK => {}
+        other => {
+            violations.push(format!(
+                "M7 Gate 1 requires active_mask in 1..={MAX_PROVIDER_MASK:#x}, observed {other:?}"
+            ));
+        }
+    }
+    if htrace.online_cpus.unwrap_or(0) == 0 {
+        violations.push(format!(
+            "M7 Gate 1 requires online_cpus > 0, observed {:?}",
+            htrace.online_cpus
+        ));
+    }
+    if htrace.ring_cap.unwrap_or(0) == 0 {
+        violations.push(format!(
+            "M7 Gate 1 requires ring_cap > 0, observed {:?}",
+            htrace.ring_cap
+        ));
+    }
+    let has_v1_summary = htrace
+        .summaries
+        .iter()
+        .any(|s| s.script == "v1" && s.count > 0);
+    if !has_v1_summary {
+        violations.push("M7 Gate 2 missing non-empty HTrace v1 summary".to_owned());
+    }
+    let has_v2_summary = htrace
+        .summaries
+        .iter()
+        .any(|s| s.script == "v2" && s.count > 0);
+    if !has_v2_summary {
+        violations.push("M7 Gate 3 missing non-empty HTrace v2 summary".to_owned());
+    }
+    let has_v1_quantize = htrace
+        .histograms
+        .iter()
+        .any(|((sc, _), h)| sc == "v1" && h.buckets.values().any(|&c| c > 0));
+    if !has_v1_quantize {
+        violations
+            .push("M7 Gate 2 missing populated HTrace v1 quantize histogram buckets".to_owned());
+    }
+    let has_v2_quantize = htrace
+        .histograms
+        .iter()
+        .any(|((sc, _), h)| sc == "v2" && h.buckets.values().any(|&c| c > 0));
+    if !has_v2_quantize {
+        violations
+            .push("M7 Gate 3 missing populated HTrace v2 quantize histogram buckets".to_owned());
+    }
+    if htrace.hotswap_ok != Some(true)
+        || htrace.hotswap_from.as_deref() != Some("v1")
+        || htrace.hotswap_to.as_deref() != Some("v2")
+        || htrace.hotswap_unit_len.unwrap_or(0) == 0
+    {
+        violations.push(format!(
+            "M7 Gate 3 live hot-swap not confirmed (from={:?}, to={:?}, unit_len={:?}, hotswap_ok={:?})",
+            htrace.hotswap_from, htrace.hotswap_to, htrace.hotswap_unit_len, htrace.hotswap_ok
+        ));
+    }
+    if htrace.own_events.unwrap_or(0) == 0 {
+        violations.push(format!(
+            "M7 Gate 3 process-scoped drain observed zero own events (own_events={:?})",
+            htrace.own_events
+        ));
+    }
+    if htrace.foreign_leaks != Some(0) {
+        violations.push(format!(
+            "M7 Gate 3 requires foreign_leaks=0 (observed {:?})",
+            htrace.foreign_leaks
+        ));
+    }
+    if htrace.config_denied != Some(true) {
+        violations.push(format!(
+            "M7 Gate 3 requires config_denied=true for process-scoped cap (observed {:?})",
+            htrace.config_denied
+        ));
+    }
+    let valid_revoked = |st: Option<u64>| matches!(st, Some(2 | 3));
+    if !valid_revoked(htrace.revoked_drain_status) || !valid_revoked(htrace.revoked_config_status) {
+        violations.push(format!(
+            "M7 Gate 4 revocation not confirmed (revoked_drain_status={:?}, revoked_config_status={:?}; expected 2=InvalidCapability or 3=StaleEpoch)",
+            htrace.revoked_drain_status, htrace.revoked_config_status
+        ));
+    }
+    if htrace.final_mask != Some(0) {
+        violations.push(format!(
+            "M7 Gate 4 requires final_mask=0 on teardown (observed {:?})",
+            htrace.final_mask
+        ));
+    }
+}
+
 fn expected_gates_for(milestone: &str) -> Option<u64> {
     match milestone {
         "M2" => Some(4),
         "M3" => Some(6),
         "M4" => Some(3),
         "M5" => Some(3),
+        "M7" => Some(4),
         _ => None,
     }
 }
@@ -351,6 +974,7 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
     let mut security_line: Option<String> = None;
     let mut smp_online: Option<(u64, u64)> = None;
     let mut signed_boot = false;
+    let mut htrace = HTraceAudit::default();
     let mut violations = Vec::new();
 
     for (idx, raw_line) in log_text.lines().enumerate() {
@@ -366,8 +990,10 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             continue;
         }
 
-        // Column-0 cold-reboot banner resets per-boot epoch and fault/recovery counters.
-        if line.starts_with("HALOS x86_64 booting via Xen PVH direct boot ABI...") {
+        // Column-0 cold-reboot banner resets per-boot state cleanly.
+        if line.starts_with("HALOS x86_64 booting via Xen PVH direct boot ABI...")
+            || line.starts_with("Booting HALOS")
+        {
             check_boot_counters(
                 boot_faults,
                 boot_core_recoveries,
@@ -380,6 +1006,11 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             boot_core_recoveries = 0;
             banner_faults = None;
             banner_core_recoveries = None;
+            htrace = HTraceAudit::default();
+            milestone = None;
+            milestone_gates = None;
+            leaked_frames = None;
+            signed_boot = false;
             continue;
         }
 
@@ -401,6 +1032,16 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                 // M4/M5 TRACE_M4_MERKLE_ROOT (0x6010): 32-byte BLAKE3 Merkle root as 4 LE u64s
                 if event_id == 0x6010 {
                     merkle_root = Some(merkle_hex_from_words(args));
+                }
+                if (HTRACE_EVENT_INIT..=HTRACE_EVENT_REVOCATION).contains(&event_id) {
+                    decode_htrace_r3_event(
+                        line_no,
+                        pid,
+                        event_id,
+                        args,
+                        &mut htrace,
+                        &mut violations,
+                    );
                 }
             } else {
                 violations.push(format!(
@@ -550,6 +1191,10 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
         &mut violations,
     );
 
+    if htrace.seen {
+        validate_htrace_histogram_consistency(&htrace, &mut violations);
+    }
+
     if events == 0 && milestone.is_none() {
         violations.push(
             "empty or unrecognized HALOS log: no trace events or milestone banners observed"
@@ -578,6 +1223,9 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                 ));
             }
         }
+        if expected_m == "M7" {
+            validate_m7_htrace_invariants(&htrace, &mut violations);
+        }
     }
 
     if let Some(expected_hex) = &opts.expect_merkle {
@@ -597,7 +1245,10 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
     }
 
     if opts.expect_signed && !signed_boot {
-        violations.push("expected Ed25519-signed boot bundle, but log did not report Ed25519-signed BootModuleRegistry".to_owned());
+        violations.push(
+            "expected Ed25519-signed boot bundle, but log did not report Ed25519-signed BootModuleRegistry"
+                .to_owned(),
+        );
     }
 
     AuditReport {
@@ -612,24 +1263,303 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
         security_line,
         smp_online,
         signed_boot,
+        htrace,
+        violations,
+    }
+}
+
+fn probe_event_metric(evt: &ProbeEvent) -> u64 {
+    match evt.probe_id {
+        probe_id::SYSCALL_EXIT => evt.arg2,
+        probe_id::IPC_SEND | probe_id::IPC_RECV | probe_id::IPC_PARK | probe_id::USDT_USER => {
+            evt.arg1
+        }
+        _ => evt.arg0,
+    }
+}
+
+fn push_agg_entry_into_htrace(
+    script: &str,
+    entry: &AggEntry,
+    include_buckets: bool,
+    htrace: &mut HTraceAudit,
+) {
+    htrace.seen = true;
+    let probe = probe_id::name(entry.key as u16).to_owned();
+    htrace.summaries.push(HTraceSummary {
+        script: script.to_owned(),
+        key: entry.key,
+        probe: probe.clone(),
+        count: entry.stats.count,
+        min: entry.stats.min,
+        max: entry.stats.max,
+    });
+    if include_buckets {
+        let mut buckets = BTreeMap::new();
+        for (idx, &cnt) in entry.stats.buckets.iter().enumerate() {
+            if cnt > 0 {
+                buckets.insert(idx, cnt);
+            }
+        }
+        htrace
+            .histograms
+            .insert((script.to_owned(), entry.key), HTraceHistogram { probe, buckets });
+    }
+}
+
+fn try_decode_probe_events(bytes: &[u8]) -> Option<Vec<ProbeEvent>> {
+    let (chunks, rem) = bytes.as_chunks::<PROBE_EVENT_WIRE_SIZE>();
+    if chunks.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        out.push(ProbeEvent::decode_bytes(chunk)?);
+    }
+    Some(out)
+}
+
+fn try_decode_agg_full(bytes: &[u8]) -> Option<Vec<AggEntry>> {
+    let (chunks, rem) = bytes.as_chunks::<AGG_ENTRY_WIRE_SIZE>();
+    if chunks.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        out.push(AggEntry::decode_full(chunk)?);
+    }
+    Some(out)
+}
+
+fn try_decode_agg_summary(bytes: &[u8]) -> Option<Vec<AggEntry>> {
+    let (chunks, rem) = bytes.as_chunks::<AGG_SUMMARY_WIRE_SIZE>();
+    if chunks.is_empty() || !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        out.push(AggEntry::decode_summary(chunk)?);
+    }
+    Some(out)
+}
+
+/// Replay a binary HTrace capture (`ProbeEvent` 64 B, `AggEntry` summary 40 B,
+/// `AggEntry` full 552 B, or `HTRACE01`-framed mixed wire stream).
+fn audit_binary(bytes: &[u8], kind: BinaryKind) -> AuditReport {
+    let mut events = 0usize;
+    let mut pids = BTreeSet::new();
+    let mut faults = 0u64;
+    let mut htrace = HTraceAudit::default();
+    let mut violations = Vec::new();
+
+    if bytes.is_empty() {
+        violations.push("empty binary HTrace stream".to_owned());
+    } else if kind == BinaryKind::Auto && bytes.starts_with(BINARY_FRAME_MAGIC) {
+        let mut off = BINARY_FRAME_MAGIC.len();
+        let mut agg_from_events = AggregationTable::new();
+        let mut saw_any = false;
+        while off < bytes.len() {
+            let tag = bytes[off];
+            off += 1;
+            match tag {
+                BINARY_TAG_PROBE_EVENT => {
+                    if off + PROBE_EVENT_WIRE_SIZE > bytes.len() {
+                        violations.push(format!(
+                            "truncated ProbeEvent record at byte offset {off}"
+                        ));
+                        break;
+                    }
+                    match ProbeEvent::decode_bytes(&bytes[off..off + PROBE_EVENT_WIRE_SIZE]) {
+                        Some(evt) => {
+                            saw_any = true;
+                            events += 1;
+                            if evt.pid != 0 {
+                                pids.insert(evt.pid);
+                            }
+                            if evt.probe_id == probe_id::FAULT_RING3 {
+                                faults += 1;
+                            }
+                            let _ = agg_from_events
+                                .record(evt.probe_id as u64, probe_event_metric(&evt));
+                        }
+                        None => {
+                            violations.push(format!(
+                                "invalid ProbeEvent wire record at byte offset {off}"
+                            ));
+                            break;
+                        }
+                    }
+                    off += PROBE_EVENT_WIRE_SIZE;
+                }
+                BINARY_TAG_AGG_SUMMARY => {
+                    if off + AGG_SUMMARY_WIRE_SIZE > bytes.len() {
+                        violations.push(format!(
+                            "truncated AggEntry summary record at byte offset {off}"
+                        ));
+                        break;
+                    }
+                    match AggEntry::decode_summary(&bytes[off..off + AGG_SUMMARY_WIRE_SIZE]) {
+                        Some(entry) => {
+                            saw_any = true;
+                            events += 1;
+                            push_agg_entry_into_htrace("bin-summary", &entry, false, &mut htrace);
+                        }
+                        None => {
+                            violations.push(format!(
+                                "invalid AggEntry summary record at byte offset {off}"
+                            ));
+                            break;
+                        }
+                    }
+                    off += AGG_SUMMARY_WIRE_SIZE;
+                }
+                BINARY_TAG_AGG_FULL => {
+                    if off + AGG_ENTRY_WIRE_SIZE > bytes.len() {
+                        violations.push(format!(
+                            "truncated AggEntry full record at byte offset {off}"
+                        ));
+                        break;
+                    }
+                    match AggEntry::decode_full(&bytes[off..off + AGG_ENTRY_WIRE_SIZE]) {
+                        Some(entry) => {
+                            saw_any = true;
+                            events += 1;
+                            push_agg_entry_into_htrace("bin-full", &entry, true, &mut htrace);
+                        }
+                        None => {
+                            violations.push(format!(
+                                "invalid AggEntry full record at byte offset {off}"
+                            ));
+                            break;
+                        }
+                    }
+                    off += AGG_ENTRY_WIRE_SIZE;
+                }
+                other => {
+                    violations.push(format!(
+                        "unknown binary HTrace frame tag {other:#x} at byte offset {}",
+                        off - 1
+                    ));
+                    break;
+                }
+            }
+        }
+        for entry in agg_from_events.iter() {
+            push_agg_entry_into_htrace("bin-events", entry, true, &mut htrace);
+        }
+        if !saw_any && violations.is_empty() {
+            violations.push("framed binary HTrace stream contained zero records".to_owned());
+        }
+    } else {
+        let mut record_probe_stream = |evts: Vec<ProbeEvent>| {
+            let mut agg = AggregationTable::new();
+            for evt in evts {
+                events += 1;
+                if evt.pid != 0 {
+                    pids.insert(evt.pid);
+                }
+                if evt.probe_id == probe_id::FAULT_RING3 {
+                    faults += 1;
+                }
+                let _ = agg.record(evt.probe_id as u64, probe_event_metric(&evt));
+            }
+            for entry in agg.iter() {
+                push_agg_entry_into_htrace("bin-events", entry, true, &mut htrace);
+            }
+        };
+
+        match kind {
+            BinaryKind::Events => match try_decode_probe_events(bytes) {
+                Some(evts) => record_probe_stream(evts),
+                None => violations.push(format!(
+                    "failed to decode binary ProbeEvent stream (len={} bytes; must be non-empty multiple of {PROBE_EVENT_WIRE_SIZE} with valid providers)",
+                    bytes.len()
+                )),
+            },
+            BinaryKind::Full => match try_decode_agg_full(bytes) {
+                Some(entries) => {
+                    for entry in &entries {
+                        events += 1;
+                        push_agg_entry_into_htrace("bin-full", entry, true, &mut htrace);
+                    }
+                }
+                None => violations.push(format!(
+                    "failed to decode binary AggEntry full stream (len={} bytes; must be non-empty multiple of {AGG_ENTRY_WIRE_SIZE} passing strict invariants)",
+                    bytes.len()
+                )),
+            },
+            BinaryKind::Summary => match try_decode_agg_summary(bytes) {
+                Some(entries) => {
+                    for entry in &entries {
+                        events += 1;
+                        push_agg_entry_into_htrace("bin-summary", entry, false, &mut htrace);
+                    }
+                }
+                None => violations.push(format!(
+                    "failed to decode binary AggEntry summary stream (len={} bytes; must be non-empty multiple of {AGG_SUMMARY_WIRE_SIZE} passing strict invariants)",
+                    bytes.len()
+                )),
+            },
+            BinaryKind::Auto => {
+                if let Some(entries) = try_decode_agg_full(bytes) {
+                    for entry in &entries {
+                        events += 1;
+                        push_agg_entry_into_htrace("bin-full", entry, true, &mut htrace);
+                    }
+                } else if let Some(evts) = try_decode_probe_events(bytes) {
+                    record_probe_stream(evts);
+                } else if let Some(entries) = try_decode_agg_summary(bytes) {
+                    for entry in &entries {
+                        events += 1;
+                        push_agg_entry_into_htrace("bin-summary", entry, false, &mut htrace);
+                    }
+                } else {
+                    violations.push(format!(
+                        "unrecognized or corrupt binary HTrace stream (len={} bytes)",
+                        bytes.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    AuditReport {
+        events,
+        pids: pids.into_iter().collect(),
+        faults,
+        core_recoveries: 0,
+        leaked_frames: None,
+        milestone: None,
+        milestone_gates: None,
+        merkle_root: None,
+        security_line: None,
+        smp_online: None,
+        signed_boot: false,
+        htrace,
         violations,
     }
 }
 
 fn run(opts: CliOptions) -> Result<bool, String> {
-    let log_text = match &opts.log_path {
-        Some(path) => fs::read_to_string(path)
-            .map_err(|e| format!("failed to read log '{}': {e}", path.display()))?,
-        None => {
-            let mut buf = String::new();
-            io::stdin()
-                .read_to_string(&mut buf)
-                .map_err(|e| format!("failed to read stdin: {e}"))?;
-            buf
-        }
+    let report = if let Some(bin_path) = &opts.binary_path {
+        let bytes = fs::read(bin_path)
+            .map_err(|e| format!("failed to read binary trace '{}': {e}", bin_path.display()))?;
+        audit_binary(&bytes, opts.binary_kind)
+    } else {
+        let log_text = match &opts.log_path {
+            Some(path) => fs::read_to_string(path)
+                .map_err(|e| format!("failed to read log '{}': {e}", path.display()))?,
+            None => {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                buf
+            }
+        };
+        audit_log(&log_text, &opts)
     };
 
-    let report = audit_log(&log_text, &opts);
     match opts.format {
         OutputFormat::Json => println!("{}", report.render_json()),
         OutputFormat::Text => println!("{}", report.render_text()),
@@ -650,11 +1580,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use halos_abi::{DomainId, ProcessId};
+
     use super::*;
 
     fn default_opts() -> CliOptions {
         CliOptions {
             log_path: None,
+            binary_path: None,
+            binary_kind: BinaryKind::Auto,
             expect_milestone: None,
             expect_merkle: None,
             expect_signed: false,
@@ -684,6 +1618,26 @@ SMP OK (online=4/4 CPUs)
   [R3-TRACE] pid=4 ep=2 event=0x6020 args=[0x1, 0x2, 0x0, 0x0]
   [R3-TRACE] pid=1 ep=1 event=0x60ff args=[0x3, 0x0, 0x0, 0x0]
 [INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=90, preempts=0, faults=1, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=310)
+";
+
+    // Pure `[R3-TRACE]` M7 log (zero Ring-0 `[HTRACE]` string formatting!).
+    const SAMPLE_M7_LOG: &str = "\
+HALOS x86_64 booting via Xen PVH direct boot ABI...
+Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
+SMP OK (online=4/4 CPUs)
+  [R3-TRACE] pid=1 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]
+  [R3-TRACE] pid=12 ep=1 event=0x8101 args=[0x100000101, 0x1e, 0x90, 0x1100]
+  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x6, 0x1e]
+  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x9, 0x12, 0x1e]
+  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0xa, 0x6, 0x1e]
+  [R3-TRACE] pid=12 ep=1 event=0x8103 args=[0x1, 0x2, 0x180, 0x1]
+  [R3-TRACE] pid=12 ep=1 event=0x8101 args=[0x200000200, 0x8, 0x10, 0x400]
+  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x200000200, 0x5, 0x6, 0x8]
+  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x200000200, 0xb, 0x2, 0x8]
+  [R3-TRACE] pid=1 ep=1 event=0x8104 args=[0x3, 0xc, 0x0, 0x1]
+  [R3-TRACE] pid=1 ep=1 event=0x8105 args=[0xc, 0x2, 0x2, 0x0]
+  [R3-TRACE] pid=1 ep=1 event=0x80ff args=[0x1e, 0x8, 0xc, 0x0]
+[INIT] === MILESTONE M7 ALL 4 EXIT GATES PASSED === (slices=88, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=240)
 ";
 
     #[test]
@@ -730,7 +1684,6 @@ SMP OK (online=4/4 CPUs)
 
     #[test]
     fn rejects_epoch_regression_leaked_frames_and_wrong_merkle() {
-        // 1. Epoch regression: pid=1 jumps from ep=2 backwards to ep=1
         let regressed = format!(
             "{SAMPLE_M2_LOG}  [R3-TRACE] pid=1 ep=1 event=0x9999 args=[0x0, 0x0, 0x0, 0x0]\n"
         );
@@ -745,18 +1698,15 @@ SMP OK (online=4/4 CPUs)
             rep_reg.violations
         );
 
-        // 2. Non-zero leaked_frames
         let leaked = SAMPLE_M2_LOG.replace("leaked_frames=0", "leaked_frames=7");
         let rep_leak = audit_log(&leaked, &default_opts());
         assert!(!rep_leak.passed());
         assert_eq!(rep_leak.leaked_frames, Some(7));
 
-        // 3. Wrong milestone expectation
         let mut wrong_ms = default_opts();
         wrong_ms.expect_milestone = Some("M5".to_owned());
         assert!(!audit_log(SAMPLE_M2_LOG, &wrong_ms).passed());
 
-        // 4. Wrong Merkle root expectation
         let mut wrong_mk = default_opts();
         wrong_mk.expect_merkle = Some("ff".repeat(32));
         assert!(!audit_log(SAMPLE_M4_LOG, &wrong_mk).passed());
@@ -764,11 +1714,8 @@ SMP OK (online=4/4 CPUs)
 
     #[test]
     fn fail_closed_on_empty_errors_spoofed_banners_and_missing_fault_lines() {
-        // 1. Empty log must FAIL closed.
-        let rep_empty = audit_log("", &default_opts());
-        assert!(!rep_empty.passed());
+        assert!(!audit_log("", &default_opts()).passed());
 
-        // 2. Column-0 ERROR: or [INIT] ERROR: must FAIL closed.
         let err_log = format!(
             "{SAMPLE_M2_LOG}ERROR: PVH boot module bundle verification failed: UnsignedBundleRejected\n"
         );
@@ -779,9 +1726,8 @@ SMP OK (online=4/4 CPUs)
         );
         assert!(!audit_log(&init_err_log, &default_opts()).passed());
 
-        // 3. Spoofed indented Ring-0 banner must NOT be accepted.
-        let spoofed_signed = SAMPLE_M2_LOG
-            .replace("BootModuleRegistry OK (", "  BootModuleRegistry OK (");
+        let spoofed_signed =
+            SAMPLE_M2_LOG.replace("BootModuleRegistry OK (", "  BootModuleRegistry OK (");
         let mut signed_opts = default_opts();
         signed_opts.expect_signed = true;
         assert!(!audit_log(&spoofed_signed, &signed_opts).passed());
@@ -794,43 +1740,251 @@ SMP OK (online=4/4 CPUs)
         m2_opts.expect_milestone = Some("M2".to_owned());
         assert!(!audit_log(spoofed_milestone, &m2_opts).passed());
 
-        // 4. Missing fault line when banner claims faults=1 must FAIL closed (no bypass!).
         let missing_fault = "  [R3-TRACE] pid=1 ep=1 event=0x1001 args=[0x1, 0x2, 0x3, 0x4]\n\
 [INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices=1, preempts=0, faults=1, core_recoveries=0, live_procs_reaped=1, leaked_frames=0, syscalls=1)\n";
         assert!(!audit_log(missing_fault, &default_opts()).passed());
 
-        // 5. Anchored extract_kv_u64 must NOT match "step=" when searching for "ep=".
         assert_eq!(extract_kv_u64("pid=1 step=99 event=0x1", "ep="), None);
         assert_eq!(extract_kv_u64("pid=1 step=99 ep=2 event=0x1", "ep="), Some(2));
     }
 
     #[test]
-    fn two_boot_cold_reboot_m4_log_passes_cleanly() {
-        let two_boot_m4 = "\
-HALOS x86_64 booting via Xen PVH direct boot ABI...
-Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
-SMP OK (online=4/4 CPUs)
-  [R3-TRACE] pid=1 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]
-[INIT] Ring-3 hardware fault isolated: pid=4 epoch=1 kind=IllegalInstruction rip=0x402000 cr2=0x0
-  [R3-TRACE] pid=4 ep=2 event=0x6020 args=[0x1, 0x2, 0x0, 0x0]
-[INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=90, preempts=0, faults=1, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=310)
-HALOS x86_64 booting via Xen PVH direct boot ABI...
-Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
-SMP OK (online=4/4 CPUs)
-  [R3-TRACE] pid=4 ep=1 event=0x6030 args=[0x0, 0x0, 0x0, 0x0]
-  [R3-TRACE] pid=1 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]
-[INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=40, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=150)
-";
-        let mut opts = default_opts();
-        opts.expect_milestone = Some("M4".to_owned());
-        opts.expect_merkle = Some(
-            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20".to_owned(),
+    fn two_boot_cold_reboot_resets_per_boot_state() {
+        // Boot 1 passed M7 + signed, Boot 2 only passes M4 unsigned -> Boot 2 must NOT inherit Boot 1's M7/signed state!
+        let two_boot = format!(
+            "{SAMPLE_M7_LOG}\
+HALOS x86_64 booting via Xen PVH direct boot ABI...\n\
+Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)\n\
+SMP OK (online=4/4 CPUs)\n\
+  [R3-TRACE] pid=4 ep=1 event=0x6030 args=[0x0, 0x0, 0x0, 0x0]\n\
+  [R3-TRACE] pid=1 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]\n\
+[INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=40, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=150)\n"
         );
-        let rep = audit_log(two_boot_m4, &opts);
+        let mut opts_m4 = default_opts();
+        opts_m4.expect_milestone = Some("M4".to_owned());
+        let rep = audit_log(&two_boot, &opts_m4);
         assert!(rep.passed(), "violations: {:?}", rep.violations);
-        assert_eq!(rep.events, 4);
-        assert_eq!(rep.faults, 1);
-        assert_eq!(rep.core_recoveries, 0);
-        assert_eq!(rep.leaked_frames, Some(0));
+        assert!(!rep.htrace.seen, "cold reboot must reset htrace state");
+        assert!(!rep.signed_boot, "cold reboot must reset signed_boot state");
+
+        // Expecting M7 on the two-boot log where Boot 2 is M4 must FAIL!
+        let mut opts_m7 = default_opts();
+        opts_m7.expect_milestone = Some("M7".to_owned());
+        assert!(!audit_log(&two_boot, &opts_m7).passed());
+    }
+
+    #[test]
+    fn valid_m7_log_passes_and_renders_ascii_quantize_and_json() {
+        let mut opts = default_opts();
+        opts.expect_milestone = Some("M7".to_owned());
+        opts.format = OutputFormat::Text;
+
+        let rep = audit_log(SAMPLE_M7_LOG, &opts);
+        assert!(rep.passed(), "violations: {:?}", rep.violations);
+        assert_eq!(rep.milestone.as_deref(), Some("M7"));
+        assert_eq!(rep.milestone_gates, Some(4));
+        assert_eq!(rep.htrace.foreign_leaks, Some(0));
+        assert_eq!(rep.htrace.hotswap_ok, Some(true));
+        assert_eq!(rep.htrace.hotswap_unit_len, Some(0x180));
+        assert_eq!(rep.htrace.config_denied, Some(true));
+        assert_eq!(rep.htrace.revoked_drain_status, Some(2));
+        assert_eq!(rep.htrace.revoked_config_status, Some(2));
+        assert_eq!(rep.htrace.final_mask, Some(0));
+
+        let text = rep.render_text();
+        assert!(text.contains("quantize [v1] syscall:exit"));
+        assert!(text.contains("quantize [v2] ipc:send"));
+        assert!(text.contains("------------- Distribution -------------"));
+        assert!(text.contains("|@@@@@"));
+
+        let json = rep.render_json();
+        assert!(json.contains("\"htrace\": {"));
+        assert!(json.contains("\"hotswap_ok\": true"));
+        assert!(json.contains("\"foreign_leaks\": 0"));
+        assert!(json.contains("\"config_denied\": true"));
+    }
+
+    #[test]
+    fn m7_rejects_forged_pid_duplicates_overflow_minmax_and_bucket_mismatch() {
+        let mut opts = default_opts();
+        opts.expect_milestone = Some("M7".to_owned());
+
+        // 1. Forged-PID `0x8104` (scope_proof from pid=3 instead of pid=1) MUST fail!
+        let forged_scope = SAMPLE_M7_LOG.replace(
+            "pid=1 ep=1 event=0x8104",
+            "pid=3 ep=1 event=0x8104",
+        );
+        let r_forge1 = audit_log(&forged_scope, &opts);
+        assert!(!r_forge1.passed());
+        assert!(
+            r_forge1
+                .violations
+                .iter()
+                .any(|v| v.contains("forged HTrace scope_proof"))
+        );
+
+        // 2. Forged-PID `0x8103` (hotswap from pid=3 instead of pid=12) MUST fail!
+        let forged_hs = SAMPLE_M7_LOG.replace(
+            "pid=12 ep=1 event=0x8103",
+            "pid=3 ep=1 event=0x8103",
+        );
+        let r_forge2 = audit_log(&forged_hs, &opts);
+        assert!(!r_forge2.passed());
+        assert!(
+            r_forge2
+                .violations
+                .iter()
+                .any(|v| v.contains("forged HTrace hotswap"))
+        );
+
+        // 3. Duplicate singleton `init` (0x8100) MUST fail!
+        let dup_init = format!(
+            "{SAMPLE_M7_LOG}  [R3-TRACE] pid=1 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]\n"
+        );
+        let r_dup = audit_log(&dup_init, &opts);
+        assert!(!r_dup.passed());
+        assert!(
+            r_dup
+                .violations
+                .iter()
+                .any(|v| v.contains("duplicate HTrace init"))
+        );
+
+        // 4. Duplicate singleton `revocation` (0x8105) MUST fail!
+        let dup_rev = format!(
+            "{SAMPLE_M7_LOG}  [R3-TRACE] pid=1 ep=1 event=0x8105 args=[0xc, 0x2, 0x2, 0x0]\n"
+        );
+        let r_dup_rev = audit_log(&dup_rev, &opts);
+        assert!(!r_dup_rev.passed());
+        assert!(
+            r_dup_rev
+                .violations
+                .iter()
+                .any(|v| v.contains("duplicate HTrace revocation"))
+        );
+
+        // 5. Bucket accumulation overflow (`checked_add`) MUST fail without panic!
+        let ovf_log = SAMPLE_M7_LOG.replace(
+            "event=0x8102 args=[0x100000101, 0x8, 0x6, 0x1e]",
+            "event=0x8102 args=[0x100000101, 0x8, 0xffffffffffffffff, 0x1e]\n  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x2, 0x1e]",
+        );
+        let r_ovf = audit_log(&ovf_log, &opts);
+        assert!(!r_ovf.passed());
+        assert!(
+            r_ovf
+                .violations
+                .iter()
+                .any(|v| v.contains("overflow"))
+        );
+
+        // 6. `min > max` in summary MUST fail!
+        let bad_minmax = SAMPLE_M7_LOG.replace(
+            "event=0x8101 args=[0x100000101, 0x1e, 0x90, 0x1100]",
+            "event=0x8101 args=[0x100000101, 0x1e, 0x2000, 0x100]",
+        );
+        let r_mm = audit_log(&bad_minmax, &opts);
+        assert!(!r_mm.passed());
+        assert!(r_mm.violations.iter().any(|v| v.contains("min")));
+
+        // 7. `bucket_sum != summary.count` MUST fail!
+        let bad_bsum = SAMPLE_M7_LOG.replace(
+            "event=0x8102 args=[0x200000200, 0xb, 0x2, 0x8]",
+            "event=0x8102 args=[0x200000200, 0xb, 0x3, 0x8]",
+        );
+        let r_bsum = audit_log(&bad_bsum, &opts);
+        assert!(!r_bsum.passed());
+        assert!(r_bsum.violations.iter().any(|v| v.contains("bucket sum mismatch")));
+
+        // 8. Invalid active_mask > 0x7F, online_cpus == 0, ring_cap == 0, bad hotswap!
+        let bad_mask = SAMPLE_M7_LOG.replace(
+            "event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]",
+            "event=0x8100 args=[0x0, 0x80, 0x0, 0x0]",
+        );
+        let r_mask = audit_log(&bad_mask, &opts);
+        assert!(!r_mask.passed());
+        assert!(r_mask.violations.iter().any(|v| v.contains("active_mask")));
+        assert!(r_mask.violations.iter().any(|v| v.contains("online_cpus")));
+        assert!(r_mask.violations.iter().any(|v| v.contains("ring_cap")));
+
+        let bad_hs = SAMPLE_M7_LOG.replace(
+            "event=0x8103 args=[0x1, 0x2, 0x180, 0x1]",
+            "event=0x8103 args=[0x1, 0x3, 0x0, 0x1]",
+        );
+        let r_bhs = audit_log(&bad_hs, &opts);
+        assert!(!r_bhs.passed());
+        assert!(r_bhs.violations.iter().any(|v| v.contains("hotswap")));
+    }
+
+    #[test]
+    fn binary_replay_supports_probe_events_agg_summary_agg_full_and_rejects_corrupt() {
+        // 1. Raw ProbeEvent (64 B) stream
+        let mut ev1 = ProbeEvent::new(
+            ProbeProvider::SYSCALL,
+            probe_id::SYSCALL_EXIT,
+            ProcessId(3),
+            DomainId(3),
+            [1, 0, 256, 0],
+        );
+        ev1.timestamp_tsc = 1000;
+        let mut ev2 = ProbeEvent::new(
+            ProbeProvider::IPC,
+            probe_id::IPC_SEND,
+            ProcessId(3),
+            DomainId(3),
+            [0, 64, 0xE001, 0],
+        );
+        ev2.timestamp_tsc = 2000;
+        let mut raw_events = Vec::new();
+        raw_events.extend_from_slice(&ev1.to_bytes());
+        raw_events.extend_from_slice(&ev2.to_bytes());
+
+        let rep_ev = audit_binary(&raw_events, BinaryKind::Auto);
+        assert!(rep_ev.passed(), "violations: {:?}", rep_ev.violations);
+        assert_eq!(rep_ev.events, 2);
+        assert_eq!(rep_ev.pids, vec![3]);
+        assert_eq!(rep_ev.htrace.summaries.len(), 2);
+        assert!(rep_ev.render_text().contains("syscall:exit"));
+        assert!(rep_ev.render_text().contains("ipc:send"));
+
+        // 2. Raw AggEntry full (552 B) & summary (40 B)
+        let mut tbl = AggregationTable::new();
+        assert!(tbl.record(probe_id::SYSCALL_EXIT as u64, 128));
+        assert!(tbl.record(probe_id::SYSCALL_EXIT as u64, 512));
+        let entry = AggEntry {
+            key: probe_id::SYSCALL_EXIT as u64,
+            stats: *tbl.get(probe_id::SYSCALL_EXIT as u64).unwrap(),
+        };
+        let mut full_buf = [0u8; AGG_ENTRY_WIRE_SIZE];
+        entry.encode_full(&mut full_buf).unwrap();
+        let rep_full = audit_binary(&full_buf, BinaryKind::Full);
+        assert!(rep_full.passed(), "violations: {:?}", rep_full.violations);
+        assert_eq!(rep_full.htrace.summaries.len(), 1);
+        assert_eq!(rep_full.htrace.summaries[0].count, 2);
+        assert!(rep_full.render_text().contains("quantize [bin-full] syscall:exit"));
+
+        let mut sum_buf = [0u8; AGG_SUMMARY_WIRE_SIZE];
+        entry.encode_summary(&mut sum_buf).unwrap();
+        let rep_sum = audit_binary(&sum_buf, BinaryKind::Summary);
+        assert!(rep_sum.passed(), "violations: {:?}", rep_sum.violations);
+        assert_eq!(rep_sum.htrace.summaries[0].min, 128);
+        assert_eq!(rep_sum.htrace.summaries[0].max, 512);
+
+        // 3. Framed mixed binary stream (`HTRACE01`)
+        let mut framed = Vec::new();
+        framed.extend_from_slice(BINARY_FRAME_MAGIC);
+        framed.push(BINARY_TAG_PROBE_EVENT);
+        framed.extend_from_slice(&ev1.to_bytes());
+        framed.push(BINARY_TAG_AGG_FULL);
+        framed.extend_from_slice(&full_buf);
+        let rep_framed = audit_binary(&framed, BinaryKind::Auto);
+        assert!(rep_framed.passed(), "violations: {:?}", rep_framed.violations);
+        assert_eq!(rep_framed.events, 2);
+
+        // 4. Negative binary cases: empty, truncated, corrupt AggEntry (min > max)
+        assert!(!audit_binary(&[], BinaryKind::Auto).passed());
+        assert!(!audit_binary(&raw_events[..63], BinaryKind::Events).passed());
+        let mut bad_full = full_buf;
+        bad_full[24..32].copy_from_slice(&9999u64.to_le_bytes()); // min > max
+        assert!(!audit_binary(&bad_full, BinaryKind::Full).passed());
     }
 }

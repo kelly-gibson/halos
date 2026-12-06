@@ -15,11 +15,12 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 use core::pin::pin;
 
-use halos_abi::{FrameHeader, HandleKind, StartRecord, TraceLevel};
+use halos_abi::syscall::cap_invoke;
+use halos_abi::{CapSlot, FrameHeader, HandleKind, StartRecord, SyscallStatus, TraceLevel};
 use halos_rt::{
     ProcessArena, Reactor, SingleThreadStatic, SyscallEndpointPoller, endpoint_recv,
     find_handle_nth, init_process_arena, parse_start_record, syscall_send, syscall_trace,
-    syscall_yield,
+    syscall_trace_configure, syscall_trace_drain, syscall_yield,
 };
 
 halos_rt::halos_note_native!(64, 0);
@@ -27,13 +28,18 @@ halos_rt::halos_entry_native!(echo_main);
 
 const ECHO_PING_TAG: u32 = 0xE001;
 const ECHO_PONG_TAG: u32 = 0xE002;
+const ECHO_SCOPE_PROOF_TAG: u32 = 0xE007;
+const ECHO_SCOPE_PROOF_REPLY_TAG: u32 = 0xE008;
 const ECHO_FAULT_TAG: u32 = 0xE0FF;
 
 const TRACE_ECHO_STATE0_POLL: u32 = 0x3001;
 const TRACE_ECHO_PONG: u32 = 0x3002;
+const TRACE_ECHO_SCOPE_USDT: u32 = 0x3070;
 const TRACE_ECHO_FAULT_TRIGGER: u32 = 0x30FF;
 
 const MAX_ECHO_PAYLOAD: usize = 2048;
+const SCOPE_DRAIN_EVENTS: usize = 32;
+const PROBE_EVENT_BYTES: usize = 64;
 
 static PROCESS_ARENA_SLOT: SingleThreadStatic<Option<ProcessArena>> =
     SingleThreadStatic::new(None);
@@ -41,6 +47,8 @@ static RX_BUF: SingleThreadStatic<[u8; MAX_ECHO_PAYLOAD]> =
     SingleThreadStatic::new([0u8; MAX_ECHO_PAYLOAD]);
 static TX_BUF: SingleThreadStatic<[u8; MAX_ECHO_PAYLOAD + 4]> =
     SingleThreadStatic::new([0u8; MAX_ECHO_PAYLOAD + 4]);
+static SCOPE_DRAIN_BUF: SingleThreadStatic<[u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]> =
+    SingleThreadStatic::new([0u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -158,6 +166,84 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
                         TraceLevel::Info,
                         &[counter, copy_len as u64, heap_start, 0],
                     );
+                }
+                ECHO_SCOPE_PROOF_TAG => {
+                    if len < 12 {
+                        continue;
+                    }
+                    let trace_slot = CapSlot(u32::from_le_bytes([
+                        rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3],
+                    ]));
+                    let expected_pid = u64::from_le_bytes([
+                        rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7], rx_buf[8], rx_buf[9],
+                        rx_buf[10], rx_buf[11],
+                    ]);
+
+                    // Emit own-PID USDT probes to guarantee non-empty process-scoped capture.
+                    for seq in 1..=3u64 {
+                        let _ = syscall_trace(
+                            TRACE_ECHO_SCOPE_USDT,
+                            TraceLevel::Info,
+                            &[seq, seq * 64, expected_pid, 0],
+                        );
+                    }
+
+                    // 1. Prove Process-scoped TraceCap is denied TRACE_CONFIGURE.
+                    let config_status = match syscall_trace_configure(
+                        trace_slot,
+                        cap_invoke::TRACE_CONFIGURE_QUERY,
+                        None,
+                    ) {
+                        Ok(_) => SyscallStatus::Ok as u32,
+                        Err(st) => st as u32,
+                    };
+
+                    // 2. Drain and audit every event's PID field (offset 8..16 in 64B ProbeEvent).
+                    let scope_buf = unsafe { SCOPE_DRAIN_BUF.get_mut() };
+                    let mut drain_status = SyscallStatus::Ok as u32;
+                    let mut own_events = 0u32;
+                    let mut foreign_leaks = 0u32;
+                    let mut total_events = 0u32;
+                    for _ in 0..4 {
+                        match syscall_trace_drain(trace_slot, scope_buf, SCOPE_DRAIN_EVENTS, None) {
+                            Ok((written, _missed)) => {
+                                let n = (written as usize).min(SCOPE_DRAIN_EVENTS);
+                                if n == 0 {
+                                    break;
+                                }
+                                for i in 0..n {
+                                    let off = i * PROBE_EVENT_BYTES;
+                                    let evt_pid = u64::from_le_bytes([
+                                        scope_buf[off + 8],
+                                        scope_buf[off + 9],
+                                        scope_buf[off + 10],
+                                        scope_buf[off + 11],
+                                        scope_buf[off + 12],
+                                        scope_buf[off + 13],
+                                        scope_buf[off + 14],
+                                        scope_buf[off + 15],
+                                    ]);
+                                    total_events = total_events.saturating_add(1);
+                                    if evt_pid == expected_pid {
+                                        own_events = own_events.saturating_add(1);
+                                    } else {
+                                        foreign_leaks = foreign_leaks.saturating_add(1);
+                                    }
+                                }
+                            }
+                            Err(st) => {
+                                drain_status = st as u32;
+                                break;
+                            }
+                        }
+                    }
+
+                    tx_buf[0..4].copy_from_slice(&drain_status.to_le_bytes());
+                    tx_buf[4..8].copy_from_slice(&config_status.to_le_bytes());
+                    tx_buf[8..12].copy_from_slice(&own_events.to_le_bytes());
+                    tx_buf[12..16].copy_from_slice(&foreign_leaks.to_le_bytes());
+                    tx_buf[16..20].copy_from_slice(&total_events.to_le_bytes());
+                    let _ = syscall_send(reply_ep, ECHO_SCOPE_PROOF_REPLY_TAG, &tx_buf[..20]);
                 }
                 ECHO_FAULT_TAG => {
                     let _ = syscall_trace(

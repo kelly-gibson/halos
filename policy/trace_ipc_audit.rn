@@ -1,0 +1,57 @@
+// HALOS v0.5.0 HTrace Probe Script v2 (policy/trace_ipc_audit.rn)
+//
+// AOT-compiled into BLAKE3-verified `trace_v2.unit` via `tools/halos-runec`
+// and hot-swapped LIVE into Ring-3 `services/trace-svc` (zero process restart).
+//
+// Focus: IPC (`ipc:send`/`ipc:recv`/`ipc:park`), CAP (`cap:mint`/`cap:rebind`/`cap:deny`),
+// and LIFECYCLE probes. Ignores SYSCALL and USDT noise by returning `< 0`.
+
+const PROVIDER_IPC: i64 = 2;
+const PROVIDER_CAP: i64 = 8;
+const PROVIDER_LIFECYCLE: i64 = 32;
+const HTRACE_SAMPLE_RECORD_V2: i64 = 0x9002;
+const TRACE_LEVEL_INFO: i64 = 2;
+
+state matched_v2: i64 = 0;
+
+fn probe_metric(provider: i64, probe_id: i64, pid: i64, arg0: i64, arg1: i64, arg2: i64) {
+    if pid <= 0 {
+        return -1;
+    }
+    if provider == PROVIDER_IPC {
+        if arg1 > 0 {
+            return arg1;
+        }
+        return 1;
+    }
+    if provider == PROVIDER_CAP {
+        if arg0 > 0 {
+            return arg0;
+        }
+        return 1;
+    }
+    if provider == PROVIDER_LIFECYCLE {
+        if arg0 > 0 {
+            return arg0;
+        }
+        return 1;
+    }
+    return -1;
+}
+
+fn on_event(ev) {
+    let metric = probe_metric(
+        ev.kind,
+        ev.fault_kind,
+        ev.pid,
+        ev.epoch,
+        ev.group_id,
+        ev.timestamp
+    );
+    if metric >= 0 {
+        matched_v2 += 1;
+        trace(HTRACE_SAMPLE_RECORD_V2, TRACE_LEVEL_INFO, ev.fault_kind, metric, ev.kind, matched_v2);
+        return Decision::Restart(ev.fault_kind, 2);
+    }
+    return Decision::Ignore;
+}
