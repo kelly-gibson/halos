@@ -12,7 +12,9 @@
 //! - `SYSCALL` loads `CS = 0x08`, `SS = 0x10`
 //! - `SYSRETQ` loads `CS = (0x10 + 16) | 3 = 0x23`, `SS = (0x10 + 8) | 3 = 0x1B`
 
-use core::ptr::addr_of;
+use core::cell::UnsafeCell;
+use core::ptr::{addr_of, addr_of_mut};
+use core::sync::atomic::{Ordering, compiler_fence};
 use lazy_static::lazy_static;
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
@@ -72,29 +74,21 @@ pub struct Selectors {
     pub tss: SegmentSelector,
 }
 
-lazy_static! {
-    static ref TSS: TaskStateSegment = {
-        let mut tss = TaskStateSegment::new();
-        let rsp0_top = unsafe {
-            let start = addr_of!(RING0_RSP0_STACK.0) as u64;
-            VirtAddr::new((start + KERNEL_STACK_SIZE as u64) & !0xFu64)
-        };
-        let df_top = unsafe {
-            let start = addr_of!(DOUBLE_FAULT_STACK.0) as u64;
-            VirtAddr::new((start + DOUBLE_FAULT_STACK_SIZE as u64) & !0xFu64)
-        };
-        tss.privilege_stack_table[0] = rsp0_top;
-        tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = df_top;
-        tss
-    };
+struct SyncTss(UnsafeCell<TaskStateSegment>);
 
+// SAFETY: Mutated only during single-core boot init or with IRQs masked via `set_rsp0`.
+unsafe impl Sync for SyncTss {}
+
+static TSS: SyncTss = SyncTss(UnsafeCell::new(TaskStateSegment::new()));
+
+lazy_static! {
     static ref GDT: (GlobalDescriptorTable, Selectors) = {
         let mut gdt = GlobalDescriptorTable::new();
         let kernel_code = gdt.append(Descriptor::kernel_code_segment());
         let kernel_data = gdt.append(Descriptor::kernel_data_segment());
         let user_data = gdt.append(Descriptor::user_data_segment());
         let user_code = gdt.append(Descriptor::user_code_segment());
-        let tss = gdt.append(Descriptor::tss_segment(&TSS));
+        let tss = gdt.append(unsafe { Descriptor::tss_segment_unchecked(TSS.0.get()) });
         (
             gdt,
             Selectors {
@@ -108,9 +102,45 @@ lazy_static! {
     };
 }
 
+/// Update `TSS.RSP0` (Ring-3 -> Ring-0 interrupt/exception stack top) and return the previous value.
+///
+/// # Safety
+/// Must be called with local interrupts masked (`IF = 0`), and `new_rsp0` must be a
+/// 16-byte-aligned higher-half kernel stack top mapped in every active user `CR3`.
+#[inline]
+pub unsafe fn set_rsp0(new_rsp0: u64) -> u64 {
+    debug_assert_eq!(new_rsp0 % 16, 0, "TSS RSP0 must be 16-byte aligned");
+    unsafe {
+        // TaskStateSegment is #[repr(C, packed(4))] (RSP0 at offset 4), so use
+        // raw unaligned pointer reads/writes with compiler_fence (zero &mut TSS aliasing).
+        let rsp0_ptr = addr_of_mut!((*TSS.0.get()).privilege_stack_table[0]);
+        let prev = rsp0_ptr.read_unaligned().as_u64();
+        rsp0_ptr.write_unaligned(VirtAddr::new(new_rsp0));
+        compiler_fence(Ordering::SeqCst);
+        prev
+    }
+}
+
 /// Load the HALOS 64-bit GDT, reload segment registers + TSS, and program
 /// `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` / `IA32_TSC_AUX` for BSP (`core_id = 0`).
 pub fn init() -> Selectors {
+    unsafe {
+        let rsp0_top = {
+            let start = addr_of!(RING0_RSP0_STACK.0) as u64;
+            VirtAddr::new((start + KERNEL_STACK_SIZE as u64) & !0xFu64)
+        };
+        let df_top = {
+            let start = addr_of!(DOUBLE_FAULT_STACK.0) as u64;
+            VirtAddr::new((start + DOUBLE_FAULT_STACK_SIZE as u64) & !0xFu64)
+        };
+        let rsp0_ptr = addr_of_mut!((*TSS.0.get()).privilege_stack_table[0]);
+        let ist_ptr =
+            addr_of_mut!((*TSS.0.get()).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize]);
+        rsp0_ptr.write_unaligned(rsp0_top);
+        ist_ptr.write_unaligned(df_top);
+        compiler_fence(Ordering::SeqCst);
+    }
+
     GDT.0.load();
     let sel = GDT.1;
 

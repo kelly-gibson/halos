@@ -193,8 +193,8 @@ pub extern "C" fn halos_syscall_dispatch(frame: &mut SyscallFrame) {
 /// Ring 3 triggers a hardware fault (`#PF`, `#UD`, `#GP`).
 ///
 /// # Safety
-/// - `user_cr3` must be a valid PML4 physical address that maps the kernel identity
-///   window (`PML4[0]`) and the user code/stack pages (`USER_ACCESSIBLE`).
+/// - `user_cr3` must be a valid PML4 physical address that maps the higher-half kernel
+///   entries (`PML4[256..512]`) and the user code/stack pages (`USER_ACCESSIBLE`).
 /// - `user_rip` and `user_rsp` must point to mapped Ring-3 code/stack that eventually
 ///   faults (e.g., `ud2` or guard-page access).
 pub unsafe fn run_ring3_until_fault(
@@ -205,6 +205,10 @@ pub unsafe fn run_ring3_until_fault(
     user_rip: u64,
     user_rsp: u64,
 ) -> Option<HardwareFaultRecord> {
+    assert!(
+        user_rip < (1u64 << 47) && user_rsp < (1u64 << 47),
+        "non-canonical Ring-3 RIP/RSP"
+    );
     unsafe {
         _halos_enter_ring3_catch_fault(
             pid.0,
@@ -322,6 +326,7 @@ _halos_syscall_entry:
 .Lsysret_non_canonical:
     /* Build Ring-3 IRETQ frame on kernel stack so any #GP on non-canonical RCX faults on kernel RSP */
     pop r10                 /* user RSP */
+    and r11, -0x7001        /* strip IOPL (0x3000) and NT (0x4000) before IRETQ */
     push 0x1B               /* USER_SS */
     push r10                /* user RSP */
     push r11                /* user RFLAGS */

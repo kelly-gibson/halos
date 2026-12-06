@@ -12,7 +12,8 @@ use halos_abi::{
 };
 use halos_cap::CapSecret;
 use halos_ipc::{
-    InvariantError, IpcError, KernelRuntime, MAX_PROCESSES, Priority, ProcessSnapshot, ProcessState,
+    EvictedWaiters, InvariantError, IpcError, KernelRuntime, MAX_PROCESSES, Priority,
+    ProcessSnapshot, ProcessState,
 };
 use halos_mem::{
     ConstructRequest, MemError, ProcessMemoryTable, StagedFrame,
@@ -20,12 +21,7 @@ use halos_mem::{
 };
 use halos_rt::FrameAllocator;
 
-use crate::arch::paging::{USER_PML4_1_BASE, X86PageMapper, X86PageTableRoot};
-
-/// Default x86_64 monotonic synthesized-VA base inside `PML4[1]` (disjoint from
-/// the `PML4[0]` supervisor identity map and typical `USER_PML4_1_BASE + 0x0040_0000`
-/// user code segments).
-pub const X86_SYNTH_VA_BASE: usize = USER_PML4_1_BASE + 0x1000_0000;
+use crate::arch::paging::{X86PageMapper, X86PageTableRoot};
 
 /// Unified error type returned by [`KernelCoordinator`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -86,6 +82,12 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         &self.runtime
     }
 
+    /// Mutably borrow the underlying [`KernelRuntime`].
+    #[inline]
+    pub fn runtime_mut(&mut self) -> &mut KernelRuntime {
+        &mut self.runtime
+    }
+
     /// Create a strictly domain-scoped IPC endpoint.
     #[inline]
     pub fn create_endpoint(
@@ -110,6 +112,12 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         self.runtime
             .create_bridged_endpoint(id, domain, peer_domain, epoch)?;
         Ok(())
+    }
+
+    /// Close an IPC endpoint and wake any evicted parked waiters onto the run queue.
+    #[inline]
+    pub fn close_endpoint(&mut self, id: EndpointId) -> Result<EvictedWaiters, KernelError> {
+        Ok(self.runtime.close_endpoint(id)?)
     }
 
     /// Pop the oldest pending [`KernelEvent`] destined for Sentinel-Core.
@@ -237,6 +245,13 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
     #[inline]
     pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
         self.runtime.dispatch_next()
+    }
+
+    /// Yield a `Running` process back to the FIFO tail of its priority queue in O(1).
+    #[inline]
+    pub fn yield_running(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), KernelError> {
+        self.runtime.yield_running(pid, epoch)?;
+        Ok(())
     }
 
     /// Copy read-only snapshots of all live processes into `out`, backing

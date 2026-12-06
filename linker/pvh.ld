@@ -1,59 +1,98 @@
-/* HALOS x86_64 Xen HVM/PVH Direct Boot ABI Linker Script.
+/* HALOS x86_64 Xen HVM/PVH Direct Boot ABI Linker Script (Higher-Half -2 GiB).
  *
- * Strictly non-overlapping, page-aligned PT_LOAD segments starting at 1 MiB
- * (0x0010_0000), plus PT_NOTE carrying `XEN_ELFNOTE_PHYS32_ENTRY` (`type = 18`).
+ * Physical layout (LMA) starts cleanly at 1 MiB (0x0010_0000) with strictly
+ * non-overlapping, page-aligned PT_LOAD segments plus PT_NOTE carrying
+ * `XEN_ELFNOTE_PHYS32_ENTRY` (`type = 18`).
+ *
+ * Virtual layout (VMA):
+ * - `.text.boot` + `.note.Xen` + `.bss.boot`: identity VMA == LMA at 0x0010_0000
+ *   (used exclusively during 32->64 long-mode bring-up, dropped when PML4[0] is cleared).
+ * - `.text`, `.rodata`, `.data`, `.bss` (including guard-bounded boot stack):
+ *   linked in the higher-half -2 GiB kernel window (`KERNEL_VMA = 0xFFFFFFFF80000000`)
+ *   with `LMA = VMA - KERNEL_VMA`.
  */
 
 ENTRY(_pvh_start32)
 
+KERNEL_VMA = 0xFFFFFFFF80000000;
+KERNEL_LMA = 0x00100000;
+
 PHDRS
 {
-    text   PT_LOAD FLAGS(5); /* R | X */
-    rodata PT_LOAD FLAGS(4); /* R */
-    data   PT_LOAD FLAGS(6); /* R | W */
-    note   PT_NOTE FLAGS(4); /* R */
+    boot     PT_LOAD FLAGS(5); /* R | X  (32-bit PVH entry trampoline) */
+    boot_bss PT_LOAD FLAGS(6); /* R | W  (temporary boot page tables) */
+    text     PT_LOAD FLAGS(5); /* R | X  (higher-half kernel code) */
+    rodata   PT_LOAD FLAGS(4); /* R      (higher-half kernel read-only data) */
+    data     PT_LOAD FLAGS(6); /* R | W  (higher-half kernel data + bss + guarded boot stack) */
+    note     PT_NOTE FLAGS(4); /* R      (XEN_ELFNOTE_PHYS32_ENTRY) */
 }
 
 SECTIONS
 {
-    . = 0x00100000;
-    _kernel_start = .;
+    . = KERNEL_LMA;
+    _kernel_phys_start = .;
 
-    .text : ALIGN(4096)
+    .text.boot : ALIGN(4096)
     {
         KEEP(*(.text.boot))
-        *(.text .text.*)
-    } :text
-
-    . = ALIGN(4096);
-    .rodata : ALIGN(4096)
-    {
-        *(.rodata .rodata.*)
-    } :rodata
+    } :boot
 
     .note.Xen : ALIGN(4)
     {
         KEEP(*(.note.Xen))
-    } :rodata :note
+    } :boot :note
 
     . = ALIGN(4096);
-    .data : ALIGN(4096)
+    .bss.boot : ALIGN(4096)
+    {
+        *(.bss.boot)
+        . = ALIGN(4096);
+    } :boot_bss
+
+    /* Advance VMA into higher-half (-2 GiB) while keeping LMA contiguous above boot tables */
+    . = KERNEL_VMA + ALIGN(4096);
+
+    .text : AT(ADDR(.text) - KERNEL_VMA) ALIGN(4096)
+    {
+        *(.text .text.*)
+    } :text
+    _text_start = ADDR(.text);
+    . = ALIGN(4096);
+    _text_end = .;
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA) ALIGN(4096)
+    {
+        *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
+    } :rodata
+    _rodata_start = ADDR(.rodata);
+    . = ALIGN(4096);
+    _rodata_end = .;
+
+    .data : AT(ADDR(.data) - KERNEL_VMA) ALIGN(4096)
     {
         *(.data .data.*)
         *(.got .got.*)
     } :data
+    _data_start = ADDR(.data);
 
-    .bss : ALIGN(4096)
+    .bss : AT(ADDR(.bss) - KERNEL_VMA) ALIGN(4096)
     {
         _bss_start = .;
-        *(.bss.boot)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4096);
+        _boot_stack_guard = .;
+        . += 4096;
+        _boot_stack_bottom = .;
+        . += 131072; /* 128 KiB guard-bounded boot stack */
+        _boot_stack_top = .;
+        . = ALIGN(4096);
         _bss_end = .;
     } :data
+    _data_end = .;
 
-    _kernel_end = .;
+    _kernel_phys_end = . - KERNEL_VMA;
 
     /DISCARD/ :
     {

@@ -24,7 +24,10 @@ use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, Pag
 use x86_64::structures::paging::PhysFrame as X86PhysFrame;
 use x86_64::PhysAddr;
 
+use crate::arch::apic;
+use crate::arch::context;
 use crate::arch::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS_RAW, KERNEL_SS_RAW};
+use crate::arch::uaccess;
 use crate::serial::{IrqSpinLock, serial_panic_write};
 use crate::{QemuExitCode, exit_qemu};
 
@@ -92,6 +95,15 @@ pub fn disarm_exec_context() {
     *ARMED_CTX.lock() = None;
 }
 
+/// Update `(pid, epoch)` on the currently armed execution context during a preemptive switch.
+#[inline]
+pub fn update_armed_identity(pid: ProcessId, epoch: Epoch) {
+    if let Some(ctx) = ARMED_CTX.lock().as_mut() {
+        ctx.pid = pid;
+        ctx.epoch = epoch;
+    }
+}
+
 /// Take the last captured [`HardwareFaultRecord`], if a hardware exception fired while armed.
 pub fn take_last_fault() -> Option<HardwareFaultRecord> {
     if !FAULT_CAPTURED.swap(false, Ordering::AcqRel) {
@@ -108,15 +120,39 @@ pub fn breakpoint_hits() -> u64 {
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
+        idt.divide_error.set_handler_fn(divide_error_handler);
         idt.breakpoint.set_handler_fn(breakpoint_handler);
+        idt.overflow.set_handler_fn(overflow_handler);
+        idt.bound_range_exceeded
+            .set_handler_fn(bound_range_exceeded_handler);
         idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
+        idt.device_not_available
+            .set_handler_fn(device_not_available_handler);
+        idt.segment_not_present
+            .set_handler_fn(segment_not_present_handler);
+        idt.stack_segment_fault
+            .set_handler_fn(stack_segment_fault_handler);
         idt.general_protection_fault
             .set_handler_fn(general_protection_handler);
         idt.page_fault.set_handler_fn(page_fault_handler);
+        idt.x87_floating_point
+            .set_handler_fn(x87_floating_point_handler);
+        idt.alignment_check
+            .set_handler_fn(alignment_check_handler);
+        idt.simd_floating_point
+            .set_handler_fn(simd_floating_point_handler);
         unsafe {
             idt.double_fault
                 .set_handler_fn(double_fault_handler)
                 .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+            idt[apic::TIMER_IRQ_VECTOR]
+                .set_handler_addr(VirtAddr::new(context::timer_irq_entry_addr()));
+            idt[apic::SPURIOUS_IRQ_VECTOR]
+                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
+            idt[apic::LEGACY_PIC1_SPURIOUS_VECTOR]
+                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
+            idt[apic::LEGACY_PIC2_SPURIOUS_VECTOR]
+                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
         }
         idt
     };
@@ -127,12 +163,23 @@ pub fn init() {
     IDT.load();
 }
 
+fn fatal_halt(args: core::fmt::Arguments) -> ! {
+    serial_panic_write(args);
+    exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
+    loop {
+        x86_64::instructions::hlt();
+    }
+}
+
 /// Common hardware fault-to-`FaultNotification` dispatcher.
 ///
-/// If an [`ArmedExecContext`] is present, consumes it atomically (guaranteeing exact-once
-/// stop semantics), constructs [`FaultNotification`], notifies any registered sink,
-/// restores `CR3 = ctx.kernel_cr3`, and rewrites `stack_frame` to return to Ring-0
-/// `(recover_rip, recover_rsp)`.
+/// Strictly gates on `CPL == 3` BEFORE touching `ARMED_CTX` so unhandled Ring-0
+/// faults panic cleanly rather than corrupting `SWAPGS` or locks. If an
+/// [`ArmedExecContext`] is present, consumes it atomically (exact-once stop
+/// semantics), restores `CR3 = ctx.kernel_cr3` and stops the LAPIC timer BEFORE
+/// invoking any registered sink, records [`HardwareFaultRecord`], and rewrites
+/// `stack_frame` to return to Ring-0 `(recover_rip, recover_rsp)`.
 ///
 /// Returns `true` if handled & recovered, or `false` if this is an unhandled kernel fault.
 fn dispatch_hardware_fault(
@@ -141,13 +188,25 @@ fn dispatch_hardware_fault(
     cr2: u64,
     error_code: u64,
 ) -> bool {
+    if (stack_frame.code_segment.0 & 0x3) != 3 {
+        return false;
+    }
+
     let ctx = match ARMED_CTX.lock().take() {
         Some(c) => c,
         None => return false,
     };
 
+    // Restore kernel boot page table and stop LAPIC timer BEFORE invoking sink(notification).
+    if ctx.kernel_cr3 != 0 {
+        let frame = X86PhysFrame::containing_address(PhysAddr::new(ctx.kernel_cr3));
+        unsafe {
+            Cr3::write(frame, Cr3Flags::empty());
+        }
+    }
+    apic::stop_timer();
+
     let rip = stack_frame.instruction_pointer.as_u64();
-    let from_ring3 = (stack_frame.code_segment.0 & 0x3) == 3;
     let notification = FaultNotification {
         pid: ctx.pid,
         epoch: ctx.epoch,
@@ -160,21 +219,13 @@ fn dispatch_hardware_fault(
         notification,
         cr2,
         error_code,
-        from_ring3,
+        from_ring3: true,
     });
     FAULT_CAPTURED.store(true, Ordering::Release);
 
     let sink = *FAULT_SINK.lock();
     if let Some(sink) = sink {
         sink(notification);
-    }
-
-    // Restore kernel boot page table if we faulted under a process CR3.
-    if ctx.kernel_cr3 != 0 {
-        let frame = X86PhysFrame::containing_address(PhysAddr::new(ctx.kernel_cr3));
-        unsafe {
-            Cr3::write(frame, Cr3Flags::empty());
-        }
     }
 
     // Redirect IRETQ back to Ring-0 recovery landing pad with clean flags (IF=0).
@@ -191,49 +242,102 @@ fn dispatch_hardware_fault(
     true
 }
 
+fn dispatch_or_fatal(
+    stack_frame: &mut InterruptStackFrame,
+    kind: FaultKind,
+    error_code: u64,
+    tag: &str,
+) {
+    if dispatch_hardware_fault(stack_frame, kind, 0, error_code) {
+        return;
+    }
+    fatal_halt(format_args!(
+        "[FATAL {}] Unhandled exception (err={:#x}) at RIP={:#x}\n{:#?}\n",
+        tag,
+        error_code,
+        stack_frame.instruction_pointer.as_u64(),
+        stack_frame
+    ));
+}
+
 extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {
     BREAKPOINT_HITS.fetch_add(1, Ordering::AcqRel);
 }
 
+extern "x86-interrupt" fn divide_error_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#DE");
+}
+
+extern "x86-interrupt" fn overflow_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#OF");
+}
+
+extern "x86-interrupt" fn bound_range_exceeded_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#BR");
+}
+
 extern "x86-interrupt" fn invalid_opcode_handler(mut stack_frame: InterruptStackFrame) {
-    if dispatch_hardware_fault(&mut stack_frame, FaultKind::IllegalInstruction, 0, 0) {
-        return;
-    }
-    serial_panic_write(format_args!(
-        "[FATAL #UD] Unhandled Invalid Opcode at RIP={:#x}\n{:#?}\n",
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame
-    ));
-    exit_qemu(QemuExitCode::Failed);
-    x86_64::instructions::interrupts::disable();
-    loop {
-        x86_64::instructions::hlt();
-    }
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#UD");
+}
+
+extern "x86-interrupt" fn device_not_available_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#NM");
+}
+
+extern "x86-interrupt" fn x87_floating_point_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#MF");
+}
+
+extern "x86-interrupt" fn simd_floating_point_handler(mut stack_frame: InterruptStackFrame) {
+    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#XM");
+}
+
+extern "x86-interrupt" fn segment_not_present_handler(
+    mut stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    dispatch_or_fatal(
+        &mut stack_frame,
+        FaultKind::CapabilityViolation,
+        error_code,
+        "#NP",
+    );
+}
+
+extern "x86-interrupt" fn stack_segment_fault_handler(
+    mut stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    dispatch_or_fatal(
+        &mut stack_frame,
+        FaultKind::CapabilityViolation,
+        error_code,
+        "#SS",
+    );
 }
 
 extern "x86-interrupt" fn general_protection_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
-    if dispatch_hardware_fault(
+    dispatch_or_fatal(
         &mut stack_frame,
         FaultKind::CapabilityViolation,
-        0,
         error_code,
-    ) {
-        return;
-    }
-    serial_panic_write(format_args!(
-        "[FATAL #GP] Unhandled General Protection Fault (err={:#x}) at RIP={:#x}\n{:#?}\n",
+        "#GP",
+    );
+}
+
+extern "x86-interrupt" fn alignment_check_handler(
+    mut stack_frame: InterruptStackFrame,
+    error_code: u64,
+) {
+    dispatch_or_fatal(
+        &mut stack_frame,
+        FaultKind::CapabilityViolation,
         error_code,
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame
-    ));
-    exit_qemu(QemuExitCode::Failed);
-    x86_64::instructions::interrupts::disable();
-    loop {
-        x86_64::instructions::hlt();
-    }
+        "#AC",
+    );
 }
 
 extern "x86-interrupt" fn page_fault_handler(
@@ -241,35 +345,41 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     let cr2 = Cr2::read_raw();
+    // Ring-0 uaccess #PF fixup table check: strictly requires CPL=0, CR2 within
+    // canonical user range [USER_VA_MIN, USER_VA_LIMIT), and non-instruction-fetch.
+    if (stack_frame.code_segment.0 & 0x3) == 0
+        && (halos_mem::USER_VA_MIN as u64..halos_abi::USER_VA_LIMIT).contains(&cr2)
+        && !error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH)
+    {
+        let fault_rip = stack_frame.instruction_pointer.as_u64();
+        if let Some(fixup_rip) = uaccess::lookup_fixup(fault_rip) {
+            unsafe {
+                let mut frame = stack_frame.as_mut();
+                frame.update(|val| {
+                    val.instruction_pointer = VirtAddr::new(fixup_rip);
+                });
+            }
+            return;
+        }
+    }
     if dispatch_hardware_fault(&mut stack_frame, FaultKind::PageFault, cr2, error_code.bits()) {
         return;
     }
-    serial_panic_write(format_args!(
+    fatal_halt(format_args!(
         "[FATAL #PF] Unhandled Page Fault at CR2={:#x}, err={:?}, RIP={:#x}\n{:#?}\n",
         cr2,
         error_code,
         stack_frame.instruction_pointer.as_u64(),
         stack_frame
     ));
-    exit_qemu(QemuExitCode::Failed);
-    x86_64::instructions::interrupts::disable();
-    loop {
-        x86_64::instructions::hlt();
-    }
 }
 
 extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) -> ! {
-    serial_panic_write(format_args!(
+    fatal_halt(format_args!(
         "[FATAL #DF] Double Fault (err={:#x})\n{:#?}\n",
-        error_code,
-        stack_frame
+        error_code, stack_frame
     ));
-    exit_qemu(QemuExitCode::Failed);
-    x86_64::instructions::interrupts::disable();
-    loop {
-        x86_64::instructions::hlt();
-    }
 }

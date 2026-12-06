@@ -11,7 +11,7 @@ MEM_MB="${HALOS_QEMU_MEM_MB:-256}"
 
 ACCEL="tcg"
 CPU="max"
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
+if [ "${HALOS_NO_KVM:-0}" != "1" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   ACCEL="kvm"
   CPU="host"
 fi

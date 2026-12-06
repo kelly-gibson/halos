@@ -1,0 +1,1224 @@
+//! Bare-metal Xen PVH kernel test suite (`cargo +nightly kernel-test`).
+//!
+//! Extracted from `src/main.rs` with shared manifest, Ring-3 stub, page-table,
+//! and worker-spawn helpers preserving full KVM + TCG hardware test coverage.
+
+use core::alloc::Layout;
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use halos_abi::privileged::{
+    ImageParsed, KernelCommand, ManifestBuf, ProgramAbi, Segment, SegmentPerms,
+};
+use halos_abi::wire::{WireCodec, WireReader, WireWriter};
+use halos_abi::{
+    CapSlot, DomainId, EndpointId, Epoch, ExecModel, FRAME_SIZE, FaultKind, FaultNotification,
+    FrameRef, HALOS_ELF_OSABI, HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI, KernelEvent, LifecycleState,
+    ProcessId, Protection, RecvMode, RegionId, ResourceBudget, ResumeContext, SyscallStatus,
+    VirtAddr,
+};
+use halos_berth::{HALOS_NOTE_ABI_TAG_NATIVE, parse_elf64};
+use halos_cap::{CSpace, CapAuthority, CapClass, CapError, CapSecret};
+use halos_ipc::{KernelRuntime, Priority, ProcessSnapshot, ProcessState, RecvOutcome};
+use halos_mem::{
+    ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper, ProcessMemoryTable,
+    SoftwarePageMapper, SoftwareRoot, StagedFrame, USER_VA_LIMIT,
+    construct_address_space_with_staging, read_virt_bytes,
+};
+use halos_rt::{FrameAllocator, ProcessArena};
+use halos_sentinel_core::{CoreController, CoreFactEvent, CorePolicyBounds};
+use halos_vfs_svc::crypto::crc32c;
+use halos_vfs_svc::store::{DomainVolume, FileId};
+use halos_vfs_svc::wal::{WalLog, WalOp, recover_domain};
+use spin::Mutex;
+use x86_64::registers::control::Cr3;
+use x86_64::structures::idt::PageFaultErrorCode;
+use x86_64::structures::paging::PageTableFlags;
+
+use crate::arch::context::{PreemptSlot, run_preemptive_round_robin};
+use crate::arch::entropy::{EntropySource, boot_cap_secret, try_seed_cap_secret};
+use crate::arch::idt::{self, HardwareFaultRecord};
+use crate::arch::paging::{
+    KERNEL_VMA_BASE, PHYS_MAP_BASE, X86PageMapper, X86PageTableRoot, active_cr3_phys,
+    alloc_guarded_kernel_stack, boot_cr3_phys, boot_stack_bottom_va, boot_stack_guard_va,
+    is_pml4_entry_present, kernel_data_start_va, kernel_rodata_start_va, kernel_text_start_va,
+    lookup_kernel_pte, phys_frame_allocator, pml4_entry_flags,
+};
+use crate::arch::syscall::{
+    dispatch_query_process_table, last_cap_pair, latest_trace_record, run_ring3_until_fault,
+    syscall_count,
+};
+use crate::arch::uaccess::{UaccessError, copy_from_user_in_cr3, copy_to_user_in_cr3};
+use crate::boot::boot_info::BootInfo;
+use crate::boot::pvh_info::HVM_MEMMAP_TYPE_RAM;
+use crate::kernel::{
+    CoreRecoveryContext, CoreRecoveryError, KernelCoordinator, MeasuredCoreImage,
+    recover_sentinel_core,
+};
+use crate::{PVH_START_INFO_PHYS, pvh_boot_info, serial_print, serial_println};
+
+const CODE_VA: u64 = 0x0040_0000;
+const DATA_VA: u64 = 0x0040_2000;
+const STACK_VA: u64 = 0x0041_0000;
+const STACK_TOP: u64 = STACK_VA + 4080;
+
+const DEFAULT_BUDGET: ResourceBudget = ResourceBudget {
+    arena_bytes: 4096,
+    stack_bytes: 0,
+    max_regions: 8,
+};
+
+const EMPTY_SNAPSHOT: ProcessSnapshot = ProcessSnapshot {
+    pid: ProcessId(0),
+    epoch: Epoch(0),
+    domain: DomainId(0),
+    state: ProcessState::Destroyed,
+    priority: Priority::DEFAULT,
+    entry_endpoint: None,
+};
+
+const EMPTY_MANIFEST: ManifestBuf = ManifestBuf::new(
+    ProcessId(0),
+    Epoch(0),
+    ProgramAbi::HalosNative { root_frame_size: 64, initial_state: 0 },
+    0,
+);
+
+/// Populate `out` in place (avoiding ~7.5 KiB `ManifestBuf` stack temporaries in debug builds)
+/// with one `ReadExecute` code segment at `code_va` and optional zeroed `ReadWrite` pages.
+fn fill_native_manifest(
+    out: &mut ManifestBuf,
+    pid: ProcessId,
+    epoch: Epoch,
+    code_va: u64,
+    code_len: u64,
+    rw_pages: &[u64],
+) {
+    *out = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::HalosNative { root_frame_size: 64, initial_state: 0 },
+        code_va,
+    );
+    out.push_segment(Segment {
+        virt_addr: code_va,
+        file_size: code_len,
+        mem_size: FRAME_SIZE as u64,
+        source_offset: 0,
+        perms: SegmentPerms::ReadExecute,
+    })
+    .unwrap();
+    for &va in rw_pages {
+        out.push_segment(Segment {
+            virt_addr: va,
+            file_size: 0,
+            mem_size: FRAME_SIZE as u64,
+            source_offset: 0,
+            perms: SegmentPerms::ReadWrite,
+        })
+        .unwrap();
+    }
+}
+
+fn default_construct_request<'a>(
+    pid: ProcessId,
+    epoch: Epoch,
+    manifest: &'a ManifestBuf,
+    image_bytes: &'a [u8],
+    ipc_endpoints: &'a [EndpointId],
+) -> ConstructRequest<'a> {
+    ConstructRequest {
+        pid,
+        epoch,
+        manifest,
+        budget: DEFAULT_BUDGET,
+        image_bytes,
+        install_caps: &[],
+        ipc_endpoints,
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    }
+}
+
+struct WorkerSpec<'a> {
+    pid: ProcessId,
+    epoch: Epoch,
+    domain: DomainId,
+    ep: EndpointId,
+    priority: Priority,
+    image: &'a [u8],
+    rw_pages: &'a [u64],
+    create_ep: bool,
+}
+
+fn spawn_coord_worker<const MAX_PROCS: usize>(
+    coord: &mut KernelCoordinator<MAX_PROCS>,
+    mapper: &mut X86PageMapper,
+    phys_alloc: &FrameAllocator,
+    manifest: &mut ManifestBuf,
+    staging: &mut [StagedFrame],
+    spec: &WorkerSpec<'_>,
+) -> u64 {
+    if spec.create_ep {
+        coord.create_endpoint(spec.ep, spec.domain, spec.epoch).unwrap();
+    }
+    coord.create_process_shell(spec.pid, spec.epoch, spec.domain, &[]).unwrap();
+    fill_native_manifest(manifest, spec.pid, spec.epoch, CODE_VA, spec.image.len() as u64, spec.rw_pages);
+    let req = default_construct_request(spec.pid, spec.epoch, manifest, spec.image, core::slice::from_ref(&spec.ep));
+    coord.construct_process(&req, mapper, phys_alloc, staging).unwrap();
+    coord.activate_process(spec.pid, spec.epoch, spec.ep, spec.priority).unwrap();
+    coord.memory().get(spec.pid, spec.epoch).unwrap().space.root.pml4_phys()
+}
+
+fn run_r3_fault(pid: ProcessId, epoch: Epoch, user_cr3: u64, msg: &str) -> HardwareFaultRecord {
+    unsafe { run_ring3_until_fault(pid, epoch, user_cr3, boot_cr3_phys(), CODE_VA, STACK_TOP) }.expect(msg)
+}
+
+fn unmap_and_free(
+    mapper: &mut X86PageMapper,
+    root: &mut X86PageTableRoot,
+    phys_alloc: &FrameAllocator,
+    vas: &[usize],
+) {
+    for &va in vas {
+        let f = mapper.unmap_page(root, VirtAddr(va)).unwrap().unwrap();
+        phys_alloc.free_frame(f);
+    }
+}
+
+/// Ring-3 stub: `movabs rax, addr; mov rax, [rax]` (13 bytes).
+fn stub_read_u64(addr: u64) -> [u8; 13] {
+    let mut s = [0u8; 13];
+    s[0..2].copy_from_slice(&[0x48, 0xB8]);
+    s[2..10].copy_from_slice(&addr.to_le_bytes());
+    s[10..13].copy_from_slice(&[0x48, 0x8B, 0x00]);
+    s
+}
+
+/// Ring-3 stub: `movabs rax, addr; mov qword ptr [rax], imm32` (17 bytes).
+fn stub_write_u64(addr: u64, imm32: u32) -> [u8; 17] {
+    let mut s = [0u8; 17];
+    s[0..2].copy_from_slice(&[0x48, 0xB8]);
+    s[2..10].copy_from_slice(&addr.to_le_bytes());
+    s[10..13].copy_from_slice(&[0x48, 0xC7, 0x00]);
+    s[13..17].copy_from_slice(&imm32.to_le_bytes());
+    s
+}
+
+/// Ring-3 stub: `movabs rax, target; jmp rax` (12 bytes).
+fn stub_jump_to(target: u64) -> [u8; 12] {
+    let mut s = [0u8; 12];
+    s[0..2].copy_from_slice(&[0x48, 0xB8]);
+    s[2..10].copy_from_slice(&target.to_le_bytes());
+    s[10..12].copy_from_slice(&[0xFF, 0xE0]);
+    s
+}
+
+/// Ring-3 preemption worker loop with `std` (`DF=1`), GPR (`r12`/`r13`/`rbx`), and SSE (`xmm0`)
+/// canary checks. Any `DF=1` Ring-0 copy corruption or GPR/FXSAVE clobber traps via `ud2`.
+fn build_preempt_worker_stub(canary: u64) -> [u8; 66] {
+    let mut s = [0u8; 66];
+    s[0..2].copy_from_slice(&[0x49, 0xBC]); // movabs r12, canary
+    s[2..10].copy_from_slice(&canary.to_le_bytes());
+    s[10..12].copy_from_slice(&[0x49, 0xBD]); // movabs r13, !canary
+    s[12..20].copy_from_slice(&(!canary).to_le_bytes());
+    s[20..22].copy_from_slice(&[0x48, 0xBB]); // movabs rbx, DATA_VA
+    s[22..30].copy_from_slice(&DATA_VA.to_le_bytes());
+    s[30..35].copy_from_slice(&[0x66, 0x49, 0x0F, 0x6E, 0xC4]); // movq xmm0, r12
+    // .Lloop (offset 35): set DF=1 every iteration as permanent `cld` regression guard!
+    s[35] = 0xFD; // std
+    s[36..39].copy_from_slice(&[0x48, 0xFF, 0x03]); // inc qword ptr [rbx]
+    s[39..44].copy_from_slice(&[0x66, 0x48, 0x0F, 0x7E, 0xC0]); // movq rax, xmm0
+    s[44..47].copy_from_slice(&[0x4C, 0x39, 0xE0]); // cmp rax, r12
+    s[47..49].copy_from_slice(&[0x75, 0x0F]); // jne .Lcorrupt (64)
+    s[49..52].copy_from_slice(&[0x4C, 0x89, 0xE8]); // mov rax, r13
+    s[52..55].copy_from_slice(&[0x48, 0xF7, 0xD0]); // not rax
+    s[55..58].copy_from_slice(&[0x4C, 0x39, 0xE0]); // cmp rax, r12
+    s[58..60].copy_from_slice(&[0x75, 0x04]); // jne .Lcorrupt (64)
+    s[60..62].copy_from_slice(&[0xF3, 0x90]); // pause
+    s[62..64].copy_from_slice(&[0xEB, 0xE3]); // jmp .Lloop (35)
+    s[64..66].copy_from_slice(&[0x0F, 0x0B]); // ud2
+    s
+}
+
+/// Ring-3 worker running `iterations` increments on `[DATA_VA]` (with `DF=1`), then `ud2` at +25.
+fn build_faulting_worker_stub(iterations: u32) -> [u8; 27] {
+    let mut s = [0u8; 27];
+    s[0..2].copy_from_slice(&[0x48, 0xBB]); // movabs rbx, DATA_VA
+    s[2..10].copy_from_slice(&DATA_VA.to_le_bytes());
+    s[10] = 0xB9; // mov ecx, iterations
+    s[11..15].copy_from_slice(&iterations.to_le_bytes());
+    s[15] = 0xFD; // std
+    s[16..19].copy_from_slice(&[0x48, 0xFF, 0x03]); // inc qword ptr [rbx]
+    s[19..21].copy_from_slice(&[0xF3, 0x90]); // pause
+    s[21..23].copy_from_slice(&[0xFF, 0xC9]); // dec ecx
+    s[23..25].copy_from_slice(&[0x75, 0xF7]); // jnz .Lloop (16)
+    s[25..27].copy_from_slice(&[0x0F, 0x0B]); // ud2
+    s
+}
+
+#[test_case]
+fn trivial_assertion() {
+    serial_print!("trivial_assertion... ");
+    assert_eq!(core::hint::black_box(1) + 1, 2);
+    serial_println!("[ok]");
+}
+
+#[test_case]
+fn pvh_start_info_and_memmap_valid() {
+    serial_print!("pvh_start_info_and_memmap_valid... ");
+    let info = pvh_boot_info().expect("PVH hvm_start_info must be valid");
+    assert!(info.version() >= 1);
+    let entries = info.memmap();
+    assert!(!entries.is_empty());
+    let ram_regions = entries.iter().filter(|e| e.entry_type == HVM_MEMMAP_TYPE_RAM).count();
+    assert!(ram_regions > 0);
+    let boot = BootInfo::from_pvh(&info, PVH_START_INFO_PHYS.load(Ordering::Acquire));
+    assert!(boot.total_usable_ram >= 64 * 1024 * 1024);
+    serial_println!("[ok] ({} RAM regions, {} MiB)", ram_regions, boot.total_usable_ram / (1024 * 1024));
+}
+
+#[test_case]
+fn halos_rt_frame_allocator_and_arena_in_pvh_guest() {
+    serial_print!("halos_rt_frame_allocator_and_arena_in_pvh_guest... ");
+    static BITMAP: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+    let alloc = FrameAllocator::new(&BITMAP, 100, &HINTS);
+    let f0 = alloc.alloc_frame_from(0).expect("frame 0");
+    let f1 = alloc.alloc_frame_from(0).expect("frame 1");
+    assert_ne!(f0, f1);
+    alloc.free_frame(f0);
+    assert_eq!(alloc.alloc_frame_from(0).expect("reused frame"), f0);
+
+    let mut backing = [0u8; 256];
+    let arena = ProcessArena::new(backing.as_mut_ptr(), backing.len());
+    let p1 = arena.alloc_raw(Layout::from_size_align(32, 16).unwrap());
+    let p2 = arena.alloc_raw(Layout::from_size_align(32, 16).unwrap());
+    assert!(!p1.is_null() && !p2.is_null() && p1 != p2);
+    assert_eq!((p1 as usize) % 16, 0);
+    assert_eq!((p2 as usize) % 16, 0);
+    serial_println!("[ok]");
+}
+
+#[test_case]
+fn halos_v050_end_to_end_pvh_lifecycle() {
+    serial_print!("halos_v050_end_to_end_pvh_lifecycle... ");
+
+    static ELF_IMG: Mutex<[u8; 0x1040]> = Mutex::new([0u8; 0x1040]);
+    static WIRE_BUF: Mutex<[u8; 4096]> = Mutex::new([0u8; 4096]);
+    static CORE_CTRL: Mutex<CoreController> = Mutex::new(CoreController::new(CorePolicyBounds::v0_5_default()));
+    static MAPPER: Mutex<SoftwarePageMapper<16, 32>> = Mutex::new(SoftwarePageMapper::new());
+    static MEM_TABLE: Mutex<ProcessMemoryTable<SoftwareRoot<32>, 4>> = Mutex::new(ProcessMemoryTable::new());
+    static IPC_RT: Mutex<KernelRuntime> = Mutex::new(KernelRuntime::new(CapSecret::new([0; 32])));
+    static VALIDATED_MANIFEST: Mutex<Option<ManifestBuf>> = Mutex::new(None);
+    static BITMAP: [AtomicU64; 1] = [AtomicU64::new(0)];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+
+    // Layout: Ehdr (0..64) | 2 Phdrs (64..176) | Note (176..208) | Code (0x1000..0x1040)
+    let mut img = ELF_IMG.lock();
+    img.fill(0);
+    img[0..4].copy_from_slice(b"\x7fELF");
+    img[4..8].copy_from_slice(&[2, 1, 1, HALOS_ELF_OSABI]);
+    img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    img[20..24].copy_from_slice(&1u32.to_le_bytes());
+    img[24..32].copy_from_slice(&CODE_VA.to_le_bytes());
+    img[32..40].copy_from_slice(&64u64.to_le_bytes());
+    img[52..54].copy_from_slice(&64u16.to_le_bytes());
+    img[54..56].copy_from_slice(&56u16.to_le_bytes());
+    img[56..58].copy_from_slice(&2u16.to_le_bytes());
+
+    let p0 = 64;
+    img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    img[p0 + 8..p0 + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    img[p0 + 16..p0 + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+    img[p0 + 24..p0 + 32].copy_from_slice(&CODE_VA.to_le_bytes());
+    img[p0 + 32..p0 + 40].copy_from_slice(&0x40u64.to_le_bytes());
+    img[p0 + 40..p0 + 48].copy_from_slice(&0x100u64.to_le_bytes());
+    img[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+    let p1 = 64 + 56;
+    img[p1..p1 + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
+    img[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes());
+    img[p1 + 8..p1 + 16].copy_from_slice(&176u64.to_le_bytes());
+    img[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes());
+    img[p1 + 40..p1 + 48].copy_from_slice(&32u64.to_le_bytes());
+    img[p1 + 48..p1 + 56].copy_from_slice(&4u64.to_le_bytes());
+
+    let n = 176;
+    img[n..n + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
+    img[n + 4..n + 8].copy_from_slice(&12u32.to_le_bytes());
+    img[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI.to_le_bytes());
+    img[n + 12..n + 18].copy_from_slice(HALOS_NOTE_NAME);
+    img[n + 20..n + 24].copy_from_slice(&HALOS_NOTE_ABI_TAG_NATIVE.to_le_bytes());
+    img[n + 24..n + 28].copy_from_slice(&64u32.to_le_bytes());
+    img[n + 28..n + 32].copy_from_slice(&0u32.to_le_bytes());
+    img[0x1000] = 0xC3;
+
+    let boot_secret = boot_cap_secret().expect("boot CapSecret initialized");
+    let auth = CapAuthority::new(boot_secret.clone());
+    let frame_alloc = FrameAllocator::new(&BITMAP, 16, &HINTS);
+    let initial_free = frame_alloc.free_frame_count();
+    let domain = DomainId(1);
+    let entry_ep = EndpointId(10);
+
+    #[inline(never)]
+    fn phase1_reserve(ctrl: &mut CoreController, auth: &CapAuthority, domain: DomainId, entry_ep: EndpointId) -> (ProcessId, Epoch) {
+        ctrl.topology_mut().create_domain(domain, false).unwrap();
+        let (pid, epoch, create_cmd) = ctrl.begin_start_program(domain, DEFAULT_BUDGET, entry_ep, &[]).unwrap();
+        assert!(matches!(create_cmd, KernelCommand::CreateProcess(_)));
+        let img_cap = auth.mint_authority(1, epoch, CapClass::IMAGE_READ);
+        let _ = ctrl.dispatch_parse_image(pid, epoch, img_cap).unwrap();
+        (pid, epoch)
+    }
+
+    #[inline(never)]
+    fn phase2_parse_and_wire(pid: ProcessId, epoch: Epoch, img: &[u8], wire: &mut [u8]) -> usize {
+        let parsed = parse_elf64(pid, epoch, img).expect("Berth must parse valid HalosNative ELF64");
+        assert_eq!(parsed.abi, ProgramAbi::HalosNative { root_frame_size: 64, initial_state: 0 });
+        let mut w = WireWriter::new(wire);
+        parsed.encode(&mut w).unwrap();
+        w.written().len()
+    }
+
+    #[inline(never)]
+    fn phase3_decode_and_validate(
+        ctrl: &mut CoreController,
+        pid: ProcessId,
+        epoch: Epoch,
+        wire: &[u8],
+        entry_ep: EndpointId,
+        out: &mut Option<ManifestBuf>,
+    ) {
+        let manifest = ManifestBuf::decode(&mut WireReader::new(wire)).unwrap();
+        assert_eq!(manifest.entry_point, CODE_VA);
+        let parsed_evt = ImageParsed { pid, epoch, manifest };
+        let cmd = ctrl.on_berth_image_parsed(&parsed_evt, &[], &[entry_ep]).unwrap();
+        assert!(matches!(cmd, KernelCommand::ConstructAddressSpace(_)));
+        *out = Some(parsed_evt.manifest);
+    }
+
+    let mut ctrl = CORE_CTRL.lock();
+    let (pid, epoch) = phase1_reserve(&mut ctrl, &auth, domain, entry_ep);
+    let mut manifest_slot = VALIDATED_MANIFEST.lock();
+    {
+        let mut wire = WIRE_BUF.lock();
+        let wire_len = phase2_parse_and_wire(pid, epoch, &*img, &mut *wire);
+        phase3_decode_and_validate(&mut ctrl, pid, epoch, &wire[..wire_len], entry_ep, &mut manifest_slot);
+    }
+    let validated_manifest = manifest_slot.as_ref().unwrap();
+
+    let mut mapper = MAPPER.lock();
+    let mut mem_table = MEM_TABLE.lock();
+    let req = default_construct_request(pid, epoch, validated_manifest, &*img, core::slice::from_ref(&entry_ep));
+    let mut staging = [StagedFrame::EMPTY; 16];
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space_with_staging(
+        &req, &mut *mem_table, &mut *mapper, &frame_alloc, &auth, &mut staging, &mut cspace,
+    ).expect("atomic constructor must succeed");
+    assert_eq!(cspace.len(), 2);
+    let ResumeContext::Stackless { frame: frame_ref } = resume else { panic!("expected stackless") };
+    let pm = mem_table.get(pid, epoch).expect("process memory committed");
+    let (_, prot) = mapper.lookup(&pm.space.root, VirtAddr(CODE_VA as usize)).expect("RX code page mapped");
+    assert_eq!(prot, Protection::ReadExecute);
+    assert!(frame_alloc.free_frame_count() < initial_free);
+
+    let mut rt = IPC_RT.lock();
+    rt.reseed_secret(boot_secret).unwrap();
+    rt.create_endpoint(entry_ep, domain, epoch).unwrap();
+    rt.create_process_shell(pid, epoch, domain, &[]).unwrap();
+    rt.commit_constructed(pid, epoch, ExecModel::Stackless { frame: frame_ref }, resume, &[], &[entry_ep]).unwrap();
+    let _ = ctrl.on_construct_committed(pid, epoch).unwrap();
+    rt.activate_process(pid, epoch, entry_ep).unwrap();
+    let (d_pid, d_epoch, _, is_state0) = rt.dispatch_next().expect("proactive state-0 poll");
+    assert_eq!((d_pid, d_epoch, is_state0), (pid, epoch, true));
+    ctrl.on_process_running(pid, epoch).unwrap();
+
+    rt.report_fault(pid, epoch, FaultKind::PageFault, CODE_VA, 42).unwrap();
+    assert_eq!(rt.processes().get(pid).unwrap().state, ProcessState::Faulted);
+    let evt = rt.pop_kernel_event().expect("exact-once FaultNotification");
+    assert!(rt.pop_kernel_event().is_none());
+    let fact = ctrl.on_kernel_event(&evt).unwrap();
+    assert!(matches!(fact, CoreFactEvent::ProcessFaulted { fault: FaultKind::PageFault, .. }));
+    assert_eq!(ctrl.topology().get_node(pid).unwrap().state, LifecycleState::Crashed);
+    assert!(rt.verify_invariants().is_ok());
+    assert!(ctrl.verify_invariants().is_ok());
+
+    let next_epoch = mem_table.destroy_process(pid, epoch, &mut *mapper, &frame_alloc).unwrap();
+    assert_eq!(next_epoch, epoch.checked_next().unwrap());
+    assert_eq!(frame_alloc.free_frame_count(), initial_free);
+    serial_println!("[ok] (Berth->Core->Constructor->IPC->Fault->Teardown)");
+}
+
+#[test_case]
+fn halos_vfs_svc_in_pvh_guest() {
+    serial_print!("halos_vfs_svc_in_pvh_guest... ");
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+    static VOL: Mutex<DomainVolume<64, 16, 8, 4>> = Mutex::new(DomainVolume::new(RegionId(7), Epoch(1)));
+    static RECOVERED: Mutex<DomainVolume<64, 16, 8, 4>> = Mutex::new(DomainVolume::new(RegionId(7), Epoch(1)));
+    static WAL_BUF: Mutex<[u8; 2048]> = Mutex::new([0u8; 2048]);
+
+    let mut payload = [0u8; 64];
+    payload[..17].copy_from_slice(b"halos-pvh-payload");
+    let mut tail_payload = [0u8; 64];
+    tail_payload[..16].copy_from_slice(b"uncommitted-tail");
+
+    let mut vol = VOL.lock();
+    let mut wal_bytes = WAL_BUF.lock();
+    let mut wal = WalLog::new(&mut *wal_bytes);
+
+    vol.write_file(FileId(1), &payload).unwrap();
+    wal.append_tx(RegionId(7), &[WalOp::WriteFile { file_id: FileId(1), data: payload }]).unwrap();
+    let expected_root = vol.merkle_root();
+    assert!(vol.scrub().is_clean());
+    assert!(vol.verify_invariants().is_ok());
+
+    wal.append_uncommitted_tx(RegionId(7), &[WalOp::WriteFile { file_id: FileId(2), data: tail_payload }]).unwrap();
+    let used = wal.len();
+
+    let mut rec = RECOVERED.lock();
+    let report = recover_domain(&mut *rec, &wal_bytes[..used]).unwrap();
+    assert_eq!(report.committed_txs, 1);
+    assert_eq!(rec.merkle_root(), expected_root);
+    assert!(rec.verify_invariants().is_ok());
+    serial_println!("[ok] (CRC32C+BLAKE3+Merkle+WAL)");
+}
+
+#[test_case]
+fn x86_hw_page_mapper_constructor_and_reclamation() {
+    serial_print!("x86_hw_page_mapper_constructor_and_reclamation... ");
+
+    let bp_before = idt::breakpoint_hits();
+    x86_64::instructions::interrupts::int3();
+    assert_eq!(idt::breakpoint_hits(), bp_before + 1);
+
+    let master_cr3 = boot_cr3_phys();
+    let (active_frame, _) = Cr3::read();
+    assert_eq!(active_frame.start_address().as_u64(), master_cr3);
+    for idx in 0..256 {
+        assert!(!is_pml4_entry_present(master_cr3, idx), "PML4[{}] must be empty", idx);
+    }
+    let dm_flags = pml4_entry_flags(master_cr3, 256).expect("PML4[256] direct-map");
+    assert!(dm_flags.contains(PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE));
+    assert!(!dm_flags.contains(PageTableFlags::USER_ACCESSIBLE));
+    let hi_flags = pml4_entry_flags(master_cr3, 511).expect("PML4[511] higher-half");
+    assert!(hi_flags.contains(PageTableFlags::PRESENT) && !hi_flags.contains(PageTableFlags::USER_ACCESSIBLE));
+
+    let (_, text_flags) = lookup_kernel_pte(kernel_text_start_va()).expect(".text mapped");
+    assert!(text_flags.contains(PageTableFlags::PRESENT) && !text_flags.contains(PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE | PageTableFlags::USER_ACCESSIBLE));
+    let (_, ro_flags) = lookup_kernel_pte(kernel_rodata_start_va()).expect(".rodata mapped");
+    assert!(ro_flags.contains(PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE));
+    assert!(!ro_flags.contains(PageTableFlags::WRITABLE) && !ro_flags.contains(PageTableFlags::USER_ACCESSIBLE));
+    for va in [kernel_data_start_va(), boot_stack_bottom_va()] {
+        let (_, f) = lookup_kernel_pte(va).expect("RW+NX kernel page mapped");
+        assert!(f.contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE));
+        assert!(!f.contains(PageTableFlags::USER_ACCESSIBLE));
+    }
+    assert!(lookup_kernel_pte(boot_stack_guard_va()).is_none(), "_boot_stack_guard MUST be unmapped");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    assert!(free_before > 1024);
+
+    static HW_MEM_TABLE: Mutex<ProcessMemoryTable<X86PageTableRoot, 4>> = Mutex::new(ProcessMemoryTable::new());
+    static HW_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let auth = CapAuthority::new(try_seed_cap_secret().unwrap().0);
+    let (pid, epoch) = (ProcessId(42), Epoch(1));
+    let mut manifest = HW_MANIFEST.lock();
+    fill_native_manifest(&mut manifest, pid, epoch, CODE_VA, 16, &[]);
+
+    let mut image = [0u8; 32];
+    image[0..6].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
+
+    let ep = EndpointId(9);
+    let req = default_construct_request(pid, epoch, &manifest, &image, core::slice::from_ref(&ep));
+    let mut table = HW_MEM_TABLE.lock();
+    let mut staging = [StagedFrame::EMPTY; 16];
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space_with_staging(
+        &req, &mut *table, &mut mapper, phys_alloc, &auth, &mut staging, &mut cspace,
+    ).expect("hardware X86PageMapper atomic constructor");
+    assert!(matches!(resume, ResumeContext::Stackless { .. }) && cspace.len() == 2);
+
+    let pm = table.get(pid, epoch).expect("committed in HW table");
+    let (code_frame, code_prot) = mapper.lookup(&pm.space.root, VirtAddr(CODE_VA as usize)).expect("RX code page");
+    assert_eq!(code_prot, Protection::ReadExecute);
+    assert!(pm.space.root.intermediate_frame_count() >= 3);
+
+    {
+        let mut probe_root = mapper.create_root().unwrap();
+        assert_eq!(mapper.map_page(&mut probe_root, VirtAddr(0), code_frame, Protection::ReadOnly), Err(MemError::InvalidVirtualAddress(0)));
+        assert_eq!(mapper.map_page(&mut probe_root, VirtAddr(USER_VA_LIMIT), code_frame, Protection::ReadOnly), Err(MemError::InvalidVirtualAddress(USER_VA_LIMIT as u64)));
+        mapper.destroy_root(probe_root);
+    }
+
+    let mut sr_bytes = [0u8; halos_mem::START_RECORD_BYTES];
+    read_virt_bytes(&mapper, &pm.space.root, pm.heap_range.start.0 as u64, &mut sr_bytes).unwrap();
+    let sr = halos_mem::decode_start_record_bytes(&sr_bytes).unwrap();
+    assert_eq!(halos_rt::parse_start_record(&sr).unwrap().handles().len(), 2);
+
+    assert_eq!(table.destroy_process(pid, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (4K W^X kernel + guard unmapped + PML4[0] user 0x400000 + 0 leaks)");
+}
+
+#[test_case]
+fn x86_ring3_syscall_and_ud_fault_to_notification() {
+    serial_print!("x86_ring3_syscall_and_ud_fault_to_notification... ");
+
+    static LIVE_IPC: Mutex<KernelRuntime> = Mutex::new(KernelRuntime::new(CapSecret::new([0; 32])));
+    static LIVE_CORE: Mutex<CoreController> = Mutex::new(CoreController::new(CorePolicyBounds::v0_5_default()));
+
+    fn forward_fault_to_runtime(note: FaultNotification) {
+        let _ = LIVE_IPC.lock().report_fault(note.pid, note.epoch, note.fault, note.instruction_pointer, note.timestamp);
+    }
+
+    let phys_alloc = phys_frame_allocator().unwrap();
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut root = mapper.create_root().unwrap();
+
+    let (code_va, stack_va) = (CODE_VA as usize, STACK_VA as usize);
+    let code_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    let stack_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    mapper.zero_frame(code_frame).unwrap();
+    mapper.zero_frame(stack_frame).unwrap();
+
+    #[rustfmt::skip]
+    let stub: &[u8] = &[
+        // Syscall 1: OpSelector::Trace (3)
+        0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00,             // [0..7]   mov rax, 3
+        0x48, 0xC7, 0xC7, 0xFE, 0xCA, 0x00, 0x00,             // [7..14]  mov rdi, 0xCAFE
+        0x48, 0xC7, 0xC6, 0x02, 0x00, 0x00, 0x00,             // [14..21] mov rsi, 2 (Info)
+        0x48, 0xC7, 0xC2, 0x11, 0x00, 0x00, 0x00,             // [21..28] mov rdx, 0x11
+        0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00,             // [28..35] mov r10, 0x22
+        0x49, 0xC7, 0xC0, 0x33, 0x00, 0x00, 0x00,             // [35..42] mov r8,  0x33
+        0x49, 0xC7, 0xC1, 0x44, 0x00, 0x00, 0x00,             // [42..49] mov r9,  0x44
+        0x0F, 0x05,                                           // [49..51] syscall
+        0x48, 0x3D, 0xFE, 0xCA, 0x00, 0x00,                   // [51..57] cmp rax, 0xCAFE
+        0x75, 0x50,                                           // [57..59] jne bad_path (139)
+        0x48, 0x85, 0xD2,                                     // [59..62] test rdx, rdx
+        0x75, 0x4B,                                           // [62..64] jnz bad_path (139)
+        // Syscall 2: OpSelector::CapInvoke (2) with 128-bit CapPair in (R10, R8)
+        0x48, 0xC7, 0xC0, 0x02, 0x00, 0x00, 0x00,             // [64..71] mov rax, 2
+        0x48, 0xC7, 0xC7, 0x07, 0x00, 0x00, 0x00,             // [71..78] mov rdi, 7
+        0x48, 0xC7, 0xC6, 0x09, 0x00, 0x00, 0x00,             // [78..85] mov rsi, 9
+        0x49, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // [85..95]  mov r10, 0x1122334455667788
+        0x49, 0xB8, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, // [95..105] mov r8,  0x99AABBCCDDEEFF00
+        0x0F, 0x05,                                           // [105..107] syscall
+        // Syscall 3 & 4: Privileged 0x101 and 0x106 denied from Ring 3
+        0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00, 0x0F, 0x05, // [107..116] mov rax, 0x101; syscall
+        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, 0x75, 0x11, // [116..122] cmp rdx, 6; jne 139
+        0x48, 0xC7, 0xC0, 0x06, 0x01, 0x00, 0x00, 0x0F, 0x05, // [122..131] mov rax, 0x106; syscall
+        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, 0x75, 0x02, // [131..137] cmp rdx, 6; jne 139
+        0x0F, 0x0B,                                           // [137..139] ud2
+        0xFA,                                                 // [139] bad_path: cli (#GP)
+    ];
+    assert_eq!(stub.len(), 140);
+    let ud2_rip = (code_va + stub.len() - 3) as u64;
+
+    mapper.write_frame(code_frame, 0, stub).unwrap();
+    mapper.map_page(&mut root, VirtAddr(code_va), code_frame, Protection::ReadExecute).unwrap();
+    mapper.map_page(&mut root, VirtAddr(stack_va), stack_frame, Protection::ReadWrite).unwrap();
+
+    let (domain, ep) = (DomainId(2), EndpointId(20));
+    let (pid, epoch) = {
+        let mut ctrl = LIVE_CORE.lock();
+        ctrl.topology_mut().create_domain(domain, false).unwrap();
+        let (pid, epoch, _) = ctrl.begin_start_program(domain, DEFAULT_BUDGET, ep, &[]).unwrap();
+        ctrl.topology_mut().transition_state(pid, LifecycleState::Parsing).unwrap();
+        ctrl.topology_mut().transition_state(pid, LifecycleState::Validated).unwrap();
+        let _ = ctrl.on_construct_committed(pid, epoch).unwrap();
+        ctrl.on_process_running(pid, epoch).unwrap();
+        (pid, epoch)
+    };
+    {
+        let mut rt = LIVE_IPC.lock();
+        rt.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+        rt.create_endpoint(ep, domain, epoch).unwrap();
+        rt.create_process_shell(pid, epoch, domain, &[]).unwrap();
+        let frame_ref = FrameRef { region: RegionId(1), offset: 0 };
+        rt.commit_constructed(pid, epoch, ExecModel::Stackless { frame: frame_ref }, ResumeContext::Stackless { frame: frame_ref }, &[], &[ep]).unwrap();
+        rt.activate_process(pid, epoch, ep).unwrap();
+        let _ = rt.dispatch_next().unwrap();
+    }
+
+    let sc_before = syscall_count();
+    idt::set_fault_sink(Some(forward_fault_to_runtime));
+    let fault = run_r3_fault(pid, epoch, root.pml4_phys(), "Ring-3 ud2 must trigger #UD");
+    idt::set_fault_sink(None);
+
+    assert_eq!(syscall_count(), sc_before + 4);
+    let rec = latest_trace_record().expect("TraceRecord emitted by Ring-3 SYSCALL");
+    assert_eq!((rec.event_id, rec.args()), (0xCAFE, &[0x11, 0x22, 0x33, 0x44][..]));
+    let cap_pair = last_cap_pair().expect("CapPair marshalled across R10/R8");
+    assert_eq!((cap_pair.lo, cap_pair.hi), (0x1122_3344_5566_7788, 0x99AA_BBCC_DDEE_FF00));
+
+    assert!(fault.from_ring3 && fault.notification.timestamp > 0);
+    assert_eq!(fault.notification.fault, FaultKind::IllegalInstruction);
+    assert_eq!(fault.notification.instruction_pointer, ud2_rip);
+
+    let evt = {
+        let mut rt = LIVE_IPC.lock();
+        assert_eq!(rt.processes().get(pid).unwrap().state, ProcessState::Faulted);
+        assert!(rt.verify_invariants().is_ok());
+        rt.pop_kernel_event().expect("exact-once KernelEvent::Fault")
+    };
+    let fact = LIVE_CORE.lock().on_kernel_event(&evt).unwrap();
+    assert!(matches!(fact, CoreFactEvent::ProcessFaulted { fault: FaultKind::IllegalInstruction, .. }));
+    assert_eq!(LIVE_CORE.lock().topology().get_node(pid).unwrap().state, LifecycleState::Crashed);
+
+    // Subtest: Ring-3 divide-by-zero (`#DE`: `div rcx` with `rcx = 0`) cleanly emits
+    // `FaultKind::IllegalInstruction` instead of escalating to `#DF`!
+    #[rustfmt::skip]
+    let de_stub: [u8; 12] = [
+        0x31, 0xD2,                   // [0..2]  xor edx, edx
+        0x31, 0xC9,                   // [2..4]  xor ecx, ecx
+        0xB8, 0x01, 0x00, 0x00, 0x00, // [4..9]  mov eax, 1
+        0x48, 0xF7, 0xF1,             // [9..12] div rcx -> #DE
+    ];
+    mapper.write_frame(code_frame, 0, &de_stub).unwrap();
+    let de_fault = run_r3_fault(ProcessId(99), Epoch(1), root.pml4_phys(), "Ring-3 div/0 must fire #DE");
+    assert!(de_fault.from_ring3);
+    assert_eq!(de_fault.notification.fault, FaultKind::IllegalInstruction);
+    assert_eq!(de_fault.notification.instruction_pointer, CODE_VA + 9);
+
+    unmap_and_free(&mut mapper, &mut root, phys_alloc, &[code_va, stack_va]);
+    mapper.destroy_root(root);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x4 + #UD -> Crashed + #DE -> IllegalInstruction)");
+}
+
+#[test_case]
+fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
+    serial_print!("x86_ring3_guard_page_wx_and_kernel_isolation_page_faults... ");
+
+    let phys_alloc = phys_frame_allocator().unwrap();
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut root = mapper.create_root().unwrap();
+
+    let (code_va, guard_va, stack_va) = (CODE_VA as usize, 0x0040_F000usize, STACK_VA as usize);
+    let code_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    let stack_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    mapper.zero_frame(code_frame).unwrap();
+    mapper.zero_frame(stack_frame).unwrap();
+    mapper.map_page(&mut root, VirtAddr(code_va), code_frame, Protection::ReadExecute).unwrap();
+    mapper.map_page(&mut root, VirtAddr(stack_va), stack_frame, Protection::ReadWrite).unwrap();
+
+    let assert_pf = |f: HardwareFaultRecord, expected_cr2: u64, req: PageFaultErrorCode, forbid: PageFaultErrorCode| {
+        assert!(f.from_ring3 && f.notification.fault == FaultKind::PageFault && f.cr2 == expected_cr2);
+        let err = PageFaultErrorCode::from_bits_truncate(f.error_code);
+        assert!(err.contains(req | PageFaultErrorCode::USER_MODE) && !err.intersects(forbid));
+    };
+
+    // Subtest A: Unmapped GUARD page write -> #PF (!PRESENT | WRITE | USER)
+    let guard_addr = (guard_va + 8) as u64;
+    mapper.write_frame(code_frame, 0, &stub_write_u64(guard_addr, 0x99)).unwrap();
+    assert_pf(
+        run_r3_fault(ProcessId(100), Epoch(1), root.pml4_phys(), "GUARD #PF"),
+        guard_addr,
+        PageFaultErrorCode::CAUSED_BY_WRITE,
+        PageFaultErrorCode::PROTECTION_VIOLATION,
+    );
+
+    // Subtest B: Write into ReadExecute code page -> hardware W^X #PF
+    mapper.write_frame(code_frame, 0, &stub_write_u64(CODE_VA, 0x55)).unwrap();
+    assert_pf(
+        run_r3_fault(ProcessId(100), Epoch(2), root.pml4_phys(), "W^X write #PF"),
+        CODE_VA,
+        PageFaultErrorCode::PROTECTION_VIOLATION | PageFaultErrorCode::CAUSED_BY_WRITE,
+        PageFaultErrorCode::empty(),
+    );
+
+    // Subtest C: Jump into ReadWrite stack page -> hardware NX instruction-fetch #PF
+    mapper.write_frame(stack_frame, 0, &[0x90, 0xC3]).unwrap();
+    mapper.write_frame(code_frame, 0, &stub_jump_to(STACK_VA)).unwrap();
+    let fc = run_r3_fault(ProcessId(100), Epoch(3), root.pml4_phys(), "NX exec #PF");
+    assert_eq!(fc.notification.instruction_pointer, STACK_VA);
+    assert_pf(
+        fc,
+        STACK_VA,
+        PageFaultErrorCode::INSTRUCTION_FETCH | PageFaultErrorCode::PROTECTION_VIOLATION,
+        PageFaultErrorCode::empty(),
+    );
+
+    // Subtest D & E: Ring-3 read of higher-half kernel `.text` and physical direct-map -> #PF
+    let kernel_hi_addr = kernel_text_start_va();
+    assert!(kernel_hi_addr >= KERNEL_VMA_BASE + 0x0010_0000);
+    for (epoch_n, sup_addr) in [(4u64, kernel_hi_addr), (5u64, PHYS_MAP_BASE + 0x0010_0000)] {
+        mapper.write_frame(code_frame, 0, &stub_read_u64(sup_addr)).unwrap();
+        assert_pf(
+            run_r3_fault(ProcessId(100), Epoch(epoch_n), root.pml4_phys(), "supervisor isolation #PF"),
+            sup_addr,
+            PageFaultErrorCode::PROTECTION_VIOLATION,
+            PageFaultErrorCode::empty(),
+        );
+    }
+
+    unmap_and_free(&mut mapper, &mut root, phys_alloc, &[code_va, stack_va]);
+    mapper.destroy_root(root);
+
+    // Subtest F: Dual-CR3 physical isolation at the exact same user VAs (`0x0040_0000`/`0x0040_2000`).
+    let mut root_a = mapper.create_root().unwrap();
+    let mut root_b = mapper.create_root().unwrap();
+    assert_ne!(root_a.pml4_phys(), root_b.pml4_phys());
+
+    let (shared_code_va, shared_data_va, shared_stack_va, b_only_va) =
+        (CODE_VA as usize, DATA_VA as usize, STACK_VA as usize, 0x0042_0000usize);
+    let [code_a, data_a, stack_a, code_b, data_b, stack_b, extra_b] =
+        core::array::from_fn(|_| {
+            let f = phys_alloc.alloc_frame_from(0).unwrap();
+            mapper.zero_frame(f).unwrap();
+            f
+        });
+
+    const SECRET_A: u64 = 0xAAAA_AAAA_1111_2222;
+    const SECRET_B: u64 = 0xBBBB_BBBB_3333_4444;
+    const MUTATED_A: u64 = 0xDEAD_AAAA_0000_0001;
+    const MUTATED_B: u64 = 0xDEAD_BBBB_0000_0002;
+    mapper.write_frame(data_a, 0, &SECRET_A.to_le_bytes()).unwrap();
+    mapper.write_frame(data_b, 0, &SECRET_B.to_le_bytes()).unwrap();
+
+    let build_iso_stub = |event_id: u32, new_tag: u64| -> [u8; 51] {
+        let mut s = [0u8; 51];
+        s[0..2].copy_from_slice(&[0x48, 0xBB]); // movabs rbx, DATA_VA
+        s[2..10].copy_from_slice(&DATA_VA.to_le_bytes());
+        s[10..13].copy_from_slice(&[0x48, 0x8B, 0x13]); // mov rdx, [rbx]
+        s[13..15].copy_from_slice(&[0x48, 0xB9]); // movabs rcx, new_tag
+        s[15..23].copy_from_slice(&new_tag.to_le_bytes());
+        s[23..26].copy_from_slice(&[0x48, 0x89, 0x0B]); // mov [rbx], rcx
+        s[26..33].copy_from_slice(&[0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00]); // mov rax, Trace
+        s[33..36].copy_from_slice(&[0x48, 0xC7, 0xC7]); // mov rdi, event_id
+        s[36..40].copy_from_slice(&event_id.to_le_bytes());
+        s[40..47].copy_from_slice(&[0x48, 0xC7, 0xC6, 0x02, 0x00, 0x00, 0x00]); // mov rsi, Info
+        s[47..51].copy_from_slice(&[0x0F, 0x05, 0x0F, 0x0B]); // syscall; ud2
+        s
+    };
+    mapper.write_frame(code_a, 0, &build_iso_stub(0xA001, MUTATED_A)).unwrap();
+    mapper.write_frame(code_b, 0, &build_iso_stub(0xB002, MUTATED_B)).unwrap();
+
+    for (va, frame, prot) in [
+        (shared_code_va, code_a, Protection::ReadExecute),
+        (shared_data_va, data_a, Protection::ReadWrite),
+        (shared_stack_va, stack_a, Protection::ReadWrite),
+    ] {
+        mapper.map_page(&mut root_a, VirtAddr(va), frame, prot).unwrap();
+    }
+    for (va, frame, prot) in [
+        (shared_code_va, code_b, Protection::ReadExecute),
+        (shared_data_va, data_b, Protection::ReadWrite),
+        (shared_stack_va, stack_b, Protection::ReadWrite),
+        (b_only_va, extra_b, Protection::ReadWrite),
+    ] {
+        mapper.map_page(&mut root_b, VirtAddr(va), frame, prot).unwrap();
+    }
+
+    for (pid_n, cr3, ev_id, secret) in [
+        (101u64, root_a.pml4_phys(), 0xA001u32, SECRET_A),
+        (102u64, root_b.pml4_phys(), 0xB002u32, SECRET_B),
+    ] {
+        let f = run_r3_fault(ProcessId(pid_n), Epoch(1), cr3, "isolated process ud2");
+        assert!(f.from_ring3 && f.notification.fault == FaultKind::IllegalInstruction);
+        let rec = latest_trace_record().expect("TraceRecord");
+        assert_eq!((rec.event_id, rec.args()[0]), (ev_id, secret));
+    }
+
+    let (mut rb_a, mut rb_b) = ([0u8; 8], [0u8; 8]);
+    mapper.read_frame(data_a, 0, &mut rb_a).unwrap();
+    mapper.read_frame(data_b, 0, &mut rb_b).unwrap();
+    assert_eq!((u64::from_le_bytes(rb_a), u64::from_le_bytes(rb_b)), (MUTATED_A, MUTATED_B));
+
+    mapper.write_frame(code_a, 0, &stub_read_u64(b_only_va as u64)).unwrap();
+    assert_pf(
+        run_r3_fault(ProcessId(101), Epoch(2), root_a.pml4_phys(), "cross-CR3 #PF"),
+        b_only_va as u64,
+        PageFaultErrorCode::empty(),
+        PageFaultErrorCode::PROTECTION_VIOLATION,
+    );
+
+    unmap_and_free(&mut mapper, &mut root_a, phys_alloc, &[shared_code_va, shared_data_va, shared_stack_va]);
+    unmap_and_free(&mut mapper, &mut root_b, phys_alloc, &[shared_code_va, shared_data_va, shared_stack_va, b_only_va]);
+    mapper.destroy_root(root_a);
+    mapper.destroy_root(root_b);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (GUARD + W^X write/NX-exec + higher-half & direct-map isolation + dual-CR3 0x400000)");
+}
+
+#[test_case]
+fn x86_m0_unified_pcb_bitmap_sched_and_entropy() {
+    serial_print!("x86_m0_unified_pcb_bitmap_sched_and_entropy... ");
+
+    assert!(boot_cap_secret().is_some());
+    let (secret1, src1) = try_seed_cap_secret().expect("hardware RNG");
+    let (secret2, src2) = try_seed_cap_secret().expect("hardware RNG");
+    assert_eq!(src1, src2);
+    assert!(matches!(src1, EntropySource::Rdseed | EntropySource::Rdrand));
+    let (auth1, auth2) = (CapAuthority::new(secret1.clone()), CapAuthority::new(secret2));
+    let mac_mismatches = (1..=4u64)
+        .filter(|&id| auth2.decode_memory(auth1.mint_memory(RegionId(id), Epoch(1), Protection::ReadOnly)) == Err(CapError::InvalidMac))
+        .count();
+    assert!(mac_mismatches > 0);
+
+    static STAGING: Mutex<[StagedFrame; 16]> = Mutex::new([StagedFrame::EMPTY; 16]);
+    static COORD: Mutex<KernelCoordinator<4>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut coord = COORD.lock();
+    coord.reseed_secret(secret1).unwrap();
+    let (mut staging, mut manifest) = (STAGING.lock(), MANIFEST.lock());
+
+    let (domain, epoch) = (DomainId(3), Epoch(1));
+    let (pid_low, pid_high) = (ProcessId(201), ProcessId(202));
+    let (low_prio, high_prio) = (Priority::new(40).unwrap(), Priority::new(5).unwrap());
+    let mut image = [0u8; 16];
+    image[0] = 0xC3;
+
+    for (pid, ep, prio) in [(pid_low, EndpointId(30), low_prio), (pid_high, EndpointId(31), high_prio)] {
+        let _ = spawn_coord_worker(
+            &mut coord, &mut mapper, phys_alloc, &mut manifest, &mut *staging,
+            &WorkerSpec { pid, epoch, domain, ep, priority: prio, image: &image, rw_pages: &[], create_ep: true },
+        );
+        assert!(coord.memory().get(pid, epoch).unwrap().heap_region().is_some());
+        assert_eq!(coord.runtime().cspace(pid, epoch).unwrap().len(), 2);
+    }
+
+    let (d1_pid, d1_ep, _, d1_s0) = coord.dispatch_next().expect("high-prio dispatch");
+    assert_eq!((d1_pid, d1_ep, d1_s0), (pid_high, epoch, true));
+    let (d2_pid, d2_ep, _, d2_s0) = coord.dispatch_next().expect("low-prio dispatch");
+    assert_eq!((d2_pid, d2_ep, d2_s0), (pid_low, epoch, true));
+    assert!(coord.dispatch_next().is_none());
+
+    let mut snaps = [EMPTY_SNAPSHOT; 4];
+    let observe_cap = coord.runtime().authority().mint_authority(1, epoch, CapClass::OBSERVE);
+    let denied_cap = coord.runtime().authority().mint_authority(1, epoch, CapClass::IMAGE_READ);
+    assert_eq!(dispatch_query_process_table(&coord, denied_cap, 1, epoch, &mut snaps), (0, SyscallStatus::PermissionDenied));
+    assert_eq!(dispatch_query_process_table(&coord, observe_cap, 1, epoch, &mut snaps), (2, SyscallStatus::Ok));
+    assert_eq!(coord.query_process_table(&mut snaps), 2);
+    assert!(snaps[..2].iter().any(|s| s.pid == pid_high && s.priority == high_prio && s.state == ProcessState::Running));
+    assert!(snaps[..2].iter().any(|s| s.pid == pid_low && s.priority == low_prio && s.state == ProcessState::Running));
+    assert!(coord.verify_invariants().is_ok());
+
+    for pid in [pid_high, pid_low] {
+        assert_eq!(coord.destroy_process(pid, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    }
+    assert_eq!(coord.query_process_table(&mut snaps), 0);
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (entropy={:?} + single CSpace + O(1) BitmapRunQueue + 0 leaked frames)", src1);
+}
+
+#[test_case]
+fn x86_m1_uaccess_copy_and_pf_fixup() {
+    serial_print!("x86_m1_uaccess_copy_and_pf_fixup... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut root = mapper.create_root().unwrap();
+
+    let (mapped_va, unmapped_va, ro_va) = (0x0040_2000usize, 0x0040_3000usize, 0x0040_4000usize);
+    let data_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    let ro_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    mapper.zero_frame(data_frame).unwrap();
+    mapper.zero_frame(ro_frame).unwrap();
+    mapper.write_frame(ro_frame, 0, b"IMMUTABLE-RO-TAG").unwrap();
+    mapper.map_page(&mut root, VirtAddr(mapped_va), data_frame, Protection::ReadWrite).unwrap();
+    mapper.map_page(&mut root, VirtAddr(ro_va), ro_frame, Protection::ReadOnly).unwrap();
+
+    let (user_cr3, master_cr3) = (root.pml4_phys(), boot_cr3_phys());
+    assert_eq!(active_cr3_phys(), master_cr3);
+
+    // 1. Round-trip copy_to_user_in_cr3 + copy_from_user_in_cr3.
+    let payload = b"HALOS-v0.5.0-uaccess-roundtrip-payload-0123456789ABCDEF";
+    let mut readback = [0u8; 55];
+    unsafe {
+        copy_to_user_in_cr3(user_cr3, (mapped_va + 64) as u64, payload).unwrap();
+        copy_from_user_in_cr3(user_cr3, (mapped_va + 64) as u64, &mut readback).unwrap();
+    }
+    assert_eq!(&readback, payload);
+    assert_eq!(active_cr3_phys(), master_cr3);
+
+    // 2. Stateless Ring-0 #PF fixup on unmapped read/write and cross-page boundary.
+    let mut scratch = [0u8; 16];
+    assert_eq!(unsafe { copy_from_user_in_cr3(user_cr3, unmapped_va as u64, &mut scratch) }, Err(UaccessError::Fault(unmapped_va as u64)));
+    assert_eq!(unsafe { copy_to_user_in_cr3(user_cr3, unmapped_va as u64, &scratch) }, Err(UaccessError::Fault(unmapped_va as u64)));
+    assert_eq!(unsafe { copy_from_user_in_cr3(user_cr3, (mapped_va + 4088) as u64, &mut scratch) }, Err(UaccessError::Fault(unmapped_va as u64)));
+    assert_eq!(active_cr3_phys(), master_cr3);
+
+    // 3. Protection::ReadOnly user page: read succeeds, write triggers CR0.WP #PF fixup -> Fault(ro_va).
+    let mut ro_read = [0u8; 16];
+    unsafe { copy_from_user_in_cr3(user_cr3, ro_va as u64, &mut ro_read) }.unwrap();
+    assert_eq!(&ro_read, b"IMMUTABLE-RO-TAG");
+    assert_eq!(
+        unsafe { copy_to_user_in_cr3(user_cr3, ro_va as u64, b"OVERWRITE-ATTEMP") },
+        Err(UaccessError::Fault(ro_va as u64)),
+    );
+    assert_eq!(active_cr3_phys(), master_cr3);
+
+    // 4. Reject out-of-range / wraparound VAs pre-copy.
+    for bad_va in [0u64, 0x100u64, halos_abi::USER_VA_LIMIT, KERNEL_VMA_BASE, PHYS_MAP_BASE, u64::MAX - 8] {
+        assert_eq!(unsafe { copy_from_user_in_cr3(user_cr3, bad_va, &mut scratch) }, Err(UaccessError::OutOfUserRange));
+        assert_eq!(unsafe { copy_to_user_in_cr3(user_cr3, bad_va, &scratch) }, Err(UaccessError::OutOfUserRange));
+    }
+
+    unmap_and_free(&mut mapper, &mut root, phys_alloc, &[mapped_va, ro_va]);
+    mapper.destroy_root(root);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (round-trip + stateless #PF fixup unmapped/cross-page/ReadOnly-WP + range guards + 0 leaks)");
+}
+
+#[test_case]
+fn x86_m1_lapic_timer_preemption_and_bitmap_sched() {
+    serial_print!("x86_m1_lapic_timer_preemption_and_bitmap_sched... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let sched_stack = alloc_guarded_kernel_stack(phys_alloc, 8);
+    assert!(lookup_kernel_pte(sched_stack.guard_va).is_none());
+    let (_, bot_flags) = lookup_kernel_pte(sched_stack.bottom_va).expect("SchedulerStack bottom");
+    assert!(bot_flags.contains(PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE));
+    assert!(!bot_flags.contains(PageTableFlags::USER_ACCESSIBLE));
+    assert!(lookup_kernel_pte(sched_stack.top_va - FRAME_SIZE as u64).is_some());
+    let sched_desc = sched_stack.as_scheduler_stack(RegionId(99));
+    assert_eq!((sched_desc.base, sched_desc.limit, sched_desc.base - sched_desc.limit), (sched_stack.top_va as usize, sched_stack.bottom_va as usize, 8 * FRAME_SIZE));
+
+    let free_before = phys_alloc.free_frame_count();
+    static PREEMPT_COORD: Mutex<KernelCoordinator<4>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static PREEMPT_STAGING: Mutex<[StagedFrame; 16]> = Mutex::new([StagedFrame::EMPTY; 16]);
+    static PREEMPT_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let mut coord = PREEMPT_COORD.lock();
+    coord.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+    let (mut staging, mut manifest) = (PREEMPT_STAGING.lock(), PREEMPT_MANIFEST.lock());
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    let (domain, epoch) = (DomainId(10), Epoch(1));
+    let rw_pages = [DATA_VA, STACK_VA];
+    let spawn_slot = |coord: &mut KernelCoordinator<4>, mapper: &mut X86PageMapper, manifest: &mut ManifestBuf, staging: &mut [StagedFrame], pid: ProcessId, ep: EndpointId, prio: Priority, img: &[u8]| {
+        let cr3 = spawn_coord_worker(
+            coord, mapper, phys_alloc, manifest, staging,
+            &WorkerSpec { pid, epoch, domain, ep, priority: prio, image: img, rw_pages: &rw_pages, create_ep: true },
+        );
+        PreemptSlot::new(pid, epoch, cr3, CODE_VA, STACK_TOP)
+    };
+    let read_counter = |cr3: u64| -> u64 {
+        let mut buf = [0u8; 8];
+        unsafe { copy_from_user_in_cr3(cr3, DATA_VA, &mut buf) }.unwrap();
+        u64::from_le_bytes(buf)
+    };
+
+    let (pid_a, pid_b, pid_h, pid_f) = (ProcessId(301), ProcessId(302), ProcessId(303), ProcessId(304));
+    const CANARY_A: u64 = 0xAAAA_1111_2222_3333;
+    const CANARY_B: u64 = 0xBBBB_4444_5555_6666;
+    const CANARY_H: u64 = 0xCCCC_7777_8888_9999;
+    const LAPIC_TICK_COUNT: u32 = 62_500;
+
+    // Part A: Equal-priority Ring-3 workers (DF=1 via `std`) -> strict alternating FIFO.
+    let eq_prio = Priority::new(10).unwrap();
+    let (stub_a, stub_b) = (build_preempt_worker_stub(CANARY_A), build_preempt_worker_stub(CANARY_B));
+    let slot_a = spawn_slot(&mut coord, &mut mapper, &mut manifest, &mut *staging, pid_a, EndpointId(301), eq_prio, &stub_a);
+    let slot_b = spawn_slot(&mut coord, &mut mapper, &mut manifest, &mut *staging, pid_b, EndpointId(302), eq_prio, &stub_b);
+
+    let mut slots_ab = [slot_a, slot_b];
+    let mut hist_ab = [ProcessId(0); 8];
+    let sum_ab = run_preemptive_round_robin(&mut coord, &mut slots_ab, &sched_stack, LAPIC_TICK_COUNT, 8, &mut hist_ab);
+    assert!(sum_ab.fault.is_none(), "Part A fault: {:?}", sum_ab.fault);
+    assert_eq!((sum_ab.total_ticks, sum_ab.history_len), (8, 8));
+    assert_eq!(hist_ab, [pid_a, pid_b, pid_a, pid_b, pid_a, pid_b, pid_a, pid_b]);
+    assert_eq!((slots_ab[0].ticks_run, slots_ab[1].ticks_run), (4, 4));
+    assert_eq!((slots_ab[0].regs.r12, slots_ab[0].regs.r13), (CANARY_A, !CANARY_A));
+    assert_eq!((slots_ab[1].regs.r12, slots_ab[1].regs.r13), (CANARY_B, !CANARY_B));
+    let (cnt_a, cnt_b) = (read_counter(slots_ab[0].cr3_phys), read_counter(slots_ab[1].cr3_phys));
+    assert!(cnt_a > 0 && cnt_b > 0);
+
+    // Part B: Higher-priority H (Priority 2) strictly dominates A & B (Priority 10).
+    let stub_h = build_preempt_worker_stub(CANARY_H);
+    let slot_h = spawn_slot(&mut coord, &mut mapper, &mut manifest, &mut *staging, pid_h, EndpointId(303), Priority::new(2).unwrap(), &stub_h);
+    let mut slots_abh = [slots_ab[0], slots_ab[1], slot_h];
+    let mut hist_abh = [ProcessId(0); 6];
+    let sum_abh = run_preemptive_round_robin(&mut coord, &mut slots_abh, &sched_stack, LAPIC_TICK_COUNT, 6, &mut hist_abh);
+    assert!(sum_abh.fault.is_none(), "Part B fault: {:?}", sum_abh.fault);
+    assert_eq!((sum_abh.total_ticks, hist_abh), (6, [pid_h; 6]));
+    assert_eq!((slots_abh[2].ticks_run, slots_abh[2].regs.r12, slots_abh[2].regs.r13), (6, CANARY_H, !CANARY_H));
+    let cnt_h = read_counter(slots_abh[2].cr3_phys);
+    assert!(cnt_h > 0);
+    assert_eq!(coord.destroy_process(pid_h, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+
+    // Part C: Preempted worker F faults with `ud2` after 64 iterations -> Faulted + KernelEvent::Fault, peers Runnable.
+    let stub_f = build_faulting_worker_stub(64);
+    let slot_f = spawn_slot(&mut coord, &mut mapper, &mut manifest, &mut *staging, pid_f, EndpointId(304), eq_prio, &stub_f);
+    let mut slots_abf = [slots_abh[0], slots_abh[1], slot_f];
+    let mut hist_abf = [ProcessId(0); 16];
+    let sum_abf = run_preemptive_round_robin(&mut coord, &mut slots_abf, &sched_stack, LAPIC_TICK_COUNT, 16, &mut hist_abf);
+    let mid_fault = sum_abf.fault.expect("preempted worker pid_f must fault");
+    assert!(sum_abf.total_ticks >= 2 && mid_fault.from_ring3 && slots_abf[2].faulted);
+    assert_eq!((mid_fault.notification.pid, mid_fault.notification.fault, mid_fault.notification.instruction_pointer), (pid_f, FaultKind::IllegalInstruction, CODE_VA + 25));
+    assert_eq!(read_counter(slots_abf[2].cr3_phys), 64);
+    assert_eq!(coord.runtime().processes().get(pid_f).unwrap().state, ProcessState::Faulted);
+    assert_eq!(coord.runtime().processes().get(pid_a).unwrap().state, ProcessState::Runnable);
+    assert_eq!(coord.runtime().processes().get(pid_b).unwrap().state, ProcessState::Runnable);
+    let evt = coord.pop_kernel_event().expect("KernelEvent::Fault queued for pid_f");
+    assert!(matches!(evt, KernelEvent::Fault(n) if n.pid == pid_f && n.fault == FaultKind::IllegalInstruction));
+    assert!(coord.pop_kernel_event().is_none());
+
+    assert!(coord.verify_invariants().is_ok());
+    for pid in [pid_a, pid_b, pid_f] {
+        assert_eq!(coord.destroy_process(pid, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    }
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (SchedulerStack guard + DF=1 8 FIFO ticks A={} B={} + 6 prio ticks H={} + mid-preempt #UD isolated + 0 leaks)", cnt_a, cnt_b, cnt_h);
+}
+
+#[test_case]
+fn x86_m1_blake3_core_recovery_and_reconciliation() {
+    serial_print!("x86_m1_blake3_core_recovery_and_reconciliation... ");
+
+    static REC_COORD: Mutex<KernelCoordinator<4>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static REC_STAGING: Mutex<[StagedFrame; 16]> = Mutex::new([StagedFrame::EMPTY; 16]);
+    static CORE_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static WORKER_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static SCRATCH_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut coord = REC_COORD.lock();
+    coord.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+    let (mut staging, mut core_manifest, mut worker_manifest, mut scratch_manifest) = (
+        REC_STAGING.lock(), CORE_MANIFEST.lock(), WORKER_MANIFEST.lock(), SCRATCH_MANIFEST.lock(),
+    );
+
+    let (core_pid, worker_pid) = (ProcessId(1), ProcessId(50));
+    let (core_domain, worker_domain) = (DomainId(1), DomainId(2));
+    let (core_ep, worker_ep, epoch1) = (EndpointId(1), EndpointId(50), Epoch(1));
+    let mut core_img = [0u8; 32];
+    core_img[0..4].copy_from_slice(&[0x90, 0x90, 0x0F, 0x0B]);
+
+    fill_native_manifest(&mut core_manifest, core_pid, epoch1, CODE_VA, core_img.len() as u64, &[]);
+
+    // 1. Pin MeasuredCoreImage via BLAKE3 and prove tamper detection fails closed.
+    let measured = MeasuredCoreImage::measure(&core_img, &core_manifest, DEFAULT_BUDGET, core_pid, core_domain, core_ep);
+    assert_eq!(measured.verify_integrity(), Ok(()));
+    let mut tampered_img = core_img;
+    tampered_img[0] ^= 0x01;
+    let mut tampered = measured;
+    tampered.image_bytes = &tampered_img;
+    assert_eq!(tampered.verify_integrity(), Err(CoreRecoveryError::DigestMismatch));
+
+    // 2. Construct & activate Sentinel-Core (epoch 1) + untouched live Ring-3 worker (epoch 1).
+    coord.create_endpoint(core_ep, core_domain, epoch1).unwrap();
+    let core_cap_e1 = coord.runtime().authority().mint_authority(core_pid.0, epoch1, CapClass::SENTINEL_CORE);
+    coord.create_process_shell(core_pid, epoch1, core_domain, &[core_cap_e1]).unwrap();
+    let core_req = default_construct_request(core_pid, epoch1, &core_manifest, &core_img, core::slice::from_ref(&core_ep));
+    coord.construct_process(&core_req, &mut mapper, phys_alloc, &mut *staging).unwrap();
+    coord.activate_process(core_pid, epoch1, core_ep, Priority::new(1).unwrap()).unwrap();
+
+    let _ = spawn_coord_worker(
+        &mut coord, &mut mapper, phys_alloc, &mut worker_manifest, &mut *staging,
+        &WorkerSpec { pid: worker_pid, epoch: epoch1, domain: worker_domain, ep: worker_ep, priority: Priority::new(20).unwrap(), image: &core_img[..4], rw_pages: &[], create_ep: true },
+    );
+
+    let (d_pid, d_ep, _, _) = coord.dispatch_next().unwrap();
+    assert_eq!((d_pid, d_ep), (core_pid, epoch1));
+    coord.report_fault(core_pid, epoch1, FaultKind::PageFault, CODE_VA, 1234).unwrap();
+    let _ = coord.pop_kernel_event();
+
+    let mut rec_ctx = CoreRecoveryContext {
+        mapper: &mut mapper, frame_alloc: phys_alloc, staging: &mut *staging, manifest_scratch: &mut scratch_manifest,
+    };
+    assert_eq!(
+        recover_sentinel_core(&mut coord, &tampered, core_pid, epoch1, Priority::new(1).unwrap(), &mut rec_ctx),
+        Err(CoreRecoveryError::DigestMismatch),
+    );
+    assert_eq!(coord.runtime().processes().get(core_pid).unwrap().state, ProcessState::Faulted);
+
+    // 3. Recover Sentinel-Core -> epoch 2 (with core_ep rotated to epoch 2).
+    let recovered = recover_sentinel_core(&mut coord, &measured, core_pid, epoch1, Priority::new(1).unwrap(), &mut rec_ctx)
+        .expect("verified BLAKE3 Sentinel-Core recovery");
+    assert_eq!((recovered.pid, recovered.new_epoch), (core_pid, Epoch(2)));
+    assert_ne!(recovered.cr3_phys, 0);
+
+    // 4. Stale epoch-1 cap rejected; new epoch-2 cap reconciles Core + worker.
+    let mut snaps = [EMPTY_SNAPSHOT; 4];
+    assert_eq!(dispatch_query_process_table(&coord, core_cap_e1, core_pid.0, recovered.new_epoch, &mut snaps), (0, SyscallStatus::StaleEpoch));
+    assert_eq!(dispatch_query_process_table(&coord, recovered.core_cap, core_pid.0, recovered.new_epoch, &mut snaps), (2, SyscallStatus::Ok));
+    assert!(snaps[..2].iter().any(|s| s.pid == core_pid && s.epoch == Epoch(2) && s.state == ProcessState::Runnable));
+    assert!(snaps[..2].iter().any(|s| s.pid == worker_pid && s.epoch == Epoch(1) && s.state == ProcessState::Runnable));
+
+    // 5. Dispatch recovered Core (epoch 2) and assert `park_on_recv` on rotated endpoint slot returns WouldBlock!
+    let (rec_pid, rec_epoch, _, _) = coord.dispatch_next().expect("recovered Core dispatched");
+    assert_eq!((rec_pid, rec_epoch), (core_pid, Epoch(2)));
+    assert_eq!(coord.runtime_mut().park_on_recv(core_pid, Epoch(2), CapSlot(2), RecvMode::NonBlocking), Ok(RecvOutcome::WouldBlock));
+    assert!(coord.verify_invariants().is_ok());
+
+    assert_eq!(coord.destroy_process(core_pid, Epoch(2), &mut mapper, phys_alloc).unwrap(), Epoch(3));
+    assert_eq!(coord.destroy_process(worker_pid, Epoch(1), &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (BLAKE3 fail-closed + epoch 1->2 recovery + rotated EP recv WouldBlock + worker reconciled + 0 leaks)");
+}
+
+#[test_case]
+fn x86_m1_zero_leak_1000_cycle_stress() {
+    serial_print!("x86_m1_zero_leak_1000_cycle_stress... ");
+
+    static STRESS_COORD: Mutex<KernelCoordinator<4>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static STRESS_STAGING: Mutex<[StagedFrame; 16]> = Mutex::new([StagedFrame::EMPTY; 16]);
+    static STRESS_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut coord = STRESS_COORD.lock();
+    coord.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+    let (mut staging, mut manifest) = (STRESS_STAGING.lock(), STRESS_MANIFEST.lock());
+
+    let (pid, domain, ep) = (ProcessId(600), DomainId(60), EndpointId(600));
+    let unmapped_guard_addr = 0x0040_F008u64;
+    let rw_pages = [STACK_VA];
+    coord.create_endpoint(ep, domain, Epoch(1)).unwrap();
+
+    let img_ud: [u8; 2] = [0x0F, 0x0B];
+    let img_pf = stub_write_u64(unmapped_guard_addr, 0x99);
+    let tsc_start = idt::read_tsc();
+    const CYCLES: u64 = 1000;
+
+    for cycle in 0..CYCLES {
+        let epoch = Epoch(cycle + 1);
+        let is_ud = (cycle & 1) == 0;
+        let img: &[u8] = if is_ud { &img_ud } else { &img_pf };
+
+        let user_cr3 = spawn_coord_worker(
+            &mut coord, &mut mapper, phys_alloc, &mut manifest, &mut *staging,
+            &WorkerSpec { pid, epoch, domain, ep, priority: Priority::DEFAULT, image: img, rw_pages: &rw_pages, create_ep: false },
+        );
+        let (d_pid, d_ep, _, _) = coord.dispatch_next().unwrap();
+        debug_assert_eq!((d_pid, d_ep), (pid, epoch));
+
+        let fault = run_r3_fault(pid, epoch, user_cr3, "Ring-3 stress cycle fault");
+        assert!(fault.from_ring3);
+        let expected_kind = if is_ud { FaultKind::IllegalInstruction } else { FaultKind::PageFault };
+        assert_eq!(fault.notification.fault, expected_kind);
+        if !is_ud {
+            assert_eq!(fault.cr2, unmapped_guard_addr);
+        }
+
+        coord.report_fault(pid, epoch, fault.notification.fault, fault.notification.instruction_pointer, fault.notification.timestamp).unwrap();
+        let _ = coord.pop_kernel_event();
+        assert_eq!(coord.destroy_process(pid, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(cycle + 2));
+    }
+
+    let elapsed_tsc = idt::read_tsc().wrapping_sub(tsc_start);
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (1000 cycles x [#UD/#PF] = 0 leaked frames, {} M cycles TSC)", elapsed_tsc / 1_000_000);
+}

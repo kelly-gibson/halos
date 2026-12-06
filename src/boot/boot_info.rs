@@ -85,14 +85,14 @@ impl BootInfo {
         let memmap_phys_range = if memmap.is_empty() {
             (0, 0)
         } else {
-            (memmap.as_ptr() as u64, core::mem::size_of_val(memmap) as u64)
+            (pvh.memmap_paddr(), core::mem::size_of_val(memmap) as u64)
         };
 
         let modlist_phys_range = if raw_modules.is_empty() {
             (0, 0)
         } else {
             (
-                raw_modules.as_ptr() as u64,
+                pvh.modlist_paddr(),
                 core::mem::size_of_val(raw_modules) as u64,
             )
         };
