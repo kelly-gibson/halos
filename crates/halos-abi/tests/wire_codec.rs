@@ -311,6 +311,80 @@ fn reject_count_exceeds_max_unprivileged() {
     );
 }
 
+#[test]
+fn round_trip_logic_protocol_records() {
+    use halos_abi::{
+        CapSlot, Decision, EVENT_KIND_FAULT, GroupId, LogicDecisionReply, LogicLoadReply,
+        LogicLoadReq, LogicPolicyReq, LogicProposal, LogicProposalKind, LogicVmStatus, PolicyEvent,
+    };
+    let mut buf = [0u8; 256];
+
+    let load_req = LogicLoadReq {
+        unit_cap_slot: CapSlot(3),
+    };
+    assert_round_trip_and_truncation(&load_req, &mut buf);
+
+    let load_reply = LogicLoadReply {
+        status: 0,
+        unit_len: 512,
+        global_slots: 6,
+    };
+    assert_round_trip_and_truncation(&load_reply, &mut buf);
+
+    let policy_req = LogicPolicyReq {
+        event: PolicyEvent {
+            kind: EVENT_KIND_FAULT,
+            pid: ProcessId(5),
+            epoch: Epoch(2),
+            group_id: GroupId(3),
+            fault_kind: 1,
+            timestamp: 123_456,
+        },
+        fuel: 10_000,
+    };
+    assert_round_trip_and_truncation(&policy_req, &mut buf);
+
+    let props = [
+        LogicProposal {
+            kind: LogicProposalKind::Restart,
+            target_pid: ProcessId(5),
+            reason_hint: 0x3001,
+        },
+        LogicProposal {
+            kind: LogicProposalKind::Restart,
+            target_pid: ProcessId(6),
+            reason_hint: 0x3002,
+        },
+        LogicProposal {
+            kind: LogicProposalKind::Teardown,
+            target_pid: ProcessId(7),
+            reason_hint: 0x30FF,
+        },
+    ];
+    for dec in [
+        Decision::Ignore,
+        Decision::Restart {
+            pid: ProcessId(5),
+            reason: 0x1001,
+        },
+        Decision::RestartGroup {
+            group_id: GroupId(2),
+            reason: 0x2001,
+        },
+        Decision::Teardown {
+            pid: ProcessId(5),
+            reason: 0x10FF,
+        },
+        Decision::Escalate {
+            group_id: GroupId(3),
+            reason: 0x30FF,
+        },
+    ] {
+        let reply = LogicDecisionReply::new(LogicVmStatus::Ok, dec, 9_500, true, &props);
+        assert_round_trip_and_truncation(&reply, &mut buf);
+    }
+}
+
 #[cfg(feature = "manifest")]
 mod manifest_wire_tests {
     use super::*;

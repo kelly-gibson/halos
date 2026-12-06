@@ -24,6 +24,7 @@ pub mod entry;
 pub mod frame;
 pub mod note;
 pub mod reactor;
+pub mod recycler;
 pub mod rt_start;
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub mod syscall;
@@ -58,6 +59,10 @@ pub use crate::reactor::{
     EndpointPoller, EndpointRecvFuture, Reactor, ReactorError, RecvOutcome, TaskId, endpoint_recv,
     endpoint_recv_blocking,
 };
+pub use crate::recycler::{
+    ArenaRecycler, MAX_CLASS_SIZE, MIN_CLASS_SIZE, NUM_SIZE_CLASSES, RecyclerGlobal, SIZE_CLASSES,
+    init_process_recycler, process_recycler, size_class_for,
+};
 pub use crate::rt_start::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
     AT_PAGESZ, SingleThreadStatic, StackfulStartInfo, decode_auxv_handle, encode_auxv_handle,
@@ -65,7 +70,8 @@ pub use crate::rt_start::{
 };
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub use crate::syscall::{
-    SyscallEndpointPoller, syscall_cap_invoke, syscall_cap_invoke5, syscall_privileged,
-    syscall_query_process_table, syscall_raw, syscall_recv, syscall_send, syscall_trace,
-    syscall_yield,
+    IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, read_image_cap,
+    syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke, syscall_cap_invoke5,
+    syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv, syscall_send,
+    syscall_trace, syscall_yield,
 };

@@ -41,6 +41,10 @@ const CORE_ENTRY_EP: EndpointId = EndpointId(1);
 /// 4 Milestone M2 Exit Gates pass.
 pub const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
 
+/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
+/// 6 Milestone M3 Exit Gates pass.
+pub const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
+
 const CORE_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
     stack_bytes: 64 * 1024,
@@ -447,7 +451,7 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
             &mut bulk,
         );
         session.set_trace_logging(true);
-        session.watch_completion_trace(Some(CORE_M2_ALL_GATES_PASSED));
+        session.watch_completion_traces(&[CORE_M2_ALL_GATES_PASSED, CORE_M3_ALL_GATES_PASSED]);
 
         let stats = run_live_multiprocess_loop(
             &mut session,
@@ -509,14 +513,27 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         return Err("physical frame leak after M2 teardown");
     }
 
-    serial_println!(
-        "[INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
-        stats.slices,
-        stats.preemptions,
-        stats.faults_handled,
-        stats.core_recoveries,
-        live_at_completion,
-        syscall::syscall_count(),
-    );
+    let is_m3_bundle = mods.find_by_name("sentinel-logic.elf").is_some();
+    if is_m3_bundle {
+        serial_println!(
+            "[INIT] === MILESTONE M3 ALL 6 EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
+            stats.slices,
+            stats.preemptions,
+            stats.faults_handled,
+            stats.core_recoveries,
+            live_at_completion,
+            syscall::syscall_count(),
+        );
+    } else {
+        serial_println!(
+            "[INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
+            stats.slices,
+            stats.preemptions,
+            stats.faults_handled,
+            stats.core_recoveries,
+            live_at_completion,
+            syscall::syscall_count(),
+        );
+    }
     Ok(())
 }

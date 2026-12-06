@@ -1,0 +1,10 @@
+[package]
+name = "halos-rune-host"
+version = "0.5.0"
+edition = "2024"
+description = "HALOS v0.5.0 normative 4-function Rune bound_native host module and compile-time CSpace-checked invoke! macro"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-cap = { path = "../halos-cap" }
+halos-rune-vm = { path = "../halos-rune-vm" }

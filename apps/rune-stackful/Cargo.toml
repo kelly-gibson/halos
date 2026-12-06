@@ -1,0 +1,25 @@
+[package]
+name = "halos-rune-stackful"
+version = "0.5.0"
+edition = "2024"
+description = "Unprivileged Ring-3 HalosRune(Stackful) Rune worker app (zero external crates)"
+
+[[bin]]
+name = "rune-stackful"
+path = "src/main.rs"
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi", default-features = false }
+halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
+halos-rune-host = { path = "../../crates/halos-rune-host" }
+halos-rune-vm = { path = "../../crates/halos-rune-vm" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

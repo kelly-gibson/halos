@@ -1,0 +1,13 @@
+[package]
+name = "halos-runec"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency HALOS v0.5.0 AOT Rune (.rn) compiler and #[sentinelproc] flat-state AST lowerer"
+
+[workspace]
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi" }
+halos-cap = { path = "../../crates/halos-cap" }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-rune-vm = { path = "../../crates/halos-rune-vm" }

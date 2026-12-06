@@ -10,3 +10,4 @@ description = "Zero-dependency HALOS v0.5.0 PVH initrd HALOS_BUNDLE packager wit
 halos-abi = { path = "../../crates/halos-abi", features = ["manifest"] }
 halos-berth = { path = "../../crates/halos-berth" }
 halos-hash = { path = "../../crates/halos-hash" }
+halos-rune-vm = { path = "../../crates/halos-rune-vm" }

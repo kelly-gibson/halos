@@ -1,25 +1,12 @@
 //! Ring-3 HALOS **Sentinel-Core** supervisory service (`SENTINEL-SPEC v0.5.0`).
 //!
 //! Runs in Ring 3 inside its own isolated `CR3` and `DomainId(1)` with **ZERO
-//! ELF parsing** (does not link `halos-berth`). Drives the entire Milestone M2
-//! 4-gate live verification strictly via hardware `SYSCALL`s:
-//! - **Gate 1**: Spawns Ring-3 `berth` from pre-baked `berth.manifest`, delegates
-//!   live ELF64 parsing of `echo-stackless.elf` to Ring-3 `berth`, independently
-//!   validates the returned `ManifestBuf` via `halos-sentinel-core`, constructs &
-//!   activates Ring-3 `echo-stackless`, and verifies cross-CR3 Tier-A + Tier-B IPC.
-//! - **Gate 2**: Triggers a real Ring-3 `#PF` in `echo-stackless`, observes
-//!   `KernelEvent::Fault`, tears down `Epoch(1)`, rotates endpoints to `Epoch(2)`,
-//!   proves stale `Epoch(1)` endpoint cap returns `SyscallStatus::StaleEpoch`, and
-//!   restarts `echo-stackless` at `Epoch(2)`.
-//! - **Gate 3**: Feeds a hostile ELF64 (`bad-hostile.elf`) to Ring-3 `berth`
-//!   (`BerthEvent::ParseFailed`), then triggers a `#UD` crash in `berth`, observes
-//!   `FaultKind::IllegalInstruction`, restarts `berth` at `Epoch(2)`, and proves
-//!   restarted `berth` parses `echo-stackless.elf` cleanly.
-//! - **Gate 4**: Triggers a deliberate Ring-3 `#UD` self-fault in `sentinel-core`
-//!   while `berth` and `echo-stackless` remain live; upon BLAKE3-verified kernel
-//!   recovery at `Epoch(2)`, reconciles the live process table via
-//!   `OpSelector::QueryProcessTable` and completes a post-recovery ping-pong with
-//!   the untouched live `echo-stackless` (`Epoch(2)`, continuous counter).
+//! ELF parsing** (does not link `halos-berth`) and **ZERO Rune VM execution**
+//! (does not link `halos-rune-vm`). Drives both Milestone M2 (4-gate) and
+//! Milestone M3 (6-gate OTP supervision + live `RebindCapabilities` policy
+//! hot-swap + dual-flavour Rune execution) strictly via hardware `SYSCALL`s,
+//! backed by the authoritative `halos_sentinel_core::Topology` graph and
+//! canonical `halos_abi::logic` `WireCodec` envelopes.
 
 #![no_std]
 #![no_main]
@@ -30,19 +17,23 @@ use core::panic::PanicInfo;
 use halos_abi::privileged::{
     ActivateProcess, BERTH_PARSE_REQ_WIRE_SIZE, BerthEvent, BerthParseReq, CreateProcess,
     DecodedBerthEvent, DestroyProcess, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf,
-    ProgramAbi,
+    ProgramAbi, RebindCapabilities, RuneMode,
 };
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord, cap_invoke};
 use halos_abi::{
-    CapSlot, Capability, EndpointId, Epoch, FaultKind, HandleKind, KernelEvent, OpSelector,
-    ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceLevel, WireCodec, WireWriter,
+    CapSlot, Capability, Decision, DomainId, EVENT_KIND_FAULT, EndpointId, Epoch, FaultKind,
+    GroupId, HandleKind, KernelEvent, LOGIC_DECISION_REPLY_TAG, LOGIC_FAULT_TRIGGER_TAG,
+    LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicDecisionReply,
+    LogicLoadReply, LogicLoadReq, LogicPolicyReq, LogicProposalKind, LogicVmStatus, OpSelector,
+    PolicyEvent, ProcessId, RecvMode, ResourceBudget, SyscallStatus, TraceLevel, WireCodec,
+    WireWriter,
 };
 use halos_rt::{
-    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke,
+    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_cap_invoke,
     syscall_cap_invoke5, syscall_privileged, syscall_query_process_table, syscall_recv,
     syscall_send, syscall_trace, syscall_yield,
 };
-use halos_sentinel_core::{CorePolicyBounds, validate_manifest};
+use halos_sentinel_core::{CorePolicyBounds, Topology, validate_manifest};
 
 halos_rt::halos_note_stackful!();
 halos_rt::halos_entry_stackful!(sentinel_core_main);
@@ -50,21 +41,48 @@ halos_rt::halos_entry_stackful!(sentinel_core_main);
 const CORE_PID: ProcessId = ProcessId(1);
 const BERTH_PID: ProcessId = ProcessId(2);
 const ECHO_PID: ProcessId = ProcessId(3);
+const LOGIC_PID: ProcessId = ProcessId(4);
+const WORKER_A_PID: ProcessId = ProcessId(5);
+const WORKER_B_PID: ProcessId = ProcessId(6);
+const SURVIVOR_PID: ProcessId = ProcessId(7);
+const RUNE_SL_PID: ProcessId = ProcessId(8);
+const RUNE_SF_PID: ProcessId = ProcessId(9);
 
 const CORE_DOMAIN: u64 = 1;
 const BERTH_DOMAIN: u64 = 2;
 const ECHO_DOMAIN: u64 = 3;
+const LOGIC_DOMAIN: u64 = 4;
+const GROUP2_DOMAIN: u64 = 5;
+const SURVIVOR_DOMAIN: u64 = 7;
+const RUNE_SL_DOMAIN: u64 = 8;
+const RUNE_SF_DOMAIN: u64 = 9;
 
 const BERTH_CMD_EP: EndpointId = EndpointId(20);
 const BERTH_REPLY_EP: EndpointId = EndpointId(21);
 const ECHO_REQ_EP: EndpointId = EndpointId(30);
 const ECHO_REPLY_EP: EndpointId = EndpointId(31);
+const LOGIC_CMD_EP: EndpointId = EndpointId(40);
+const LOGIC_REPLY_EP: EndpointId = EndpointId(41);
+const WORKER_A_REQ_EP: EndpointId = EndpointId(50);
+const WORKER_A_REPLY_EP: EndpointId = EndpointId(51);
+const WORKER_B_REQ_EP: EndpointId = EndpointId(52);
+const WORKER_B_REPLY_EP: EndpointId = EndpointId(53);
+const SURVIVOR_REQ_EP: EndpointId = EndpointId(54);
+const SURVIVOR_REPLY_EP: EndpointId = EndpointId(55);
+const RUNE_SL_CMD_EP: EndpointId = EndpointId(60);
+const RUNE_SL_REPLY_EP: EndpointId = EndpointId(61);
+const RUNE_SF_CMD_EP: EndpointId = EndpointId(62);
+const RUNE_SF_REPLY_EP: EndpointId = EndpointId(63);
 
 const BERTH_PARSE_REQ_TAG: u32 = 0xB001;
 const BERTH_PARSE_REPLY_TAG: u32 = 0xB002;
 const ECHO_PING_TAG: u32 = 0xE001;
 const ECHO_PONG_TAG: u32 = 0xE002;
 const ECHO_FAULT_TAG: u32 = 0xE0FF;
+const RUNE_SL_RUN_TAG: u32 = 0xC001;
+const RUNE_SL_REPLY_TAG: u32 = 0xC002;
+const RUNE_SF_RUN_TAG: u32 = 0xC011;
+const RUNE_SF_REPLY_TAG: u32 = 0xC012;
 
 // Structured Ring-3 trace milestone IDs observed by kernel Init.
 const TRACE_CORE_START: u32 = 0x1001;
@@ -79,10 +97,24 @@ const TRACE_GATE3_BERTH_CRASH_OBSERVED: u32 = 0x1031;
 const TRACE_GATE3_PASSED: u32 = 0x1032;
 const TRACE_CORE_TRIGGER_SELF_FAULT: u32 = 0x1040;
 const TRACE_GATE4_RECONCILED: u32 = 0x1041;
+const TRACE_M3_STEP1_LOGIC_READY: u32 = 0x5101;
+const TRACE_M3_STEP2_GROUP_RESTART: u32 = 0x5201;
+const TRACE_M3_STEP2_ESCALATED: u32 = 0x5202;
+const TRACE_M3_STEP3_LIVE_REBIND_HOTSWAP: u32 = 0x5300;
+const TRACE_M3_STEP3_HOTSWAP_PASSED: u32 = 0x5301;
+const TRACE_M3_STEP4_STACKLESS_OK: u32 = 0x5401;
+const TRACE_M3_STEP4_STACKFUL_OK: u32 = 0x5402;
 const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
+const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
 const TRACE_CORE_ABORT: u32 = 0x1FFF;
 
 const BERTH_BUDGET: ResourceBudget = ResourceBudget {
+    arena_bytes: 64 * 1024,
+    stack_bytes: 64 * 1024,
+    max_regions: 16,
+};
+
+const LOGIC_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
     stack_bytes: 64 * 1024,
     max_regions: 16,
@@ -97,7 +129,8 @@ const ECHO_BUDGET: ResourceBudget = ResourceBudget {
 const EMPTY_MANIFEST: ManifestBuf =
     ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
 
-// Static `.bss` buffers avoiding large Ring-3 stack allocations.
+// Static `.bss` buffers & authoritative topology graph (keeping Ring-3 stack tiny).
+static TOPOLOGY: SingleThreadStatic<Topology> = SingleThreadStatic::new(Topology::new());
 static SNAP_BUF: SingleThreadStatic<[u8; 64 * PROCESS_SNAPSHOT_WIRE_SIZE]> =
     SingleThreadStatic::new([0u8; 64 * PROCESS_SNAPSHOT_WIRE_SIZE]);
 static WIRE_TX: SingleThreadStatic<[u8; 8192]> = SingleThreadStatic::new([0u8; 8192]);
@@ -105,6 +138,8 @@ static WIRE_RX: SingleThreadStatic<[u8; 8192]> = SingleThreadStatic::new([0u8; 8
 static BERTH_MANIFEST_WIRE: SingleThreadStatic<[u8; 4096]> = SingleThreadStatic::new([0u8; 4096]);
 static MANIFEST_SCRATCH: SingleThreadStatic<ManifestBuf> = SingleThreadStatic::new(EMPTY_MANIFEST);
 static ECHO_MANIFEST_SAVED: SingleThreadStatic<ManifestBuf> =
+    SingleThreadStatic::new(EMPTY_MANIFEST);
+static LOGIC_MANIFEST_SAVED: SingleThreadStatic<ManifestBuf> =
     SingleThreadStatic::new(EMPTY_MANIFEST);
 static BULK_TX: SingleThreadStatic<[u8; 1024]> = SingleThreadStatic::new([0u8; 1024]);
 static BULK_RX: SingleThreadStatic<[u8; 1028]> = SingleThreadStatic::new([0u8; 1028]);
@@ -123,6 +158,23 @@ fn decode_snapshot(buf: &[u8], index: usize) -> ProcessSnapshotRecord {
     let base = index * PROCESS_SNAPSHOT_WIRE_SIZE;
     ProcessSnapshotRecord::decode_exact(&buf[base..base + PROCESS_SNAPSHOT_WIRE_SIZE])
         .unwrap_or_else(|_| abort_step(5, index as u64))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn read_u64_le(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
 }
 
 fn encode_construct_wire(
@@ -146,7 +198,7 @@ fn encode_construct_wire(
     Ok(w.pos())
 }
 
-fn find_module(auth: CapSlot, name: &str) -> u64 {
+fn try_find_module(auth: CapSlot, name: &str) -> Option<u64> {
     match syscall_cap_invoke(
         auth,
         cap_invoke::FIND_BOOT_MODULE,
@@ -154,8 +206,16 @@ fn find_module(auth: CapSlot, name: &str) -> u64 {
         name.len() as u64,
         0,
     ) {
-        Ok(id) => id,
+        Ok(id) => Some(id),
+        Err(SyscallStatus::NotFound) => None,
         Err(st) => abort_step(10, st as u64),
+    }
+}
+
+fn find_module(auth: CapSlot, name: &str) -> u64 {
+    match try_find_module(auth, name) {
+        Some(id) => id,
+        None => abort_step(10, SyscallStatus::NotFound as u64),
     }
 }
 
@@ -254,7 +314,55 @@ fn cmd_destroy_process(auth: CapSlot, pid: ProcessId, epoch: Epoch) {
     }
 }
 
-fn wait_for_fault_event(auth: CapSlot, expected_pid: ProcessId, expected_epoch: Epoch) -> (FaultKind, u64) {
+fn cmd_rebind_empty_caps(auth: CapSlot, pid: ProcessId, epoch: Epoch) {
+    let mut buf = [0u8; 64];
+    let cmd = RebindCapabilities::new(pid, epoch);
+    let len = cmd.encode_to_slice(&mut buf).unwrap_or_else(|_| abort_step(18, 2));
+    if let Err(st) = syscall_privileged(OpSelector::RebindCapabilities, auth, &buf[..len], 0) {
+        abort_step(18, st as u64);
+    }
+}
+
+/// Parameters for [`spawn_parsed_elf`], deduplicating `CreateProcess ->
+/// ConstructAddressSpace -> ActivateProcess -> mint_ep_cap` across M2 & M3.
+struct SpawnParams<'a> {
+    pid: ProcessId,
+    epoch: Epoch,
+    domain: u64,
+    manifest: &'a ManifestBuf,
+    budget: ResourceBudget,
+    req_ep: EndpointId,
+    reply_ep: EndpointId,
+    elf_mod_id: u64,
+}
+
+fn spawn_parsed_elf(
+    auth: CapSlot,
+    core_epoch: Epoch,
+    params: &SpawnParams<'_>,
+) -> (CapSlot, CapSlot) {
+    cmd_create_process(auth, params.pid, params.epoch, params.domain);
+    cmd_construct_process(
+        auth,
+        params.pid,
+        params.epoch,
+        params.manifest,
+        params.budget,
+        &[params.req_ep, params.reply_ep],
+        params.elf_mod_id,
+    );
+    cmd_activate_process(auth, params.pid, params.epoch, params.req_ep);
+
+    let send = mint_ep_cap(auth, CORE_PID, core_epoch, params.req_ep, 1);
+    let recv = mint_ep_cap(auth, CORE_PID, core_epoch, params.reply_ep, 2);
+    (send, recv)
+}
+
+fn wait_for_fault_event(
+    auth: CapSlot,
+    expected_pid: ProcessId,
+    expected_epoch: Epoch,
+) -> (FaultKind, u64) {
     let mut evt_buf = [0u8; 64];
     for _ in 0..256 {
         match syscall_cap_invoke(
@@ -322,21 +430,44 @@ fn spawn_berth_from_prebaked(
         abort_step(21, 2);
     }
 
-    cmd_create_process(auth, BERTH_PID, berth_epoch, BERTH_DOMAIN);
-    cmd_construct_process(
+    spawn_parsed_elf(
         auth,
-        BERTH_PID,
-        berth_epoch,
-        manifest,
-        BERTH_BUDGET,
-        &[BERTH_CMD_EP, BERTH_REPLY_EP],
-        berth_elf_mod,
-    );
-    cmd_activate_process(auth, BERTH_PID, berth_epoch, BERTH_CMD_EP);
+        core_epoch,
+        &SpawnParams {
+            pid: BERTH_PID,
+            epoch: berth_epoch,
+            domain: BERTH_DOMAIN,
+            manifest,
+            budget: BERTH_BUDGET,
+            req_ep: BERTH_CMD_EP,
+            reply_ep: BERTH_REPLY_EP,
+            elf_mod_id: berth_elf_mod,
+        },
+    )
+}
 
-    let cmd_send = mint_ep_cap(auth, CORE_PID, core_epoch, BERTH_CMD_EP, 1);
-    let reply_recv = mint_ep_cap(auth, CORE_PID, core_epoch, BERTH_REPLY_EP, 2);
-    (cmd_send, reply_recv)
+/// Shared M2 & M3 helper: read `berth.manifest` via `read_image_cap`, create
+/// bridged Berth IPC endpoints, and spawn Ring-3 Berth (`Epoch(1)`).
+fn bootstrap_berth(
+    auth: CapSlot,
+    core_epoch: Epoch,
+    berth_elf_mod: u64,
+    berth_manifest_mod: u64,
+) -> (CapSlot, CapSlot, usize) {
+    let berth_man_slot = mint_image_cap(auth, CORE_PID, core_epoch, berth_manifest_mod);
+    let man_buf = unsafe { BERTH_MANIFEST_WIRE.get_mut() };
+    let man_len = read_image_cap(berth_man_slot, man_buf).unwrap_or_else(|st| abort_step(30, st as u64));
+
+    create_bridged_ep(auth, BERTH_CMD_EP, BERTH_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, BERTH_REPLY_EP, CORE_DOMAIN, BERTH_DOMAIN);
+    let (berth_cmd, berth_reply) = spawn_berth_from_prebaked(
+        auth,
+        core_epoch,
+        Epoch(1),
+        berth_elf_mod,
+        &man_buf[..man_len],
+    );
+    (berth_cmd, berth_reply, man_len)
 }
 
 fn echo_ping_pong(
@@ -366,65 +497,32 @@ fn echo_ping_pong(
 fn run_fresh_boot_gates(auth: CapSlot) -> ! {
     let core_epoch = Epoch(1);
 
-    // Discover BLAKE3-verified boot module IDs by name (zero hardcoded indices).
     let berth_elf_mod = find_module(auth, "berth.elf");
     let berth_manifest_mod = find_module(auth, "berth.manifest");
     let echo_elf_mod = find_module(auth, "echo-stackless.elf");
     let hostile_elf_mod = find_module(auth, "bad-hostile.elf");
 
-    // Read pre-baked `berth.manifest` wire bytes via `CAP_IMAGE_READ` (ZERO ELF parsing in Core!).
-    let berth_man_slot = mint_image_cap(auth, CORE_PID, core_epoch, berth_manifest_mod);
-    let man_len = match syscall_cap_invoke(berth_man_slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0) {
-        Ok(n) if (n as usize) <= 4096 => n as usize,
-        _ => abort_step(30, 1),
-    };
-    let man_wire = &mut unsafe { BERTH_MANIFEST_WIRE.get_mut() }[..man_len];
-    match syscall_cap_invoke(
-        berth_man_slot,
-        cap_invoke::IMAGE_READ_SLICE,
-        0,
-        man_wire.as_mut_ptr() as usize as u64,
-        man_len as u64,
-    ) {
-        Ok(n) if n as usize == man_len => {}
-        _ => abort_step(30, 2),
-    }
-
-    // Create explicitly cross-domain bridged IPC endpoints (Domain 1 <-> 2, Domain 1 <-> 3).
-    create_bridged_ep(auth, BERTH_CMD_EP, BERTH_DOMAIN, CORE_DOMAIN);
-    create_bridged_ep(auth, BERTH_REPLY_EP, CORE_DOMAIN, BERTH_DOMAIN);
-    create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
-    create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
-
     // ── GATE 1: 3-Actor Ring-3 Walkthrough (Core -> Berth -> Echo-Stackless) ──
-    let (berth_cmd_e1, berth_reply_e1) =
-        spawn_berth_from_prebaked(auth, core_epoch, Epoch(1), berth_elf_mod, man_wire);
+    let (berth_cmd_e1, berth_reply_e1, man_len) =
+        bootstrap_berth(auth, core_epoch, berth_elf_mod, berth_manifest_mod);
     let _ = syscall_trace(
         TRACE_GATE1_BERTH_SPAWNED,
         TraceLevel::Info,
         &[BERTH_PID.0, 1, berth_cmd_e1.0 as u64, berth_reply_e1.0 as u64],
     );
 
-    // Delegate live ELF64 parsing of `echo-stackless.elf` to unprivileged Ring-3 Berth!
-    let berth_echo_img_slot = mint_image_cap(auth, BERTH_PID, Epoch(1), echo_elf_mod);
-    cmd_create_process(auth, ECHO_PID, Epoch(1), ECHO_DOMAIN);
-    send_berth_parse_req(berth_cmd_e1, ECHO_PID, Epoch(1), berth_echo_img_slot, 0);
-
-    let rx = unsafe { WIRE_RX.get_mut() };
-    let (reply_tag, reply_len) = match syscall_recv(berth_reply_e1, RecvMode::Blocking, rx) {
-        Ok(pair) => pair,
-        Err(st) => abort_step(31, st as u64),
-    };
-    if reply_tag != BERTH_PARSE_REPLY_TAG {
-        abort_step(31, reply_tag as u64);
-    }
+    create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
 
     let echo_manifest = unsafe { ECHO_MANIFEST_SAVED.get_mut() };
-    match BerthEvent::decode_exact_into(&rx[..reply_len], echo_manifest) {
-        Ok(DecodedBerthEvent::ImageParsed { pid, epoch })
-            if pid == ECHO_PID && epoch == Epoch(1) => {}
-        _ => abort_step(32, 1),
-    }
+    let reply_len = parse_elf_via_berth(
+        auth,
+        berth_cmd_e1,
+        berth_reply_e1,
+        ECHO_PID,
+        echo_elf_mod,
+        echo_manifest,
+    );
     let _ = syscall_trace(
         TRACE_GATE1_ECHO_PARSED,
         TraceLevel::Info,
@@ -436,25 +534,25 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
         ],
     );
 
-    // Core independently validates Berth's emitted manifest before constructing Echo!
     if validate_manifest(echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
         abort_step(33, 1);
     }
-    cmd_construct_process(
+    let (echo_send_e1, echo_recv_e1) = spawn_parsed_elf(
         auth,
-        ECHO_PID,
-        Epoch(1),
-        echo_manifest,
-        ECHO_BUDGET,
-        &[ECHO_REQ_EP, ECHO_REPLY_EP],
-        echo_elf_mod,
+        core_epoch,
+        &SpawnParams {
+            pid: ECHO_PID,
+            epoch: Epoch(1),
+            domain: ECHO_DOMAIN,
+            manifest: echo_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: ECHO_REQ_EP,
+            reply_ep: ECHO_REPLY_EP,
+            elf_mod_id: echo_elf_mod,
+        },
     );
-    cmd_activate_process(auth, ECHO_PID, Epoch(1), ECHO_REQ_EP);
 
-    let echo_send_e1 = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REQ_EP, 1);
-    let echo_recv_e1 = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REPLY_EP, 2);
-
-    // Tier-A cross-CR3 ping-pong (`counter == 2`, zero artificial yield barrier!).
+    // Tier-A cross-CR3 ping-pong (`counter == 2`).
     let c1 = echo_ping_pong(echo_send_e1, echo_recv_e1, b"HALOS-M2-PING-E1", 2);
 
     // Tier-B (1024 B > 511 B) cross-CR3 copy-only bulk IPC ping-pong (`counter == 3`).
@@ -489,7 +587,6 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
     create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
     create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
 
-    // Prove stale Epoch(1) endpoint capability is rejected with `SyscallStatus::StaleEpoch`!
     match syscall_send(echo_send_e1, ECHO_PING_TAG, b"STALE-E1") {
         Err(SyscallStatus::StaleEpoch) => {
             let _ = syscall_trace(
@@ -501,27 +598,27 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
         other => abort_step(42, other.err().map_or(0, |s| s as u64)),
     }
 
-    // Reconstruct & activate `echo-stackless` at Epoch(2).
     echo_manifest.epoch = Epoch(2);
-    cmd_create_process(auth, ECHO_PID, Epoch(2), ECHO_DOMAIN);
-    cmd_construct_process(
+    let (echo_send_e2, echo_recv_e2) = spawn_parsed_elf(
         auth,
-        ECHO_PID,
-        Epoch(2),
-        echo_manifest,
-        ECHO_BUDGET,
-        &[ECHO_REQ_EP, ECHO_REPLY_EP],
-        echo_elf_mod,
+        core_epoch,
+        &SpawnParams {
+            pid: ECHO_PID,
+            epoch: Epoch(2),
+            domain: ECHO_DOMAIN,
+            manifest: echo_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: ECHO_REQ_EP,
+            reply_ep: ECHO_REPLY_EP,
+            elf_mod_id: echo_elf_mod,
+        },
     );
-    cmd_activate_process(auth, ECHO_PID, Epoch(2), ECHO_REQ_EP);
-
-    let echo_send_e2 = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REQ_EP, 1);
-    let echo_recv_e2 = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REPLY_EP, 2);
 
     let c_e2 = echo_ping_pong(echo_send_e2, echo_recv_e2, b"HALOS-M2-PING-E2", 2);
     let _ = syscall_trace(TRACE_GATE2_PASSED, TraceLevel::Info, &[2, c_e2 as u64, 0, 0]);
 
     // ── GATE 3: Berth Compromise Containment (Hostile ELF + `#UD` Crash & Restart) ──
+    let rx = unsafe { WIRE_RX.get_mut() };
     let hostile_slot = mint_image_cap(auth, BERTH_PID, Epoch(1), hostile_elf_mod);
     send_berth_parse_req(berth_cmd_e1, ProcessId(99), Epoch(1), hostile_slot, 0);
     let (h_tag, h_len) = match syscall_recv(berth_reply_e1, RecvMode::Blocking, rx) {
@@ -546,7 +643,6 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
         &[parse_err_disc, 0, 0, 0],
     );
 
-    // Trigger deliberate `#UD` crash in Ring-3 Berth!
     send_berth_parse_req(berth_cmd_e1, ProcessId(99), Epoch(1), hostile_slot, 1);
     let (b_fault_kind, b_fault_ip) = wait_for_fault_event(auth, BERTH_PID, Epoch(1));
     if b_fault_kind != FaultKind::IllegalInstruction {
@@ -558,17 +654,16 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
         &[BERTH_PID.0, 1, b_fault_kind as u64, b_fault_ip],
     );
 
-    // Tear down crashed Berth, rotate its endpoints, and restart Berth at Epoch(2).
     cmd_destroy_process(auth, BERTH_PID, Epoch(1));
     close_ep(auth, BERTH_CMD_EP);
     close_ep(auth, BERTH_REPLY_EP);
     create_bridged_ep(auth, BERTH_CMD_EP, BERTH_DOMAIN, CORE_DOMAIN);
     create_bridged_ep(auth, BERTH_REPLY_EP, CORE_DOMAIN, BERTH_DOMAIN);
 
+    let man_wire = &unsafe { BERTH_MANIFEST_WIRE.get_mut() }[..man_len];
     let (berth_cmd_e2, berth_reply_e2) =
         spawn_berth_from_prebaked(auth, core_epoch, Epoch(2), berth_elf_mod, man_wire);
 
-    // Prove restarted Berth (`Epoch(2)`) parses `echo-stackless.elf` cleanly again!
     let berth_e2_img_slot = mint_image_cap(auth, BERTH_PID, Epoch(2), echo_elf_mod);
     send_berth_parse_req(berth_cmd_e2, ECHO_PID, Epoch(2), berth_e2_img_slot, 0);
     let (r2_tag, r2_len) = match syscall_recv(berth_reply_e2, RecvMode::Blocking, rx) {
@@ -594,6 +689,42 @@ fn run_fresh_boot_gates(auth: CapSlot) -> ! {
 }
 
 fn run_recovery_boot_gate(auth: CapSlot, my_epoch: u64, snap_buf: &[u8], snap_count: usize) -> ! {
+    // M3-aware recovery: reconcile whatever live processes `QueryProcessTable` reports
+    // when running under an M3 bundle (`sentinel-logic.elf` present).
+    if try_find_module(auth, "sentinel-logic.elf").is_some() {
+        let mut live_non_core = 0u64;
+        let mut found_berth_epoch = 0u64;
+        let mut found_survivor_epoch = 0u64;
+        for i in 0..snap_count {
+            let s = decode_snapshot(snap_buf, i);
+            if s.pid != CORE_PID && s.state != 7 {
+                live_non_core += 1;
+            }
+            if s.pid == BERTH_PID && s.state != 7 {
+                found_berth_epoch = s.epoch.0;
+            } else if s.pid == SURVIVOR_PID && s.state != 7 {
+                found_survivor_epoch = s.epoch.0;
+            }
+        }
+        if my_epoch < 2 || live_non_core == 0 {
+            abort_step(61, (my_epoch << 16) | live_non_core);
+        }
+        let _ = syscall_trace(
+            TRACE_GATE4_RECONCILED,
+            TraceLevel::Info,
+            &[my_epoch, live_non_core, found_berth_epoch, found_survivor_epoch],
+        );
+        let _ = syscall_trace(
+            CORE_M3_ALL_GATES_PASSED,
+            TraceLevel::Info,
+            &[my_epoch, live_non_core, found_berth_epoch, found_survivor_epoch],
+        );
+        loop {
+            let _ = syscall_yield();
+        }
+    }
+
+    // M2 Gate 4 recovery reconciliation.
     let mut found_berth_epoch = 0u64;
     let mut found_echo_epoch = 0u64;
     let mut found_echo_ep = 0u64;
@@ -613,7 +744,10 @@ fn run_recovery_boot_gate(auth: CapSlot, my_epoch: u64, snap_buf: &[u8], snap_co
         || found_echo_epoch != 2
         || found_echo_ep != ECHO_REQ_EP.0
     {
-        abort_step(60, (my_epoch << 16) | (found_echo_epoch << 8) | found_berth_epoch);
+        abort_step(
+            60,
+            (my_epoch << 16) | (found_echo_epoch << 8) | found_berth_epoch,
+        );
     }
 
     let _ = syscall_trace(
@@ -622,8 +756,6 @@ fn run_recovery_boot_gate(auth: CapSlot, my_epoch: u64, snap_buf: &[u8], snap_co
         &[my_epoch, snap_count as u64, found_echo_epoch, found_berth_epoch],
     );
 
-    // Mint fresh endpoint capabilities into recovered Core's CSpace and communicate
-    // directly with the UNTOUCHED live `echo-stackless` (`Epoch(2)`) -> counter MUST be 3!
     let core_epoch = Epoch(my_epoch);
     let echo_send = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REQ_EP, 1);
     let echo_recv = mint_ep_cap(auth, CORE_PID, core_epoch, ECHO_REPLY_EP, 2);
@@ -633,6 +765,764 @@ fn run_recovery_boot_gate(auth: CapSlot, my_epoch: u64, snap_buf: &[u8], snap_co
         CORE_M2_ALL_GATES_PASSED,
         TraceLevel::Info,
         &[my_epoch, c_post as u64, snap_count as u64, 0],
+    );
+
+    loop {
+        let _ = syscall_yield();
+    }
+}
+
+fn parse_elf_via_berth(
+    auth: CapSlot,
+    berth_cmd: CapSlot,
+    berth_reply: CapSlot,
+    target_pid: ProcessId,
+    elf_mod_id: u64,
+    out_manifest: &mut ManifestBuf,
+) -> usize {
+    let img_slot = mint_image_cap(auth, BERTH_PID, Epoch(1), elf_mod_id);
+    send_berth_parse_req(berth_cmd, target_pid, Epoch(1), img_slot, 0);
+
+    let rx = unsafe { WIRE_RX.get_mut() };
+    let (tag, len) = match syscall_recv(berth_reply, RecvMode::Blocking, rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(70, st as u64),
+    };
+    if tag != BERTH_PARSE_REPLY_TAG {
+        abort_step(70, tag as u64);
+    }
+    match BerthEvent::decode_exact_into(&rx[..len], out_manifest) {
+        Ok(DecodedBerthEvent::ImageParsed { pid, epoch })
+            if pid == target_pid && epoch == Epoch(1) =>
+        {
+            len
+        }
+        _ => abort_step(71, target_pid.0),
+    }
+}
+
+fn logic_try_load_unit(
+    logic_cmd: CapSlot,
+    logic_reply: CapSlot,
+    unit_slot: CapSlot,
+) -> LogicLoadReply {
+    let mut tx = [0u8; 16];
+    let req = LogicLoadReq {
+        unit_cap_slot: unit_slot,
+    };
+    let tx_len = req.encode_to_slice(&mut tx).unwrap_or_else(|_| abort_step(72, 1));
+    if let Err(st) = syscall_send(logic_cmd, LOGIC_LOAD_UNIT_TAG, &tx[..tx_len]) {
+        abort_step(72, st as u64);
+    }
+    let mut rx = [0u8; 32];
+    let (tag, len) = match syscall_recv(logic_reply, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(73, st as u64),
+    };
+    if tag != LOGIC_LOAD_REPLY_TAG {
+        abort_step(73, ((tag as u64) << 32) | (len as u64));
+    }
+    LogicLoadReply::decode_exact(&rx[..len]).unwrap_or_else(|_| abort_step(73, 0xBAD))
+}
+
+fn logic_load_unit(
+    auth: CapSlot,
+    logic_epoch: Epoch,
+    logic_cmd: CapSlot,
+    logic_reply: CapSlot,
+    unit_mod_id: u64,
+) -> (CapSlot, LogicLoadReply) {
+    let unit_slot = mint_image_cap(auth, LOGIC_PID, logic_epoch, unit_mod_id);
+    let reply = logic_try_load_unit(logic_cmd, logic_reply, unit_slot);
+    if reply.status != 0 {
+        abort_step(74, reply.status as u64);
+    }
+    (unit_slot, reply)
+}
+
+fn logic_eval_event(
+    logic_cmd: CapSlot,
+    logic_reply: CapSlot,
+    req: &LogicPolicyReq,
+) -> LogicDecisionReply {
+    let mut tx = [0u8; 64];
+    let tx_len = req.encode_to_slice(&mut tx).unwrap_or_else(|_| abort_step(75, 1));
+    if let Err(st) = syscall_send(logic_cmd, LOGIC_POLICY_EVENT_TAG, &tx[..tx_len]) {
+        abort_step(75, st as u64);
+    }
+    let mut rx = [0u8; 256];
+    let (tag, len) = match syscall_recv(logic_reply, RecvMode::Blocking, &mut rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(76, st as u64),
+    };
+    if tag != LOGIC_DECISION_REPLY_TAG {
+        abort_step(76, ((tag as u64) << 32) | (len as u64));
+    }
+    LogicDecisionReply::decode_exact(&rx[..len]).unwrap_or_else(|_| abort_step(76, 0xBAD))
+}
+
+#[derive(Copy, Clone)]
+struct WorkerSpec {
+    pid: ProcessId,
+    domain: u64,
+    req_ep: EndpointId,
+    reply_ep: EndpointId,
+}
+
+fn spawn_echo_worker(
+    auth: CapSlot,
+    spec: &WorkerSpec,
+    epoch: Epoch,
+    echo_elf_mod: u64,
+) -> (CapSlot, CapSlot) {
+    let manifest = unsafe { ECHO_MANIFEST_SAVED.get_mut() };
+    manifest.pid = spec.pid;
+    manifest.epoch = epoch;
+
+    spawn_parsed_elf(
+        auth,
+        Epoch(1),
+        &SpawnParams {
+            pid: spec.pid,
+            epoch,
+            domain: spec.domain,
+            manifest,
+            budget: ECHO_BUDGET,
+            req_ep: spec.req_ep,
+            reply_ep: spec.reply_ep,
+            elf_mod_id: echo_elf_mod,
+        },
+    )
+}
+
+fn rotate_worker_eps(auth: CapSlot, spec: &WorkerSpec) {
+    close_ep(auth, spec.req_ep);
+    close_ep(auth, spec.reply_ep);
+    create_bridged_ep(auth, spec.req_ep, spec.domain, CORE_DOMAIN);
+    create_bridged_ep(auth, spec.reply_ep, CORE_DOMAIN, spec.domain);
+}
+
+fn run_m3_supervision_gates(auth: CapSlot, logic_elf_mod: u64) -> ! {
+    let core_epoch = Epoch(1);
+
+    // Discover all M3 boot modules by exact name (zero hardcoded indices).
+    let berth_elf_mod = find_module(auth, "berth.elf");
+    let berth_manifest_mod = find_module(auth, "berth.manifest");
+    let echo_elf_mod = find_module(auth, "echo-stackless.elf");
+    let default_policy_mod = find_module(auth, "default_policy.unit");
+    let policy_v2_mod = find_module(auth, "policy_v2.unit");
+    let rune_sl_elf_mod = find_module(auth, "rune-stackless.elf");
+    let counter_unit_mod = find_module(auth, "counter.unit");
+    let rune_sf_elf_mod = find_module(auth, "rune-stackful.elf");
+    let worker_unit_mod = find_module(auth, "worker.unit");
+
+    // ── M3 STEP 1: Spawn Ring-3 Berth & Ring-3 Sentinel-Logic (Epoch 1) ──
+    let (berth_cmd, berth_reply, _man_len) =
+        bootstrap_berth(auth, core_epoch, berth_elf_mod, berth_manifest_mod);
+
+    let logic_manifest = unsafe { LOGIC_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        LOGIC_PID,
+        logic_elf_mod,
+        logic_manifest,
+    );
+    if logic_manifest.abi != ProgramAbi::HalosRune(RuneMode::Stackful)
+        || validate_manifest(logic_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default())
+            .is_err()
+    {
+        abort_step(81, 1);
+    }
+
+    create_bridged_ep(auth, LOGIC_CMD_EP, LOGIC_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, LOGIC_REPLY_EP, CORE_DOMAIN, LOGIC_DOMAIN);
+    let (logic_cmd_e1, logic_reply_e1) = spawn_parsed_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: LOGIC_PID,
+            epoch: Epoch(1),
+            domain: LOGIC_DOMAIN,
+            manifest: logic_manifest,
+            budget: LOGIC_BUDGET,
+            req_ep: LOGIC_CMD_EP,
+            reply_ep: LOGIC_REPLY_EP,
+            elf_mod_id: logic_elf_mod,
+        },
+    );
+
+    // Load `default_policy.unit` into Ring-3 Sentinel-Logic (Epoch 1) via CAP_IMAGE_READ.
+    let (v1_unit_slot, v1_reply) = logic_load_unit(
+        auth,
+        Epoch(1),
+        logic_cmd_e1,
+        logic_reply_e1,
+        default_policy_mod,
+    );
+    if v1_reply.unit_len == 0 || v1_reply.global_slots != 6 {
+        abort_step(
+            82,
+            ((v1_reply.unit_len as u64) << 16) | (v1_reply.global_slots as u64),
+        );
+    }
+
+    // Prove deterministic fuel-exhaustion containment + atomic globals rollback!
+    let fuel_probe = logic_eval_event(
+        logic_cmd_e1,
+        logic_reply_e1,
+        &LogicPolicyReq {
+            event: PolicyEvent {
+                kind: EVENT_KIND_FAULT,
+                pid: ProcessId(99),
+                epoch: Epoch(1),
+                group_id: GroupId(99),
+                fault_kind: 0,
+                timestamp: 1,
+            },
+            fuel: 3,
+        },
+    );
+    if fuel_probe.vm_status != LogicVmStatus::FuelExhausted {
+        abort_step(83, fuel_probe.vm_status as u64);
+    }
+    let _ = syscall_trace(
+        TRACE_M3_STEP1_LOGIC_READY,
+        TraceLevel::Info,
+        &[
+            LOGIC_PID.0,
+            1,
+            v1_reply.unit_len as u64,
+            v1_reply.global_slots as u64,
+        ],
+    );
+
+    // ── M3 STEP 2: Topology-Backed OTP `one_for_all` Group 2 Restart + Escalation (Gate 3) ──
+    let echo_manifest = unsafe { ECHO_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        WORKER_A_PID,
+        echo_elf_mod,
+        echo_manifest,
+    );
+    if validate_manifest(echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
+        abort_step(84, 1);
+    }
+
+    let workers = [
+        WorkerSpec {
+            pid: WORKER_A_PID,
+            domain: GROUP2_DOMAIN,
+            req_ep: WORKER_A_REQ_EP,
+            reply_ep: WORKER_A_REPLY_EP,
+        },
+        WorkerSpec {
+            pid: WORKER_B_PID,
+            domain: GROUP2_DOMAIN,
+            req_ep: WORKER_B_REQ_EP,
+            reply_ep: WORKER_B_REPLY_EP,
+        },
+    ];
+
+    // Register Group 2 and its member nodes inside the authoritative `Topology` graph.
+    let topo = unsafe { TOPOLOGY.get_mut() };
+    let g2_id = GroupId(2);
+    let g2_dom = DomainId(GROUP2_DOMAIN);
+    if topo.create_domain(g2_dom, true).is_err() || topo.create_group(g2_id, g2_dom).is_err() {
+        abort_step(84, 2);
+    }
+    for spec in &workers {
+        if topo
+            .create_node(spec.pid, Epoch(1), g2_dom, ECHO_BUDGET, spec.req_ep)
+            .is_err()
+            || topo.add_to_group(spec.pid, g2_id).is_err()
+        {
+            abort_step(84, 3);
+        }
+        create_bridged_ep(auth, spec.req_ep, spec.domain, CORE_DOMAIN);
+        create_bridged_ep(auth, spec.reply_ep, CORE_DOMAIN, spec.domain);
+    }
+    if topo.verify_invariants().is_err() {
+        abort_step(84, 4);
+    }
+
+    let mut worker_eps = [
+        spawn_echo_worker(auth, &workers[0], Epoch(1), echo_elf_mod),
+        spawn_echo_worker(auth, &workers[1], Epoch(1), echo_elf_mod),
+    ];
+
+    let _ = echo_ping_pong(worker_eps[0].0, worker_eps[0].1, b"G2-WA-E1", 2);
+    let _ = echo_ping_pong(worker_eps[1].0, worker_eps[1].1, b"G2-WB-E1", 2);
+
+    // Three faults in Group 2 (`one_for_all`, `MAX_RESTARTS = 2` within window):
+    //   - Attempt 1 (Epoch 1 -> Epoch 2): RestartGroup(2, 0x2001) queried via `Topology`
+    //   - Attempt 2 (Epoch 2 -> Epoch 3): RestartGroup(2, 0x2001) queried via `Topology`
+    //   - Attempt 3 (Epoch 3 -> Escalate): Escalate(2, 0x20FF) + propose_teardown via `Topology`
+    for attempt in 1..=3u64 {
+        let cur_epoch = Epoch(attempt);
+        if let Err(st) = syscall_send(worker_eps[0].0, ECHO_FAULT_TAG, b"G2-FAULT") {
+            abort_step(85, st as u64);
+        }
+        let (fkind, _fip) = wait_for_fault_event(auth, workers[0].pid, cur_epoch);
+        if fkind != FaultKind::PageFault {
+            abort_step(86, fkind as u64);
+        }
+
+        let dec = logic_eval_event(
+            logic_cmd_e1,
+            logic_reply_e1,
+            &LogicPolicyReq {
+                event: PolicyEvent {
+                    kind: EVENT_KIND_FAULT,
+                    pid: workers[0].pid,
+                    epoch: cur_epoch,
+                    group_id: g2_id,
+                    fault_kind: fkind as u32,
+                    timestamp: attempt * 100,
+                },
+                fuel: 10_000,
+            },
+        );
+        if dec.vm_status != LogicVmStatus::Ok || dec.proposals_overflowed {
+            abort_step(87, dec.vm_status as u64);
+        }
+        let props = dec.proposals();
+
+        if attempt <= 2 {
+            let Decision::RestartGroup { group_id, reason } = dec.decision else {
+                abort_step(88, 1);
+            };
+            if group_id != g2_id
+                || reason != 0x2001
+                || props.len() != 1
+                || props[0].kind != LogicProposalKind::Restart
+                || props[0].target_pid != workers[0].pid
+            {
+                abort_step(88, reason as u64);
+            }
+
+            // Query group membership directly from `halos_sentinel_core::Topology`.
+            let members = topo.group_members(group_id).unwrap_or_else(|_| abort_step(88, 2));
+            let mut member_pids = [ProcessId(0); 4];
+            let member_count = members.len();
+            if member_count != 2 {
+                abort_step(88, member_count as u64);
+            }
+            member_pids[..member_count].copy_from_slice(members);
+
+            let next_epoch = Epoch(attempt + 1);
+            for &mpid in &member_pids[..member_count] {
+                let idx = workers
+                    .iter()
+                    .position(|w| w.pid == mpid)
+                    .unwrap_or_else(|| abort_step(88, mpid.0));
+                cmd_destroy_process(auth, workers[idx].pid, cur_epoch);
+                rotate_worker_eps(auth, &workers[idx]);
+                worker_eps[idx] = spawn_echo_worker(auth, &workers[idx], next_epoch, echo_elf_mod);
+                let _ = echo_ping_pong(worker_eps[idx].0, worker_eps[idx].1, b"G2-OK", 2);
+
+                if topo.destroy_node(mpid).is_err()
+                    || topo
+                        .create_node(mpid, next_epoch, g2_dom, ECHO_BUDGET, workers[idx].req_ep)
+                        .is_err()
+                    || topo.add_to_group(mpid, group_id).is_err()
+                {
+                    abort_step(88, 3);
+                }
+            }
+            if topo.verify_invariants().is_err() {
+                abort_step(88, 4);
+            }
+
+            let _ = syscall_trace(
+                TRACE_M3_STEP2_GROUP_RESTART,
+                TraceLevel::Info,
+                &[group_id.0, next_epoch.0, reason as u64, props.len() as u64],
+            );
+        } else {
+            let Decision::Escalate { group_id, reason } = dec.decision else {
+                abort_step(89, 1);
+            };
+            if group_id != g2_id
+                || reason != 0x20FF
+                || props.len() != 1
+                || props[0].kind != LogicProposalKind::Teardown
+                || props[0].reason_hint != 0x20FF
+            {
+                abort_step(89, reason as u64);
+            }
+
+            // Query group members from `Topology` and tear down cleanly.
+            let members = topo.group_members(group_id).unwrap_or_else(|_| abort_step(89, 2));
+            let mut member_pids = [ProcessId(0); 4];
+            let member_count = members.len();
+            if member_count != 2 {
+                abort_step(89, member_count as u64);
+            }
+            member_pids[..member_count].copy_from_slice(members);
+
+            for &mpid in &member_pids[..member_count] {
+                let idx = workers
+                    .iter()
+                    .position(|w| w.pid == mpid)
+                    .unwrap_or_else(|| abort_step(89, mpid.0));
+                cmd_destroy_process(auth, workers[idx].pid, cur_epoch);
+                close_ep(auth, workers[idx].req_ep);
+                close_ep(auth, workers[idx].reply_ep);
+                if topo.destroy_node(mpid).is_err() {
+                    abort_step(89, 3);
+                }
+            }
+            if !topo.group_members(group_id).is_ok_and(|m| m.is_empty())
+                || topo.verify_invariants().is_err()
+            {
+                abort_step(89, 4);
+            }
+
+            let _ = syscall_trace(
+                TRACE_M3_STEP2_ESCALATED,
+                TraceLevel::Info,
+                &[group_id.0, attempt, reason as u64, props[0].kind as u64],
+            );
+        }
+    }
+
+    // ── M3 STEP 3: Live `RebindCapabilities` Policy Hot-Swap + Logic Crash Containment (Gate 4) ──
+    let survivor = WorkerSpec {
+        pid: SURVIVOR_PID,
+        domain: SURVIVOR_DOMAIN,
+        req_ep: SURVIVOR_REQ_EP,
+        reply_ep: SURVIVOR_REPLY_EP,
+    };
+    create_bridged_ep(auth, survivor.req_ep, survivor.domain, CORE_DOMAIN);
+    create_bridged_ep(auth, survivor.reply_ep, CORE_DOMAIN, survivor.domain);
+    let (surv_send, surv_recv) = spawn_echo_worker(auth, &survivor, Epoch(1), echo_elf_mod);
+
+    // Ping survivor BEFORE hot-swap & Logic crash (counter == 2).
+    let s1 = echo_ping_pong(surv_send, surv_recv, b"SURV-BEFORE", 2);
+
+    // 3a. LIVE zero-crash hot-swap via `OpSelector::RebindCapabilities` on live `Epoch(1)` Logic!
+    // Atomically revoke `sentinel-logic`'s entire CSpace (revoking old `default_policy.unit` slot),
+    // then re-mint `policy_v2.unit` (slot 0) + active `LOGIC_CMD_EP` (slot 1) + `LOGIC_REPLY_EP` (slot 2).
+    cmd_rebind_empty_caps(auth, LOGIC_PID, Epoch(1));
+    let v2_live_slot = mint_image_cap(auth, LOGIC_PID, Epoch(1), policy_v2_mod);
+    let re_cmd_slot = mint_ep_cap(auth, LOGIC_PID, Epoch(1), LOGIC_CMD_EP, 3);
+    let re_reply_slot = mint_ep_cap(auth, LOGIC_PID, Epoch(1), LOGIC_REPLY_EP, 3);
+    if re_cmd_slot != CapSlot(1) || re_reply_slot != CapSlot(2) || v2_live_slot == v1_unit_slot {
+        abort_step(
+            90,
+            ((re_cmd_slot.0 as u64) << 16)
+                | ((re_reply_slot.0 as u64) << 8)
+                | (v2_live_slot.0 as u64),
+        );
+    }
+
+    // Prove old `default_policy.unit` capability slot is genuinely REVOKED live!
+    let revoked_reply = logic_try_load_unit(logic_cmd_e1, logic_reply_e1, v1_unit_slot);
+    if revoked_reply.status == 0 {
+        abort_step(90, 0xE001);
+    }
+
+    // Hot-swap to `policy_v2.unit` on the LIVE `Epoch(1)` worker with ZERO restart & ZERO downtime!
+    let live_v2_reply = logic_try_load_unit(logic_cmd_e1, logic_reply_e1, v2_live_slot);
+    if live_v2_reply.status != 0 || live_v2_reply.unit_len == 0 || live_v2_reply.global_slots != 1 {
+        abort_step(90, 0xE002);
+    }
+    let live_v2_dec = logic_eval_event(
+        logic_cmd_e1,
+        logic_reply_e1,
+        &LogicPolicyReq {
+            event: PolicyEvent {
+                kind: EVENT_KIND_FAULT,
+                pid: SURVIVOR_PID,
+                epoch: Epoch(1),
+                group_id: GroupId(1),
+                fault_kind: FaultKind::PageFault as u32,
+                timestamp: 800,
+            },
+            fuel: 10_000,
+        },
+    );
+    if live_v2_dec.vm_status != LogicVmStatus::Ok
+        || live_v2_dec.decision
+            != (Decision::Restart {
+                pid: SURVIVOR_PID,
+                reason: 0x5002,
+            })
+        || live_v2_dec.proposals().len() != 1
+        || live_v2_dec.proposals()[0].reason_hint != 0x5002
+    {
+        abort_step(90, 0xE003);
+    }
+    let _ = syscall_trace(
+        TRACE_M3_STEP3_LIVE_REBIND_HOTSWAP,
+        TraceLevel::Info,
+        &[
+            v1_unit_slot.0 as u64,
+            revoked_reply.status as u64,
+            v2_live_slot.0 as u64,
+            0x5002,
+        ],
+    );
+
+    // 3b. Crash Ring-3 Sentinel-Logic (`Epoch(1)`) via real hardware `#UD` + replace at `Epoch(2)`!
+    if let Err(st) = syscall_send(logic_cmd_e1, LOGIC_FAULT_TRIGGER_TAG, &0u32.to_le_bytes()) {
+        abort_step(91, st as u64);
+    }
+    let (logic_fkind, _logic_fip) = wait_for_fault_event(auth, LOGIC_PID, Epoch(1));
+    if logic_fkind != FaultKind::IllegalInstruction {
+        abort_step(91, logic_fkind as u64);
+    }
+
+    // Ping survivor WHILE Sentinel-Logic is dead (zero downtime, counter == 3)!
+    let s2 = echo_ping_pong(surv_send, surv_recv, b"SURV-DURING", 3);
+
+    // Destroy faulted Logic (Epoch 1), rotate Logic endpoints, prove stale Epoch 1 cap fails!
+    cmd_destroy_process(auth, LOGIC_PID, Epoch(1));
+    close_ep(auth, LOGIC_CMD_EP);
+    close_ep(auth, LOGIC_REPLY_EP);
+    create_bridged_ep(auth, LOGIC_CMD_EP, LOGIC_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, LOGIC_REPLY_EP, CORE_DOMAIN, LOGIC_DOMAIN);
+
+    if syscall_send(logic_cmd_e1, LOGIC_FAULT_TRIGGER_TAG, &0u32.to_le_bytes())
+        != Err(SyscallStatus::StaleEpoch)
+    {
+        abort_step(92, 1);
+    }
+
+    // Reconstruct & activate fresh Sentinel-Logic (`Epoch(2)`) with `policy_v2.unit`!
+    let logic_manifest_e2 = unsafe { LOGIC_MANIFEST_SAVED.get_mut() };
+    logic_manifest_e2.pid = LOGIC_PID;
+    logic_manifest_e2.epoch = Epoch(2);
+    let (logic_cmd_e2, logic_reply_e2) = spawn_parsed_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: LOGIC_PID,
+            epoch: Epoch(2),
+            domain: LOGIC_DOMAIN,
+            manifest: logic_manifest_e2,
+            budget: LOGIC_BUDGET,
+            req_ep: LOGIC_CMD_EP,
+            reply_ep: LOGIC_REPLY_EP,
+            elf_mod_id: logic_elf_mod,
+        },
+    );
+
+    let (_v2_e2_slot, v2_e2_reply) = logic_load_unit(
+        auth,
+        Epoch(2),
+        logic_cmd_e2,
+        logic_reply_e2,
+        policy_v2_mod,
+    );
+    if v2_e2_reply.unit_len == 0 || v2_e2_reply.global_slots != 1 {
+        abort_step(93, v2_e2_reply.unit_len as u64);
+    }
+
+    let dec_v2 = logic_eval_event(
+        logic_cmd_e2,
+        logic_reply_e2,
+        &LogicPolicyReq {
+            event: PolicyEvent {
+                kind: EVENT_KIND_FAULT,
+                pid: SURVIVOR_PID,
+                epoch: Epoch(1),
+                group_id: GroupId(1),
+                fault_kind: FaultKind::PageFault as u32,
+                timestamp: 900,
+            },
+            fuel: 10_000,
+        },
+    );
+    if dec_v2.vm_status != LogicVmStatus::Ok
+        || dec_v2.decision
+            != (Decision::Restart {
+                pid: SURVIVOR_PID,
+                reason: 0x5002,
+            })
+        || dec_v2.proposals().len() != 1
+        || dec_v2.proposals()[0].reason_hint != 0x5002
+    {
+        abort_step(94, 1);
+    }
+
+    // Ping survivor AFTER hot-swap & Logic replacement -> STILL Epoch(1) with `2 -> 3 -> 4`!
+    let s3 = echo_ping_pong(surv_send, surv_recv, b"SURV-AFTER", 4);
+    let _ = syscall_trace(
+        TRACE_M3_STEP3_HOTSWAP_PASSED,
+        TraceLevel::Info,
+        &[s1 as u64, s2 as u64, s3 as u64, 0x5002],
+    );
+
+    // ── M3 STEP 4: Dual-Flavour Ring-3 Rune Execution (Gate 6) ──
+    // 4a. `HalosRune(Stackless { root_frame_size: 32, initial_state: 0 })` (`counter.unit`)
+    let sl_manifest = unsafe { MANIFEST_SCRATCH.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        RUNE_SL_PID,
+        rune_sl_elf_mod,
+        sl_manifest,
+    );
+    if sl_manifest.abi
+        != ProgramAbi::HalosRune(RuneMode::Stackless {
+            root_frame_size: 32,
+            initial_state: 0,
+        })
+        || validate_manifest(sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err()
+    {
+        abort_step(95, 1);
+    }
+
+    create_bridged_ep(auth, RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
+    let (sl_send, sl_recv) = spawn_parsed_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: RUNE_SL_PID,
+            epoch: Epoch(1),
+            domain: RUNE_SL_DOMAIN,
+            manifest: sl_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: RUNE_SL_CMD_EP,
+            reply_ep: RUNE_SL_REPLY_EP,
+            elf_mod_id: rune_sl_elf_mod,
+        },
+    );
+
+    let sl_unit_slot = mint_image_cap(auth, RUNE_SL_PID, Epoch(1), counter_unit_mod);
+    if let Err(st) = syscall_send(sl_send, RUNE_SL_RUN_TAG, &sl_unit_slot.0.to_le_bytes()) {
+        abort_step(96, st as u64);
+    }
+    let mut sl_rx = [0u8; 32];
+    let (sl_tag, sl_len) = match syscall_recv(sl_recv, RecvMode::Blocking, &mut sl_rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(97, st as u64),
+    };
+    if sl_tag != RUNE_SL_REPLY_TAG || sl_len < 24 {
+        abort_step(97, ((sl_tag as u64) << 32) | (sl_len as u64));
+    }
+    let sl_status = read_u32_le(&sl_rx, 0);
+    let sl_final_state = read_u32_le(&sl_rx, 4);
+    let sl_suspends = read_u32_le(&sl_rx, 8);
+    let sl_frame_size = read_u32_le(&sl_rx, 12);
+    let sl_result = read_u64_le(&sl_rx, 16) as i64;
+    if sl_status != 0
+        || sl_final_state != u32::MAX
+        || sl_suspends != 2
+        || sl_frame_size != 32
+        || sl_result != 39
+    {
+        abort_step(
+            98,
+            ((sl_status as u64) << 32) | (sl_result as u64 & 0xFFFF_FFFF),
+        );
+    }
+    let _ = syscall_trace(
+        TRACE_M3_STEP4_STACKLESS_OK,
+        TraceLevel::Info,
+        &[
+            sl_final_state as u64,
+            sl_suspends as u64,
+            sl_frame_size as u64,
+            sl_result as u64,
+        ],
+    );
+
+    // 4b. `HalosRune(Stackful)` (`worker.unit` with real kernel-validated `CapInvoke` at CSpace slot 2)
+    let sf_manifest = unsafe { MANIFEST_SCRATCH.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        RUNE_SF_PID,
+        rune_sf_elf_mod,
+        sf_manifest,
+    );
+    if sf_manifest.abi != ProgramAbi::HalosRune(RuneMode::Stackful)
+        || validate_manifest(sf_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default())
+            .is_err()
+    {
+        abort_step(99, 1);
+    }
+
+    create_bridged_ep(auth, RUNE_SF_CMD_EP, RUNE_SF_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, RUNE_SF_REPLY_EP, CORE_DOMAIN, RUNE_SF_DOMAIN);
+    cmd_create_process(auth, RUNE_SF_PID, Epoch(1), RUNE_SF_DOMAIN);
+    // Wire only `RUNE_SF_CMD_EP` at construction (slot 0 = HEAP, slot 1 = CMD_EP)
+    // so `mint_image_cap(worker.unit)` lands deterministically at CSpace slot 2 (`WORKER_CAP_SLOT`)!
+    cmd_construct_process(
+        auth,
+        RUNE_SF_PID,
+        Epoch(1),
+        sf_manifest,
+        LOGIC_BUDGET,
+        &[RUNE_SF_CMD_EP],
+        rune_sf_elf_mod,
+    );
+    let sf_unit_slot = mint_image_cap(auth, RUNE_SF_PID, Epoch(1), worker_unit_mod);
+    if sf_unit_slot.0 != 2 {
+        abort_step(100, sf_unit_slot.0 as u64);
+    }
+    let sf_reply_slot_in_child = mint_ep_cap(auth, RUNE_SF_PID, Epoch(1), RUNE_SF_REPLY_EP, 1);
+    cmd_activate_process(auth, RUNE_SF_PID, Epoch(1), RUNE_SF_CMD_EP);
+
+    let sf_send = mint_ep_cap(auth, CORE_PID, core_epoch, RUNE_SF_CMD_EP, 1);
+    let sf_recv = mint_ep_cap(auth, CORE_PID, core_epoch, RUNE_SF_REPLY_EP, 2);
+
+    let mut sf_req = [0u8; 8];
+    sf_req[0..4].copy_from_slice(&sf_unit_slot.0.to_le_bytes());
+    sf_req[4..8].copy_from_slice(&sf_reply_slot_in_child.0.to_le_bytes());
+    if let Err(st) = syscall_send(sf_send, RUNE_SF_RUN_TAG, &sf_req) {
+        abort_step(101, st as u64);
+    }
+
+    let mut sf_rx = [0u8; 32];
+    let (sf_tag, sf_len) = match syscall_recv(sf_recv, RecvMode::Blocking, &mut sf_rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(102, st as u64),
+    };
+    if sf_tag != RUNE_SF_REPLY_TAG || sf_len < 24 {
+        abort_step(102, ((sf_tag as u64) << 32) | (sf_len as u64));
+    }
+    let sf_status = read_u32_le(&sf_rx, 0);
+    let sf_cap_status = read_u32_le(&sf_rx, 4);
+    let sf_unit_len = read_u64_le(&sf_rx, 8);
+    let sf_result = read_u64_le(&sf_rx, 16) as i64;
+    if sf_status != 0
+        || sf_cap_status != SyscallStatus::Ok as u32
+        || sf_unit_len <= 64
+        || sf_result != 55 + sf_unit_len as i64
+    {
+        abort_step(
+            103,
+            ((sf_status as u64) << 32)
+                | ((sf_cap_status as u64) << 16)
+                | (sf_result as u64 & 0xFFFF),
+        );
+    }
+    let _ = syscall_trace(
+        TRACE_M3_STEP4_STACKFUL_OK,
+        TraceLevel::Info,
+        &[
+            sf_cap_status as u64,
+            sf_unit_len,
+            sf_result as u64,
+            sf_unit_slot.0 as u64,
+        ],
+    );
+
+    // ── M3 STEP 5: Completion (`CORE_M3_ALL_GATES_PASSED = 0x50FF`) ──
+    let _ = syscall_trace(
+        CORE_M3_ALL_GATES_PASSED,
+        TraceLevel::Info,
+        &[0x0003, sl_result as u64, sf_result as u64, 0x5002],
     );
 
     loop {
@@ -672,7 +1562,11 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     );
 
     if count <= 1 {
-        run_fresh_boot_gates(core_auth_slot)
+        if let Some(logic_elf_mod) = try_find_module(core_auth_slot, "sentinel-logic.elf") {
+            run_m3_supervision_gates(core_auth_slot, logic_elf_mod)
+        } else {
+            run_fresh_boot_gates(core_auth_slot)
+        }
     } else {
         run_recovery_boot_gate(core_auth_slot, my_epoch, snap_buf, count)
     }

@@ -8,7 +8,8 @@
 
 use core::arch::asm;
 
-use halos_abi::{CapSlot, OpSelector, RecvMode, SyscallStatus, TraceLevel};
+use halos_abi::syscall::cap_invoke;
+use halos_abi::{CapSlot, OpSelector, RecvMode, SyscallStatus, TraceLevel, TraceRecord};
 
 use crate::reactor::{EndpointPoller, RecvOutcome};
 
@@ -215,6 +216,69 @@ pub fn syscall_query_process_table(
     } else {
         Err(status)
     }
+}
+
+/// Maximum bytes copied per `cap_invoke::IMAGE_READ_SLICE` syscall.
+pub const IMAGE_READ_CHUNK_BYTES: usize = 4_096;
+
+/// Maximum extra register arguments supported by `OpSelector::CapInvoke`
+/// (`RDX`, `R10`, `R8`, `R9`, `SENTINEL §5.3.1`).
+pub const MAX_CAP_INVOKE_REG_ARGS: usize = 4;
+
+/// Read an entire immutable boot-module image from CSpace `slot` (`CapClass::IMAGE_READ`)
+/// into `dst`, returning the exact number of bytes read.
+///
+/// Fails with [`SyscallStatus::CapacityExceeded`] if the module exceeds `dst.len()`,
+/// or [`SyscallStatus::InvalidArgument`] if the module is empty or returns a short/zero read.
+pub fn read_image_cap(slot: CapSlot, dst: &mut [u8]) -> Result<usize, SyscallStatus> {
+    let img_len_u64 = syscall_cap_invoke(slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0)?;
+    if img_len_u64 == 0 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    if img_len_u64 > dst.len() as u64 {
+        return Err(SyscallStatus::CapacityExceeded);
+    }
+    let img_len = img_len_u64 as usize;
+    let mut offset = 0usize;
+    while offset < img_len {
+        let chunk = (img_len - offset).min(IMAGE_READ_CHUNK_BYTES);
+        let dst_ptr = dst[offset..].as_mut_ptr() as usize as u64;
+        let n = syscall_cap_invoke(
+            slot,
+            cap_invoke::IMAGE_READ_SLICE,
+            offset as u64,
+            dst_ptr,
+            chunk as u64,
+        )? as usize;
+        if n == 0 || n > chunk {
+            return Err(SyscallStatus::InvalidArgument);
+        }
+        offset += n;
+    }
+    Ok(img_len)
+}
+
+/// Forward a Rune `bound_native::cap_invoke` invocation to hardware `OpSelector::CapInvoke`
+/// (`syscall_cap_invoke5`), rejecting `args.len() > 4` with [`SyscallStatus::InvalidArgument`].
+#[inline]
+pub fn syscall_bound_cap_invoke(slot: u32, selector: u32, args: &[u64]) -> (u64, u32) {
+    if args.len() > MAX_CAP_INVOKE_REG_ARGS {
+        return (0, SyscallStatus::InvalidArgument as u32);
+    }
+    let a2 = args.first().copied().unwrap_or(0);
+    let a3 = args.get(1).copied().unwrap_or(0);
+    let a4 = args.get(2).copied().unwrap_or(0);
+    let a5 = args.get(3).copied().unwrap_or(0);
+    match syscall_cap_invoke5(CapSlot(slot), selector as u64, a2, a3, a4, a5) {
+        Ok(val) => (val, SyscallStatus::Ok as u32),
+        Err(status) => (0, status as u32),
+    }
+}
+
+/// Forward a Rune `bound_native::trace` record to hardware `OpSelector::Trace`.
+#[inline]
+pub fn syscall_bound_trace(record: &TraceRecord) {
+    let _ = syscall_trace(record.event_id, record.level, &record.args);
 }
 
 /// Production Ring-3 [`EndpointPoller`] backed by hardware `OpSelector::EndpointRecv` syscalls.

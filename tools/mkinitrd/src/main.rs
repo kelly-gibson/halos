@@ -5,6 +5,7 @@
 //! mkinitrd --out <bundle.img> \
 //!   [--stamp-halos-osabi] \
 //!   --elf <name>=<path> [--elf <name2>=<path2> ...] \
+//!   [--unit <name>=<path> ...] \
 //!   [--manifest-from <elf-name> <manifest-name> ...]
 //! ```
 //!
@@ -27,6 +28,7 @@ use halos_abi::{
 };
 use halos_berth::parse_elf64_into;
 use halos_hash::Hasher;
+use halos_rune_vm::Unit;
 
 /// Maximum wire-encoded byte size of one `ManifestBuf` (28 segments + 256 relocs + header).
 const MAX_MANIFEST_WIRE_BYTES: usize = 8192;
@@ -36,6 +38,7 @@ struct CliArgs {
     stamp_halos_osabi: bool,
     elfs: Vec<(String, PathBuf)>,
     raws: Vec<(String, PathBuf)>,
+    units: Vec<(String, PathBuf)>,
     manifests: Vec<(String, String)>,
 }
 
@@ -49,7 +52,7 @@ struct PreparedEntry {
 fn usage() -> &'static str {
     "Usage: mkinitrd --out <bundle.img> [--stamp-halos-osabi] \
      --elf <name>=<path> [--elf ...] [--raw <name>=<path> ...] \
-     [--manifest-from <elf-name> <manifest-name> ...]"
+     [--unit <name>=<path> ...] [--manifest-from <elf-name> <manifest-name> ...]"
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
@@ -60,6 +63,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     let mut stamp_halos_osabi = false;
     let mut elfs = Vec::new();
     let mut raws = Vec::new();
+    let mut units = Vec::new();
     let mut manifests = Vec::new();
 
     while let Some(arg) = iter.next() {
@@ -97,6 +101,18 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 }
                 raws.push((name.to_owned(), PathBuf::from(path)));
             }
+            "--unit" => {
+                let spec = iter
+                    .next()
+                    .ok_or_else(|| format!("missing <name>=<path> after --unit\n{}", usage()))?;
+                let (name, path) = spec.split_once('=').ok_or_else(|| {
+                    format!("invalid --unit specification '{spec}' (expected <name>=<path>)")
+                })?;
+                if name.is_empty() || path.is_empty() {
+                    return Err(format!("empty name or path in --unit '{spec}'"));
+                }
+                units.push((name.to_owned(), PathBuf::from(path)));
+            }
             "--manifest-from" => {
                 let elf_name = iter.next().ok_or_else(|| {
                     format!("missing <elf-name> after --manifest-from\n{}", usage())
@@ -116,9 +132,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
     }
 
     let out_path = out_path.ok_or_else(|| format!("missing required --out\n{}", usage()))?;
-    if elfs.is_empty() && raws.is_empty() {
+    if elfs.is_empty() && raws.is_empty() && units.is_empty() {
         return Err(format!(
-            "at least one --elf or --raw entry is required\n{}",
+            "at least one --elf, --raw, or --unit entry is required\n{}",
             usage()
         ));
     }
@@ -127,6 +143,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
         stamp_halos_osabi,
         elfs,
         raws,
+        units,
         manifests,
     })
 }
@@ -172,6 +189,12 @@ fn process_and_validate_elf(
     parse_elf64_into(ProcessId(0), Epoch::INITIAL, &bytes, &mut manifest)
         .map_err(|e| format!("Berth rejected ELF '{name}': {e:?}"))?;
     Ok((bytes, manifest))
+}
+
+fn validate_rune_unit(name: &str, bytes: &[u8]) -> Result<(), String> {
+    Unit::parse(bytes)
+        .map(|_| ())
+        .map_err(|e| format!("invalid HRNEUNIT '{name}': {e:?}"))
 }
 
 fn encode_manifest_wire(manifest: &ManifestBuf) -> Result<Vec<u8>, String> {
@@ -281,6 +304,20 @@ fn run(cli: CliArgs) -> Result<(), String> {
         prepared.push(PreparedEntry {
             name: name.clone(),
             kind: BundleKind::ElfImage,
+            data: raw,
+            blake3: digest,
+        });
+    }
+
+    for (name, path) in &cli.units {
+        let raw = fs::read(path).map_err(|e| {
+            format!("failed to read Rune unit '{}' from '{}': {e}", name, path.display())
+        })?;
+        validate_rune_unit(name, &raw)?;
+        let digest = halos_hash::hash(&raw);
+        prepared.push(PreparedEntry {
+            name: name.clone(),
+            kind: BundleKind::RuneUnit,
             data: raw,
             blake3: digest,
         });
@@ -428,5 +465,38 @@ mod tests {
         assert_eq!(m_entry.kind, BundleKind::BootManifest);
         let decoded = ManifestBuf::decode_exact(m_bytes).expect("decode BootManifest");
         assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn mkinitrd_validates_and_packs_rune_unit() {
+        use halos_rune_vm::{Opcode, UnitBuilder, UnitKind};
+
+        let mut builder = UnitBuilder::new(UnitKind::Stackful);
+        let c0 = builder.add_const(42).unwrap();
+        builder.emit(Opcode::PushConst(c0)).unwrap();
+        builder.emit(Opcode::Halt).unwrap();
+        let mut unit_bytes = vec![0u8; builder.encoded_len()];
+        let len = builder.encode(&mut unit_bytes).unwrap();
+        unit_bytes.truncate(len);
+
+        validate_rune_unit("worker.unit", &unit_bytes).expect("valid HRNEUNIT must pass");
+
+        // Corrupted unit must be rejected at bundle build time.
+        let mut corrupt = unit_bytes.clone();
+        corrupt[len - 1] ^= 0xFF;
+        assert!(validate_rune_unit("corrupt.unit", &corrupt).is_err());
+
+        let entries = vec![PreparedEntry {
+            name: "worker.unit".to_owned(),
+            kind: BundleKind::RuneUnit,
+            blake3: halos_hash::hash(&unit_bytes),
+            data: unit_bytes.clone(),
+        }];
+        let bundle = assemble_bundle(&entries).expect("assemble RuneUnit bundle");
+        let view = BundleView::parse(&bundle).expect("parse RuneUnit bundle");
+        let (u_entry, u_bytes) = view.find("worker.unit").expect("find worker.unit");
+        assert_eq!(u_entry.kind, BundleKind::RuneUnit);
+        assert_eq!(u_bytes, unit_bytes.as_slice());
+        assert!(Unit::parse(u_bytes).is_ok());
     }
 }

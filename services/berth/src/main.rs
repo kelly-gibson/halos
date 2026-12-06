@@ -13,10 +13,12 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use halos_abi::privileged::{BerthEvent, BerthParseReq, ParseError, ParseFailed};
-use halos_abi::syscall::cap_invoke;
-use halos_abi::{CapSlot, Epoch, HandleKind, ProcessId, RecvMode, TraceLevel, WireCodec, WireWriter};
+use halos_abi::{
+    CapSlot, Epoch, HandleKind, ProcessId, RecvMode, SyscallStatus, TraceLevel, WireCodec,
+    WireWriter,
+};
 use halos_rt::{
-    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_recv,
+    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_recv,
     syscall_send, syscall_trace, syscall_yield,
 };
 
@@ -34,9 +36,8 @@ const TRACE_BERTH_READY: u32 = 0x2001;
 const TRACE_BERTH_PARSED: u32 = 0x2002;
 const TRACE_BERTH_CRASH_TRIGGER: u32 = 0x20FF;
 
-const MAX_ELF_IMAGE_BYTES: usize = 65_536;
+const MAX_ELF_IMAGE_BYTES: usize = 131_072;
 const MAX_WIRE_OUT_BYTES: usize = 8_192;
-const IMAGE_CHUNK_BYTES: usize = 4_096;
 
 /// Static `.bss` buffers keeping Ring-3 stack usage tiny.
 static ELF_IMAGE_BUF: SingleThreadStatic<[u8; MAX_ELF_IMAGE_BYTES]> =
@@ -110,44 +111,20 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
             continue;
         };
 
-        // Query immutable ELF image length via `CAP_IMAGE_READ`.
-        let Ok(img_len_u64) =
-            syscall_cap_invoke(req.img_cap_slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0)
-        else {
-            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::InvalidElf);
-            continue;
-        };
-        if img_len_u64 > MAX_ELF_IMAGE_BYTES as u64 {
-            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
-            continue;
-        }
-        let img_len = img_len_u64 as usize;
-
-        let img_buf = &mut unsafe { ELF_IMAGE_BUF.get_mut() }[..img_len];
-
-        let mut offset = 0usize;
-        let mut read_ok = true;
-        while offset < img_len {
-            let chunk = (img_len - offset).min(IMAGE_CHUNK_BYTES);
-            let dst_ptr = img_buf[offset..].as_mut_ptr() as usize as u64;
-            match syscall_cap_invoke(
-                req.img_cap_slot,
-                cap_invoke::IMAGE_READ_SLICE,
-                offset as u64,
-                dst_ptr,
-                chunk as u64,
-            ) {
-                Ok(n) if n > 0 => offset += n as usize,
-                _ => {
-                    read_ok = false;
-                    break;
-                }
+        // Read immutable ELF image strictly via shared `halos_rt::read_image_cap`.
+        let img_buf_full = unsafe { ELF_IMAGE_BUF.get_mut() };
+        let img_len = match read_image_cap(req.img_cap_slot, img_buf_full) {
+            Ok(n) => n,
+            Err(SyscallStatus::CapacityExceeded) => {
+                send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
+                continue;
             }
-        }
-        if !read_ok {
-            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::InvalidElf);
-            continue;
-        }
+            Err(_) => {
+                send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::InvalidElf);
+                continue;
+            }
+        };
+        let img_buf = &img_buf_full[..img_len];
 
         let wire_out = unsafe { WIRE_OUT_BUF.get_mut() };
         let Ok(wire_len) = halos_berth::parse_image_to_wire(req.pid, req.epoch, img_buf, wire_out)

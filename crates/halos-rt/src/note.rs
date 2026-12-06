@@ -89,6 +89,19 @@ macro_rules! halos_note_native {
     };
 }
 
+/// Emit a `.note.halos` ELF64 `PT_NOTE` declaring a
+/// `ProgramAbi::HalosRune(RuneMode::Stackless)` process with
+/// `(root_frame_size, initial_state)`.
+#[macro_export]
+macro_rules! halos_note_rune_stackless {
+    ($root_frame_size:expr, $initial_state:expr) => {
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_ABI_NOTE: $crate::note::HalosAbiNote =
+            $crate::note::HalosAbiNote::rune_stackless($root_frame_size, $initial_state);
+    };
+}
+
 /// Emit a `.note.halos` ELF64 `PT_NOTE` declaring a stackful HALOS process
 /// (`ProgramAbi::HalosRune(RuneMode::Stackful)`).
 #[macro_export]
@@ -118,6 +131,12 @@ mod tests {
         assert_eq!(&native.name[..6], HALOS_NOTE_NAME);
         assert_eq!(&native.name[6..], &[0, 0]);
         assert_eq!(native.desc, [NOTE_ABI_TAG_NATIVE, 256, 0]);
+
+        let rune_stackless = HalosAbiNote::rune_stackless(128, 0);
+        assert_eq!(
+            rune_stackless.desc,
+            [NOTE_ABI_TAG_RUNE_STACKLESS, 128, 0]
+        );
 
         let stackful = HalosAbiNote::stackful();
         assert_eq!(stackful.desc, [NOTE_ABI_TAG_RUNE_STACKFUL, 0, 0]);

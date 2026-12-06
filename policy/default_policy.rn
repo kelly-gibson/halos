@@ -1,0 +1,84 @@
+// HALOS v0.5.0 Default OTP Supervision Policy (policy/default_policy.rn)
+//
+// Implements the three classic Erlang/OTP supervision strategies across
+// topology groups 1, 2, and 3 with time-windowed restart intensity
+// (`MAX_RESTARTS = 2` within `RESTART_WINDOW_TICKS = 1000`):
+//   - Group 1 (`one_for_one`): restart only the faulted worker; escalate on burst.
+//   - Group 2 (`one_for_all`): restart the entire group on any member fault; escalate on burst.
+//   - Group 3 (`rest_for_one`): restart only the faulted worker + downstream peer via
+//     `propose_restart` and return `Decision::Ignore` so upstream peers survive; escalate on burst.
+
+const EVENT_FAULT: i64 = 1;
+const GROUP_ONE_FOR_ONE: i64 = 1;
+const GROUP_ONE_FOR_ALL: i64 = 2;
+const GROUP_REST_FOR_ONE: i64 = 3;
+
+const MAX_RESTARTS: i64 = 2;
+const RESTART_WINDOW_TICKS: i64 = 1000;
+const TRACE_LEVEL_INFO: i64 = 2;
+const TRACE_LEVEL_WARN: i64 = 3;
+
+state g1_restarts: i64 = 0;
+state g2_restarts: i64 = 0;
+state g3_restarts: i64 = 0;
+state g1_window_start: i64 = 0;
+state g2_window_start: i64 = 0;
+state g3_window_start: i64 = 0;
+
+fn on_event(ev) {
+    if ev.kind != EVENT_FAULT {
+        return Decision::Ignore;
+    }
+
+    if ev.group_id == GROUP_ONE_FOR_ONE {
+        if g1_restarts == 0 || (ev.timestamp - g1_window_start) > RESTART_WINDOW_TICKS {
+            g1_restarts = 0;
+            g1_window_start = ev.timestamp;
+        }
+        g1_restarts += 1;
+        if g1_restarts <= MAX_RESTARTS {
+            trace(0x1001, TRACE_LEVEL_INFO, ev.pid, ev.group_id, g1_restarts, ev.fault_kind);
+            propose_restart(ev.pid, 0x1001);
+            return Decision::Restart(ev.pid, 0x1001);
+        } else {
+            trace(0x10FF, TRACE_LEVEL_WARN, ev.pid, ev.group_id, g1_restarts, ev.fault_kind);
+            propose_teardown(ev.pid, 0x10FF);
+            return Decision::Escalate(ev.group_id, 0x10FF);
+        }
+    } else if ev.group_id == GROUP_ONE_FOR_ALL {
+        if g2_restarts == 0 || (ev.timestamp - g2_window_start) > RESTART_WINDOW_TICKS {
+            g2_restarts = 0;
+            g2_window_start = ev.timestamp;
+        }
+        g2_restarts += 1;
+        if g2_restarts <= MAX_RESTARTS {
+            trace(0x2001, TRACE_LEVEL_INFO, ev.pid, ev.group_id, g2_restarts, ev.fault_kind);
+            propose_restart(ev.pid, 0x2001);
+            return Decision::RestartGroup(ev.group_id, 0x2001);
+        } else {
+            trace(0x20FF, TRACE_LEVEL_WARN, ev.pid, ev.group_id, g2_restarts, ev.fault_kind);
+            propose_teardown(ev.pid, 0x20FF);
+            return Decision::Escalate(ev.group_id, 0x20FF);
+        }
+    } else if ev.group_id == GROUP_REST_FOR_ONE {
+        if g3_restarts == 0 || (ev.timestamp - g3_window_start) > RESTART_WINDOW_TICKS {
+            g3_restarts = 0;
+            g3_window_start = ev.timestamp;
+        }
+        g3_restarts += 1;
+        if g3_restarts <= MAX_RESTARTS {
+            trace(0x3001, TRACE_LEVEL_INFO, ev.pid, ev.group_id, g3_restarts, ev.fault_kind);
+            // Restart faulted worker plus immediate downstream peer; return Ignore so
+            // Sentinel-Core applies ONLY the targeted proposals and spares upstream peers.
+            propose_restart(ev.pid, 0x3001);
+            propose_restart(ev.pid + 1, 0x3002);
+            return Decision::Ignore;
+        } else {
+            trace(0x30FF, TRACE_LEVEL_WARN, ev.pid, ev.group_id, g3_restarts, ev.fault_kind);
+            propose_teardown(ev.pid, 0x30FF);
+            return Decision::Escalate(ev.group_id, 0x30FF);
+        }
+    }
+
+    return Decision::Ignore;
+}

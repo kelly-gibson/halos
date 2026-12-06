@@ -522,7 +522,7 @@ pub struct LiveKernelSession<'a, const MAX_PROCS: usize> {
     current_epoch: Epoch,
     reschedule_needed: bool,
     trace_logging: bool,
-    completion_trace_id: Option<u32>,
+    completion_trace_ids: [Option<u32>; 2],
     completion_observed: bool,
     parked_recvs: [Option<PendingRecv>; MAX_PROCESSES],
     stackless_poll_stacks: [Option<StacklessPollStack>; MAX_PROCS],
@@ -552,7 +552,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             current_epoch: Epoch::INITIAL,
             reschedule_needed: false,
             trace_logging: false,
-            completion_trace_id: None,
+            completion_trace_ids: [None, None],
             completion_observed: false,
             parked_recvs: [None; MAX_PROCESSES],
             stackless_poll_stacks: [None; MAX_PROCS],
@@ -605,7 +605,15 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
     /// cooperative exit back to the Ring-0 supervisor loop when observed.
     #[inline]
     pub fn watch_completion_trace(&mut self, event_id: Option<u32>) {
-        self.completion_trace_id = event_id;
+        self.completion_trace_ids = [event_id, None];
+        self.completion_observed = false;
+    }
+
+    /// Configure up to two `OpSelector::Trace` event IDs (e.g., M2 `0x10FF` and
+    /// M3 `0x50FF`) that trigger a clean cooperative exit when observed.
+    #[inline]
+    pub fn watch_completion_traces(&mut self, event_ids: &[u32]) {
+        self.completion_trace_ids = [event_ids.first().copied(), event_ids.get(1).copied()];
         self.completion_observed = false;
     }
 
@@ -1627,7 +1635,7 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
                         frame.arg5,
                     );
                 }
-                if self.completion_trace_id == Some(event_id) {
+                if self.completion_trace_ids.contains(&Some(event_id)) {
                     self.completion_observed = true;
                     let _ = self
                         .coord

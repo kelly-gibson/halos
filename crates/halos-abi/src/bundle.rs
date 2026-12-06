@@ -1,9 +1,10 @@
 //! Canonical zero-dependency `HALOS_BUNDLE` PVH initrd archive format.
 //!
 //! Little-endian, fixed-header binary archive format carrying immutable boot
-//! ELF images (`BundleKind::ElfImage`) and host-pre-parsed boot manifests
-//! (`BundleKind::BootManifest`) so Ring-0 kernel `Init` never embeds an ELF
-//! parser (`SENTINEL §3`).
+//! ELF images (`BundleKind::ElfImage`), host-pre-parsed boot manifests
+//! (`BundleKind::BootManifest`), and AOT-compiled Rune bytecode units
+//! (`BundleKind::RuneUnit`) so Ring-0 kernel `Init` never embeds an ELF
+//! parser or Rune compiler (`SENTINEL §3`).
 //!
 //! # Wire Layout
 //!
@@ -16,7 +17,7 @@
 //!     `bytes[0..24]` || `bytes[56..total_size]`)
 //! - Entry table (`entry_count * 84` bytes, starting at offset `56`):
 //!   - `0..32`:  `name` (`[u8; 32]`, non-empty UTF-8, NUL-padded with strictly zero tail)
-//!   - `32..36`: `kind` (`u32` LE: `1` = `ElfImage`, `2` = `BootManifest`)
+//!   - `32..36`: `kind` (`u32` LE: `1` = `ElfImage`, `2` = `BootManifest`, `3` = `RuneUnit`)
 //!   - `36..44`: `offset` (`u64` LE, byte offset from archive start)
 //!   - `44..52`: `len` (`u64` LE, payload byte length)
 //!   - `52..84`: `entry_blake3` (`[u8; 32]`, unkeyed BLAKE3 over entry payload)
@@ -51,6 +52,8 @@ pub enum BundleKind {
     ElfImage = 1,
     /// Host-pre-parsed wire-encoded `ManifestBuf` for Ring-0 boot launch.
     BootManifest = 2,
+    /// Ahead-of-time compiled BLAKE3-verified `HRNEUNIT` Rune bytecode unit.
+    RuneUnit = 3,
 }
 
 impl BundleKind {
@@ -60,6 +63,7 @@ impl BundleKind {
         match raw {
             1 => Some(Self::ElfImage),
             2 => Some(Self::BootManifest),
+            3 => Some(Self::RuneUnit),
             _ => None,
         }
     }
@@ -589,5 +593,41 @@ mod tests {
             encode_name("012345678901234567890123456789012").unwrap_err(),
             BundleError::InvalidEntryName
         );
+    }
+
+    #[test]
+    fn bundle_round_trip_rune_unit_kind() {
+        assert_eq!(BundleKind::from_u32(3), Some(BundleKind::RuneUnit));
+        assert_eq!(BundleKind::from_u32(4), None);
+
+        let payload = b"HRNEUNIT-mock-policy-unit";
+        let data_start = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
+        let total = data_start + payload.len();
+        let mut buf = [0u8; 256];
+
+        let hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 1,
+            total_size: total as u64,
+            bundle_blake3: [0xCD; 32],
+        };
+        let entry = BundleEntry {
+            name: encode_name("default_policy.unit").unwrap(),
+            kind: BundleKind::RuneUnit,
+            offset: data_start as u64,
+            len: payload.len() as u64,
+            entry_blake3: [0x33; 32],
+        };
+
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE..data_start], &entry).unwrap();
+        buf[data_start..total].copy_from_slice(payload);
+
+        let view = BundleView::parse(&buf[..total]).expect("valid RuneUnit bundle");
+        let (found, data) = view.find("default_policy.unit").expect("find RuneUnit");
+        assert_eq!(found.kind, BundleKind::RuneUnit);
+        assert_eq!(found.entry_blake3, [0x33; 32]);
+        assert_eq!(data, payload);
     }
 }

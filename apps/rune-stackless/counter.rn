@@ -1,0 +1,25 @@
+// HALOS v0.5.0 `#[sentinelproc]` Stackless Rune Actor (apps/rune-stackless/counter.rn)
+//
+// Hoists `counter` and `step` into flat `Frame` slots immediately after
+// `FrameHeader` across two cooperative `await yield_state()` suspension points
+// and emits structured `trace` events at every phase.
+
+const TRACE_LEVEL_INFO: i64 = 2;
+
+#[sentinelproc]
+async fn run() {
+    let mut counter: i64 = 10;
+    let mut step: i64 = 5;
+
+    trace(0xA001, TRACE_LEVEL_INFO, 0, counter, step, 0);
+    await yield_state();
+
+    counter += step;
+    step += 7;
+    trace(0xA002, TRACE_LEVEL_INFO, 1, counter, step, 0);
+    await yield_state();
+
+    counter += step * 2;
+    trace(0xA003, TRACE_LEVEL_INFO, 2, counter, step, 0);
+    return counter;
+}

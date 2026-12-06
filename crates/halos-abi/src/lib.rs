@@ -19,6 +19,7 @@
 
 pub mod bundle;
 pub mod event;
+pub mod logic;
 pub mod memory;
 #[cfg(feature = "manifest")]
 pub mod privileged;
@@ -28,6 +29,7 @@ pub mod wire;
 
 pub use bundle::*;
 pub use event::*;
+pub use logic::*;
 pub use memory::*;
 pub use syscall::*;
 pub use types::*;

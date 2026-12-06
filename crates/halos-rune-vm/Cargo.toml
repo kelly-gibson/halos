@@ -1,0 +1,12 @@
+[package]
+name = "halos-rune-vm"
+version = "0.5.0"
+edition = "2024"
+description = "HALOS v0.5.0 clean-room #![no_std] #![forbid(unsafe_code)] zero-dep deterministic Rune bytecode VM"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }
+
+[dev-dependencies]
+halos-rt = { path = "../halos-rt" }
