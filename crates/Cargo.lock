@@ -18,7 +18,12 @@ name = "halos-cap"
 version = "0.5.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
+
+[[package]]
+name = "halos-hash"
+version = "0.5.0"
 
 [[package]]
 name = "halos-ipc"
@@ -56,4 +61,5 @@ name = "halos-vfs-svc"
 version = "0.5.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]

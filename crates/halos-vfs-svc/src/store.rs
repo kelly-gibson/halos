@@ -8,7 +8,7 @@ use halos_abi::types::{Epoch, RegionId};
 use halos_abi::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 use crate::StorageError;
-use crate::crypto::{Digest, ZERO_DIGEST, sha256, sha256_domain};
+use crate::crypto::{Digest, ZERO_DIGEST, hash, hash_domain};
 use crate::merkle::{MerkleProof, build_proof, compute_root};
 
 /// Default block payload size in bytes.
@@ -76,8 +76,9 @@ impl WireCodec for SnapshotId {
 
 /// Computes the canonical Merkle leaf digest for a `(FileId, extent_digest)` mapping.
 #[must_use]
-pub fn file_leaf_digest(file_id: FileId, extent_digest: &Digest) -> Digest {
-    sha256_domain(TAG_FILE_LEAF, &[&file_id.0.to_le_bytes(), extent_digest])
+pub const fn file_leaf_digest(file_id: FileId, extent_digest: &Digest) -> Digest {
+    let id_bytes = file_id.0.to_le_bytes();
+    hash_domain(TAG_FILE_LEAF, &[&id_bytes, extent_digest])
 }
 
 /// Integrity audit summary produced by [`DomainVolume::scrub`].
@@ -85,7 +86,7 @@ pub fn file_leaf_digest(file_id: FileId, extent_digest: &Digest) -> Digest {
 pub struct ScrubReport {
     /// Total live extents (`refcount > 0`) checked.
     pub checked_extents: u32,
-    /// Number of live extents whose payload SHA-256 diverged from its stored digest.
+    /// Number of live extents whose payload BLAKE3 diverged from its stored digest.
     pub corrupt_extents: u32,
     /// Lowest-index corrupt extent observed, if any.
     pub first_corrupt: Option<ExtentId>,
@@ -159,7 +160,7 @@ pub enum InvariantError {
     },
     /// A freed extent (`refcount == 0`) still contained non-zero payload or digest bytes.
     NonZeroFreeExtent(ExtentId),
-    /// A live extent's stored SHA-256 digest does not match its payload bytes.
+    /// A live extent's stored BLAKE3 digest does not match its payload bytes.
     CorruptExtentDigest(ExtentId),
     /// A snapshot's stored Merkle root does not match its referenced extents.
     SnapshotRootMismatch(SnapshotId),
@@ -288,7 +289,7 @@ impl<
         }
     }
 
-    /// Returns the stored SHA-256 digest of a live extent, or `None` if free or out of range.
+    /// Returns the stored BLAKE3 digest of a live extent, or `None` if free or out of range.
     #[must_use]
     pub fn extent_digest(&self, id: ExtentId) -> Option<Digest> {
         let idx = usize::from(id.0);
@@ -386,14 +387,14 @@ impl<
     }
 
     /// Domain-local content-addressed deduplication: checks for an existing live
-    /// extent with matching SHA-256 digest and byte payload **before** checking
+    /// extent with matching BLAKE3 digest and byte payload **before** checking
     /// physical free capacity, so deduplicated writes succeed at 100% capacity
     /// while novel writes fail atomically with [`StorageError::OutOfSpace`].
     fn find_or_alloc(
         extents: &mut [ExtentSlot<BLOCK_SIZE>; MAX_EXTENTS],
         data: &[u8; BLOCK_SIZE],
     ) -> Result<ExtentId, StorageError> {
-        let digest = sha256(data);
+        let digest = hash(data);
 
         // Pass 1: domain-local dedup hit BEFORE checking free capacity.
         for (i, slot) in extents.iter_mut().enumerate() {
@@ -637,7 +638,7 @@ impl<
         for entry in table.iter().flatten() {
             let slot = &self.extents[usize::from(entry.extent.0)];
             let ext_digest = if recompute_data_hash {
-                sha256(&slot.data)
+                hash(&slot.data)
             } else {
                 slot.digest
             };
@@ -698,7 +699,7 @@ impl<
         Ok((leaves[idx], proof))
     }
 
-    /// Scrubs every live extent in this domain by recomputing SHA-256 over raw
+    /// Scrubs every live extent in this domain by recomputing BLAKE3 over raw
     /// payload bytes and comparing against the stored digest, as well as checking
     /// live and snapshot Merkle roots.
     #[must_use]
@@ -710,7 +711,7 @@ impl<
         for (i, slot) in self.extents.iter().enumerate() {
             if slot.refcount > 0 {
                 checked_extents += 1;
-                if sha256(&slot.data) != slot.digest {
+                if hash(&slot.data) != slot.digest {
                     corrupt_extents += 1;
                     if first_corrupt.is_none() {
                         first_corrupt = Some(ExtentId(i as u16));
@@ -744,7 +745,7 @@ impl<
     /// - exact refcount conservation (`sum(extents.refcount) == live_refs + snapshot_refs`),
     /// - zero-filled free extent slots (`refcount == 0 => data == 0 && digest == 0`),
     /// - no dangling extent refs or duplicate `FileId`/`SnapshotId` entries,
-    /// - SHA-256 digest integrity for all live extents and snapshot roots.
+    /// - BLAKE3 digest integrity for all live extents and snapshot roots.
     pub fn verify_invariants(&self) -> Result<(), InvariantError> {
         let mut expected_refs = [0u32; MAX_EXTENTS];
 
@@ -844,7 +845,7 @@ impl<
                 if slot.digest != ZERO_DIGEST || slot.data.iter().any(|&b| b != 0) {
                     return Err(InvariantError::NonZeroFreeExtent(ext_id));
                 }
-            } else if sha256(&slot.data) != slot.digest {
+            } else if hash(&slot.data) != slot.digest {
                 return Err(InvariantError::CorruptExtentDigest(ext_id));
             }
         }

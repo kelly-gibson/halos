@@ -1,11 +1,11 @@
-//! Fixed-depth, zero-allocation, domain-separated SHA-256 binary Merkle tree.
+//! Fixed-depth, zero-allocation, domain-separated BLAKE3 binary Merkle tree.
 //!
 //! Domain-separation tags:
-//! - `0xFF`: empty tree root (`sha256_domain(0xFF, &[])`).
-//! - `0x00`: leaf hash (`sha256_domain(0x00, &[leaf_digest])`).
-//! - `0x01`: internal node (`sha256_domain(0x01, &[&left, &right])`).
+//! - `0xFF`: empty tree root (`hash_domain(0xFF, &[])`).
+//! - `0x00`: leaf hash (`hash_domain(0x00, &[leaf_digest])`).
+//! - `0x01`: internal node (`hash_domain(0x01, &[&left, &right])`).
 //! - `0x02`: final root commitment binding `leaf_count` as LE `u32`
-//!   (`sha256_domain(0x02, &[&leaf_count.to_le_bytes(), &tree_root])`).
+//!   (`hash_domain(0x02, &[&leaf_count.to_le_bytes(), &tree_root])`).
 //!
 //! Binding `leaf_count` under tag `0x02` closes both:
 //! - trailing-duplicate malleability (`[A, B, C]` vs `[A, B, C, C]`), and
@@ -13,7 +13,7 @@
 
 use halos_abi::wire::{WireCodec, WireError, WireReader, WireWriter};
 
-use crate::crypto::{Digest, ZERO_DIGEST, sha256_domain};
+use crate::crypto::{Digest, ZERO_DIGEST, hash_domain};
 
 /// Maximum Merkle tree depth supported by fixed-size inclusion proofs (`2^16 = 65,536` leaves).
 pub const MAX_MERKLE_DEPTH: usize = 16;
@@ -123,31 +123,32 @@ pub const fn tree_depth(leaf_count: usize) -> usize {
     }
 }
 
-/// Returns the canonical empty-tree Merkle root (`sha256_domain(0xFF, &[])`).
+/// Returns the canonical empty-tree Merkle root (`hash_domain(0xFF, &[])`).
 #[must_use]
-pub fn empty_root() -> Digest {
-    sha256_domain(TAG_EMPTY, &[])
+pub const fn empty_root() -> Digest {
+    hash_domain(TAG_EMPTY, &[])
 }
 
 /// Hashes a single leaf digest with domain separation tag `0x00`.
 #[must_use]
 #[inline]
-pub fn hash_leaf(leaf: &Digest) -> Digest {
-    sha256_domain(TAG_LEAF, &[leaf])
+pub const fn hash_leaf(leaf: &Digest) -> Digest {
+    hash_domain(TAG_LEAF, &[leaf])
 }
 
 /// Hashes two child digests with domain separation tag `0x01`.
 #[must_use]
 #[inline]
-pub fn hash_node(left: &Digest, right: &Digest) -> Digest {
-    sha256_domain(TAG_NODE, &[left, right])
+pub const fn hash_node(left: &Digest, right: &Digest) -> Digest {
+    hash_domain(TAG_NODE, &[left, right])
 }
 
 /// Binds `leaf_count` and the raw binary `tree_root` under tag `0x02`.
 #[must_use]
 #[inline]
-pub fn commit_root(leaf_count: u32, tree_root: &Digest) -> Digest {
-    sha256_domain(TAG_ROOT, &[&leaf_count.to_le_bytes(), tree_root])
+pub const fn commit_root(leaf_count: u32, tree_root: &Digest) -> Digest {
+    let count_bytes = leaf_count.to_le_bytes();
+    hash_domain(TAG_ROOT, &[&count_bytes, tree_root])
 }
 
 /// Computes the raw binary Merkle root of a non-empty `leaves` slice reduced
@@ -283,7 +284,7 @@ pub fn verify_proof(leaf_digest: &Digest, proof: &MerkleProof, expected_root: &D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::sha256;
+    use crate::crypto::hash;
 
     /// Independent bottom-up reference implementation using fixed-size buffers
     /// for cross-checking `raw_subtree_root` and `build_proof` across all small leaf counts.
@@ -315,7 +316,7 @@ mod tests {
     fn streaming_root_and_proofs_match_reference_for_0_to_33_leaves() {
         let mut all = [ZERO_DIGEST; 33];
         for (i, slot) in all.iter_mut().enumerate() {
-            *slot = sha256(&(i as u32).to_le_bytes());
+            *slot = hash(&(i as u32).to_le_bytes());
         }
 
         for n in 0..=33 {
@@ -330,7 +331,7 @@ mod tests {
                     verify_proof(&leaves[idx], &proof, &got_root),
                     "proof failed at n={n}, idx={idx}"
                 );
-                let wrong = sha256(b"tampered");
+                let wrong = hash(b"tampered");
                 assert!(!verify_proof(&wrong, &proof, &got_root));
             }
             assert!(build_proof(leaves, n).is_none());

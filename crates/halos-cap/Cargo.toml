@@ -6,3 +6,4 @@ description = "Kernel-private capability codec, 24-bit keyed MAC, fixed-capacity
 
 [dependencies]
 halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }

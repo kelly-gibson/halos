@@ -1,11 +1,11 @@
 //! HALOS v0.5.0 unprivileged capability-scoped CoW Merkle storage service (`halos-vfs-svc`).
 //!
 //! Strictly `#![no_std]` and `#![forbid(unsafe_code)]`, with zero heap allocation
-//! and a single unprivileged dependency on `halos-abi` (storage is a user-space
-//! service in HALOS v0.5.0, never part of the kernel TCB).
+//! and unprivileged dependencies on `halos-abi` and `halos-hash` (storage is a
+//! user-space service in HALOS v0.5.0, never part of the kernel TCB).
 //!
 //! # Architecture
-//! - [`crypto`]: Branchless Castagnoli CRC-32C and pure-Rust FIPS 180-4 SHA-256.
+//! - [`crypto`]: Branchless Castagnoli CRC-32C and shared pure-Rust BLAKE3 (`halos-hash`).
 //! - [`merkle`]: Fixed-depth domain-separated binary Merkle tree with `leaf_count`-bound roots.
 //! - [`cap`]: Structural [`MountRights`] and service-internal [`MountGrantTable`] keyed by
 //!   unforgeable opaque `(ProcessId, CapSlot)` handles.
@@ -30,7 +30,7 @@ pub mod store;
 pub mod wal;
 
 pub use cap::{DEFAULT_MAX_GRANTS, MountGrant, MountGrantTable, MountRights};
-pub use crypto::{Digest, Sha256, ZERO_DIGEST, crc32c, sha256, sha256_domain};
+pub use crypto::{Digest, Hasher, ZERO_DIGEST, crc32c, hash, hash_domain};
 pub use merkle::{
     MAX_MERKLE_DEPTH, MAX_MERKLE_LEAVES, MerkleProof, ProofStep, build_proof, commit_root,
     compute_root, empty_root, verify_proof,

@@ -17,8 +17,12 @@ Every landed feature or milestone passes through four mandatory stages:
 1. **Stage 1 — Executor Implementation:**
    An Executor subagent implements the scoped milestone/feature strictly against the normative v0.5.0 specs, writing `#![no_std]` hygiene, invariant, and adversarial tests, and passing `cargo test`, `clippy -D warnings`, `x86_64-unknown-none`, Miri (where applicable), and QEMU KVM PVH `kernel-test`.
 
-2. **Stage 2 — Adversarial Senior Architect Review:**
-   A fresh Senior Architect subagent (independent context, zero author bias) performs an adversarial audit of the Executor's diff and touched files, evaluating:
+2. **Stage 2 — Adversarial Senior Architect Review (Two-Tier Reviewer Policy):**
+   A fresh Senior Architect subagent (independent context, zero author bias) performs an adversarial audit of the Executor's diff and touched files:
+   - **Landing PRs / Routine Features:** Reviewed by **Gemini 4 Neon (High)** — fast turnaround with razor-sharp focus on Rust type-system soundness, local logic bugs, and simplicity.
+   - **Significant Milestones (M0–M6 gates, security boundaries, arch/MMU overhauls):** Reviewed by **Gemini 4 Carbon (High)** — deep audit of hardware/kernel security, cross-crate architectural duplication, hot-path performance, and spec invariants.
+
+   Every review evaluates:
    - **HALOS Spec Alignment & Trust Boundaries:** Does the change preserve mechanism/policy separation, capability confinement, epoch invariants, and `#![no_std]` zero-dep discipline?
    - **Craft, Simplicity & Elegance:** Where can unnecessary LOC, boilerplate, duplicated state, over-abstraction, or defensive dead code be deleted or simplified?
    - **Soundness & Edge Cases:** Stack pressure, integer overflow, memory ordering (`ADR-0001`), concurrency/IRQ safety, and rollback atomicity.

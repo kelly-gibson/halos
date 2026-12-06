@@ -27,6 +27,7 @@ dependencies = [
  "halos-abi",
  "halos-berth",
  "halos-cap",
+ "halos-hash",
  "halos-ipc",
  "halos-mem",
  "halos-rt",
@@ -53,7 +54,12 @@ name = "halos-cap"
 version = "0.5.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
+
+[[package]]
+name = "halos-hash"
+version = "0.5.0"
 
 [[package]]
 name = "halos-ipc"
@@ -91,6 +97,7 @@ name = "halos-vfs-svc"
 version = "0.5.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
 
 [[package]]

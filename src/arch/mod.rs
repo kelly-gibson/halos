@@ -5,7 +5,7 @@
 //! 2. [`gdt::init`] (SYSCALL-compatible 64-bit GDT + TSS `RSP0`/`IST1` + `KERNEL_GS_BASE` + `TSC_AUX`)
 //! 3. [`idt::init`] (`#PF`, `#UD`, `#GP`, `#DF(IST1)`, `#BP` -> `FaultNotification` bridge)
 //! 4. [`syscall::init`] (`IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`)
-//! 5. [`entropy::init_boot_entropy`] (`RDSEED` -> `RDRAND` -> `RDTSC` jitter -> SHA-256 `CapSecret`)
+//! 5. [`entropy::init_boot_entropy`] (`RDSEED` -> `RDRAND` -> `RDTSC` jitter -> BLAKE3 `CapSecret`)
 //! 6. [`paging::init_phys_memory`] (platform-neutral [`BootInfo`] RAM -> `halos_rt::FrameAllocator`)
 
 pub mod entropy;

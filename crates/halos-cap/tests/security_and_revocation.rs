@@ -84,6 +84,64 @@ fn capability_minted_under_different_kernel_secret_is_rejected() {
     assert_eq!(auth_b.decode_authority(authority), Err(CapError::InvalidMac));
 }
 
+#[test]
+fn reseed_secret_invalidates_prior_memory_and_authority_tokens() {
+    let mut auth = CapAuthority::new(SECRET_A);
+    let region = RegionId(0xCAFE_BABE);
+    let subject = 0xDEAD_BEEFu64;
+    let epoch = Epoch(7);
+
+    let old_mem = auth.mint_memory(region, epoch, Protection::ReadWrite);
+    let old_auth = auth.mint_authority(subject, epoch, CapClass::SENTINEL_CORE);
+
+    assert!(
+        auth.validate_memory(old_mem, region, epoch, Protection::ReadWrite)
+            .is_ok()
+    );
+    assert!(
+        auth.validate_authority(old_auth, subject, epoch, CapClass::CONSTRUCT)
+            .is_ok()
+    );
+
+    auth.reseed_secret(SECRET_B);
+
+    // Prior memory and authority tokens must immediately fail with InvalidMac.
+    assert_eq!(auth.decode_memory(old_mem), Err(CapError::InvalidMac));
+    assert_eq!(
+        auth.validate_memory(old_mem, region, epoch, Protection::ReadOnly),
+        Err(CapError::InvalidMac)
+    );
+    assert_eq!(auth.decode_authority(old_auth), Err(CapError::InvalidMac));
+    assert_eq!(
+        auth.validate_authority(old_auth, subject, epoch, CapClass::NONE),
+        Err(CapError::InvalidMac)
+    );
+
+    // Newly minted tokens under SECRET_B validate cleanly and match a fresh authority.
+    let new_mem = auth.mint_memory(region, epoch, Protection::ReadWrite);
+    let new_auth = auth.mint_authority(subject, epoch, CapClass::SENTINEL_CORE);
+    assert!(
+        auth.validate_memory(new_mem, region, epoch, Protection::ReadWrite)
+            .is_ok()
+    );
+    assert!(
+        auth.validate_authority(new_auth, subject, epoch, CapClass::CONSTRUCT)
+            .is_ok()
+    );
+
+    let fresh_b = CapAuthority::new(SECRET_B);
+    assert!(
+        fresh_b
+            .validate_memory(new_mem, region, epoch, Protection::ReadWrite)
+            .is_ok()
+    );
+    assert!(
+        fresh_b
+            .validate_authority(new_auth, subject, epoch, CapClass::CONSTRUCT)
+            .is_ok()
+    );
+}
+
 // ── 2. Cross-kind token confusion tests ────────────────────────────────────
 
 #[test]

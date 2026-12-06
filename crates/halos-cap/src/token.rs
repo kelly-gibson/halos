@@ -1,4 +1,4 @@
-//! Kernel-private `Capability(u128)` codec, 24-bit keyed SHA-256 MAC, and
+//! Kernel-private `Capability(u128)` codec, 24-bit keyed BLAKE3 MAC, and
 //! capability class bitflags.
 //!
 //! Implements the normative v0.5.0 token layout (`HALOS-MEMORY-SPEC §6`) and
@@ -8,19 +8,18 @@
 //! bits   0..64   region_id / subject_id   (u64)
 //! bits  64..96   epoch_lo32               (Epoch::low32())
 //! bits  96..104  rights                   (Protection as u8, or CapClass::bits())
-//! bits 104..128  integrity MAC            (24-bit keyed SHA-256 truncation)
+//! bits 104..128  integrity MAC            (24-bit keyed BLAKE3 truncation)
 //! ```
 //!
 //! Memory capabilities and non-memory authority capabilities use distinct
-//! domain-separation tags inside the keyed SHA-256 MAC so that a token of one
-//! kind can never validate as the other.
+//! BLAKE3-derived 256-bit subkeys so that a token of one kind can never
+//! validate as the other.
 
 use core::fmt;
 
 use halos_abi::{Capability, Epoch, MemoryGrant, Protection, RegionId};
 
 use crate::error::CapError;
-use crate::sha256::Sha256;
 
 /// Bit offset of the 64-bit target identifier (`RegionId` or subject ID).
 pub const TARGET_SHIFT: u32 = 0;
@@ -37,11 +36,11 @@ pub const MAC_SHIFT: u32 = 104;
 /// Mask covering the 24-bit MAC value (`0x00FF_FFFF`).
 pub const MAC_MASK: u32 = 0x00FF_FFFF;
 
-/// Fixed 16-byte domain-separation tag for memory-region capabilities.
-const DOMAIN_TAG_MEMORY: [u8; 16] = *b"HALOS-CAP-MEM-V5";
+/// BLAKE3 KDF domain-separation context for memory capability MAC subkeys.
+const MEM_KEY_CONTEXT: &str = "HALOS v0.5.0 capability memory MAC";
 
-/// Fixed 16-byte domain-separation tag for non-memory kernel authority capabilities.
-const DOMAIN_TAG_AUTHORITY: [u8; 16] = *b"HALOS-CAP-AUT-V5";
+/// BLAKE3 KDF domain-separation context for authority capability MAC subkeys.
+const AUTH_KEY_CONTEXT: &str = "HALOS v0.5.0 capability authority MAC";
 
 /// Kernel-private 256-bit secret key used to authenticate all minted
 /// [`Capability`] tokens.
@@ -190,28 +189,44 @@ pub struct AuthorityGrant {
 
 /// Kernel capability minting, validation, and attenuation authority.
 ///
-/// Holds the kernel-private 256-bit [`CapSecret`] used to compute and verify
-/// the 24-bit keyed SHA-256 MAC on every [`Capability`] token.
-#[derive(Clone, Debug)]
+/// Pre-derives two domain-separated 256-bit BLAKE3 MAC subkeys from the
+/// kernel-private [`CapSecret`] so every [`Capability`] mint/verify runs as a
+/// single 1-block keyed BLAKE3 compression.
+///
+/// `Debug` output is redacted to avoid leaking derived key material into
+/// kernel logs or panic payloads.
+#[derive(Clone)]
 pub struct CapAuthority {
-    secret: CapSecret,
+    mem_key: [u8; 32],
+    auth_key: [u8; 32],
+}
+
+impl fmt::Debug for CapAuthority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CapAuthority([REDACTED])")
+    }
 }
 
 impl CapAuthority {
-    /// Create a new [`CapAuthority`] backed by the given kernel-private secret.
+    /// Create a new [`CapAuthority`] backed by domain-separated subkeys
+    /// derived from the given kernel-private secret.
     #[inline]
     pub const fn new(secret: CapSecret) -> Self {
-        Self { secret }
+        Self {
+            mem_key: halos_hash::derive_key(MEM_KEY_CONTEXT, secret.as_bytes()),
+            auth_key: halos_hash::derive_key(AUTH_KEY_CONTEXT, secret.as_bytes()),
+        }
     }
 
-    /// Replace the kernel-private 256-bit secret key.
+    /// Replace the kernel-private 256-bit secret key by re-deriving both
+    /// domain-separated MAC subkeys.
     ///
     /// Callers must ensure no live capabilities authenticated under the
     /// previous key remain active (e.g., during early boot before processes or
     /// endpoints exist).
     #[inline]
-    pub fn reseed_secret(&mut self, secret: CapSecret) {
-        self.secret = secret;
+    pub const fn reseed_secret(&mut self, secret: CapSecret) {
+        *self = Self::new(secret);
     }
 
     // ── Memory Capabilities (HALOS-MEMORY §6) ──────────────────────────────
@@ -221,7 +236,7 @@ impl CapAuthority {
         let epoch_lo32 = epoch.low32();
         let rights_byte = rights as u8;
         let low104 = pack_low104(region.0, epoch_lo32, rights_byte);
-        let mac24 = self.compute_mac24(&DOMAIN_TAG_MEMORY, &low104);
+        let mac24 = Self::compute_mac24(&self.mem_key, &low104);
         pack_token(region.0, epoch_lo32, rights_byte, mac24)
     }
 
@@ -235,7 +250,7 @@ impl CapAuthority {
     pub fn decode_memory(&self, cap: Capability) -> Result<MemoryGrant, CapError> {
         let (region_id, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
         let low104 = pack_low104(region_id, epoch_lo32, rights_byte);
-        let expected_mac = self.compute_mac24(&DOMAIN_TAG_MEMORY, &low104);
+        let expected_mac = Self::compute_mac24(&self.mem_key, &low104);
         if !ct_eq_mac24(token_mac, expected_mac) {
             return Err(CapError::InvalidMac);
         }
@@ -313,13 +328,13 @@ impl CapAuthority {
     /// Mint an authenticated 128-bit non-memory authority capability for
     /// `(subject, epoch, class)`.
     ///
-    /// Uses a distinct MAC domain-separation tag from [`Self::mint_memory`] so
+    /// Uses a distinct BLAKE3-derived MAC subkey from [`Self::mint_memory`] so
     /// authority tokens can never be replayed as memory tokens or vice versa.
     pub fn mint_authority(&self, subject: u64, epoch: Epoch, class: CapClass) -> Capability {
         let epoch_lo32 = epoch.low32();
         let rights_byte = class.bits();
         let low104 = pack_low104(subject, epoch_lo32, rights_byte);
-        let mac24 = self.compute_mac24(&DOMAIN_TAG_AUTHORITY, &low104);
+        let mac24 = Self::compute_mac24(&self.auth_key, &low104);
         pack_token(subject, epoch_lo32, rights_byte, mac24)
     }
 
@@ -328,7 +343,7 @@ impl CapAuthority {
     pub fn decode_authority(&self, cap: Capability) -> Result<AuthorityGrant, CapError> {
         let (subject, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
         let low104 = pack_low104(subject, epoch_lo32, rights_byte);
-        let expected_mac = self.compute_mac24(&DOMAIN_TAG_AUTHORITY, &low104);
+        let expected_mac = Self::compute_mac24(&self.auth_key, &low104);
         if !ct_eq_mac24(token_mac, expected_mac) {
             return Err(CapError::InvalidMac);
         }
@@ -410,13 +425,10 @@ impl CapAuthority {
     }
 
     /// Compute the 24-bit keyed integrity MAC:
-    /// `SHA256(key || domain_tag || low104_bytes)[0..3]`.
-    fn compute_mac24(&self, domain_tag: &[u8; 16], low104: &[u8; 13]) -> u32 {
-        let mut hasher = Sha256::new();
-        hasher.update(self.secret.as_bytes());
-        hasher.update(domain_tag);
-        hasher.update(low104);
-        let digest = hasher.finalize();
+    /// `BLAKE3_keyed(subkey, low104_bytes)[0..3]`.
+    #[inline]
+    fn compute_mac24(key: &[u8; 32], low104: &[u8; 13]) -> u32 {
+        let digest = halos_hash::keyed_hash(key, low104);
         (digest[0] as u32) | ((digest[1] as u32) << 8) | ((digest[2] as u32) << 16)
     }
 }

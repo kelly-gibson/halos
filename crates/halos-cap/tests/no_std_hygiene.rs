@@ -216,3 +216,37 @@ fn domain_table_works_in_no_std() {
     assert_eq!(table.len(), 1);
     assert_eq!(table.check_access(DomainId(1), CapClass::CONSTRUCT, e), Ok(()));
 }
+
+#[test]
+fn secret_and_authority_debug_are_redacted() {
+    use core::fmt::Write;
+
+    struct Buf {
+        data: [u8; 128],
+        len: usize,
+    }
+    impl Write for Buf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let b = s.as_bytes();
+            let take = b.len().min(self.data.len() - self.len);
+            self.data[self.len..self.len + take].copy_from_slice(&b[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+
+    let mut s_buf = Buf { data: [0; 128], len: 0 };
+    write!(&mut s_buf, "{TEST_SECRET:?}").unwrap();
+    assert_eq!(
+        core::str::from_utf8(&s_buf.data[..s_buf.len]).unwrap(),
+        "CapSecret([REDACTED])"
+    );
+
+    let auth = CapAuthority::new(TEST_SECRET);
+    let mut a_buf = Buf { data: [0; 128], len: 0 };
+    write!(&mut a_buf, "{auth:?}").unwrap();
+    assert_eq!(
+        core::str::from_utf8(&a_buf.data[..a_buf.len]).unwrap(),
+        "CapAuthority([REDACTED])"
+    );
+}

@@ -1,5 +1,5 @@
 //! x86_64 hardware entropy bootstrap (`RDSEED` -> `RDRAND`, fail-closed by default)
-//! conditioned with `RDTSC` jitter through `halos_cap::sha256` for [`halos_cap::CapSecret`].
+//! conditioned with `RDTSC` jitter through `halos_hash::derive_key` for [`halos_cap::CapSecret`].
 
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
@@ -94,7 +94,7 @@ fn fill_hw_words(sample_fn: fn() -> Option<u64>) -> Option<[u64; 4]> {
 
 /// Collect 256 bits of hardware entropy (`RDSEED`, falling back to `RDRAND`),
 /// always mixing `RDTSC` timing jitter and a monotonic counter as
-/// defense-in-depth, and condition through [`halos_cap::sha256`].
+/// defense-in-depth, and condition through [`halos_hash::derive_key`].
 ///
 /// Fails closed with [`EntropyError::NoHardwareRng`] if neither `RDSEED` nor
 /// `RDRAND` yields 256 bits unless `feature = "insecure-tsc-entropy"` is enabled.
@@ -148,7 +148,7 @@ pub fn try_seed_cap_secret() -> Result<(CapSecret, EntropySource), EntropyError>
     input[112..120].copy_from_slice(&seq.to_le_bytes());
     input[120..128].copy_from_slice(&(source as u64).to_le_bytes());
 
-    let digest = halos_cap::sha256(&input);
+    let digest = halos_hash::derive_key("HALOS v0.5.0 boot CapSecret", &input);
     Ok((CapSecret::new(digest), source))
 }
 

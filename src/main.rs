@@ -488,7 +488,7 @@ fn halos_vfs_svc_in_pvh_guest() {
     assert_eq!(report.committed_txs, 1);
     assert_eq!(rec.merkle_root(), expected_root);
     assert!(rec.verify_invariants().is_ok());
-    serial_println!("[ok] (CRC32C+SHA256+Merkle+WAL)");
+    serial_println!("[ok] (CRC32C+BLAKE3+Merkle+WAL)");
 }
 
 #[test_case]

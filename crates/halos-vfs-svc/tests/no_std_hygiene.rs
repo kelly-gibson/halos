@@ -8,68 +8,61 @@
 use halos_abi::types::{CapSlot, Epoch, MAX_CSPACE_SLOTS, ProcessId, RegionId};
 use halos_abi::wire::{WireCodec, WireError};
 use halos_vfs_svc::{
-    DomainVolume, ExtentId, FileId, MAX_MERKLE_DEPTH, MerkleProof, MountGrantTable, MountRights,
-    ProofStep, ScrubReport, Sha256, SnapshotId, StorageError, VfsRequest, VfsResponse, VfsService,
-    WAL_FRAME_HEADER_LEN, WAL_MAGIC, WalError, WalLog, WalOp, WalRecord, ZERO_DIGEST, build_proof,
-    compute_root, crc32c, decode_frame, empty_root, encode_frame, sha256, sha256_domain,
+    DomainVolume, ExtentId, FileId, Hasher, MAX_MERKLE_DEPTH, MerkleProof, MountGrantTable,
+    MountRights, ProofStep, ScrubReport, SnapshotId, StorageError, VfsRequest, VfsResponse,
+    VfsService, WAL_FRAME_HEADER_LEN, WAL_MAGIC, WalError, WalLog, WalOp, WalRecord, ZERO_DIGEST,
+    build_proof, compute_root, crc32c, decode_frame, empty_root, encode_frame, hash, hash_domain,
     verify_proof,
 };
 
 #[test]
-fn nist_sha256_and_castagnoli_crc32c_golden_vectors() {
+fn blake3_and_castagnoli_crc32c_golden_vectors() {
     // Compile-time const evaluation of branchless Castagnoli CRC-32C.
     const CHECK_VAL: u32 = crc32c(b"123456789");
     const EMPTY_CRC: u32 = crc32c(b"");
     assert_eq!(CHECK_VAL, 0xE306_9283);
     assert_eq!(EMPTY_CRC, 0x0000_0000);
 
-    // NIST FIPS 180-4 SHA-256("")
+    // Official BLAKE3("")
+    const EMPTY_B3: [u8; 32] = hash(b"");
     assert_eq!(
-        sha256(b""),
+        EMPTY_B3,
         [
-            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
-            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
-            0x78, 0x52, 0xb8, 0x55,
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+            0xe4, 0x1f, 0x32, 0x62,
         ]
     );
 
-    // NIST FIPS 180-4 SHA-256("abc")
-    assert_eq!(
-        sha256(b"abc"),
-        [
-            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-            0xf2, 0x00, 0x15, 0xad,
-        ]
-    );
-
-    // NIST FIPS 180-4 SHA-256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
-    // (56 bytes: forces padding into a second 64-byte compression block)
-    let msg_56 = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
-    let expected_56 = [
-        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60,
-        0x39, 0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb,
-        0x06, 0xc1,
+    // Official BLAKE3(len=65 pattern `(i % 251) as u8`, crosses 64-byte block boundary)
+    let mut msg_65 = [0u8; 65];
+    for (i, b) in msg_65.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let expected_65 = [
+        0xde, 0x1e, 0x5f, 0xa0, 0xbe, 0x70, 0xdf, 0x6d, 0x2b, 0xe8, 0xff, 0xfd, 0x0e, 0x99, 0xce,
+        0xaa, 0x8e, 0xb6, 0xe8, 0xc9, 0x3a, 0x63, 0xf2, 0xd8, 0xd1, 0xc3, 0x0e, 0xcb, 0x6b, 0x26,
+        0x3d, 0xee,
     ];
-    assert_eq!(sha256(msg_56), expected_56);
+    assert_eq!(hash(&msg_65), expected_65);
 
     // Streaming updates in irregular chunks must match one-shot digest.
-    let mut h = Sha256::new();
-    h.update(&msg_56[..7]);
-    h.update(&msg_56[7..31]);
-    h.update(&msg_56[31..]);
-    assert_eq!(h.finalize(), expected_56);
+    let mut h = Hasher::new();
+    h.update(&msg_65[..7]);
+    h.update(&msg_65[7..31]);
+    h.update(&msg_65[31..]);
+    assert_eq!(h.finalize(), expected_65);
 
     // Domain separation tags produce distinct digests for identical inputs.
-    assert_ne!(sha256_domain(0x00, &[b"abc"]), sha256_domain(0x01, &[b"abc"]));
-    assert_ne!(sha256_domain(0x00, &[b"abc"]), sha256(b"abc"));
+    assert_ne!(hash_domain(0x00, &[b"abc"]), hash_domain(0x01, &[b"abc"]));
+    assert_ne!(hash_domain(0x00, &[b"abc"]), hash(b"abc"));
 }
 
 #[test]
 fn merkle_domain_separation_and_trailing_duplicate_malleability() {
-    let a = sha256(b"leaf-A");
-    let b = sha256(b"leaf-B");
-    let c = sha256(b"leaf-C");
+    let a = hash(b"leaf-A");
+    let b = hash(b"leaf-B");
+    let c = hash(b"leaf-C");
 
     // 1) Empty tree vs single zero-digest leaf must differ.
     let empty = compute_root(&[]).unwrap();
@@ -89,8 +82,8 @@ fn merkle_domain_separation_and_trailing_duplicate_malleability() {
         compute_root(&[a]).unwrap(),
         compute_root(&[a, a]).unwrap()
     );
-    let d = sha256(b"leaf-D");
-    let e = sha256(b"leaf-E");
+    let d = hash(b"leaf-D");
+    let e = hash(b"leaf-E");
     assert_ne!(
         compute_root(&[a, b, c, d, e]).unwrap(),
         compute_root(&[a, b, c, d, e, e]).unwrap()
@@ -103,7 +96,7 @@ fn merkle_domain_separation_and_trailing_duplicate_malleability() {
     assert_ne!(forged, r2);
 
     // Also test internal-node preimage forged as leaf.
-    let raw_node = sha256_domain(0x01, &[&sha256_domain(0x00, &[&a]), &sha256_domain(0x00, &[&b])]);
+    let raw_node = hash_domain(0x01, &[&hash_domain(0x00, &[&a]), &hash_domain(0x00, &[&b])]);
     assert_ne!(compute_root(&[raw_node]).unwrap(), r2);
 
     // 4) Proof validation rejects tampered leaf_count, tampered len, and empty tree proofs.

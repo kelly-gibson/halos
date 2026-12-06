@@ -665,7 +665,7 @@ impl EndpointTable {
         }
 
         // Constant-time subject, low-32 epoch, and rights check on the already
-        // MAC-verified grant (eliminates redundant second SHA-256 MAC).
+        // MAC-verified grant (eliminates redundant second BLAKE3 MAC).
         CapAuthority::verify_decoded_authority(&decoded, ep.id.0, ep.epoch, required_class)?;
 
         if !ep.is_domain_permitted(caller_domain) {

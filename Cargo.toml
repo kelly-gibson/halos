@@ -20,6 +20,7 @@ insecure-tsc-entropy = []
 
 [dependencies]
 halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
+halos-hash = { path = "crates/halos-hash" }
 halos-rt = { path = "crates/halos-rt", features = ["kernel-frame-alloc"] }
 halos-cap = { path = "crates/halos-cap" }
 halos-mem = { path = "crates/halos-mem" }
