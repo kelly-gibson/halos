@@ -15,3 +15,6 @@ kernel-cmd = ["manifest"]
 privileged = ["manifest", "kernel-cmd"]
 
 [dependencies]
+
+[dev-dependencies]
+halos-hash = { path = "../halos-hash" }

@@ -27,6 +27,7 @@ use x86_64::PhysAddr;
 use crate::arch::apic;
 use crate::arch::context;
 use crate::arch::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS_RAW, KERNEL_SS_RAW};
+use crate::arch::security;
 use crate::arch::tlb;
 use crate::arch::uaccess;
 use crate::serial::{IrqSpinLock, serial_panic_write};
@@ -266,34 +267,42 @@ fn dispatch_or_fatal(
 }
 
 extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     BREAKPOINT_HITS.fetch_add(1, Ordering::AcqRel);
 }
 
 extern "x86-interrupt" fn divide_error_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#DE");
 }
 
 extern "x86-interrupt" fn overflow_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#OF");
 }
 
 extern "x86-interrupt" fn bound_range_exceeded_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#BR");
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#UD");
 }
 
 extern "x86-interrupt" fn device_not_available_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#NM");
 }
 
 extern "x86-interrupt" fn x87_floating_point_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#MF");
 }
 
 extern "x86-interrupt" fn simd_floating_point_handler(mut stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#XM");
 }
 
@@ -301,6 +310,7 @@ extern "x86-interrupt" fn segment_not_present_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    security::clac_on_entry();
     dispatch_or_fatal(
         &mut stack_frame,
         FaultKind::CapabilityViolation,
@@ -313,6 +323,7 @@ extern "x86-interrupt" fn stack_segment_fault_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    security::clac_on_entry();
     dispatch_or_fatal(
         &mut stack_frame,
         FaultKind::CapabilityViolation,
@@ -325,6 +336,7 @@ extern "x86-interrupt" fn general_protection_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    security::clac_on_entry();
     dispatch_or_fatal(
         &mut stack_frame,
         FaultKind::CapabilityViolation,
@@ -337,6 +349,7 @@ extern "x86-interrupt" fn alignment_check_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    security::clac_on_entry();
     dispatch_or_fatal(
         &mut stack_frame,
         FaultKind::CapabilityViolation,
@@ -349,6 +362,7 @@ extern "x86-interrupt" fn page_fault_handler(
     mut stack_frame: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    security::clac_on_entry();
     let cr2 = Cr2::read_raw();
     // Ring-0 uaccess #PF fixup table check: strictly requires CPL=0, CR2 within
     // canonical user range [USER_VA_MIN, USER_VA_LIMIT), and non-instruction-fetch.
@@ -362,6 +376,9 @@ extern "x86-interrupt" fn page_fault_handler(
                 let mut frame = stack_frame.as_mut();
                 frame.update(|val| {
                     val.instruction_pointer = VirtAddr::new(fixup_rip);
+                    // Defense-in-depth SMAP discipline: clear RFLAGS.AC on the saved frame
+                    // before IRETQ (and `_halos_uaccess_fixup` also executes `clac`).
+                    val.cpu_flags.remove(RFlags::ALIGNMENT_CHECK);
                 });
             }
             return;
@@ -383,6 +400,7 @@ extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) -> ! {
+    security::clac_on_entry();
     fatal_halt(format_args!(
         "[FATAL #DF] Double Fault (err={:#x})\n{:#?}\n",
         error_code, stack_frame

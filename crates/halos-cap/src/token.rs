@@ -617,7 +617,7 @@ fn ct_eq_mac24(a: u32, b: u32) -> bool {
 
 /// Constant-time equality comparison for `u32` values.
 #[inline]
-fn ct_eq_u32(a: u32, b: u32) -> bool {
+pub(crate) fn ct_eq_u32(a: u32, b: u32) -> bool {
     let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
     let f = diff | (diff >> 16);
     let f = f | (f >> 8);
@@ -629,7 +629,7 @@ fn ct_eq_u32(a: u32, b: u32) -> bool {
 
 /// Constant-time equality comparison for `u64` values.
 #[inline]
-fn ct_eq_u64(a: u64, b: u64) -> bool {
+pub(crate) fn ct_eq_u64(a: u64, b: u64) -> bool {
     let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
     let f = diff | (diff >> 32);
     let f = f | (f >> 16);

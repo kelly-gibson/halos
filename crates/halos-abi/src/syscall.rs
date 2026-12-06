@@ -33,6 +33,8 @@ pub enum OpSelector {
     RebindCapabilities = 0x105,
     /// Read-only live process table snapshot for Core recovery reconciliation (`CAP_OBSERVE`).
     QueryProcessTable = 0x106,
+    /// Capture a quiescent stackless process's live `Frame` bytes (`CAP_OBSERVE | CAP_PROC_LIFECYCLE`).
+    CaptureFrame = 0x107,
 }
 
 impl OpSelector {
@@ -52,6 +54,7 @@ impl OpSelector {
             0x104 => Some(Self::DestroyProcess),
             0x105 => Some(Self::RebindCapabilities),
             0x106 => Some(Self::QueryProcessTable),
+            0x107 => Some(Self::CaptureFrame),
             _ => None,
         }
     }

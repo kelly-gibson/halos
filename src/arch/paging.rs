@@ -235,6 +235,11 @@ pub fn active_cr3_phys() -> u64 {
 /// `cr3_phys` must point to a valid 4-level PML4 mapping the executing higher-half kernel.
 #[inline]
 pub unsafe fn write_cr3_phys(cr3_phys: u64) {
+    debug_assert_eq!(
+        cr3_phys & 0x8000_0000_0000_0FFF,
+        0,
+        "CR3 physical address must be 4 KiB-aligned with PCID/NOFLUSH bits clear"
+    );
     let frame = X86PhysFrame::containing_address(PhysAddr::new(cr3_phys));
     unsafe {
         Cr3::write(frame, Cr3Flags::empty());

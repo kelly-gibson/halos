@@ -768,10 +768,11 @@ impl KernelRuntime {
     ) -> Result<usize, IpcError> {
         let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
         for (_, entry) in cspace.iter() {
-            let verified = self.classify_cap(entry.cap)?;
+            let verified = self.classify_cap_with_epoch(entry.cap, epoch)?;
             if verified.kind != entry.kind {
                 return Err(IpcError::Cap(CapError::KindMismatch));
             }
+            entry.check_full_epoch(verified.full_epoch)?;
         }
         let count = cspace.len();
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
@@ -885,7 +886,7 @@ impl KernelRuntime {
         };
 
         let mut cspace = CSpace::new();
-        self.install_caps(&mut cspace, initial_caps)?;
+        self.install_caps(&mut cspace, initial_caps, epoch)?;
 
         self.processes.slots[target_idx] = Some(ProcessEntry {
             pid,
@@ -944,7 +945,7 @@ impl KernelRuntime {
             None
         } else {
             let mut staged = entry.cspace.clone();
-            self.install_caps(&mut staged, install_caps)?;
+            self.install_caps(&mut staged, install_caps, epoch)?;
             Some(staged)
         };
 
@@ -1347,7 +1348,7 @@ impl KernelRuntime {
         let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
 
         let mut staged = CSpace::new();
-        self.install_caps(&mut staged, new_caps)?;
+        self.install_caps(&mut staged, new_caps, epoch)?;
         let count = staged.len();
 
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
@@ -1668,23 +1669,55 @@ impl KernelRuntime {
         }
     }
 
-    fn install_caps(&self, target: &mut CSpace, caps: &[Capability]) -> Result<(), IpcError> {
+    fn install_caps(
+        &self,
+        target: &mut CSpace,
+        caps: &[Capability],
+        proc_epoch: Epoch,
+    ) -> Result<(), IpcError> {
         for &cap in caps {
-            let entry = self.classify_cap(cap)?;
+            let entry = self.classify_cap_with_epoch(cap, proc_epoch)?;
             target.insert(entry)?;
         }
         Ok(())
     }
 
-    fn classify_cap(&self, cap: Capability) -> Result<CSpaceEntry, IpcError> {
-        if self.authority.decode_authority(cap).is_ok() {
-            return Ok(CSpaceEntry::authority(cap));
+    fn classify_cap_with_epoch(
+        &self,
+        cap: Capability,
+        proc_epoch: Epoch,
+    ) -> Result<CSpaceEntry, IpcError> {
+        if let Ok(grant) = self.authority.decode_authority(cap) {
+            let is_ep = !grant
+                .class
+                .intersection(
+                    halos_cap::CapClass::ENDPOINT_SEND.union(halos_cap::CapClass::ENDPOINT_RECV),
+                )
+                .is_empty();
+            if is_ep {
+                if let Some(ep) = self.endpoints.get(EndpointId(grant.subject))
+                    && grant.epoch.low32() == ep.epoch.low32()
+                {
+                    return Ok(CSpaceEntry::authority_with_epoch(cap, ep.epoch));
+                }
+                return Err(IpcError::Cap(CapError::StaleEpoch));
+            }
+            if grant.epoch.low32() == proc_epoch.low32() {
+                return Ok(CSpaceEntry::authority_with_epoch(cap, proc_epoch));
+            }
+            return Err(IpcError::Cap(CapError::StaleEpoch));
         }
-        if self.authority.decode_memory(cap).is_ok() {
-            return Ok(CSpaceEntry::memory(cap));
+        if let Ok(grant) = self.authority.decode_memory(cap) {
+            if grant.epoch.low32() == proc_epoch.low32() {
+                return Ok(CSpaceEntry::memory_with_epoch(cap, proc_epoch));
+            }
+            return Err(IpcError::Cap(CapError::StaleEpoch));
         }
-        if self.authority.decode_device_io(cap).is_ok() {
-            return Ok(CSpaceEntry::device_io(cap));
+        if let Ok(grant) = self.authority.decode_device_io(cap) {
+            if grant.epoch.low32() == proc_epoch.low32() {
+                return Ok(CSpaceEntry::device_io_with_epoch(cap, proc_epoch));
+            }
+            return Err(IpcError::Cap(CapError::StaleEpoch));
         }
         Err(IpcError::Cap(CapError::InvalidMac))
     }

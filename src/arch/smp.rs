@@ -22,7 +22,7 @@ use x86_64::PhysAddr;
 use x86_64::structures::paging::{PageTable, PageTableFlags};
 
 use crate::arch::acpi::{AcpiInfo, MAX_CPUS};
-use crate::arch::{apic, context, gdt, idt, paging, syscall, tlb};
+use crate::arch::{apic, context, gdt, idt, paging, security, syscall, tlb};
 
 /// Physical base address where the 16->32->64 AP trampoline is copied (`0x8000`).
 pub const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
@@ -407,9 +407,10 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
     let df_top = AP_STACKS[cid].df_top.load(Ordering::Acquire);
     let syscall_top = AP_STACKS[cid].syscall_top.load(Ordering::Acquire);
 
-    // 2. Per-AP hardware initialization: FPU/SSE, GDT/TSS/MSRs (IA32_TSC_AUX = cid),
-    //    shared IDT, SYSCALL/SYSRETQ MSRs, and Local APIC.
+    // 2. Per-AP hardware initialization: FPU/SSE, CPU security hardening (SMEP/SMAP/UMIP/PGE/PCIDE),
+    //    GDT/TSS/MSRs (IA32_TSC_AUX = cid), shared IDT, SYSCALL/SYSRETQ MSRs, and Local APIC.
     context::init_fpu();
+    let _ap_sec = security::init_ap();
     let sel = unsafe { gdt::init_ap(cid, apic_id as u32, rsp0_top, df_top, syscall_top) };
     idt::init();
     syscall::init(sel);
@@ -462,6 +463,7 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
         }
         let current_gen = WORK_GEN.load(Ordering::Acquire);
         if current_gen == seen_gen {
+            security::mds_clear_buffers();
             // Atomic interrupt enable + halt (Intel SDM Vol. 2B `STI` one-instruction shadow).
             unsafe {
                 asm!("sti; hlt", options(nostack));

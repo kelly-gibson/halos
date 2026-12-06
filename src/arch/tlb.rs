@@ -23,6 +23,7 @@ use crate::arch::IrqSavedGuard;
 use crate::arch::acpi::MAX_CPUS;
 use crate::arch::apic;
 use crate::arch::gdt;
+use crate::arch::security;
 use crate::arch::smp;
 
 const MODE_PAGE: u8 = 0;
@@ -152,12 +153,20 @@ pub fn shootdown_all() {
 }
 
 /// IDT handler for [`apic::IPI_TLB_SHOOTDOWN_VECTOR`] (`0x40`).
-pub extern "x86-interrupt" fn tlb_shootdown_ipi_handler(_stack_frame: InterruptStackFrame) {
+pub extern "x86-interrupt" fn tlb_shootdown_ipi_handler(stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     service_pending_if_needed();
     apic::eoi();
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        security::mds_clear_buffers();
+    }
 }
 
 /// IDT handler for [`apic::IPI_WORK_WAKE_VECTOR`] (`0x41`).
-pub extern "x86-interrupt" fn work_wake_ipi_handler(_stack_frame: InterruptStackFrame) {
+pub extern "x86-interrupt" fn work_wake_ipi_handler(stack_frame: InterruptStackFrame) {
+    security::clac_on_entry();
     apic::eoi();
+    if (stack_frame.code_segment.0 & 0x3) == 3 {
+        security::mds_clear_buffers();
+    }
 }

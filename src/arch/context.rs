@@ -848,6 +848,10 @@ _halos_timer_irq_entry:
     push r15
 
     cld
+    cmp qword ptr [rip + HALOS_SMAP_ENABLED], 0
+    je 2f
+    clac
+2:
     mov rdi, rsp
     call halos_timer_irq_dispatch
 
@@ -866,6 +870,10 @@ _halos_timer_irq_entry:
     pop rcx
     pop rbx
     pop rax
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 3f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+3:
     iretq
 
 /*
@@ -924,6 +932,10 @@ _halos_ring3_enter:
     mov rcx, [rax +  96]
     mov rbx, [rax + 104]
     mov rax, [rax + 112]
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 4f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+4:
     iretq
 
 .Lring3_exit:

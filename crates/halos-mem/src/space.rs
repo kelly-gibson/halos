@@ -9,9 +9,16 @@ use halos_abi::{
 use halos_cap::{CSpace, CapAuthority, CapError};
 use halos_rt::{FrameAllocator, align_up};
 
+use crate::constructor::{
+    FRAME_HEADER_BYTES, MAX_CAPTURED_FRAME_BYTES, decode_frame_header_bytes,
+};
 use crate::error::MemError;
-use crate::mapper::PageMapper;
+use crate::mapper::{PageMapper, read_virt_bytes};
 use crate::region::Region;
+
+const _: () = {
+    assert!(MAX_REGIONS.is_power_of_two());
+};
 
 /// Lowest legal user-space virtual address (null page `[0, FRAME_SIZE)` is forbidden).
 pub const USER_VA_MIN: usize = FRAME_SIZE;
@@ -228,6 +235,10 @@ pub struct ProcessMemory<R> {
     pub heap_bump_start: usize,
     pub exec: ExecModel,
     pub resume: ResumeContext,
+    /// Kernel-authoritative root continuation frame byte size (`Some(size)` for
+    /// stackless processes, `None` for stackful processes). Never derived from
+    /// Ring-3-writable `FrameHeader.size`.
+    pub root_frame_size: Option<u32>,
     pub(crate) regions: [Option<Region>; MAX_REGIONS],
     pub(crate) region_count: usize,
 }
@@ -253,17 +264,75 @@ impl<R> ProcessMemory<R> {
     }
 
     /// Constant-time `O(1)` direct region-table probe by [`RegionId`]
-    /// (`HALOS-MEMORY §6`).
+    /// (`HALOS-MEMORY §6`) with Spectre v1 index-clamping optimization barrier.
     ///
     /// Constructor-assigned regions store `RegionId(idx as u64)` at slot `idx`,
     /// enabling a single bounds-checked array index with zero search.
     #[inline]
     pub fn find_region(&self, id: RegionId) -> Option<&Region> {
-        let idx = usize::try_from(id.0).ok()?;
-        if idx >= MAX_REGIONS {
+        let raw = usize::try_from(id.0).ok()?;
+        if raw >= MAX_REGIONS {
             return None;
         }
+        // Spectre v1 mitigation: prevent speculative out-of-bounds table load.
+        let idx = core::hint::black_box(raw & (MAX_REGIONS - 1));
         self.regions[idx].as_ref().filter(|r| r.id == id)
+    }
+
+    /// Alias for [`ProcessMemory::find_region`] providing Spectre-v1-hardened
+    /// `O(1)` lookup by [`RegionId`].
+    #[inline]
+    pub fn region(&self, id: RegionId) -> Option<&Region> {
+        self.find_region(id)
+    }
+
+    /// Capture the live stackless continuation `Frame` (`FrameHeader` + hoisted
+    /// body bytes) from this process's synthesized `HEAP` region into `out`.
+    ///
+    /// Requires `ExecModel::Stackless { frame }` and a kernel-authoritative
+    /// `self.root_frame_size`. Never trusts Ring-3-writable `FrameHeader.size`
+    /// to choose the copy length: reads strictly `expected = self.root_frame_size`,
+    /// verifies `header.size == expected`, and returns `Err(MemError::InvalidRootFrame)`
+    /// on mismatch without ever reading beyond `expected`.
+    pub fn capture_frame<M: PageMapper<Root = R>>(
+        &self,
+        mapper: &M,
+        out: &mut [u8],
+    ) -> Result<usize, MemError> {
+        let ExecModel::Stackless { frame } = self.exec else {
+            return Err(MemError::InvalidRootFrame);
+        };
+        let expected_u32 = self.root_frame_size.ok_or(MemError::InvalidRootFrame)?;
+        let expected = expected_u32 as usize;
+        if !(FRAME_HEADER_BYTES..=MAX_CAPTURED_FRAME_BYTES).contains(&expected) {
+            return Err(MemError::InvalidRootFrame);
+        }
+        let frame_end = frame
+            .offset
+            .checked_add(expected)
+            .ok_or(MemError::AddressOverflow)?;
+        if frame_end > self.heap_range.len {
+            return Err(MemError::InvalidRootFrame);
+        }
+        if out.len() < expected {
+            return Err(MemError::FrameBufferTooSmall);
+        }
+        let frame_va = self
+            .heap_range
+            .start
+            .as_usize()
+            .checked_add(frame.offset)
+            .ok_or(MemError::AddressOverflow)? as u64;
+
+        let mut header_raw = [0u8; FRAME_HEADER_BYTES];
+        read_virt_bytes(mapper, &self.space.root, frame_va, &mut header_raw)?;
+        let header = decode_frame_header_bytes(&header_raw);
+        if header.size != expected_u32 {
+            return Err(MemError::InvalidRootFrame);
+        }
+
+        read_virt_bytes(mapper, &self.space.root, frame_va, &mut out[..expected])?;
+        Ok(expected)
     }
 
     /// Locate the first region carrying all attribute bits in `attr`.

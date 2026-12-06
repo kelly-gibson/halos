@@ -9,7 +9,14 @@
 use core::arch::asm;
 
 use halos_abi::syscall::cap_invoke;
-use halos_abi::{CapSlot, OpSelector, RecvMode, SyscallStatus, TraceLevel, TraceRecord};
+use halos_abi::{
+    CapSlot, Epoch, FRAME_SIZE, OpSelector, ProcessId, RecvMode, SyscallStatus, TraceLevel,
+    TraceRecord,
+};
+
+/// Exclusive upper bound for Ring-3 synthesized/fixed virtual address spaces,
+/// keeping the per-driver DMA/MMIO aperture (`0x0000_7FFF_D000_0000..`) strictly disjoint.
+pub const USER_IO_DMA_BASE: u64 = 0x0000_7FFF_D000_0000;
 
 use crate::reactor::{EndpointPoller, RecvOutcome};
 
@@ -213,6 +220,84 @@ pub fn syscall_query_process_table(
     );
     if status == SyscallStatus::Ok {
         Ok(ret as usize)
+    } else {
+        Err(status)
+    }
+}
+
+/// Capture the live stackless continuation `Frame` bytes of a quiescent
+/// (`Suspended` or `ParkedOnEndpoint`) target process into `dst`
+/// (`OpSelector::CaptureFrame`, gated on `CAP_OBSERVE | CAP_PROC_LIFECYCLE`).
+///
+/// Returns the exact number of frame bytes copied into `dst`.
+#[inline]
+pub fn syscall_capture_frame(
+    auth_slot: CapSlot,
+    target_pid: ProcessId,
+    target_epoch: Epoch,
+    dst: &mut [u8],
+) -> Result<usize, SyscallStatus> {
+    let (ret, status) = syscall_raw(
+        OpSelector::CaptureFrame,
+        auth_slot.0 as u64,
+        target_pid.0,
+        target_epoch.0,
+        dst.as_mut_ptr() as usize as u64,
+        dst.len() as u64,
+        0,
+    );
+    if status == SyscallStatus::Ok {
+        Ok(ret as usize)
+    } else {
+        Err(status)
+    }
+}
+
+/// Invoke `OpSelector::ConstructAddressSpace` with optional cross-ASLR
+/// `synth_va_base` (`0` = kernel default `DEFAULT_SYNTH_VA_BASE`) and optional
+/// captured stackless `initial_frame` rehydration bytes.
+///
+/// Register encoding preserves 100% backward compatibility with `syscall_privileged`:
+/// - `RDI`: `auth_slot` (`CapClass::CONSTRUCT`)
+/// - `RSI`/`RDX`: `wire_payload` pointer & length
+/// - `R10`: `module_id` (`0` for empty image)
+/// - `R8`: `initial_frame` pointer (`0` when `None`)
+/// - `R9`: `(frame_len & 0xFF_FFFF) | ((synth_va_base >> 12) << 24)`
+#[inline]
+pub fn syscall_construct_rehydrated(
+    auth_slot: CapSlot,
+    wire_payload: &[u8],
+    module_id: u64,
+    synth_va_base: usize,
+    initial_frame: Option<&[u8]>,
+) -> Result<u64, SyscallStatus> {
+    if synth_va_base != 0
+        && (!synth_va_base.is_multiple_of(FRAME_SIZE)
+            || (synth_va_base as u64) >= USER_IO_DMA_BASE)
+    {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let (frame_ptr, frame_len) = match initial_frame {
+        Some(bytes) => {
+            if bytes.is_empty() || bytes.len() > 0x00FF_FFFF {
+                return Err(SyscallStatus::InvalidArgument);
+            }
+            (bytes.as_ptr() as usize as u64, bytes.len() as u64)
+        }
+        None => (0u64, 0u64),
+    };
+    let packed_r9 = frame_len | (((synth_va_base as u64) >> 12) << 24);
+    let (ret, status) = syscall_raw(
+        OpSelector::ConstructAddressSpace,
+        auth_slot.0 as u64,
+        wire_payload.as_ptr() as usize as u64,
+        wire_payload.len() as u64,
+        module_id,
+        frame_ptr,
+        packed_r9,
+    );
+    if status == SyscallStatus::Ok {
+        Ok(ret)
     } else {
         Err(status)
     }

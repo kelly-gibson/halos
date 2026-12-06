@@ -59,6 +59,9 @@ pub const START_RECORD_BYTES: usize = size_of::<StartRecord>();
 /// Byte size of `#[repr(C)] FrameHeader` (16 bytes on 64-bit targets).
 pub const FRAME_HEADER_BYTES: usize = size_of::<FrameHeader>();
 
+/// Hard upper bound on stackless `root_frame_size` and captured continuation frame bytes (`16 KiB`).
+pub const MAX_CAPTURED_FRAME_BYTES: usize = 16_384;
+
 // Compile-time layout proofs ensuring safe byte serialization matches `#[repr(C)]`
 // field-for-field with zero `unsafe`.
 const _: () = {
@@ -272,6 +275,13 @@ impl ValidatedPlan {
     }
 }
 
+/// Bundled kernel constructor services passed to [`construct_address_space_with_rehydration`].
+pub struct ConstructServices<'a, M> {
+    pub mapper: &'a mut M,
+    pub frame_alloc: &'a FrameAllocator,
+    pub authority: &'a CapAuthority,
+}
+
 /// Internal constructor services bundle eliminating argument-list bloat.
 struct ConstructCtx<'a, M> {
     mapper: &'a mut M,
@@ -460,6 +470,7 @@ fn validate_request(
 
         if page_start < USER_VA_MIN as u64
             || page_end > USER_VA_LIMIT as u64
+            || page_end > req.synth_va_limit as u64
             || page_start >= page_end
         {
             return Err(MemError::InvalidVirtualAddress(biased_va));
@@ -522,7 +533,9 @@ fn validate_request(
 
     let model_plan = match manifest.abi.root_frame_descriptor() {
         Some((root_frame_size, initial_state)) => {
-            if (root_frame_size as usize) < FRAME_HEADER_BYTES {
+            if (root_frame_size as usize) < FRAME_HEADER_BYTES
+                || (root_frame_size as usize) > MAX_CAPTURED_FRAME_BYTES
+            {
                 return Err(MemError::InvalidRootFrame);
             }
             let root_frame_offset = align_up(START_RECORD_BYTES, align_of::<FrameHeader>())
@@ -625,14 +638,14 @@ fn bind_initial_capabilities(
 
     // 1. Mint and bind a ReadWrite MemoryGrant for the synthesized HEAP region.
     let heap_cap = authority.mint_memory(heap_region_id, req.epoch, Protection::ReadWrite);
-    let heap_slot = cspace.insert(CSpaceEntry::memory(heap_cap))?;
+    let heap_slot = cspace.insert(CSpaceEntry::memory_with_epoch(heap_cap, req.epoch))?;
     push_handle(heap_slot.0, HandleKind::RegionGrant)?;
 
     // 2. Mint and bind authority capabilities for wired IPC endpoints.
     let ep_class = CapClass::ENDPOINT_SEND.union(CapClass::ENDPOINT_RECV);
     for &endpoint in req.ipc_endpoints {
         let ep_cap = authority.mint_authority(endpoint.0, req.epoch, ep_class);
-        let ep_slot = cspace.insert(CSpaceEntry::authority(ep_cap))?;
+        let ep_slot = cspace.insert(CSpaceEntry::authority_with_epoch(ep_cap, req.epoch))?;
         push_handle(ep_slot.0, HandleKind::Endpoint)?;
     }
 
@@ -655,13 +668,13 @@ fn bind_initial_capabilities(
             if !mem_grant.rights.is_subset_of(reg.prot) {
                 return Err(MemError::Cap(CapError::InsufficientRights));
             }
-            let slot = cspace.insert(CSpaceEntry::memory(cap))?;
+            let slot = cspace.insert(CSpaceEntry::memory_with_epoch(cap, req.epoch))?;
             push_handle(slot.0, HandleKind::RegionGrant)?;
         } else if let Ok(auth_grant) = authority.decode_authority(cap) {
             if auth_grant.epoch.low32() != req.epoch.low32() {
                 return Err(MemError::Cap(CapError::StaleEpoch));
             }
-            let slot = cspace.insert(CSpaceEntry::authority(cap))?;
+            let slot = cspace.insert(CSpaceEntry::authority_with_epoch(cap, req.epoch))?;
             push_handle(slot.0, HandleKind::Endpoint)?;
         } else {
             return Err(MemError::Cap(CapError::InvalidMac));
@@ -681,6 +694,7 @@ fn bind_initial_capabilities(
 fn stage_address_space<M: PageMapper>(
     req: &ConstructRequest<'_>,
     plan: &ValidatedPlan,
+    initial_frame: Option<&[u8]>,
     staging: &mut StagingState<'_, M::Root>,
     ctx: &mut ConstructCtx<'_, M>,
     base_cspace: &CSpace,
@@ -805,7 +819,7 @@ fn stage_address_space<M: PageMapper>(
 
     // ── Steps 5, 6, 7: Model-specific region synthesis, CSpace binding, handoff ──
     let mut cspace = base_cspace.clone();
-    let (heap_range, heap_bump_start, exec, resume) = match plan.model_plan {
+    let (heap_range, heap_bump_start, exec, resume, root_frame_size) = match plan.model_plan {
         ModelPlan::Stackless {
             root_frame_size,
             initial_state,
@@ -867,18 +881,41 @@ fn stage_address_space<M: PageMapper>(
                 &start_bytes,
             )?;
 
-            // Place aligned root FrameHeader immediately after StartRecord;
-            // body bytes are already zeroed by claim_and_map_page.
+            // Place aligned root FrameHeader immediately after StartRecord.
+            // When `initial_frame` is supplied (stackless continuation rehydration),
+            // copy the captured frame verbatim and update ONLY `FrameHeader.poll_entry`
+            // to the newly biased entry point — preserving `FrameHeader.state` and
+            // all hoisted continuation bytes across arbitrary ASLR `synth_va_base` /
+            // `load_bias` with zero interior pointer fix-ups.
             let entry_usize =
                 usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
-            let frame_header = FrameHeader {
-                state: initial_state,
-                size: root_frame_size,
-                poll_entry: entry_usize,
-            };
-            let frame_header_bytes = encode_frame_header_bytes(&frame_header);
             let frame_va = (heap_range.start.as_usize() + root_frame_offset) as u64;
-            write_virt_bytes(ctx.mapper, &staging.space().root, frame_va, &frame_header_bytes)?;
+            if let Some(captured) = initial_frame {
+                write_virt_bytes(ctx.mapper, &staging.space().root, frame_va, captured)?;
+                let mut hdr_raw = [0u8; FRAME_HEADER_BYTES];
+                hdr_raw.copy_from_slice(&captured[..FRAME_HEADER_BYTES]);
+                let captured_header = decode_frame_header_bytes(&hdr_raw);
+                let rehydrated_header = FrameHeader {
+                    state: captured_header.state,
+                    size: root_frame_size,
+                    poll_entry: entry_usize,
+                };
+                let rehydrated_bytes = encode_frame_header_bytes(&rehydrated_header);
+                write_virt_bytes(ctx.mapper, &staging.space().root, frame_va, &rehydrated_bytes)?;
+            } else {
+                let frame_header = FrameHeader {
+                    state: initial_state,
+                    size: root_frame_size,
+                    poll_entry: entry_usize,
+                };
+                let frame_header_bytes = encode_frame_header_bytes(&frame_header);
+                write_virt_bytes(
+                    ctx.mapper,
+                    &staging.space().root,
+                    frame_va,
+                    &frame_header_bytes,
+                )?;
+            }
 
             let frame_ref = FrameRef {
                 region: heap_region_id,
@@ -887,7 +924,7 @@ fn stage_address_space<M: PageMapper>(
             let exec = ExecModel::Stackless { frame: frame_ref };
             let resume = ResumeContext::Stackless { frame: frame_ref };
 
-            (heap_range, heap_bump_start, exec, resume)
+            (heap_range, heap_bump_start, exec, resume, Some(root_frame_size))
         }
         ModelPlan::Stackful {
             stack_aligned_len,
@@ -1088,7 +1125,7 @@ fn stage_address_space<M: PageMapper>(
                 entry_sp,
             };
 
-            (heap_range, heap_range.start.as_usize(), exec, resume)
+            (heap_range, heap_range.start.as_usize(), exec, resume, None)
         }
     };
 
@@ -1102,6 +1139,7 @@ fn stage_address_space<M: PageMapper>(
             heap_bump_start,
             exec,
             resume,
+            root_frame_size,
             regions,
             region_count,
         },
@@ -1109,21 +1147,22 @@ fn stage_address_space<M: PageMapper>(
     ))
 }
 
-/// Execute the atomic 8-step kernel constructor primitive using a caller-supplied
-/// `staging_buf` slice and populating the process's authoritative [`CSpace`].
+/// Execute the atomic 8-step kernel constructor primitive with optional
+/// stackless continuation `initial_frame` rehydration (`HALOS-MEMORY §7`, M5).
 ///
-/// Any capabilities already installed in `cspace` (e.g., from `CreateProcess`)
-/// are preserved; newly minted HEAP, endpoint, and `install_caps` handles are
-/// inserted at non-colliding slots matching the process's `StartRecord` / auxv.
-/// On **any** failure before Step 8 commit, every staged page is unmapped,
-/// every claimed physical frame is freed **exactly once**, the unpublished
-/// page-table root is destroyed, and both `table` and `cspace` remain unmodified.
-pub fn construct_address_space_with_staging<M: PageMapper, const MAX_PROCS: usize>(
+/// When `initial_frame = Some(captured)` is provided:
+/// - Requires a stackless `ProgramAbi` (`ModelPlan::Stackless { root_frame_size, .. }`).
+/// - Validates `captured.len() == root_frame_size as usize`, `captured.len() >= FRAME_HEADER_BYTES`,
+///   and `decoded_header.size == root_frame_size` BEFORE allocating any frames.
+/// - Writes `captured` into the synthesized `HEAP` at `heap_range.start + root_frame_offset`
+///   and updates ONLY `FrameHeader.poll_entry = plan.biased_entry`, preserving
+///   `FrameHeader.state` and all hoisted continuation bytes verbatim across
+///   arbitrary ASLR `synth_va_base` / `load_bias`.
+pub fn construct_address_space_with_rehydration<M: PageMapper, const MAX_PROCS: usize>(
     req: &ConstructRequest<'_>,
+    initial_frame: Option<&[u8]>,
     table: &mut ProcessMemoryTable<M::Root, MAX_PROCS>,
-    mapper: &mut M,
-    frame_alloc: &FrameAllocator,
-    authority: &CapAuthority,
+    services: &mut ConstructServices<'_, M>,
     staging_buf: &mut [StagedFrame],
     cspace: &mut CSpace,
 ) -> Result<ResumeContext, MemError> {
@@ -1131,19 +1170,37 @@ pub fn construct_address_space_with_staging<M: PageMapper, const MAX_PROCS: usiz
     let plan = validate_request(req, req.manifest, staging_buf.len())?;
     AddressSpace::<M::Root>::validate_bounds(req.synth_va_base, req.synth_va_limit)?;
 
+    if let Some(captured) = initial_frame {
+        let ModelPlan::Stackless {
+            root_frame_size, ..
+        } = plan.model_plan
+        else {
+            return Err(MemError::InvalidRootFrame);
+        };
+        if captured.len() < FRAME_HEADER_BYTES || captured.len() != root_frame_size as usize {
+            return Err(MemError::InvalidRootFrame);
+        }
+        let mut hdr_raw = [0u8; FRAME_HEADER_BYTES];
+        hdr_raw.copy_from_slice(&captured[..FRAME_HEADER_BYTES]);
+        let captured_header = decode_frame_header_bytes(&hdr_raw);
+        if captured_header.size != root_frame_size {
+            return Err(MemError::InvalidRootFrame);
+        }
+    }
+
     // Step 1: Allocate fresh unpublished AddressSpace.
-    let root = mapper.create_root()?;
+    let root = services.mapper.create_root()?;
     let space = AddressSpace::new(root, req.synth_va_base, req.synth_va_limit)?;
 
     let mut staging = StagingState::new(space, staging_buf);
     let mut ctx = ConstructCtx {
-        mapper,
-        frame_alloc,
-        authority,
+        mapper: services.mapper,
+        frame_alloc: services.frame_alloc,
+        authority: services.authority,
         core: req.core,
     };
 
-    match stage_address_space(req, &plan, &mut staging, &mut ctx, cspace) {
+    match stage_address_space(req, &plan, initial_frame, &mut staging, &mut ctx, cspace) {
         Ok((mem, staged_cspace)) => {
             let resume = mem.resume;
             let mut pending = Some(mem);
@@ -1167,6 +1224,39 @@ pub fn construct_address_space_with_staging<M: PageMapper, const MAX_PROCS: usiz
             Err(err)
         }
     }
+}
+
+/// Execute the atomic 8-step kernel constructor primitive using a caller-supplied
+/// `staging_buf` slice and populating the process's authoritative [`CSpace`].
+///
+/// Any capabilities already installed in `cspace` (e.g., from `CreateProcess`)
+/// are preserved; newly minted HEAP, endpoint, and `install_caps` handles are
+/// inserted at non-colliding slots matching the process's `StartRecord` / auxv.
+/// On **any** failure before Step 8 commit, every staged page is unmapped,
+/// every claimed physical frame is freed **exactly once**, the unpublished
+/// page-table root is destroyed, and both `table` and `cspace` remain unmodified.
+pub fn construct_address_space_with_staging<M: PageMapper, const MAX_PROCS: usize>(
+    req: &ConstructRequest<'_>,
+    table: &mut ProcessMemoryTable<M::Root, MAX_PROCS>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    authority: &CapAuthority,
+    staging_buf: &mut [StagedFrame],
+    cspace: &mut CSpace,
+) -> Result<ResumeContext, MemError> {
+    let mut services = ConstructServices {
+        mapper,
+        frame_alloc,
+        authority,
+    };
+    construct_address_space_with_rehydration(
+        req,
+        None,
+        table,
+        &mut services,
+        staging_buf,
+        cspace,
+    )
 }
 
 /// Execute the atomic 8-step kernel constructor primitive with a default

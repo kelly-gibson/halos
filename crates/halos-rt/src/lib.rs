@@ -72,6 +72,7 @@ pub use crate::rt_start::{
 pub use crate::syscall::{
     IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, read_image_cap,
     syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke, syscall_cap_invoke5,
-    syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv, syscall_send,
-    syscall_trace, syscall_yield,
+    syscall_capture_frame, syscall_construct_rehydrated, syscall_privileged,
+    syscall_query_process_table, syscall_raw, syscall_recv, syscall_send, syscall_trace,
+    syscall_yield,
 };

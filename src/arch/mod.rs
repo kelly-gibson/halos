@@ -21,6 +21,7 @@ pub mod gdt;
 pub mod idt;
 pub mod paging;
 pub mod pci;
+pub mod security;
 pub mod smp;
 pub mod syscall;
 pub mod tlb;
@@ -81,6 +82,7 @@ pub struct HardwareBringupInfo {
     pub lapic_mmio_va: u64,
     pub online_cpus: usize,
     pub discovered_cpus: usize,
+    pub security: security::SecurityFeatures,
     pub virtio_blk_pci: Option<pci::VirtioBlkPciDevice>,
 }
 
@@ -97,6 +99,7 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let entropy_source = entropy::init_boot_entropy();
     let phys_alloc = paging::init_phys_memory(boot);
     let boot_cr3_phys = paging::finalize_kernel_page_tables(phys_alloc);
+    let security = security::init_bsp();
     let lapic = apic::init(phys_alloc);
     gdt::set_bsp_apic_id(lapic.lapic_id);
     let acpi_info = acpi::discover(boot);
@@ -117,6 +120,7 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
         lapic_mmio_va: lapic.mmio_va,
         online_cpus: smp_info.online_cpus,
         discovered_cpus: smp_info.discovered_cpus,
+        security,
         virtio_blk_pci,
     };
     (info, phys_alloc)

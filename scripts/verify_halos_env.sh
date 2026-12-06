@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Portable 8-gate HALOS v0.5.0 local verification harness:
-#   1. Host workspace unit + adversarial tests (`crates/Cargo.toml`) & tools (`halos-runec`, `mkinitrd`)
+# Portable 9-gate HALOS v0.5.0 local verification harness:
+#   1. Host workspace unit + adversarial fuzz tests (`crates/Cargo.toml`) & tools (`halos-runec`, `mkinitrd`)
 #   2. Workspace, tools, root PVH kernel, & ALL 8 Ring-3 service/app binaries Clippy (`-D warnings`)
 #   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`) + isolated feature-gate checks
 #   4. Miri UB / provenance / atomic ordering audit (`halos-rt --features kernel-frame-alloc`)
@@ -8,6 +8,7 @@
 #   6. Milestone M3 bundle build (`halos-runec`, 6 Ring-3 ELF64s, `mkinitrd`, Exit Gate #1 audit)
 #   7. Live QEMU Milestone M3 initrd boot verification (`target/halos-m3-bundle.img`)
 #   8. Live 4-core SMP Milestone M4 2-boot VirtIO-blk + VFS persistence & driver crash-isolation proof
+#   9. Formal specs check + Live 4-core SMP Milestone M5 cross-ASLR rehydration & VFS checkpointing
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,7 +22,7 @@ HOST_TRIPLE="${HALOS_HOST_TRIPLE:-$(rustc -vV | awk '/host:/ {print $2}')}"
 WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
 USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
 
-echo "=== [1/8] Workspace & Host Tool Tests (crates, halos-runec, mkinitrd) ==="
+echo "=== [1/9] Workspace & Host Tool Tests (crates, halos-runec, mkinitrd) ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -35,7 +36,7 @@ cargo +nightly test \
   --target "$HOST_TRIPLE"
 
 echo ""
-echo "=== [2/8] Workspace, Tools, Root Kernel & All 8 Ring-3 Binaries Clippy (-D warnings) ==="
+echo "=== [2/9] Workspace, Tools, Root Kernel & All 8 Ring-3 Binaries Clippy (-D warnings) ==="
 cargo +nightly clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -79,7 +80,7 @@ do
 done
 
 echo ""
-echo "=== [3/8] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
+echo "=== [3/9] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
@@ -98,7 +99,7 @@ cargo +nightly check \
   -p halos-rt --no-default-features
 
 echo ""
-echo "=== [4/8] Miri Audit (halos-rt --features kernel-frame-alloc) ==="
+echo "=== [4/9] Miri Audit (halos-rt --features kernel-frame-alloc) ==="
 MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   -p halos-rt \
@@ -106,21 +107,88 @@ MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
   --target "$HOST_TRIPLE"
 
 echo ""
-echo "=== [5/8] Bare-Metal Xen PVH Kernel Build & 4-Core SMP QEMU Tests ==="
+echo "=== [5/9] Bare-Metal Xen PVH Kernel Build & 4-Core SMP QEMU Tests ==="
 cargo +nightly kernel-build
 HALOS_QEMU_SMP=4 cargo +nightly kernel-test
 
 echo ""
-echo "=== [6/8] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
+echo "=== [6/9] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
 "$REPO_ROOT/scripts/build_m3_bundle.sh"
 
 echo ""
-echo "=== [7/8] Live QEMU Milestone M3 Initrd Verification ==="
+echo "=== [7/9] Live QEMU Milestone M3 Initrd Verification ==="
 HALOS_INITRD="$REPO_ROOT/target/halos-m3-bundle.img" cargo +nightly kernel-run
 
 echo ""
-echo "=== [8/8] Live 4-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
+echo "=== [8/9] Live 4-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
 "$REPO_ROOT/scripts/verify_m4_persistence.sh"
 
 echo ""
-echo "ALL 8 HALOS VERIFICATION GATES PASSED."
+echo "=== [9/9] Formal Specs Check & Live 4-Core SMP Milestone M5 Cross-ASLR Rehydration ==="
+for spec_file in \
+  specs/README.md \
+  specs/tla/Lifecycle.tla \
+  specs/tla/Lifecycle.cfg \
+  specs/tla/ConstructorAtomicity.tla \
+  specs/tla/ConstructorAtomicity.cfg \
+  specs/tla/CapFlow.tla \
+  specs/tla/CapFlow.cfg \
+  specs/tla/CoreRecovery.tla \
+  specs/tla/CoreRecovery.cfg \
+  specs/alloy/CSpaceIsolation.als \
+  specs/alloy/TopologyInvariants.als \
+  specs/alloy/RegionOwnership.als
+do
+  if [ ! -s "$REPO_ROOT/$spec_file" ]; then
+    echo "FAIL: missing or empty formal specification: $spec_file" >&2
+    exit 1
+  fi
+done
+echo "  [OK] All 4 TLA+ models (+ .cfg) and 3 Alloy 6 models present & non-empty."
+
+if [ -n "${TLA2TOOLS_JAR:-}" ]; then
+  if [ ! -f "$TLA2TOOLS_JAR" ]; then
+    echo "FAIL: TLA2TOOLS_JAR points to missing file: $TLA2TOOLS_JAR" >&2
+    exit 1
+  fi
+  echo "  [TLC] Running tlc2.TLC model checks via $TLA2TOOLS_JAR..."
+  for model in Lifecycle ConstructorAtomicity CapFlow CoreRecovery; do
+    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
+      -workers auto \
+      -config "$REPO_ROOT/specs/tla/${model}.cfg" \
+      "$REPO_ROOT/specs/tla/${model}.tla"
+  done
+fi
+
+if [ -n "${ALLOY_JAR:-}" ]; then
+  if [ ! -f "$ALLOY_JAR" ]; then
+    echo "FAIL: ALLOY_JAR points to missing file: $ALLOY_JAR" >&2
+    exit 1
+  fi
+  echo "  [ALLOY] Running Alloy 6 checks via $ALLOY_JAR..."
+  for model in CSpaceIsolation TopologyInvariants RegionOwnership; do
+    java -jar "$ALLOY_JAR" exec -o - "$REPO_ROOT/specs/alloy/${model}.als"
+  done
+fi
+
+"$REPO_ROOT/scripts/build_m5_bundle.sh"
+M5_DISK="$REPO_ROOT/target/m5-disk.img"
+M5_LOG="$REPO_ROOT/target/m5-kvm.log"
+rm -f "$M5_DISK" "$M5_LOG"
+truncate -s 1M "$M5_DISK"
+HALOS_QEMU_SMP=4 \
+  HALOS_DISK="$M5_DISK" \
+  HALOS_INITRD="$REPO_ROOT/target/halos-m5-bundle.img" \
+  cargo +nightly kernel-run | tee "$M5_LOG"
+
+grep -q "MILESTONE M5 ALL 3 EXIT GATES PASSED" "$M5_LOG" || {
+  echo "FAIL: missing MILESTONE M5 ALL 3 EXIT GATES PASSED in M5 KVM log" >&2
+  exit 1
+}
+grep -q "leaked_frames=0" "$M5_LOG" || {
+  echo "FAIL: non-zero leaked_frames in M5 KVM log" >&2
+  exit 1
+}
+
+echo ""
+echo "ALL 9 HALOS VERIFICATION GATES PASSED."

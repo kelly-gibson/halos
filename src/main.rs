@@ -75,6 +75,15 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 hw.total_phys_frames,
             );
             serial_println!(
+                "Security OK (SMEP={} SMAP={} UMIP={} PGE={} PCIDE={} MD_CLEAR={})",
+                hw.security.smep,
+                hw.security.smap,
+                hw.security.umip,
+                hw.security.pge,
+                hw.security.pcide,
+                hw.security.md_clear,
+            );
+            serial_println!(
                 "SMP OK (online={}/{} CPUs)",
                 hw.online_cpus,
                 hw.discovered_cpus,

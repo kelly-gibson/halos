@@ -17,11 +17,11 @@ use halos_abi::{Capability, DomainId, EndpointId, Epoch, ProcessId, ResourceBudg
 use halos_cap::CapClass;
 use halos_hash::Hasher;
 use halos_ipc::{IpcError, Priority, ProcessState};
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, StagedFrame, USER_VA_LIMIT};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, StagedFrame};
 use halos_rt::FrameAllocator;
 
 use crate::arch::paging::X86PageMapper;
-use crate::kernel::{KernelCoordinator, KernelError};
+use crate::kernel::{KernelCoordinator, KernelError, USER_IO_DMA_BASE};
 
 /// Domain-separation prefix for Sentinel-Core BLAKE3 boot-image measurements.
 const CORE_MEASURE_DOMAIN: &str = "HALOS v0.5.0 measured Sentinel-Core image";
@@ -335,7 +335,7 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         allow_systemv_amd64: false,
         load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_IO_DMA_BASE as usize,
         core: 0,
     };
     if let Err(err) = coord.construct_process(&req, ctx.mapper, ctx.frame_alloc, ctx.staging) {

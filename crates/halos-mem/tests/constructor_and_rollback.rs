@@ -13,16 +13,17 @@ use halos_abi::privileged::{
 };
 use halos_abi::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
-    AT_PAGESZ, CapSlot, Capability, EndpointId, Epoch, ExecModel, FRAME_SIZE, HandleKind,
-    MAX_REGIONS, ProcessId, Protection, RegionId, ResourceBudget,
-    ResumeContext, StartHandle, VirtAddr,
+    AT_PAGESZ, CapSlot, Capability, EndpointId, Epoch, ExecModel, FRAME_SIZE, FrameHeader,
+    HandleKind, MAX_REGIONS, ProcessId, Protection, RegionId, ResourceBudget, ResumeContext,
+    StartHandle, VirtAddr,
 };
 use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapClass, CapError, CapSecret};
 use halos_mem::{
-    ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper, ProcessMemoryTable,
-    SoftwareMapping, SoftwarePageMapper, StagedFrame, USER_VA_LIMIT, construct_address_space,
-    construct_address_space_with_staging, decode_auxv_handle, read_frame_header,
-    read_start_record, read_virt_bytes,
+    ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
+    ProcessMemoryTable, SoftwareMapping, SoftwarePageMapper, SoftwareRoot, StagedFrame,
+    USER_VA_LIMIT, construct_address_space, construct_address_space_with_rehydration,
+    construct_address_space_with_staging, decode_auxv_handle, encode_frame_header_bytes,
+    read_frame_header, read_start_record, read_virt_bytes, write_virt_bytes,
 };
 use halos_rt::{FrameAllocator, parse_start_record};
 
@@ -1690,4 +1691,275 @@ fn unified_cspace_construct_preserves_existing_slots_and_rolls_back_atomically()
         .destroy_process(pid, epoch, &mut mapper, &alloc)
         .unwrap();
     assert_eq!(alloc.free_frame_count(), 32);
+}
+
+#[test]
+fn stackless_frame_capture_destroy_and_cross_aslr_rehydration_zero_leaks() {
+    static BITMAP: [AtomicU64; 1] = [AtomicU64::new(0)];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+    let alloc = make_allocator(&BITMAP, &HINTS, 32);
+
+    let mut mapper: SoftwarePageMapper<32, 64> = SoftwarePageMapper::new();
+    let mut table: ProcessMemoryTable<SoftwareRoot<64>, 4> = ProcessMemoryTable::new();
+    let auth = CapAuthority::new(TEST_SECRET);
+    let mut staging_buf = [StagedFrame::EMPTY; 32];
+
+    let pid = ProcessId(91);
+    let epoch1 = Epoch(1);
+    let root_frame_size = 64u32;
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size,
+        initial_state: 0,
+    };
+    let (manifest1, image) = build_stackless_fixture(pid, epoch1, abi);
+    let budget = ResourceBudget {
+        arena_bytes: FRAME_SIZE as u64,
+        stack_bytes: 0,
+        max_regions: MAX_REGIONS as u32,
+    };
+
+    // 1. Construct Epoch(1) at ASLR base 0x4000_0000 and load_bias = 0.
+    let req1 = ConstructRequest {
+        pid,
+        epoch: epoch1,
+        manifest: &manifest1,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(7)],
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: 0x4000_0000,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    let mut cspace1 = CSpace::new();
+    construct_address_space_with_staging(
+        &req1,
+        &mut table,
+        &mut mapper,
+        &alloc,
+        &auth,
+        &mut staging_buf,
+        &mut cspace1,
+    )
+    .expect("epoch1 stackless construct");
+
+    // Mutate live FrameHeader.state = 9 and write hoisted continuation canary bytes into [16..64].
+    let pm1 = table.get(pid, epoch1).unwrap();
+    assert_eq!(pm1.heap_range.start, VirtAddr(0x4000_0000));
+    assert!(pm1.region(RegionId(0)).is_some());
+    assert!(pm1.region(RegionId(MAX_REGIONS as u64)).is_none());
+
+    let ExecModel::Stackless { frame: fref1 } = pm1.exec else {
+        panic!("expected stackless exec model");
+    };
+    let frame_va1 = (pm1.heap_range.start.as_usize() + fref1.offset) as u64;
+    let live_hdr = FrameHeader {
+        state: 9,
+        size: root_frame_size,
+        poll_entry: manifest1.entry_point as usize,
+    };
+    write_virt_bytes(
+        &mut mapper,
+        &pm1.space.root,
+        frame_va1,
+        &encode_frame_header_bytes(&live_hdr),
+    )
+    .unwrap();
+    let canary: [u8; 48] = core::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
+    write_virt_bytes(&mut mapper, &pm1.space.root, frame_va1 + 16, &canary).unwrap();
+
+    // Capture into undersized buffer fails cleanly with FrameBufferTooSmall.
+    let mut tiny = [0u8; 16];
+    assert_eq!(
+        pm1.capture_frame(&mapper, &mut tiny),
+        Err(MemError::FrameBufferTooSmall)
+    );
+
+    // Capture live Frame bytes.
+    let mut captured = [0u8; 128];
+    let cap_len = pm1
+        .capture_frame(&mapper, &mut captured)
+        .expect("capture_frame succeeds");
+    assert_eq!(cap_len, root_frame_size as usize);
+
+    // 2. Destroy Epoch(1) -> 0 leaked frames.
+    let epoch2 = table
+        .destroy_process(pid, epoch1, &mut mapper, &alloc)
+        .unwrap();
+    assert_eq!(epoch2, Epoch(2));
+    assert_eq!(alloc.free_frame_count(), 32);
+
+    // 3. Rehydrate into Epoch(2) at a DIFFERENT ASLR synth_va_base (0x4020_0000) AND load_bias (0x0010_0000)!
+    let (manifest2, image2) = build_stackless_fixture(pid, epoch2, abi);
+    let new_load_bias = 0x0010_0000u64;
+    let new_synth_base = 0x4020_0000usize;
+    let req2 = ConstructRequest {
+        pid,
+        epoch: epoch2,
+        manifest: &manifest2,
+        budget,
+        image_bytes: &image2,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(7)],
+        allow_systemv_amd64: false,
+        load_bias: new_load_bias,
+        synth_va_base: new_synth_base,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+
+    // Wrong captured length rejects cleanly with 0 leaked frames.
+    let mut cspace2 = CSpace::new();
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        authority: &auth,
+    };
+    assert_eq!(
+        construct_address_space_with_rehydration(
+            &req2,
+            Some(&captured[..32]),
+            &mut table,
+            &mut services,
+            &mut staging_buf,
+            &mut cspace2,
+        ),
+        Err(MemError::InvalidRootFrame)
+    );
+    assert_eq!(alloc.free_frame_count(), 32);
+
+    // Valid rehydration succeeds!
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        authority: &auth,
+    };
+    construct_address_space_with_rehydration(
+        &req2,
+        Some(&captured[..cap_len]),
+        &mut table,
+        &mut services,
+        &mut staging_buf,
+        &mut cspace2,
+    )
+    .expect("rehydration succeeds across different ASLR base + load_bias");
+
+    let pm2 = table.get(pid, epoch2).unwrap();
+    assert_eq!(pm2.heap_range.start, VirtAddr(new_synth_base));
+    let ExecModel::Stackless { frame: fref2 } = pm2.exec else {
+        panic!("expected stackless exec model");
+    };
+    let frame_va2 = (pm2.heap_range.start.as_usize() + fref2.offset) as u64;
+    let rehydrated_hdr = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va2 as usize))
+        .expect("read rehydrated FrameHeader");
+    assert_eq!(rehydrated_hdr.state, 9, "FrameHeader.state preserved verbatim");
+    assert_eq!(rehydrated_hdr.size, root_frame_size);
+    assert_eq!(
+        rehydrated_hdr.poll_entry,
+        (manifest2.entry_point + new_load_bias) as usize,
+        "FrameHeader.poll_entry updated to newly biased entry point"
+    );
+
+    let mut rehydrated_body = [0u8; 48];
+    read_virt_bytes(&mapper, &pm2.space.root, frame_va2 + 16, &mut rehydrated_body).unwrap();
+    assert_eq!(rehydrated_body, canary, "hoisted frame bytes preserved verbatim");
+
+    // 4. Destroy Epoch(2) -> 0 leaked frames & 0 leaked roots.
+    table
+        .destroy_process(pid, epoch2, &mut mapper, &alloc)
+        .unwrap();
+    assert_eq!(alloc.free_frame_count(), 32);
+    assert_eq!(mapper.active_roots(), 0);
+    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+}
+
+#[test]
+fn capture_frame_rejects_ring3_tampered_frame_header_size() {
+    static BITMAP: [AtomicU64; 1] = [AtomicU64::new(!0u64 << 32)];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+    let alloc = FrameAllocator::new(&BITMAP, 32, &HINTS);
+    let mut mapper = SoftwarePageMapper::<64, 64>::new();
+    let mut table = ProcessMemoryTable::<SoftwareRoot<64>, 4>::new();
+    let auth = CapAuthority::new(TEST_SECRET);
+
+    let pid = ProcessId(702);
+    let epoch = Epoch(1);
+    let root_frame_size = 64u32;
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size,
+        initial_state: 0,
+    };
+    let (manifest, image) = build_stackless_fixture(pid, epoch, abi);
+    let budget = ResourceBudget {
+        arena_bytes: (FRAME_SIZE * 2) as u64,
+        stack_bytes: 0,
+        max_regions: 8,
+    };
+
+    let req = ConstructRequest {
+        pid,
+        epoch,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(9)],
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: 0x4000_0000,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    let mut cspace = CSpace::new();
+    construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
+        .expect("construct stackless process");
+
+    let pm = table.get(pid, epoch).unwrap();
+    assert_eq!(pm.root_frame_size, Some(root_frame_size));
+    let ExecModel::Stackless { frame } = pm.exec else {
+        panic!("expected stackless");
+    };
+    let frame_va = (pm.heap_range.start.as_usize() + frame.offset) as u64;
+
+    // Simulate Ring-3 tampering FrameHeader.size from 64 -> 4096 while writing
+    // secret heap data immediately past `root_frame_size`.
+    let tampered_hdr = FrameHeader {
+        state: 3,
+        size: 4096,
+        poll_entry: manifest.entry_point as usize,
+    };
+    write_virt_bytes(
+        &mut mapper,
+        &pm.space.root,
+        frame_va,
+        &encode_frame_header_bytes(&tampered_hdr),
+    )
+    .unwrap();
+    let heap_secret = [0x5Au8; 128];
+    write_virt_bytes(
+        &mut mapper,
+        &pm.space.root,
+        frame_va + root_frame_size as u64,
+        &heap_secret,
+    )
+    .unwrap();
+
+    // `capture_frame` MUST reject the tampered size without reading past `root_frame_size`!
+    let mut out = [0xEEu8; 4096];
+    assert_eq!(
+        pm.capture_frame(&mapper, &mut out),
+        Err(MemError::InvalidRootFrame)
+    );
+    assert!(
+        out.iter().all(|&b| b == 0xEE),
+        "capture_frame must not copy any bytes when FrameHeader.size mismatches kernel root_frame_size"
+    );
+
+    table
+        .destroy_process(pid, epoch, &mut mapper, &alloc)
+        .unwrap();
+    assert_eq!(alloc.free_frame_count(), 32);
+    assert_eq!(mapper.active_roots(), 0);
 }

@@ -25,7 +25,7 @@ use halos_rt::{
     syscall_send, syscall_trace, syscall_yield,
 };
 use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
-use halos_rune_vm::{SentinelProcStatus, Unit, UnitKind, Vm};
+use halos_rune_vm::{SentinelProcStatus, Unit, UnitKind, UnitView, Vm};
 
 halos_rt::halos_note_rune_stackless!(32, 0);
 halos_rt::halos_entry_native!(rune_stackless_main);
@@ -34,9 +34,13 @@ const _: () = assert!(BOUND_NATIVE_EXPORTS.len() == 4);
 
 const RUNE_SL_RUN_TAG: u32 = 0xC001;
 const RUNE_SL_REPLY_TAG: u32 = 0xC002;
+const RUNE_STEP_ONCE_TAG: u32 = 0xA002;
+const RUNE_RESUME_TO_DONE_TAG: u32 = 0xA003;
 
 const TRACE_RUNE_SL_READY: u32 = 0xA100;
 const TRACE_RUNE_SL_DONE: u32 = 0xA101;
+const TRACE_RUNE_SL_STEPPED: u32 = 0xA102;
+const TRACE_RUNE_SL_RESUMED: u32 = 0xA103;
 
 const ROOT_FRAME_BYTES: usize = 32;
 const MAX_UNIT_BYTES: usize = 8_192;
@@ -83,6 +87,50 @@ fn encode_reply(
     24
 }
 
+fn poll_to_completion(unit: &UnitView<'_>, frame_slice: &mut [u8]) -> (u32, u32, u32, i64) {
+    let mut host = Ring3StacklessHost;
+    let mut suspend_count: u32 = 0;
+    let mut status_code: u32 = 0;
+    let mut final_result: i64 = 0;
+    let mut completed = false;
+
+    for _ in 0..16 {
+        // Fresh `Vm::new()` on every poll proves 100% of continuation state
+        // lives exclusively inside the flat `FrameHeader` + hoisted slots.
+        let mut vm = Vm::new();
+        match vm.poll_sentinelproc(unit, &mut host, frame_slice, 5_000) {
+            Ok(SentinelProcStatus::Pending { next_state }) => {
+                suspend_count += 1;
+                if next_state == 0 || next_state == u32::MAX {
+                    status_code = 5;
+                    break;
+                }
+                let _ = syscall_yield();
+            }
+            Ok(SentinelProcStatus::Completed(val)) => {
+                final_result = val;
+                completed = true;
+                break;
+            }
+            Err(_) => {
+                status_code = 4;
+                break;
+            }
+        }
+    }
+    if !completed && status_code == 0 {
+        status_code = 6;
+    }
+
+    let final_state = u32::from_le_bytes([
+        frame_slice[0],
+        frame_slice[1],
+        frame_slice[2],
+        frame_slice[3],
+    ]);
+    (status_code, final_state, suspend_count, final_result)
+}
+
 extern "C" fn rune_stackless_main(
     start_record_ptr: *const StartRecord,
     frame_ptr: *mut FrameHeader,
@@ -116,6 +164,7 @@ extern "C" fn rune_stackless_main(
     let rx_buf = unsafe { RX_BUF.get_mut() };
     let tx_buf = unsafe { TX_BUF.get_mut() };
     let unit_buf = unsafe { UNIT_BUF.get_mut() };
+    let heap_start = validated.heap_start().as_usize() as u64;
 
     let task = pin!(async move {
         let _ = syscall_trace(
@@ -124,7 +173,7 @@ extern "C" fn rune_stackless_main(
             &[
                 entry_ep.0 as u64,
                 reply_ep.0 as u64,
-                frame_size as u64,
+                heap_start,
                 unsafe { (*frame_ptr).state as u64 },
             ],
         );
@@ -134,7 +183,11 @@ extern "C" fn rune_stackless_main(
                 let _ = syscall_yield();
                 continue;
             };
-            if tag != RUNE_SL_RUN_TAG || len < 4 {
+            if !matches!(
+                tag,
+                RUNE_SL_RUN_TAG | RUNE_STEP_ONCE_TAG | RUNE_RESUME_TO_DONE_TAG
+            ) || len < 4
+            {
                 continue;
             }
 
@@ -165,73 +218,123 @@ extern "C" fn rune_stackless_main(
                 unsafe { core::slice::from_raw_parts_mut(frame_ptr.cast::<u8>(), frame_size as usize) };
             let unit_frame_size = unit.root_frame_size();
             let frame_slice = &mut full_frame[..unit_frame_size as usize];
-            // Reset state to 0 and stamp active frame size before polling.
-            frame_slice[0..4].copy_from_slice(&0u32.to_le_bytes());
-            frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
 
-            let mut host = Ring3StacklessHost;
-            let mut suspend_count: u32 = 0;
-            let mut status_code: u32 = 0;
-            let mut final_result: i64 = 0;
-            let mut completed = false;
+            match tag {
+                RUNE_SL_RUN_TAG => {
+                    // M3 1-shot request: reset state to 0 and poll to completion.
+                    frame_slice[0..4].copy_from_slice(&0u32.to_le_bytes());
+                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
 
-            for _ in 0..16 {
-                // Fresh `Vm::new()` on every poll proves 100% of continuation state
-                // lives exclusively inside the flat `FrameHeader` + hoisted slots.
-                let mut vm = Vm::new();
-                match vm.poll_sentinelproc(&unit, &mut host, frame_slice, 5_000) {
-                    Ok(SentinelProcStatus::Pending { next_state }) => {
-                        suspend_count += 1;
-                        if next_state == 0 || next_state == u32::MAX {
-                            status_code = 5;
-                            break;
-                        }
-                        let _ = syscall_yield();
-                    }
-                    Ok(SentinelProcStatus::Completed(val)) => {
-                        final_result = val;
-                        completed = true;
-                        break;
-                    }
-                    Err(_) => {
-                        status_code = 4;
-                        break;
-                    }
+                    let (status_code, final_state, suspend_count, final_result) =
+                        poll_to_completion(&unit, frame_slice);
+                    // Restore original constructor frame_size in FrameHeader.size if shrunk.
+                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
+
+                    let _ = syscall_trace(
+                        TRACE_RUNE_SL_DONE,
+                        TraceLevel::Info,
+                        &[
+                            status_code as u64,
+                            final_state as u64,
+                            suspend_count as u64,
+                            final_result as u64,
+                        ],
+                    );
+
+                    let n = encode_reply(
+                        tx_buf,
+                        status_code,
+                        final_state,
+                        suspend_count,
+                        frame_size,
+                        final_result,
+                    );
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
                 }
+                RUNE_STEP_ONCE_TAG => {
+                    // M5 step-once: run EXACTLY ONE `poll_sentinelproc` step against the live
+                    // flat `FrameHeader` + hoisted `i64` body without resetting `state`.
+                    let initial_state = u32::from_le_bytes([
+                        frame_slice[0],
+                        frame_slice[1],
+                        frame_slice[2],
+                        frame_slice[3],
+                    ]);
+                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
+
+                    let mut host = Ring3StacklessHost;
+                    let mut vm = Vm::new();
+                    let (status_code, new_state, suspends, result) =
+                        match vm.poll_sentinelproc(&unit, &mut host, frame_slice, 5_000) {
+                            Ok(SentinelProcStatus::Pending { next_state }) => {
+                                (0u32, next_state, 1u32, 0i64)
+                            }
+                            Ok(SentinelProcStatus::Completed(val)) => {
+                                (0u32, u32::MAX, 0u32, val)
+                            }
+                            Err(_) => (4u32, initial_state, 0u32, 0i64),
+                        };
+                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
+
+                    let _ = syscall_trace(
+                        TRACE_RUNE_SL_STEPPED,
+                        TraceLevel::Info,
+                        &[
+                            status_code as u64,
+                            initial_state as u64,
+                            new_state as u64,
+                            heap_start,
+                        ],
+                    );
+
+                    let n = encode_reply(
+                        tx_buf,
+                        status_code,
+                        initial_state,
+                        new_state,
+                        suspends,
+                        result,
+                    );
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                }
+                RUNE_RESUME_TO_DONE_TAG => {
+                    // M5 resume-to-done: record rehydrated `initial_state` (WITHOUT resetting!)
+                    // and poll `vm.poll_sentinelproc` from that live flat `Frame` to completion.
+                    let initial_state = u32::from_le_bytes([
+                        frame_slice[0],
+                        frame_slice[1],
+                        frame_slice[2],
+                        frame_slice[3],
+                    ]);
+                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
+
+                    let (status_code, final_state, remaining_suspends, final_result) =
+                        poll_to_completion(&unit, frame_slice);
+                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
+
+                    let _ = syscall_trace(
+                        TRACE_RUNE_SL_RESUMED,
+                        TraceLevel::Info,
+                        &[
+                            initial_state as u64,
+                            final_state as u64,
+                            remaining_suspends as u64,
+                            final_result as u64,
+                        ],
+                    );
+
+                    let n = encode_reply(
+                        tx_buf,
+                        status_code,
+                        initial_state,
+                        final_state,
+                        remaining_suspends,
+                        final_result,
+                    );
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                }
+                _ => {}
             }
-            if !completed && status_code == 0 {
-                status_code = 6;
-            }
-
-            let final_state = u32::from_le_bytes([
-                frame_slice[0],
-                frame_slice[1],
-                frame_slice[2],
-                frame_slice[3],
-            ]);
-            // Restore original constructor frame_size in FrameHeader.size if shrunk.
-            frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
-
-            let _ = syscall_trace(
-                TRACE_RUNE_SL_DONE,
-                TraceLevel::Info,
-                &[
-                    status_code as u64,
-                    final_state as u64,
-                    suspend_count as u64,
-                    final_result as u64,
-                ],
-            );
-
-            let n = encode_reply(
-                tx_buf,
-                status_code,
-                final_state,
-                suspend_count,
-                frame_size,
-                final_result,
-            );
-            let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
         }
     });
 

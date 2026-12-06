@@ -48,7 +48,11 @@ fn panic(_info: &PanicInfo) -> ! {
 }
 
 extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut FrameHeader) -> ! {
-    if start_record_ptr.is_null() || frame_ptr.is_null() {
+    if start_record_ptr.is_null()
+        || frame_ptr.is_null()
+        || !start_record_ptr.is_aligned()
+        || !frame_ptr.is_aligned()
+    {
         unsafe { asm!("ud2", options(noreturn)) }
     }
 
@@ -56,6 +60,11 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
     let Ok(validated) = parse_start_record(start_ref) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
+
+    let frame_size = unsafe { (*frame_ptr).size as usize };
+    if frame_size < 64 {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
 
     // Initialize the process-local bump arena from the constructor's StartRecord.
     unsafe {
@@ -76,21 +85,45 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
     let poller = SyscallEndpointPoller;
     let rx_buf = unsafe { RX_BUF.get_mut() };
     let tx_buf = unsafe { TX_BUF.get_mut() };
+    let heap_start = validated.heap_start().as_usize() as u64;
 
     let echo_task = pin!(async move {
         // Proactive state-0 work before first `.await` (EXEC-MODEL §4.3).
-        unsafe {
-            (*frame_ptr).state = 1;
-        }
+        // Store the live counter in the hoisted frame body (`frame_bytes[16..24]` as
+        // `u64` LE) and mirror it in `FrameHeader.state` (`frame_bytes[0..4]`).
+        // On cold start (`state == 0`), initialize `counter = 1`; on cross-ASLR
+        // rehydration (`state > 0`), resume from `frame_bytes[16..24]` with ZERO reset!
+        let frame_bytes =
+            unsafe { core::slice::from_raw_parts_mut(frame_ptr.cast::<u8>(), frame_size) };
+        let initial_state = u32::from_le_bytes([
+            frame_bytes[0],
+            frame_bytes[1],
+            frame_bytes[2],
+            frame_bytes[3],
+        ]);
+        let start_counter: u64 = if initial_state == 0 {
+            frame_bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+            frame_bytes[16..24].copy_from_slice(&1u64.to_le_bytes());
+            1
+        } else {
+            u64::from_le_bytes([
+                frame_bytes[16],
+                frame_bytes[17],
+                frame_bytes[18],
+                frame_bytes[19],
+                frame_bytes[20],
+                frame_bytes[21],
+                frame_bytes[22],
+                frame_bytes[23],
+            ])
+        };
+        // Record active ASLR `StartRecord.heap_start` inside the hoisted frame (`[24..32]`).
+        frame_bytes[24..32].copy_from_slice(&heap_start.to_le_bytes());
+
         let _ = syscall_trace(
             TRACE_ECHO_STATE0_POLL,
             TraceLevel::Info,
-            &[
-                entry_ep.0 as u64,
-                reply_ep.0 as u64,
-                validated.heap_start().as_usize() as u64,
-                validated.heap_len() as u64,
-            ],
+            &[entry_ep.0 as u64, reply_ep.0 as u64, heap_start, start_counter],
         );
 
         loop {
@@ -102,17 +135,28 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
             match tag {
                 ECHO_PING_TAG => {
                     let copy_len = len.min(MAX_ECHO_PAYLOAD);
-                    let counter = unsafe {
-                        (*frame_ptr).state = (*frame_ptr).state.wrapping_add(1);
-                        (*frame_ptr).state
-                    };
-                    tx_buf[0..4].copy_from_slice(&counter.to_le_bytes());
+                    let counter = u64::from_le_bytes([
+                        frame_bytes[16],
+                        frame_bytes[17],
+                        frame_bytes[18],
+                        frame_bytes[19],
+                        frame_bytes[20],
+                        frame_bytes[21],
+                        frame_bytes[22],
+                        frame_bytes[23],
+                    ])
+                    .wrapping_add(1);
+                    let state_u32 = counter as u32;
+                    frame_bytes[0..4].copy_from_slice(&state_u32.to_le_bytes());
+                    frame_bytes[16..24].copy_from_slice(&counter.to_le_bytes());
+
+                    tx_buf[0..4].copy_from_slice(&state_u32.to_le_bytes());
                     tx_buf[4..4 + copy_len].copy_from_slice(&rx_buf[..copy_len]);
                     let _ = syscall_send(reply_ep, ECHO_PONG_TAG, &tx_buf[..4 + copy_len]);
                     let _ = syscall_trace(
                         TRACE_ECHO_PONG,
                         TraceLevel::Info,
-                        &[counter as u64, copy_len as u64, 0, 0],
+                        &[counter, copy_len as u64, heap_start, 0],
                     );
                 }
                 ECHO_FAULT_TAG => {

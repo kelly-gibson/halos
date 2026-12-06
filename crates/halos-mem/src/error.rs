@@ -55,8 +55,10 @@ pub enum MemError {
     InvalidEntryPoint(u64),
     /// Manifest targets a dormant or unsupported `ProgramAbi` (e.g. `SystemVAmd64` when disabled).
     UnsupportedAbi,
-    /// Stackless `root_frame_size` is smaller than `size_of::<FrameHeader>()`.
+    /// Stackless `root_frame_size` is smaller than `size_of::<FrameHeader>()` or invalid for capture/rehydration.
     InvalidRootFrame,
+    /// Caller-supplied output buffer for stackless `Frame` capture is smaller than `FrameHeader.size`.
+    FrameBufferTooSmall,
     /// Synthesized `HEAP` arena is too small for `StartRecord` + root `Frame` + positive heap tail.
     ArenaTooSmall,
     /// Stackful `stack.size` is zero, exceeds `budget.stack_bytes`, or cannot fit initial stack image.
@@ -116,7 +118,8 @@ impl MemError {
             | Self::TooManyHandles
             | Self::ProcessTableFull
             | Self::EpochExhausted
-            | Self::AddressSpaceRegionsFull => SyscallStatus::CapacityExceeded,
+            | Self::AddressSpaceRegionsFull
+            | Self::FrameBufferTooSmall => SyscallStatus::CapacityExceeded,
             Self::ProcessAlreadyExists(_) | Self::AlreadyMapped(_) => SyscallStatus::AlreadyExists,
             Self::ProcessNotFound(_) | Self::RegionNotFound(_) => SyscallStatus::NotFound,
             Self::EpochMismatch { .. } | Self::StaleEpoch { .. } => SyscallStatus::StaleEpoch,

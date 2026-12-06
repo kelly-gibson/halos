@@ -218,9 +218,11 @@ fn syscall_selectors_and_trace_record() {
     assert!(OpSelector::DestroyProcess.is_privileged());
     assert!(OpSelector::RebindCapabilities.is_privileged());
     assert!(OpSelector::QueryProcessTable.is_privileged());
+    assert!(OpSelector::CaptureFrame.is_privileged());
 
     assert_eq!(OpSelector::from_u64(0x101), Some(OpSelector::ConstructAddressSpace));
     assert_eq!(OpSelector::from_u64(0x106), Some(OpSelector::QueryProcessTable));
+    assert_eq!(OpSelector::from_u64(0x107), Some(OpSelector::CaptureFrame));
     assert_eq!(OpSelector::from_u64(0x999), None);
     assert_eq!(RecvMode::from_u64(0), Some(RecvMode::NonBlocking));
     assert_eq!(RecvMode::from_u64(1), Some(RecvMode::Blocking));

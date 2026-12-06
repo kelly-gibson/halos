@@ -76,9 +76,13 @@ pub fn init(selectors: Selectors) {
         LStar::write(x86_64::VirtAddr::new(
             _halos_syscall_entry as *const () as usize as u64,
         ));
-        // Clear IF, DF, TF on syscall entry (kernel runs deterministic with interrupts masked).
+        // Clear IF, DF, TF, and AC on syscall entry so Ring-3 can never smuggle AC=1
+        // across SYSCALL when hardware SMAP is active.
         SFMask::write(
-            RFlags::INTERRUPT_FLAG | RFlags::DIRECTION_FLAG | RFlags::TRAP_FLAG,
+            RFlags::INTERRUPT_FLAG
+                | RFlags::DIRECTION_FLAG
+                | RFlags::TRAP_FLAG
+                | RFlags::ALIGNMENT_CHECK,
         );
     }
 }
@@ -425,8 +429,13 @@ _halos_syscall_entry:
     jnz .Lsysret_non_canonical
 
     xor r10d, r10d
-    pop rsp                 /* restore user RSP directly */
 
+    /* MDS mitigation: clear microarchitectural CPU buffers on kernel RSP before restoring user RSP */
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 4f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+4:
+    pop rsp                 /* restore user RSP directly */
     /* Restore user GS_BASE and return to Ring 3 */
     swapgs
     sysretq
@@ -441,6 +450,10 @@ _halos_syscall_entry:
     push 0x23               /* USER_CS */
     push rcx                /* user RIP */
     xor r10d, r10d
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 5f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+5:
     swapgs
     iretq
 
@@ -494,12 +507,16 @@ _halos_enter_ring3_catch_fault:
     /* Switch to the process's real hardware 4-level PML4 */
     mov cr3, r12
 
-    /* Build hardware Ring-3 IRETQ frame: [SS=0x1B, RSP=user_rsp, RFLAGS=0x202, CS=0x23, RIP=user_rip] */
+    /* Build hardware Ring-3 IRETQ frame: [SS=0x1B, RSP=user_rsp, RFLAGS=0x0002, CS=0x23, RIP=user_rip] */
     push 0x1B
     push r14
     push 0x0002             /* clean RFLAGS (IF=0 while deterministic test runs) */
     push 0x23
     push r13
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 6f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+6:
     iretq
 
 .Lring3_fault_recovered:

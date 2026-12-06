@@ -16,8 +16,8 @@ use halos_ipc::{
     ProcessSnapshot, ProcessState,
 };
 use halos_mem::{
-    ConstructRequest, MemError, ProcessMemoryTable, StagedFrame,
-    construct_address_space_with_staging,
+    ConstructRequest, ConstructServices, MemError, ProcessMemoryTable, StagedFrame,
+    construct_address_space_with_rehydration,
 };
 use halos_rt::FrameAllocator;
 
@@ -185,6 +185,20 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         frame_alloc: &FrameAllocator,
         staging: &mut [StagedFrame],
     ) -> Result<ResumeContext, KernelError> {
+        self.construct_process_with_rehydration(req, None, mapper, frame_alloc, staging)
+    }
+
+    /// Atomically construct a process address space with optional stackless
+    /// continuation `initial_frame` rehydration across arbitrary ASLR
+    /// `synth_va_base` / `load_bias`.
+    pub fn construct_process_with_rehydration(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        initial_frame: Option<&[u8]>,
+        mapper: &mut X86PageMapper,
+        frame_alloc: &FrameAllocator,
+        staging: &mut [StagedFrame],
+    ) -> Result<ResumeContext, KernelError> {
         // Validate shell precondition before allocating any physical frames.
         let entry = self.runtime.processes().get_live(req.pid, req.epoch)?;
         if entry.state != ProcessState::ShellReserved {
@@ -214,12 +228,16 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         }
 
         let (authority, cspace) = self.runtime.authority_and_cspace_mut(req.pid, req.epoch)?;
-        let resume = construct_address_space_with_staging(
-            req,
-            &mut self.memory,
+        let mut services = ConstructServices {
             mapper,
             frame_alloc,
             authority,
+        };
+        let resume = construct_address_space_with_rehydration(
+            req,
+            initial_frame,
+            &mut self.memory,
+            &mut services,
             staging,
             cspace,
         )?;
@@ -240,7 +258,7 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
             .ok_or(MemError::ProcessNotFound(req.pid))?
             .exec;
 
-        // Pass `&[]` for `install_caps`: `construct_address_space_with_staging`
+        // Pass `&[]` for `install_caps`: `construct_address_space_with_rehydration`
         // already bound HEAP, endpoint, and `req.install_caps` into `cspace`.
         if let Err(err) = self.runtime.commit_constructed(
             req.pid,
@@ -257,6 +275,33 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         }
 
         Ok(resume)
+    }
+
+    /// Capture the live stackless `Frame` bytes of a quiescent `(pid, epoch)`
+    /// process into `out`.
+    ///
+    /// Strictly requires `ProcessState::Suspended` or `ProcessState::ParkedOnEndpoint(_)`;
+    /// rejects `Running`, `Runnable`, `ShellReserved`, `Faulted`, `Destroyed`, or
+    /// stackful processes.
+    pub fn capture_process_frame(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+        mapper: &X86PageMapper,
+        out: &mut [u8],
+    ) -> Result<usize, KernelError> {
+        let entry = self.runtime.processes().get_live(pid, epoch)?;
+        if !matches!(
+            entry.state,
+            ProcessState::Suspended | ProcessState::ParkedOnEndpoint(_)
+        ) {
+            return Err(KernelError::Ipc(IpcError::InvalidStateTransition));
+        }
+        let pm = self
+            .memory
+            .get(pid, epoch)
+            .ok_or(MemError::ProcessNotFound(pid))?;
+        Ok(pm.capture_frame(mapper, out)?)
     }
 
     /// Activate a constructed process on the O(1) `BitmapRunQueue` at `priority`.

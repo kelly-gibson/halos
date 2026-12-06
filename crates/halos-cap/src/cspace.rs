@@ -11,7 +11,14 @@
 use halos_abi::{CapSlot, Capability, Epoch, MAX_CSPACE_SLOTS, MemoryGrant, Protection, RegionId};
 
 use crate::error::CapError;
-use crate::token::{AuthorityGrant, CapAuthority, CapClass, DeviceIoGrant, IoClass};
+use crate::token::{
+    AuthorityGrant, CapAuthority, CapClass, DeviceIoGrant, EPOCH_SHIFT, IoClass, ct_eq_u32,
+    ct_eq_u64,
+};
+
+const _: () = {
+    assert!(MAX_CSPACE_SLOTS.is_power_of_two());
+};
 
 /// Discriminant distinguishing memory-region capabilities, non-memory kernel
 /// authority capabilities, and hardware device I/O capabilities stored inside
@@ -27,38 +34,81 @@ pub enum CSpaceKind {
 }
 
 /// Single kernel-held capability slot entry inside a process's [`CSpace`].
+///
+/// Widened internally with the full 64-bit `full_epoch` alongside the
+/// unchanged 128-bit ABI [`Capability`] wire token (`HALOS Roadmap R8 & M5`),
+/// eliminating 32-bit epoch wraparound aliasing with zero ABI break.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct CSpaceEntry {
     pub cap: Capability,
     pub kind: CSpaceKind,
+    /// Full 64-bit kernel-internal epoch unconditionally bound to this capability slot.
+    pub full_epoch: Epoch,
 }
 
 impl CSpaceEntry {
-    /// Construct a [`CSpaceEntry`] holding a memory capability.
+    #[inline]
+    const fn cap_epoch_lo32(cap: Capability) -> Epoch {
+        Epoch(((cap.0 >> EPOCH_SHIFT) as u32) as u64)
+    }
+
+    /// Construct a [`CSpaceEntry`] holding a memory capability (low-32 epoch extracted from token).
     #[inline]
     pub const fn memory(cap: Capability) -> Self {
+        Self::memory_with_epoch(cap, Self::cap_epoch_lo32(cap))
+    }
+
+    /// Construct a [`CSpaceEntry`] holding a memory capability with an authoritative full 64-bit [`Epoch`].
+    #[inline]
+    pub const fn memory_with_epoch(cap: Capability, epoch: Epoch) -> Self {
         Self {
             cap,
             kind: CSpaceKind::Memory,
+            full_epoch: epoch,
         }
     }
 
-    /// Construct a [`CSpaceEntry`] holding a non-memory authority capability.
+    /// Construct a [`CSpaceEntry`] holding a non-memory authority capability (low-32 epoch extracted from token).
     #[inline]
     pub const fn authority(cap: Capability) -> Self {
+        Self::authority_with_epoch(cap, Self::cap_epoch_lo32(cap))
+    }
+
+    /// Construct a [`CSpaceEntry`] holding a non-memory authority capability with an authoritative full 64-bit [`Epoch`].
+    #[inline]
+    pub const fn authority_with_epoch(cap: Capability, epoch: Epoch) -> Self {
         Self {
             cap,
             kind: CSpaceKind::Authority,
+            full_epoch: epoch,
         }
     }
 
-    /// Construct a [`CSpaceEntry`] holding a hardware device I/O capability.
+    /// Construct a [`CSpaceEntry`] holding a hardware device I/O capability (low-32 epoch extracted from token).
     #[inline]
     pub const fn device_io(cap: Capability) -> Self {
+        Self::device_io_with_epoch(cap, Self::cap_epoch_lo32(cap))
+    }
+
+    /// Construct a [`CSpaceEntry`] holding a hardware device I/O capability with an authoritative full 64-bit [`Epoch`].
+    #[inline]
+    pub const fn device_io_with_epoch(cap: Capability, epoch: Epoch) -> Self {
         Self {
             cap,
             kind: CSpaceKind::DeviceIo,
+            full_epoch: epoch,
         }
+    }
+
+    /// Unconditional constant-time verification of the kernel-internal 64-bit epoch.
+    ///
+    /// Prevents 32-bit epoch wraparound aliasing (`Epoch(1)` vs `Epoch(1 + (1u64 << 32))`).
+    #[inline]
+    pub fn check_full_epoch(&self, live_epoch: Epoch) -> Result<(), CapError> {
+        if !ct_eq_u64(self.full_epoch.0, live_epoch.0) {
+            return Err(CapError::StaleEpoch);
+        }
+        Ok(())
     }
 }
 
@@ -118,15 +168,26 @@ impl CSpace {
         Err(CapError::CSpaceFull)
     }
 
+    #[inline]
+    fn clamped_index(slot: CapSlot) -> Result<usize, CapError> {
+        if !slot.is_valid() {
+            return Err(CapError::InvalidSlot);
+        }
+        Ok(core::hint::black_box((slot.0 as usize) & (MAX_CSPACE_SLOTS - 1)))
+    }
+
+    #[inline]
+    fn set_clamped_slot(&mut self, slot: CapSlot, entry: CSpaceEntry) {
+        let idx = core::hint::black_box((slot.0 as usize) & (MAX_CSPACE_SLOTS - 1));
+        self.slots[idx] = Some(entry);
+    }
+
     /// Insert `entry` at an explicit [`CapSlot`] index.
     ///
     /// Fails with [`CapError::InvalidSlot`] if `slot` is out of range or
     /// [`CapError::SlotOccupied`] if the slot already holds a capability.
     pub fn insert_at(&mut self, slot: CapSlot, entry: CSpaceEntry) -> Result<(), CapError> {
-        if !slot.is_valid() {
-            return Err(CapError::InvalidSlot);
-        }
-        let idx = slot.0 as usize;
+        let idx = Self::clamped_index(slot)?;
         if self.slots[idx].is_some() {
             return Err(CapError::SlotOccupied);
         }
@@ -136,23 +197,18 @@ impl CSpace {
     }
 
     /// Look up the [`CSpaceEntry`] installed at `slot`.
+    ///
+    /// Applies a Spectre v1 index-clamping optimization barrier (`black_box`)
+    /// after the bounds check so speculative execution cannot index past `MAX_CSPACE_SLOTS`.
     pub fn get(&self, slot: CapSlot) -> Result<&CSpaceEntry, CapError> {
-        if !slot.is_valid() {
-            return Err(CapError::InvalidSlot);
-        }
-        self.slots[slot.0 as usize]
-            .as_ref()
-            .ok_or(CapError::SlotEmpty)
+        let idx = Self::clamped_index(slot)?;
+        self.slots[idx].as_ref().ok_or(CapError::SlotEmpty)
     }
 
     /// Remove and return the [`CSpaceEntry`] installed at `slot`.
     pub fn remove(&mut self, slot: CapSlot) -> Result<CSpaceEntry, CapError> {
-        if !slot.is_valid() {
-            return Err(CapError::InvalidSlot);
-        }
-        let entry = self.slots[slot.0 as usize]
-            .take()
-            .ok_or(CapError::SlotEmpty)?;
+        let idx = Self::clamped_index(slot)?;
+        let entry = self.slots[idx].take().ok_or(CapError::SlotEmpty)?;
         self.count -= 1;
         Ok(entry)
     }
@@ -181,7 +237,9 @@ impl CSpace {
     }
 
     /// Validate a memory capability held at `slot` against
-    /// `(expected_region, live_epoch, required)`.
+    /// `(expected_region, live_epoch, required)`, enforcing both the 24-bit
+    /// keyed MAC + low-32 epoch and the full 64-bit internal `CSpaceEntry` epoch
+    /// in constant time.
     pub fn validate_slot_memory(
         &self,
         authority: &CapAuthority,
@@ -191,11 +249,27 @@ impl CSpace {
         required: Protection,
     ) -> Result<MemoryGrant, CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::Memory)?;
-        authority.validate_memory(entry.cap, expected_region, live_epoch, required)
+        let grant = authority.decode_memory(entry.cap)?;
+        if !ct_eq_u64(grant.region.0, expected_region.0) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(MemoryGrant {
+            epoch: live_epoch,
+            ..grant
+        })
     }
 
     /// Validate a non-memory authority capability held at `slot` against
-    /// `(expected_subject, live_epoch, required)`.
+    /// `(expected_subject, live_epoch, required)`, enforcing both the 24-bit
+    /// keyed MAC + low-32 epoch and the full 64-bit internal `CSpaceEntry` epoch
+    /// in constant time.
     pub fn validate_slot_authority(
         &self,
         authority: &CapAuthority,
@@ -205,11 +279,27 @@ impl CSpace {
         required: CapClass,
     ) -> Result<AuthorityGrant, CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::Authority)?;
-        authority.validate_authority(entry.cap, expected_subject, live_epoch, required)
+        let grant = authority.decode_authority(entry.cap)?;
+        if !ct_eq_u64(grant.subject, expected_subject) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !required.is_subset_of(grant.class) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(AuthorityGrant {
+            epoch: live_epoch,
+            ..grant
+        })
     }
 
     /// Validate a hardware device I/O capability held at `slot` against
-    /// `(expected_device, live_epoch, required)`.
+    /// `(expected_device, live_epoch, required)`, enforcing both the 24-bit
+    /// keyed MAC + low-32 epoch and the full 64-bit internal `CSpaceEntry` epoch
+    /// in constant time.
     pub fn validate_slot_device_io(
         &self,
         authority: &CapAuthority,
@@ -219,7 +309,21 @@ impl CSpace {
         required: IoClass,
     ) -> Result<DeviceIoGrant, CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::DeviceIo)?;
-        authority.validate_device_io(entry.cap, expected_device, live_epoch, required)
+        let grant = authority.decode_device_io(entry.cap)?;
+        if !ct_eq_u64(grant.device_id, expected_device) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(DeviceIoGrant {
+            epoch: live_epoch,
+            ..grant
+        })
     }
 
     /// Attenuate a memory capability in-place at `slot`, strictly forbidding
@@ -232,8 +336,16 @@ impl CSpace {
         new_rights: Protection,
     ) -> Result<(), CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::Memory)?;
-        let attenuated = authority.attenuate_memory(entry.cap, live_epoch, new_rights)?;
-        self.slots[slot.0 as usize] = Some(CSpaceEntry::memory(attenuated));
+        let grant = authority.decode_memory(entry.cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        let attenuated = authority.mint_memory(grant.region, live_epoch, new_rights);
+        self.set_clamped_slot(slot, CSpaceEntry::memory_with_epoch(attenuated, live_epoch));
         Ok(())
     }
 
@@ -247,8 +359,19 @@ impl CSpace {
         new_class: CapClass,
     ) -> Result<(), CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::Authority)?;
-        let attenuated = authority.attenuate_authority(entry.cap, live_epoch, new_class)?;
-        self.slots[slot.0 as usize] = Some(CSpaceEntry::authority(attenuated));
+        let grant = authority.decode_authority(entry.cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !new_class.is_subset_of(grant.class) {
+            return Err(CapError::RightsEscalation);
+        }
+        let attenuated = authority.mint_authority(grant.subject, live_epoch, new_class);
+        self.set_clamped_slot(
+            slot,
+            CSpaceEntry::authority_with_epoch(attenuated, live_epoch),
+        );
         Ok(())
     }
 
@@ -262,8 +385,19 @@ impl CSpace {
         new_rights: IoClass,
     ) -> Result<(), CapError> {
         let entry = self.entry_of_kind(slot, CSpaceKind::DeviceIo)?;
-        let attenuated = authority.attenuate_device_io(entry.cap, live_epoch, new_rights)?;
-        self.slots[slot.0 as usize] = Some(CSpaceEntry::device_io(attenuated));
+        let grant = authority.decode_device_io(entry.cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        entry.check_full_epoch(live_epoch)?;
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        let attenuated = authority.mint_device_io(grant.device_id, live_epoch, new_rights);
+        self.set_clamped_slot(
+            slot,
+            CSpaceEntry::device_io_with_epoch(attenuated, live_epoch),
+        );
         Ok(())
     }
 
@@ -287,6 +421,31 @@ impl CSpace {
                 && grant.region == region
             {
                 entry.cap = authority.mint_memory(grant.region, new_epoch, grant.rights);
+                entry.full_epoch = new_epoch;
+                rebound += 1;
+            }
+        }
+        rebound
+    }
+
+    fn rebind_authority_matching(
+        &mut self,
+        authority: &CapAuthority,
+        subject: u64,
+        class_filter: Option<CapClass>,
+        new_epoch: Epoch,
+    ) -> usize {
+        let mut rebound = 0usize;
+        for entry in self.slots.iter_mut().flatten() {
+            if entry.kind != CSpaceKind::Authority {
+                continue;
+            }
+            if let Ok(grant) = authority.decode_authority(entry.cap)
+                && grant.subject == subject
+                && class_filter.is_none_or(|c| grant.class == c)
+            {
+                entry.cap = authority.mint_authority(grant.subject, new_epoch, grant.class);
+                entry.full_epoch = new_epoch;
                 rebound += 1;
             }
         }
@@ -303,19 +462,7 @@ impl CSpace {
         subject: u64,
         new_epoch: Epoch,
     ) -> usize {
-        let mut rebound = 0usize;
-        for entry in self.slots.iter_mut().flatten() {
-            if entry.kind != CSpaceKind::Authority {
-                continue;
-            }
-            if let Ok(grant) = authority.decode_authority(entry.cap)
-                && grant.subject == subject
-            {
-                entry.cap = authority.mint_authority(grant.subject, new_epoch, grant.class);
-                rebound += 1;
-            }
-        }
-        rebound
+        self.rebind_authority_matching(authority, subject, None, new_epoch)
     }
 
     /// Re-mint every valid authority capability targeting `(subject, class)`
@@ -330,20 +477,7 @@ impl CSpace {
         class: CapClass,
         new_epoch: Epoch,
     ) -> usize {
-        let mut rebound = 0usize;
-        for entry in self.slots.iter_mut().flatten() {
-            if entry.kind != CSpaceKind::Authority {
-                continue;
-            }
-            if let Ok(grant) = authority.decode_authority(entry.cap)
-                && grant.subject == subject
-                && grant.class == class
-            {
-                entry.cap = authority.mint_authority(grant.subject, new_epoch, grant.class);
-                rebound += 1;
-            }
-        }
-        rebound
+        self.rebind_authority_matching(authority, subject, Some(class), new_epoch)
     }
 
     /// Atomically re-mint ALL held capabilities in this [`CSpace`] in-place
@@ -365,15 +499,18 @@ impl CSpace {
         for (idx, slot) in self.slots.iter().enumerate() {
             if let Some(entry) = *slot {
                 let reminted = match entry.kind {
-                    CSpaceKind::Memory => {
-                        CSpaceEntry::memory(authority.remint_memory(entry.cap, new_epoch)?)
-                    }
-                    CSpaceKind::Authority => {
-                        CSpaceEntry::authority(authority.remint_authority(entry.cap, new_epoch)?)
-                    }
-                    CSpaceKind::DeviceIo => {
-                        CSpaceEntry::device_io(authority.remint_device_io(entry.cap, new_epoch)?)
-                    }
+                    CSpaceKind::Memory => CSpaceEntry::memory_with_epoch(
+                        authority.remint_memory(entry.cap, new_epoch)?,
+                        new_epoch,
+                    ),
+                    CSpaceKind::Authority => CSpaceEntry::authority_with_epoch(
+                        authority.remint_authority(entry.cap, new_epoch)?,
+                        new_epoch,
+                    ),
+                    CSpaceKind::DeviceIo => CSpaceEntry::device_io_with_epoch(
+                        authority.remint_device_io(entry.cap, new_epoch)?,
+                        new_epoch,
+                    ),
                 };
                 staged[idx] = Some(reminted);
                 rebound += 1;

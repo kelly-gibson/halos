@@ -14,7 +14,7 @@ use halos_abi::{
 use halos_cap::{CapClass, CapSecret};
 use halos_ipc::{MAX_PROCESSES, Priority, ProcessSnapshot, ProcessState};
 use halos_mem::{
-    ConstructRequest, DEFAULT_SYNTH_VA_BASE, StagedFrame, USER_VA_LIMIT, read_frame_header,
+    ConstructRequest, DEFAULT_SYNTH_VA_BASE, StagedFrame, read_frame_header,
 };
 use halos_rt::FrameAllocator;
 
@@ -25,7 +25,9 @@ use crate::arch::paging::{self, X86PageMapper};
 use crate::arch::syscall;
 use crate::boot::modules::boot_modules;
 use crate::kernel::core_recovery::MeasuredCoreImage;
-use crate::kernel::{BulkTransferPool, KernelCoordinator, LiveKernelSession};
+use crate::kernel::{
+    BulkTransferPool, KernelCoordinator, LiveKernelSession, USER_IO_DMA_BASE,
+};
 use crate::serial::IrqSpinLock;
 use crate::serial_println;
 
@@ -48,6 +50,10 @@ pub const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
 /// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
 /// 3 Milestone M4 Exit Gates pass (VirtIO-Blk + Persistent VFS + Driver Crash Recovery).
 pub const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
+
+/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
+/// 3 Milestone M5 Exit Gates pass (Cross-ASLR Producer-Agnostic Rehydration + VFS Checkpoint).
+pub const CORE_M5_ALL_GATES_PASSED: u32 = 0x70FF;
 
 const CORE_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
@@ -420,7 +426,7 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         allow_systemv_amd64: false,
         load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_IO_DMA_BASE as usize,
         core: 0,
     };
     coord
@@ -456,11 +462,15 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
             &mut bulk,
         );
         session.set_trace_logging(true);
-        session.watch_completion_traces(&[
-            CORE_M2_ALL_GATES_PASSED,
-            CORE_M3_ALL_GATES_PASSED,
-            CORE_M4_ALL_GATES_PASSED,
-        ]);
+        session.watch_completion_traces_for(
+            CORE_PID,
+            &[
+                CORE_M2_ALL_GATES_PASSED,
+                CORE_M3_ALL_GATES_PASSED,
+                CORE_M4_ALL_GATES_PASSED,
+                CORE_M5_ALL_GATES_PASSED,
+            ],
+        );
 
         let stats = run_live_multiprocess_loop(
             &mut session,
@@ -527,7 +537,11 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         return Err("physical frame leak after M2 teardown");
     }
 
-    let (milestone, gates) = if mods.find_by_name("virtio-blk.elf").is_some() {
+    let (milestone, gates) = if mods.find_by_name("virtio-blk.elf").is_some()
+        && mods.find_by_name("rune-stackless.elf").is_some()
+    {
+        ("M5", 3)
+    } else if mods.find_by_name("virtio-blk.elf").is_some() {
         ("M4", 3)
     } else if mods.find_by_name("sentinel-logic.elf").is_some() {
         ("M3", 6)

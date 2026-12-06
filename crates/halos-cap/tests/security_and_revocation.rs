@@ -785,3 +785,108 @@ fn device_io_rights_subset_attenuation_stale_epoch_and_cspace() {
     auth.reseed_secret(SECRET_B);
     assert_eq!(auth.decode_device_io(cap_mmio_dma), Err(CapError::InvalidMac));
 }
+
+#[test]
+fn full_64bit_cspace_epoch_rejects_32bit_wraparound_aliasing() {
+    let auth = CapAuthority::new(SECRET_A);
+    let epoch_lo = Epoch(1);
+    let epoch_wrapped = Epoch(1u64 + (1u64 << 32));
+    assert_eq!(epoch_lo.low32(), epoch_wrapped.low32());
+
+    // Wire Capability(u128) stays 100% ABI-unchanged (16 bytes).
+    assert_eq!(core::mem::size_of::<Capability>(), 16);
+
+    let mem_cap = auth.mint_memory(RegionId(7), epoch_lo, Protection::ReadWrite);
+    let auth_cap = auth.mint_authority(42, epoch_lo, CapClass::SENTINEL_CORE);
+    let io_cap = auth.mint_device_io(0, epoch_lo, IoClass::MMIO.union(IoClass::DMA));
+
+    let mut cspace = CSpace::new();
+    let mem_slot = cspace
+        .insert(CSpaceEntry::memory_with_epoch(mem_cap, epoch_lo))
+        .unwrap();
+    let auth_slot = cspace
+        .insert(CSpaceEntry::authority_with_epoch(auth_cap, epoch_lo))
+        .unwrap();
+    let io_slot = cspace
+        .insert(CSpaceEntry::device_io_with_epoch(io_cap, epoch_lo))
+        .unwrap();
+
+    // Valid under exact 64-bit Epoch(1).
+    assert!(
+        cspace
+            .validate_slot_memory(&auth, mem_slot, RegionId(7), epoch_lo, Protection::ReadOnly)
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .validate_slot_authority(&auth, auth_slot, 42, epoch_lo, CapClass::OBSERVE)
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .validate_slot_device_io(&auth, io_slot, 0, epoch_lo, IoClass::MMIO)
+            .is_ok()
+    );
+
+    // 32-bit wrapped Epoch(1 + 2^32) MUST fail with CapError::StaleEpoch across all 3 kinds!
+    assert_eq!(
+        cspace.validate_slot_memory(&auth, mem_slot, RegionId(7), epoch_wrapped, Protection::ReadOnly),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.validate_slot_authority(&auth, auth_slot, 42, epoch_wrapped, CapClass::OBSERVE),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.validate_slot_device_io(&auth, io_slot, 0, epoch_wrapped, IoClass::MMIO),
+        Err(CapError::StaleEpoch)
+    );
+
+    // Attenuation against wrapped epoch also fails with StaleEpoch.
+    assert_eq!(
+        cspace.attenuate_slot_memory(&auth, mem_slot, epoch_wrapped, Protection::ReadOnly),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.attenuate_slot_authority(&auth, auth_slot, epoch_wrapped, CapClass::OBSERVE),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.attenuate_slot_device_io(&auth, io_slot, epoch_wrapped, IoClass::MMIO),
+        Err(CapError::StaleEpoch)
+    );
+
+    // Rebind to Epoch(1 + 2^32): old Epoch(1) now fails with StaleEpoch, new 64-bit epoch succeeds.
+    assert_eq!(cspace.rebind_all_for_restart(&auth, epoch_wrapped), Ok(3));
+    assert_eq!(
+        cspace.validate_slot_memory(&auth, mem_slot, RegionId(7), epoch_lo, Protection::ReadOnly),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.validate_slot_authority(&auth, auth_slot, 42, epoch_lo, CapClass::OBSERVE),
+        Err(CapError::StaleEpoch)
+    );
+    assert_eq!(
+        cspace.validate_slot_device_io(&auth, io_slot, 0, epoch_lo, IoClass::MMIO),
+        Err(CapError::StaleEpoch)
+    );
+    assert!(
+        cspace
+            .validate_slot_memory(&auth, mem_slot, RegionId(7), epoch_wrapped, Protection::ReadWrite)
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .validate_slot_authority(&auth, auth_slot, 42, epoch_wrapped, CapClass::SENTINEL_CORE)
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .validate_slot_device_io(&auth, io_slot, 0, epoch_wrapped, IoClass::DMA)
+            .is_ok()
+    );
+
+    // Out-of-bounds CapSlot lookups cleanly fail with InvalidSlot (Spectre v1 clamped lookup).
+    assert_eq!(cspace.get(CapSlot(64)), Err(CapError::InvalidSlot));
+    assert_eq!(cspace.get(CapSlot(u32::MAX)), Err(CapError::InvalidSlot));
+}

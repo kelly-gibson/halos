@@ -33,9 +33,10 @@ pub mod region;
 pub mod space;
 
 pub use constructor::{
-    ConstructRequest, DEFAULT_STAGING_FRAMES, FRAME_HEADER_BYTES, START_RECORD_BYTES, StagedFrame,
-    construct_address_space, construct_address_space_with_staging, decode_auxv_handle,
-    decode_frame_header_bytes, decode_start_record_bytes, encode_auxv_handle,
+    ConstructRequest, ConstructServices, DEFAULT_STAGING_FRAMES, FRAME_HEADER_BYTES,
+    MAX_CAPTURED_FRAME_BYTES, START_RECORD_BYTES, StagedFrame, construct_address_space,
+    construct_address_space_with_rehydration, construct_address_space_with_staging,
+    decode_auxv_handle, decode_frame_header_bytes, decode_start_record_bytes, encode_auxv_handle,
     encode_frame_header_bytes, encode_start_record_bytes, read_frame_header, read_start_record,
     synthesized_region_count,
 };

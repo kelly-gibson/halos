@@ -17,7 +17,7 @@ use core::panic::PanicInfo;
 use halos_abi::privileged::{
     ActivateProcess, BERTH_PARSE_REQ_WIRE_SIZE, BerthEvent, BerthParseReq, CreateProcess,
     DecodedBerthEvent, DestroyProcess, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf,
-    ProgramAbi, RebindCapabilities, RuneMode,
+    ProgramAbi, RebindCapabilities, RuneMode, SuspendProcess,
 };
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord, cap_invoke};
 use halos_abi::{
@@ -31,8 +31,8 @@ use halos_abi::{
 };
 use halos_rt::{
     SingleThreadStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_cap_invoke,
-    syscall_cap_invoke5, syscall_privileged, syscall_query_process_table, syscall_recv,
-    syscall_send, syscall_trace, syscall_yield,
+    syscall_cap_invoke5, syscall_capture_frame, syscall_construct_rehydrated, syscall_privileged,
+    syscall_query_process_table, syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
 use halos_sentinel_core::{CorePolicyBounds, Topology, validate_manifest};
 
@@ -90,6 +90,8 @@ const ECHO_PONG_TAG: u32 = 0xE002;
 const ECHO_FAULT_TAG: u32 = 0xE0FF;
 const RUNE_SL_RUN_TAG: u32 = 0xC001;
 const RUNE_SL_REPLY_TAG: u32 = 0xC002;
+const RUNE_STEP_ONCE_TAG: u32 = 0xA002;
+const RUNE_RESUME_TO_DONE_TAG: u32 = 0xA003;
 const RUNE_SF_RUN_TAG: u32 = 0xC011;
 const RUNE_SF_REPLY_TAG: u32 = 0xC012;
 
@@ -119,9 +121,15 @@ const TRACE_M4_BOOT1_FORMATTED: u32 = 0x6011;
 const TRACE_M4_GATE2_BLK_CRASH_RECOVERED: u32 = 0x6020;
 const TRACE_M4_BOOT2_RECOVERED: u32 = 0x6030;
 const TRACE_M4_SCRUB_AND_FILES_OK: u32 = 0x6040;
+const TRACE_M5_SERVICES_READY: u32 = 0x7001;
+const TRACE_M5_NATIVE_CAPTURED: u32 = 0x7010;
+const TRACE_M5_NATIVE_REHYDRATED_OK: u32 = 0x7011;
+const TRACE_M5_RUNE_CAPTURED: u32 = 0x7020;
+const TRACE_M5_RUNE_REHYDRATED_OK: u32 = 0x7021;
 const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
 const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
 const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
+const CORE_M5_ALL_GATES_PASSED: u32 = 0x70FF;
 const TRACE_CORE_ABORT: u32 = 0x1FFF;
 
 const BERTH_BUDGET: ResourceBudget = ResourceBudget {
@@ -352,6 +360,15 @@ fn cmd_destroy_process(auth: CapSlot, pid: ProcessId, epoch: Epoch) {
     }
 }
 
+fn cmd_suspend_process(auth: CapSlot, pid: ProcessId, epoch: Epoch) {
+    let mut buf = [0u8; 32];
+    let cmd = SuspendProcess { pid, epoch };
+    let len = cmd.encode_to_slice(&mut buf).unwrap_or_else(|_| abort_step(18, 3));
+    if let Err(st) = syscall_privileged(OpSelector::SuspendProcess, auth, &buf[..len], 0) {
+        abort_step(18, 0x200 | (st as u64));
+    }
+}
+
 fn cmd_rebind_empty_caps(auth: CapSlot, pid: ProcessId, epoch: Epoch) {
     let mut buf = [0u8; 64];
     let cmd = RebindCapabilities::new(pid, epoch);
@@ -379,16 +396,36 @@ fn spawn_parsed_elf(
     core_epoch: Epoch,
     params: &SpawnParams<'_>,
 ) -> (CapSlot, CapSlot) {
+    spawn_rehydrated_elf(auth, core_epoch, params, 0, None)
+}
+
+fn spawn_rehydrated_elf(
+    auth: CapSlot,
+    core_epoch: Epoch,
+    params: &SpawnParams<'_>,
+    synth_va_base: usize,
+    initial_frame: Option<&[u8]>,
+) -> (CapSlot, CapSlot) {
     cmd_create_process(auth, params.pid, params.epoch, params.domain);
-    cmd_construct_process(
-        auth,
+    let tx = unsafe { WIRE_TX.get_mut() };
+    let len = encode_construct_wire(
+        tx,
         params.pid,
         params.epoch,
         params.manifest,
         params.budget,
         &[params.req_ep, params.reply_ep],
+    )
+    .unwrap_or_else(|_| abort_step(16, 2));
+    if let Err(st) = syscall_construct_rehydrated(
+        auth,
+        &tx[..len],
         params.elf_mod_id,
-    );
+        synth_va_base,
+        initial_frame,
+    ) {
+        abort_step(16, 0x300 | (st as u64));
+    }
     cmd_activate_process(auth, params.pid, params.epoch, params.req_ep);
 
     let send = mint_ep_cap(auth, CORE_PID, core_epoch, params.req_ep, 1);
@@ -1668,18 +1705,26 @@ fn verify_m4_files_and_scrub(vfs_send: CapSlot, vfs_recv: CapSlot, expected_root
     );
 }
 
-fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
-    let core_epoch = Epoch(1);
+struct StorageBootstrap {
+    berth_cmd: CapSlot,
+    berth_reply: CapSlot,
+    vfs_send: CapSlot,
+    vfs_recv: CapSlot,
+}
 
+fn bootstrap_storage_services(
+    auth: CapSlot,
+    core_epoch: Epoch,
+    vblk_elf_mod: u64,
+    err_step: u64,
+) -> StorageBootstrap {
     let berth_elf_mod = find_module(auth, "berth.elf");
     let berth_manifest_mod = find_module(auth, "berth.manifest");
     let vfs_elf_mod = find_module(auth, "vfs-svc.elf");
 
-    // 1. Bootstrap Ring-3 Berth (`Epoch(1)`).
     let (berth_cmd, berth_reply, _man_len) =
         bootstrap_berth(auth, core_epoch, berth_elf_mod, berth_manifest_mod);
 
-    // 2. Parse `virtio-blk.elf` and `vfs-svc.elf` through unprivileged Ring-3 Berth.
     let vblk_manifest = unsafe { VBLK_MANIFEST_SAVED.get_mut() };
     let _ = parse_elf_via_berth(
         auth,
@@ -1690,7 +1735,7 @@ fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
         vblk_manifest,
     );
     if validate_manifest(vblk_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
-        abort_step(120, 1);
+        abort_step(err_step, 1);
     }
 
     let vfs_manifest = unsafe { MANIFEST_SCRATCH.get_mut() };
@@ -1703,10 +1748,9 @@ fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
         vfs_manifest,
     );
     if validate_manifest(vfs_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_5_default()).is_err() {
-        abort_step(120, 2);
+        abort_step(err_step, 2);
     }
 
-    // 3. Wire isolated IPC endpoints and spawn Ring-3 `virtio-blk` (Epoch 1) & `vfs-svc` (Epoch 1).
     create_bridged_ep(auth, VFS_CMD_EP, VFS_SVC_DOMAIN, CORE_DOMAIN);
     create_bridged_ep(auth, VFS_REPLY_EP, CORE_DOMAIN, VFS_SVC_DOMAIN);
     create_bridged_ep(auth, BLK_REQ_EP, VIRTIO_BLK_DOMAIN, VFS_SVC_DOMAIN);
@@ -1727,12 +1771,30 @@ fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
     let blk_req_slot = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REQ_EP, 1);
     let blk_reply_slot = mint_ep_cap(auth, VFS_SVC_PID, Epoch(1), BLK_REPLY_EP, 2);
     if blk_req_slot.0 != 3 || blk_reply_slot.0 != 4 {
-        abort_step(121, ((blk_req_slot.0 as u64) << 16) | (blk_reply_slot.0 as u64));
+        abort_step(
+            err_step + 1,
+            ((blk_req_slot.0 as u64) << 16) | (blk_reply_slot.0 as u64),
+        );
     }
     cmd_activate_process(auth, VFS_SVC_PID, Epoch(1), VFS_CMD_EP);
 
     let vfs_send = mint_ep_cap(auth, CORE_PID, core_epoch, VFS_CMD_EP, 1);
     let vfs_recv = mint_ep_cap(auth, CORE_PID, core_epoch, VFS_REPLY_EP, 2);
+
+    StorageBootstrap {
+        berth_cmd,
+        berth_reply,
+        vfs_send,
+        vfs_recv,
+    }
+}
+
+fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
+    let core_epoch = Epoch(1);
+    let StorageBootstrap {
+        vfs_send, vfs_recv, ..
+    } = bootstrap_storage_services(auth, core_epoch, vblk_elf_mod, 120);
+    let vblk_manifest = unsafe { VBLK_MANIFEST_SAVED.get_mut() };
 
     let _ = syscall_trace(
         TRACE_M4_SERVICES_READY,
@@ -1845,6 +1907,378 @@ fn run_m4_storage_gates(auth: CapSlot, vblk_elf_mod: u64) -> ! {
     }
 }
 
+fn run_m5_rehydration_gates(auth: CapSlot, vblk_elf_mod: u64, rune_sl_elf_mod: u64) -> ! {
+    let core_epoch = Epoch(1);
+
+    let echo_elf_mod = find_module(auth, "echo-stackless.elf");
+    let counter_unit_mod = find_module(auth, "counter.unit");
+
+    // 1. Bootstrap Ring-3 Berth, VirtIO-Blk, and Persistent CoW Merkle VFS.
+    let StorageBootstrap {
+        berth_cmd,
+        berth_reply,
+        vfs_send,
+        vfs_recv,
+    } = bootstrap_storage_services(auth, core_epoch, vblk_elf_mod, 130);
+
+    let init_reply = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::InitOrRecover);
+    let _ = syscall_trace(
+        TRACE_M5_SERVICES_READY,
+        TraceLevel::Info,
+        &[
+            VIRTIO_BLK_PID.0,
+            VFS_SVC_PID.0,
+            init_reply.boot_mode as u64,
+            init_reply.aux0,
+        ],
+    );
+
+    // ── M5 Gate 1a: `HalosNative` (`echo-stackless`) Checkpoint-to-VFS & Cross-ASLR Rehydration ──
+    let echo_manifest = unsafe { ECHO_MANIFEST_SAVED.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        ECHO_PID,
+        echo_elf_mod,
+        echo_manifest,
+    );
+    if echo_manifest.abi
+        != (ProgramAbi::HalosNative {
+            root_frame_size: 64,
+            initial_state: 0,
+        })
+        || validate_manifest(echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err()
+    {
+        abort_step(132, 1);
+    }
+
+    create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
+    let (echo_send_e1, echo_recv_e1) = spawn_rehydrated_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: ECHO_PID,
+            epoch: Epoch(1),
+            domain: ECHO_DOMAIN,
+            manifest: echo_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: ECHO_REQ_EP,
+            reply_ep: ECHO_REPLY_EP,
+            elf_mod_id: echo_elf_mod,
+        },
+        0x4000_0000,
+        None,
+    );
+
+    // Advance `echo-stackless` counter from 1 -> 2 -> 3.
+    let _ = echo_ping_pong(echo_send_e1, echo_recv_e1, b"M5-NATIVE-PING-1", 2);
+    let _ = echo_ping_pong(echo_send_e1, echo_recv_e1, b"M5-NATIVE-PING-2", 3);
+
+    // Suspend & capture live 64-byte flat `Frame`.
+    cmd_suspend_process(auth, ECHO_PID, Epoch(1));
+    let mut native_frame = [0u8; VFS_FILE_BLOCK_SIZE];
+    let native_cap_len = match syscall_capture_frame(auth, ECHO_PID, Epoch(1), &mut native_frame) {
+        Ok(n) => n,
+        Err(st) => abort_step(133, st as u64),
+    };
+    let native_state_e1 = read_u32_le(&native_frame, 0);
+    let native_counter_e1 = read_u64_le(&native_frame, 16);
+    let native_heap_e1 = read_u64_le(&native_frame, 24);
+    if native_cap_len != 64
+        || native_state_e1 != 3
+        || native_counter_e1 != 3
+        || (native_heap_e1 & !0xFFF) != 0x4000_0000
+    {
+        abort_step(
+            134,
+            ((native_cap_len as u64) << 32) | ((native_state_e1 as u64) << 16) | native_counter_e1,
+        );
+    }
+    let _ = syscall_trace(
+        TRACE_M5_NATIVE_CAPTURED,
+        TraceLevel::Info,
+        &[
+            native_cap_len as u64,
+            native_state_e1 as u64,
+            native_counter_e1,
+            native_heap_e1,
+        ],
+    );
+
+    // Persist 64-byte captured frame into Ring-3 `vfs-svc` as `FileId(42)` (backed by VirtIO-Blk WAL + Flush).
+    let _ = send_vfs_cmd(
+        vfs_send,
+        vfs_recv,
+        &VfsClientCmd::WriteFile {
+            file_id: 42,
+            data: native_frame,
+        },
+    );
+
+    // Destroy `echo-stackless` Epoch(1) and rotate its IPC endpoints cleanly.
+    cmd_destroy_process(auth, ECHO_PID, Epoch(1));
+    close_ep(auth, ECHO_REQ_EP);
+    close_ep(auth, ECHO_REPLY_EP);
+    create_bridged_ep(auth, ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
+
+    // Read captured frame back from `vfs-svc` (`FileId(42)`) and verify byte-for-byte integrity.
+    let vfs_native_read = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 42 });
+    if vfs_native_read.file_data != native_frame {
+        abort_step(135, 1);
+    }
+
+    // Rehydrate `echo-stackless` (`Epoch(2)`) at shifted ASLR base `0x4020_0000`!
+    echo_manifest.epoch = Epoch(2);
+    let (echo_send_e2, echo_recv_e2) = spawn_rehydrated_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: ECHO_PID,
+            epoch: Epoch(2),
+            domain: ECHO_DOMAIN,
+            manifest: echo_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: ECHO_REQ_EP,
+            reply_ep: ECHO_REPLY_EP,
+            elf_mod_id: echo_elf_mod,
+        },
+        0x4020_0000,
+        Some(&vfs_native_read.file_data),
+    );
+
+    // Verify seamless state continuity (`3 -> 4`) across destroy + VFS checkpoint + ASLR shift!
+    let c4 = echo_ping_pong(echo_send_e2, echo_recv_e2, b"M5-REHYDRATED-NATIVE", 4);
+
+    // Suspend & capture Epoch(2) frame to verify shifted ASLR `HEAP` (`0x4020_0000`) & `counter == 4`.
+    cmd_suspend_process(auth, ECHO_PID, Epoch(2));
+    let mut native_frame_e2 = [0u8; VFS_FILE_BLOCK_SIZE];
+    let e2_cap_len = match syscall_capture_frame(auth, ECHO_PID, Epoch(2), &mut native_frame_e2) {
+        Ok(n) => n,
+        Err(st) => abort_step(136, st as u64),
+    };
+    let native_heap_e2 = read_u64_le(&native_frame_e2, 24);
+    let native_counter_e2 = read_u64_le(&native_frame_e2, 16);
+    if e2_cap_len != 64
+        || native_counter_e2 != 4
+        || (native_heap_e2 & !0xFFF) != 0x4020_0000
+    {
+        abort_step(136, native_heap_e2);
+    }
+    let _ = syscall_trace(
+        TRACE_M5_NATIVE_REHYDRATED_OK,
+        TraceLevel::Info,
+        &[c4 as u64, native_counter_e2, native_heap_e1, native_heap_e2],
+    );
+
+    // ── M5 Gate 1b: `HalosRune(Stackless)` (`rune-stackless`) Cross-ASLR Rehydration ──
+    let sl_manifest = unsafe { MANIFEST_SCRATCH.get_mut() };
+    let _ = parse_elf_via_berth(
+        auth,
+        berth_cmd,
+        berth_reply,
+        RUNE_SL_PID,
+        rune_sl_elf_mod,
+        sl_manifest,
+    );
+    if sl_manifest.abi
+        != ProgramAbi::HalosRune(RuneMode::Stackless {
+            root_frame_size: 32,
+            initial_state: 0,
+        })
+        || validate_manifest(sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_5_default()).is_err()
+    {
+        abort_step(137, 1);
+    }
+
+    create_bridged_ep(auth, RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
+    let (sl_send_e1, sl_recv_e1) = spawn_rehydrated_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: RUNE_SL_PID,
+            epoch: Epoch(1),
+            domain: RUNE_SL_DOMAIN,
+            manifest: sl_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: RUNE_SL_CMD_EP,
+            reply_ep: RUNE_SL_REPLY_EP,
+            elf_mod_id: rune_sl_elf_mod,
+        },
+        0x4000_0000,
+        None,
+    );
+
+    // Step `counter.unit` ONCE: assert `initial_state == 0 -> new_state == 1` (`Pending`).
+    let sl_unit_e1 = mint_image_cap(auth, RUNE_SL_PID, Epoch(1), counter_unit_mod);
+    if let Err(st) = syscall_send(sl_send_e1, RUNE_STEP_ONCE_TAG, &sl_unit_e1.0.to_le_bytes()) {
+        abort_step(138, st as u64);
+    }
+    let mut sl_rx = [0u8; 32];
+    let (s1_tag, s1_len) = match syscall_recv(sl_recv_e1, RecvMode::Blocking, &mut sl_rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(139, st as u64),
+    };
+    if s1_tag != RUNE_SL_REPLY_TAG || s1_len < 24 {
+        abort_step(139, ((s1_tag as u64) << 32) | (s1_len as u64));
+    }
+    let s1_status = read_u32_le(&sl_rx, 0);
+    let s1_init_state = read_u32_le(&sl_rx, 4);
+    let s1_new_state = read_u32_le(&sl_rx, 8);
+    let s1_suspends = read_u32_le(&sl_rx, 12);
+    let s1_result = read_u64_le(&sl_rx, 16) as i64;
+    if s1_status != 0
+        || s1_init_state != 0
+        || s1_new_state != 1
+        || s1_suspends != 1
+        || s1_result != 0
+    {
+        abort_step(
+            140,
+            ((s1_status as u64) << 32)
+                | ((s1_init_state as u64) << 16)
+                | (s1_new_state as u64),
+        );
+    }
+
+    // Suspend & capture live 32-byte Rune `#[sentinelproc]` flat `Frame`.
+    cmd_suspend_process(auth, RUNE_SL_PID, Epoch(1));
+    let mut rune_frame_block = [0u8; VFS_FILE_BLOCK_SIZE];
+    let rune_cap_len =
+        match syscall_capture_frame(auth, RUNE_SL_PID, Epoch(1), &mut rune_frame_block[..32]) {
+            Ok(n) => n,
+            Err(st) => abort_step(141, st as u64),
+        };
+    let rune_state_e1 = read_u32_le(&rune_frame_block, 0);
+    let rune_hoisted_counter = read_u64_le(&rune_frame_block, 16) as i64;
+    let rune_hoisted_step = read_u64_le(&rune_frame_block, 24) as i64;
+    if rune_cap_len != 32
+        || rune_state_e1 != 1
+        || rune_hoisted_counter != 10
+        || rune_hoisted_step != 5
+    {
+        abort_step(
+            142,
+            ((rune_cap_len as u64) << 32)
+                | ((rune_state_e1 as u64) << 16)
+                | (rune_hoisted_counter as u64 & 0xFFFF),
+        );
+    }
+    let _ = syscall_trace(
+        TRACE_M5_RUNE_CAPTURED,
+        TraceLevel::Info,
+        &[
+            rune_cap_len as u64,
+            rune_state_e1 as u64,
+            rune_hoisted_counter as u64,
+            rune_hoisted_step as u64,
+        ],
+    );
+
+    // Persist captured 32-byte Rune frame into Ring-3 `vfs-svc` as `FileId(43)`.
+    let _ = send_vfs_cmd(
+        vfs_send,
+        vfs_recv,
+        &VfsClientCmd::WriteFile {
+            file_id: 43,
+            data: rune_frame_block,
+        },
+    );
+
+    // Destroy `rune-stackless` Epoch(1) and rotate its IPC endpoints cleanly.
+    cmd_destroy_process(auth, RUNE_SL_PID, Epoch(1));
+    close_ep(auth, RUNE_SL_CMD_EP);
+    close_ep(auth, RUNE_SL_REPLY_EP);
+    create_bridged_ep(auth, RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
+    create_bridged_ep(auth, RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
+
+    // Read captured Rune frame back from `vfs-svc` (`FileId(43)`) and verify exact match.
+    let vfs_rune_read = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 43 });
+    if vfs_rune_read.file_data[..32] != rune_frame_block[..32] {
+        abort_step(143, 1);
+    }
+
+    // Rehydrate `rune-stackless` (`Epoch(2)`) at shifted ASLR base `0x4030_0000`!
+    sl_manifest.epoch = Epoch(2);
+    let (sl_send_e2, sl_recv_e2) = spawn_rehydrated_elf(
+        auth,
+        core_epoch,
+        &SpawnParams {
+            pid: RUNE_SL_PID,
+            epoch: Epoch(2),
+            domain: RUNE_SL_DOMAIN,
+            manifest: sl_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: RUNE_SL_CMD_EP,
+            reply_ep: RUNE_SL_REPLY_EP,
+            elf_mod_id: rune_sl_elf_mod,
+        },
+        0x4030_0000,
+        Some(&vfs_rune_read.file_data[..32]),
+    );
+
+    let sl_unit_e2 = mint_image_cap(auth, RUNE_SL_PID, Epoch(2), counter_unit_mod);
+    if let Err(st) = syscall_send(
+        sl_send_e2,
+        RUNE_RESUME_TO_DONE_TAG,
+        &sl_unit_e2.0.to_le_bytes(),
+    ) {
+        abort_step(144, st as u64);
+    }
+    let (s2_tag, s2_len) = match syscall_recv(sl_recv_e2, RecvMode::Blocking, &mut sl_rx) {
+        Ok(pair) => pair,
+        Err(st) => abort_step(145, st as u64),
+    };
+    if s2_tag != RUNE_SL_REPLY_TAG || s2_len < 24 {
+        abort_step(145, ((s2_tag as u64) << 32) | (s2_len as u64));
+    }
+    let s2_status = read_u32_le(&sl_rx, 0);
+    let s2_init_state = read_u32_le(&sl_rx, 4);
+    let s2_final_state = read_u32_le(&sl_rx, 8);
+    let s2_rem_suspends = read_u32_le(&sl_rx, 12);
+    let s2_result = read_u64_le(&sl_rx, 16) as i64;
+    if s2_status != 0
+        || s2_init_state != 1
+        || s2_final_state != u32::MAX
+        || s2_rem_suspends != 1
+        || s2_result != 39
+    {
+        abort_step(
+            146,
+            ((s2_status as u64) << 32)
+                | ((s2_init_state as u64) << 16)
+                | (s2_result as u64 & 0xFFFF),
+        );
+    }
+    let _ = syscall_trace(
+        TRACE_M5_RUNE_REHYDRATED_OK,
+        TraceLevel::Info,
+        &[
+            s2_init_state as u64,
+            s2_final_state as u64,
+            s2_rem_suspends as u64,
+            s2_result as u64,
+        ],
+    );
+
+    // Final VFS scrub & Merkle audit after persisting both producer-agnostic checkpoints.
+    let scrub_rep = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ScrubAndAudit);
+    let root_words = merkle_words(&scrub_rep.merkle_root);
+
+    let _ = syscall_trace(
+        CORE_M5_ALL_GATES_PASSED,
+        TraceLevel::Info,
+        &[c4 as u64, s2_result as u64, root_words[0], scrub_rep.aux1],
+    );
+
+    loop {
+        let _ = syscall_yield();
+    }
+}
+
 extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         abort_step(1, 0);
@@ -1878,7 +2312,11 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
 
     if count <= 1 {
         if let Some(vblk_elf_mod) = try_find_module(core_auth_slot, "virtio-blk.elf") {
-            run_m4_storage_gates(core_auth_slot, vblk_elf_mod)
+            if let Some(rune_sl_elf_mod) = try_find_module(core_auth_slot, "rune-stackless.elf") {
+                run_m5_rehydration_gates(core_auth_slot, vblk_elf_mod, rune_sl_elf_mod)
+            } else {
+                run_m4_storage_gates(core_auth_slot, vblk_elf_mod)
+            }
         } else if let Some(logic_elf_mod) = try_find_module(core_auth_slot, "sentinel-logic.elf") {
             run_m3_supervision_gates(core_auth_slot, logic_elf_mod)
         } else {

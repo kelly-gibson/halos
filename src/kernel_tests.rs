@@ -1801,3 +1801,345 @@ fn x86_m4_smp_multicore_bringup_frame_storm_and_tlb_shootdown() {
         acks_after_mapper - acks_before,
     );
 }
+
+#[test_case]
+fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
+    use crate::arch::security;
+    use halos_abi::FrameHeader;
+    use halos_mem::{encode_frame_header_bytes, read_frame_header};
+
+    serial_print!("x86_m5_hardening_smap_umip_and_aslr_rehydration... ");
+
+    // 1. Verify hardware SecurityFeatures match CPUID and actual CR4 bits are set.
+    let feat = security::features();
+    let probed = security::probe_cpuid();
+    assert_eq!(feat.smep, probed.smep);
+    assert_eq!(feat.smap, probed.smap);
+    assert_eq!(feat.umip, probed.umip);
+    assert_eq!(feat.pge, probed.pge);
+    assert!(
+        !feat.pcide,
+        "CR4.PCIDE must remain deferred until M6 per-process PCID + INVPCID"
+    );
+    assert_eq!(feat.md_clear, probed.md_clear);
+
+    let cr4 = security::read_cr4_raw();
+    if feat.smep {
+        assert_ne!(cr4 & security::CR4_SMEP, 0, "CR4.SMEP must be set");
+    }
+    if feat.smap {
+        assert_ne!(cr4 & security::CR4_SMAP, 0, "CR4.SMAP must be set");
+        assert!(security::smap_enabled());
+        assert_eq!(
+            security::read_rflags_raw() & security::RFLAGS_AC,
+            0,
+            "RFLAGS.AC must be 0 in Ring 0 outside uaccess"
+        );
+    }
+    if feat.umip {
+        assert_ne!(cr4 & security::CR4_UMIP, 0, "CR4.UMIP must be set");
+    }
+    if feat.pge {
+        assert_ne!(cr4 & security::CR4_PGE, 0, "CR4.PGE must be set");
+    }
+    assert_eq!(
+        cr4 & security::CR4_PCIDE,
+        0,
+        "CR4.PCIDE must remain 0 until M6"
+    );
+    // Exercise MDS VERW helper cleanly (no-op when MD_CLEAR=false, VERW when true).
+    security::mds_clear_buffers();
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    // 2. UMIP Proof (when supported) & 3. SMAP Proof (when supported).
+    if feat.umip || feat.smap {
+        let mut root = mapper.create_root().expect("create UMIP/SMAP probe root");
+        let code_frame = phys_alloc.alloc_frame_from(0).unwrap();
+        let stack_frame = phys_alloc.alloc_frame_from(0).unwrap();
+        mapper.zero_frame(code_frame).unwrap();
+        mapper.zero_frame(stack_frame).unwrap();
+
+        // sgdt [rsp] (0F 01 04 24) followed by ud2 (0F 0B) trap fallback
+        let umip_stub: &[u8] = &[0x0F, 0x01, 0x04, 0x24, 0x0F, 0x0B];
+        mapper.write_frame(code_frame, 0, umip_stub).unwrap();
+        mapper
+            .map_page(&mut root, VirtAddr(CODE_VA as usize), code_frame, Protection::ReadExecute)
+            .unwrap();
+        mapper
+            .map_page(&mut root, VirtAddr(STACK_VA as usize), stack_frame, Protection::ReadWrite)
+            .unwrap();
+
+        if feat.umip {
+            let fault = unsafe {
+                run_ring3_until_fault(
+                    ProcessId(500),
+                    Epoch(1),
+                    root.pml4_phys(),
+                    boot_cr3_phys(),
+                    CODE_VA,
+                    STACK_TOP,
+                )
+            }
+            .expect("Ring-3 sgdt [rsp] under UMIP must fault");
+            assert_eq!(
+                fault.notification.fault,
+                FaultKind::CapabilityViolation,
+                "CR4.UMIP must raise #GP (CapabilityViolation) on Ring-3 sgdt"
+            );
+            assert_eq!(fault.notification.instruction_pointer, CODE_VA);
+        }
+
+        // 3. SMAP Proof: copy_to_user / copy_from_user succeed with SMAP=1 and ALWAYS leave RFLAGS.AC == 0
+        //    (both after normal copy AND after #PF fixup copy).
+        if feat.smap {
+            let msg = *b"HALOS-SMAP-VERIFIED!";
+            let mut readback = [0u8; 20];
+            unsafe {
+                copy_to_user_in_cr3(root.pml4_phys(), STACK_VA + 64, &msg)
+                    .expect("SMAP uaccess copy_to_user must succeed");
+            }
+            assert_eq!(
+                security::read_rflags_raw() & security::RFLAGS_AC,
+                0,
+                "RFLAGS.AC must be 0 after copy_to_user"
+            );
+            unsafe {
+                copy_from_user_in_cr3(root.pml4_phys(), STACK_VA + 64, &mut readback)
+                    .expect("SMAP uaccess copy_from_user must succeed");
+            }
+            assert_eq!(readback, msg);
+            assert_eq!(
+                security::read_rflags_raw() & security::RFLAGS_AC,
+                0,
+                "RFLAGS.AC must be 0 after copy_from_user"
+            );
+
+            // Trigger uaccess #PF fixup against unmapped user page and confirm RFLAGS.AC == 0!
+            let unmapped_va = STACK_VA + (4 * FRAME_SIZE as u64);
+            let mut probe = [0u8; 8];
+            let err = unsafe { copy_from_user_in_cr3(root.pml4_phys(), unmapped_va, &mut probe) };
+            assert_eq!(err, Err(UaccessError::Fault(unmapped_va)));
+            assert_eq!(
+                security::read_rflags_raw() & security::RFLAGS_AC,
+                0,
+                "RFLAGS.AC must be 0 after uaccess #PF fixup"
+            );
+
+            // Ring-3 AC=1 SMAP bypass regression test: Ring 3 sets RFLAGS.AC=1 and executes ud2;
+            // Ring-0 #UD handler must execute `clac_on_entry()` before dispatching FAULT_SINK.
+            static SMAP_AC_SINK_FIRED: core::sync::atomic::AtomicBool =
+                core::sync::atomic::AtomicBool::new(false);
+            fn smap_ac_fault_sink(_notif: halos_abi::FaultNotification) {
+                assert_eq!(
+                    security::read_rflags_raw() & security::RFLAGS_AC,
+                    0,
+                    "RFLAGS.AC must be 0 inside Ring-0 fault handler even if Ring-3 set AC=1"
+                );
+                SMAP_AC_SINK_FIRED.store(true, core::sync::atomic::Ordering::Release);
+            }
+            // pushfq (9C); or qword ptr [rsp], 0x40000 (48 81 0C 24 00 00 04 00); popfq (9D); ud2 (0F 0B)
+            let ac_ud2_stub: &[u8] = &[
+                0x9C, 0x48, 0x81, 0x0C, 0x24, 0x00, 0x00, 0x04, 0x00, 0x9D, 0x0F, 0x0B,
+            ];
+            mapper.write_frame(code_frame, 0x20, ac_ud2_stub).unwrap();
+            SMAP_AC_SINK_FIRED.store(false, core::sync::atomic::Ordering::Release);
+            crate::arch::idt::set_fault_sink(Some(smap_ac_fault_sink));
+            let ac_fault = unsafe {
+                run_ring3_until_fault(
+                    ProcessId(500),
+                    Epoch(2),
+                    root.pml4_phys(),
+                    boot_cr3_phys(),
+                    CODE_VA + 0x20,
+                    STACK_TOP,
+                )
+            }
+            .expect("Ring-3 AC=1 + ud2 stub must fault");
+            crate::arch::idt::set_fault_sink(None);
+            assert!(
+                SMAP_AC_SINK_FIRED.load(core::sync::atomic::Ordering::Acquire),
+                "Ring-0 FAULT_SINK must run for Ring-3 AC=1 + ud2 regression test"
+            );
+            assert_eq!(
+                ac_fault.notification.fault,
+                FaultKind::IllegalInstruction,
+                "Ring-3 AC=1 + ud2 must raise #UD (IllegalInstruction)"
+            );
+        }
+
+        assert_eq!(
+            mapper.unmap_page(&mut root, VirtAddr(CODE_VA as usize)).unwrap(),
+            Some(code_frame)
+        );
+        assert_eq!(
+            mapper.unmap_page(&mut root, VirtAddr(STACK_VA as usize)).unwrap(),
+            Some(stack_frame)
+        );
+        phys_alloc.free_frame(code_frame);
+        phys_alloc.free_frame(stack_frame);
+        mapper.destroy_root(root);
+        assert_eq!(phys_alloc.free_frame_count(), free_before);
+    }
+
+    // 4. Cross-ASLR Stackless Frame Capture & Rehydration Proof (0 leaked frames).
+    static M5_COORD: Mutex<KernelCoordinator<4>> =
+        Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static M5_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let mut coord = M5_COORD.lock();
+    coord
+        .reseed_secret(boot_cap_secret().unwrap())
+        .expect("reseed M5 coordinator");
+    let pid = ProcessId(501);
+    let domain = DomainId(51);
+    let ep = EndpointId(510);
+    let epoch1 = Epoch(1);
+    coord.create_endpoint(ep, domain, epoch1).unwrap();
+    coord.create_process_shell(pid, epoch1, domain, &[]).unwrap();
+
+    let mut image = [0u8; 32];
+    image[0..6].copy_from_slice(&[0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3]);
+
+    let mut manifest = M5_MANIFEST.lock();
+    fill_native_manifest(&mut manifest, pid, epoch1, CODE_VA, 16, &[]);
+
+    let req1 = ConstructRequest {
+        pid,
+        epoch: epoch1,
+        manifest: &manifest,
+        budget: DEFAULT_BUDGET,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: core::slice::from_ref(&ep),
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: 0x4000_0000,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    let mut staging = [StagedFrame::EMPTY; 16];
+    let resume1 = coord
+        .construct_process(&req1, &mut mapper, phys_alloc, &mut staging)
+        .expect("construct Epoch(1) at 0x4000_0000");
+    assert!(matches!(resume1, ResumeContext::Stackless { .. }));
+    coord
+        .activate_process(pid, epoch1, ep, Priority::DEFAULT)
+        .unwrap();
+
+    // Runnable process MUST be rejected by capture_process_frame until Suspended/Parked.
+    let mut captured = [0u8; 128];
+    assert!(
+        coord
+            .capture_process_frame(pid, epoch1, &mapper, &mut captured)
+            .is_err(),
+        "capture_process_frame must reject non-quiescent Runnable process"
+    );
+
+    // Suspend Epoch(1), mutate FrameHeader.state = 7 + hoisted canary, then capture.
+    coord.runtime_mut().suspend_process(pid, epoch1).unwrap();
+    let (cr3_1, frame_va_1) = {
+        let pm1 = coord.memory().get(pid, epoch1).unwrap();
+        assert_eq!(pm1.heap_range.start, VirtAddr(0x4000_0000));
+        let ExecModel::Stackless { frame } = pm1.exec else {
+            panic!("expected stackless");
+        };
+        (
+            pm1.space.root.pml4_phys(),
+            (pm1.heap_range.start.as_usize() + frame.offset) as u64,
+        )
+    };
+    let live_hdr = FrameHeader {
+        state: 7,
+        size: 64,
+        poll_entry: CODE_VA as usize,
+    };
+    let canary_words: [u64; 2] = [0x1122_3344_5566_7788, 0xAABB_CCDD_EEFF_0011];
+    let mut canary_bytes = [0u8; 16];
+    canary_bytes[0..8].copy_from_slice(&canary_words[0].to_le_bytes());
+    canary_bytes[8..16].copy_from_slice(&canary_words[1].to_le_bytes());
+    unsafe {
+        copy_to_user_in_cr3(cr3_1, frame_va_1, &encode_frame_header_bytes(&live_hdr)).unwrap();
+        copy_to_user_in_cr3(cr3_1, frame_va_1 + 16, &canary_bytes).unwrap();
+    }
+
+    let cap_len = coord
+        .capture_process_frame(pid, epoch1, &mapper, &mut captured)
+        .expect("capture_process_frame succeeds for Suspended stackless process");
+    assert_eq!(cap_len, 64);
+
+    // Destroy Epoch(1) -> Epoch(2), rehydrate at DIFFERENT ASLR synth_va_base = 0x4010_0000.
+    let epoch2 = coord
+        .destroy_process(pid, epoch1, &mut mapper, phys_alloc)
+        .expect("destroy Epoch(1)");
+    assert_eq!(epoch2, Epoch(2));
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+
+    coord.create_process_shell(pid, epoch2, domain, &[]).unwrap();
+    fill_native_manifest(&mut manifest, pid, epoch2, CODE_VA, 16, &[]);
+    let req2 = ConstructRequest {
+        pid,
+        epoch: epoch2,
+        manifest: &manifest,
+        budget: DEFAULT_BUDGET,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: core::slice::from_ref(&ep),
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: 0x4010_0000,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    coord
+        .construct_process_with_rehydration(
+            &req2,
+            Some(&captured[..cap_len]),
+            &mut mapper,
+            phys_alloc,
+            &mut staging,
+        )
+        .expect("rehydrate Epoch(2) at ASLR base 0x4010_0000");
+
+    {
+        let pm2 = coord.memory().get(pid, epoch2).unwrap();
+        assert_eq!(pm2.heap_range.start, VirtAddr(0x4010_0000));
+        let ExecModel::Stackless { frame } = pm2.exec else {
+            panic!("expected stackless");
+        };
+        let frame_va_2 = (pm2.heap_range.start.as_usize() + frame.offset) as u64;
+        let hdr2 = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va_2 as usize))
+            .expect("read rehydrated FrameHeader");
+        assert_eq!(hdr2.state, 7);
+        assert_eq!(hdr2.size, 64);
+        assert_eq!(hdr2.poll_entry, CODE_VA as usize);
+
+        let mut body2 = [0u8; 16];
+        read_virt_bytes(&mapper, &pm2.space.root, frame_va_2 + 16, &mut body2).unwrap();
+        assert_eq!(body2, canary_bytes, "hoisted canary must survive ASLR relocation verbatim");
+    }
+
+    assert_eq!(
+        coord
+            .destroy_process(pid, epoch2, &mut mapper, phys_alloc)
+            .unwrap(),
+        Epoch(3)
+    );
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "M5 hardening + ASLR rehydration test must leak zero frames"
+    );
+
+    serial_println!(
+        "[ok] (SMEP={} SMAP={} UMIP={} PGE={} PCIDE={} MD_CLEAR={}, ASLR 0x40000000->0x40100000, 0 leaks)",
+        feat.smep,
+        feat.smap,
+        feat.umip,
+        feat.pge,
+        feat.pcide,
+        feat.md_clear,
+    );
+}

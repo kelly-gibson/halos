@@ -45,7 +45,10 @@ global_asm!(
 _halos_uaccess_copy:
     mov rax, rdx
     test rax, rax
-    jz _halos_uaccess_fixup
+    jz _halos_uaccess_done
+    cmp qword ptr [rip + HALOS_SMAP_ENABLED], 0
+    je 1f
+    stac
 1:
 _halos_uaccess_fault_load:
     mov cl, byte ptr [rsi]
@@ -56,6 +59,10 @@ _halos_uaccess_fault_store:
     dec rax
     jnz 1b
 _halos_uaccess_fixup:
+    cmp qword ptr [rip + HALOS_SMAP_ENABLED], 0
+    je _halos_uaccess_done
+    clac
+_halos_uaccess_done:
     ret
 "#
 );
@@ -103,9 +110,7 @@ pub fn validate_user_range(user_va: u64, len: usize) -> Result<(), UaccessError>
     Ok(())
 }
 
-/// Copy `dst.len()` bytes from the active address space at `user_va` into kernel slice `dst`.
-pub fn copy_from_user(user_va: u64, dst: &mut [u8]) -> Result<(), UaccessError> {
-    validate_user_range(user_va, dst.len())?;
+fn copy_from_user_unchecked_irq(user_va: u64, dst: &mut [u8]) -> Result<(), UaccessError> {
     if dst.is_empty() {
         return Ok(());
     }
@@ -119,9 +124,7 @@ pub fn copy_from_user(user_va: u64, dst: &mut [u8]) -> Result<(), UaccessError> 
     }
 }
 
-/// Copy `src.len()` bytes from kernel slice `src` into the active address space at `user_va`.
-pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), UaccessError> {
-    validate_user_range(user_va, src.len())?;
+fn copy_to_user_unchecked_irq(user_va: u64, src: &[u8]) -> Result<(), UaccessError> {
     if src.is_empty() {
         return Ok(());
     }
@@ -133,6 +136,20 @@ pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), UaccessError> {
         let fault_va = user_va + (src.len() - uncopied) as u64;
         Err(UaccessError::Fault(fault_va))
     }
+}
+
+/// Copy `dst.len()` bytes from the active address space at `user_va` into kernel slice `dst`.
+pub fn copy_from_user(user_va: u64, dst: &mut [u8]) -> Result<(), UaccessError> {
+    validate_user_range(user_va, dst.len())?;
+    let _irq = IrqSavedGuard::new();
+    copy_from_user_unchecked_irq(user_va, dst)
+}
+
+/// Copy `src.len()` bytes from kernel slice `src` into the active address space at `user_va`.
+pub fn copy_to_user(user_va: u64, src: &[u8]) -> Result<(), UaccessError> {
+    validate_user_range(user_va, src.len())?;
+    let _irq = IrqSavedGuard::new();
+    copy_to_user_unchecked_irq(user_va, src)
 }
 
 struct Cr3IrqGuard {
@@ -184,7 +201,7 @@ pub unsafe fn copy_from_user_in_cr3(
 ) -> Result<(), UaccessError> {
     validate_user_range(user_va, dst.len())?;
     let _guard = unsafe { Cr3IrqGuard::enter(user_cr3) };
-    copy_from_user(user_va, dst)
+    copy_from_user_unchecked_irq(user_va, dst)
 }
 
 /// Copy `src.len()` bytes from kernel slice `src` into `user_va` inside `user_cr3`,
@@ -200,5 +217,5 @@ pub unsafe fn copy_to_user_in_cr3(
 ) -> Result<(), UaccessError> {
     validate_user_range(user_va, src.len())?;
     let _guard = unsafe { Cr3IrqGuard::enter(user_cr3) };
-    copy_to_user(user_va, src)
+    copy_to_user_unchecked_irq(user_va, src)
 }

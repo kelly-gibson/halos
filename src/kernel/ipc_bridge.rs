@@ -32,7 +32,7 @@ use halos_ipc::{
     ProcessState, RecvOutcome,
 };
 use halos_mem::{
-    ConstructRequest, DEFAULT_SYNTH_VA_BASE, PageMapper, StagedFrame, USER_VA_LIMIT,
+    ConstructRequest, DEFAULT_SYNTH_VA_BASE, PageMapper, StagedFrame, USER_VA_MIN,
 };
 use halos_rt::FrameAllocator;
 
@@ -43,7 +43,7 @@ use crate::boot::modules::{BootModuleRegistry, boot_modules};
 use crate::kernel::core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, RecoveredCore, recover_sentinel_core,
 };
-use crate::kernel::io_caps::{IoResourceTracker, VIRTIO_BLK_DEVICE_ID};
+use crate::kernel::io_caps::{IoResourceTracker, USER_IO_DMA_BASE, VIRTIO_BLK_DEVICE_ID};
 use crate::kernel::{KernelCoordinator, KernelError};
 use crate::serial::IrqSpinLock;
 
@@ -110,6 +110,11 @@ static SYSCALL_SNAP_SCRATCH: IrqSpinLock<[ProcessSnapshot; MAX_PROCESSES]> =
 /// Static wire-encoded snapshot output buffer (`64 * 40 = 2560` bytes).
 static SYSCALL_SNAP_WIRE: IrqSpinLock<[u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE]> =
     IrqSpinLock::new([0u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE]);
+
+/// Static kernel scratch buffer for stackless `Frame` capture & rehydration (16 KiB).
+const FRAME_SCRATCH_BYTES: usize = 16_384;
+static SYSCALL_FRAME_SCRATCH: IrqSpinLock<[u8; FRAME_SCRATCH_BYTES]> =
+    IrqSpinLock::new([0u8; FRAME_SCRATCH_BYTES]);
 
 /// Error returned by [`BulkTransferPool`] operations.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -523,6 +528,7 @@ pub struct LiveKernelSession<'a, const MAX_PROCS: usize> {
     current_epoch: Epoch,
     reschedule_needed: bool,
     trace_logging: bool,
+    completion_trace_pid: Option<ProcessId>,
     completion_trace_ids: [Option<u32>; 4],
     completion_observed: bool,
     parked_recvs: [Option<PendingRecv>; MAX_PROCESSES],
@@ -554,6 +560,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             current_epoch: Epoch::INITIAL,
             reschedule_needed: false,
             trace_logging: false,
+            completion_trace_pid: None,
             completion_trace_ids: [None; 4],
             completion_observed: false,
             parked_recvs: [None; MAX_PROCESSES],
@@ -631,9 +638,11 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
     }
 
     /// Configure up to four `OpSelector::Trace` event IDs (e.g., M2 `0x10FF`,
-    /// M3 `0x50FF`, M4 `0x60FF`) that trigger a clean cooperative exit when observed.
+    /// M3 `0x50FF`, M4 `0x60FF`, M5 `0x70FF`) that trigger a clean cooperative
+    /// exit when observed.
     #[inline]
     pub fn watch_completion_traces(&mut self, event_ids: &[u32]) {
+        self.completion_trace_pid = None;
         self.completion_trace_ids = [
             event_ids.first().copied(),
             event_ids.get(1).copied(),
@@ -641,6 +650,15 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             event_ids.get(3).copied(),
         ];
         self.completion_observed = false;
+    }
+
+    /// Configure up to four `OpSelector::Trace` event IDs scoped strictly to
+    /// `owner_pid` (preventing unprivileged workers or drivers from spoofing
+    /// Sentinel-Core completion trace IDs).
+    #[inline]
+    pub fn watch_completion_traces_for(&mut self, owner_pid: ProcessId, event_ids: &[u32]) {
+        self.watch_completion_traces(event_ids);
+        self.completion_trace_pid = Some(owner_pid);
     }
 
     /// Returns `true` if the watched completion trace event ID has been observed.
@@ -946,25 +964,25 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             .runtime()
             .cspace(self.current_pid, self.current_epoch)
             .map_err(|e| e.to_syscall_status())?;
-        let entry = cspace
-            .get(CapSlot(slot_u32))
-            .map_err(|e| e.to_syscall_status())?;
-        if entry.kind != CSpaceKind::Authority {
-            return Err(SyscallStatus::InvalidCapability);
-        }
-        self.coord
-            .runtime()
-            .authority()
-            .validate_authority(entry.cap, expected_subject, expected_epoch, required)
+        cspace
+            .validate_slot_authority(
+                self.coord.runtime().authority(),
+                CapSlot(slot_u32),
+                expected_subject,
+                expected_epoch,
+                required,
+            )
             .map_err(|e| e.to_syscall_status())
     }
 
-    /// Decode an authority capability from caller's `CSpace[slot]` and verify
-    /// it holds at least `required` rights (subject/epoch checked by caller).
+    /// Decode an authority capability from caller's `CSpace[slot]`, enforce
+    /// both the 32-bit wire epoch and full 64-bit kernel `CSpaceEntry` epoch
+    /// against `expected_epoch`, and verify at least `required` rights.
     fn decode_caller_authority(
         &self,
         slot_raw: u64,
         required: CapClass,
+        expected_epoch: Epoch,
     ) -> Result<halos_cap::AuthorityGrant, SyscallStatus> {
         let Ok(slot_u32) = u32::try_from(slot_raw) else {
             return Err(SyscallStatus::InvalidCapability);
@@ -985,6 +1003,12 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
             .runtime()
             .authority()
             .decode_authority(entry.cap)
+            .map_err(|e| e.to_syscall_status())?;
+        if grant.epoch.low32() != expected_epoch.low32() {
+            return Err(SyscallStatus::StaleEpoch);
+        }
+        entry
+            .check_full_epoch(expected_epoch)
             .map_err(|e| e.to_syscall_status())?;
         if !required.is_subset_of(grant.class) {
             return Err(SyscallStatus::PermissionDenied);
@@ -1023,6 +1047,9 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         if grant.epoch.low32() != self.current_epoch.low32() {
             return Err(SyscallStatus::StaleEpoch);
         }
+        entry
+            .check_full_epoch(self.current_epoch)
+            .map_err(|e| e.to_syscall_status())?;
         if !required.is_subset_of(grant.rights) {
             return Err(SyscallStatus::PermissionDenied);
         }
@@ -1105,9 +1132,43 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 Err(err) => (0, err.to_syscall_status()),
             }
         } else {
-            // Pre-validate caller's ENDPOINT_SEND capability to obtain `ep_id`
-            // BEFORE allocating any physical bulk frames.
-            let grant = match self.decode_caller_authority(frame.arg0, CapClass::ENDPOINT_SEND) {
+            // Pre-validate caller's ENDPOINT_SEND capability + full 64-bit live
+            // endpoint epoch BEFORE allocating any physical bulk frames.
+            let ep_epoch = {
+                let cspace = match self
+                    .coord
+                    .runtime()
+                    .cspace(self.current_pid, self.current_epoch)
+                {
+                    Ok(c) => c,
+                    Err(e) => return (0, e.to_syscall_status()),
+                };
+                let entry = match cspace.get(slot) {
+                    Ok(e) => e,
+                    Err(e) => return (0, e.to_syscall_status()),
+                };
+                if entry.kind != CSpaceKind::Authority {
+                    return (0, SyscallStatus::InvalidCapability);
+                }
+                let raw_grant = match self.coord.runtime().authority().decode_authority(entry.cap) {
+                    Ok(g) => g,
+                    Err(e) => return (0, e.to_syscall_status()),
+                };
+                match self
+                    .coord
+                    .runtime()
+                    .endpoints()
+                    .get(EndpointId(raw_grant.subject))
+                {
+                    Some(ep) => ep.epoch,
+                    None => return (0, SyscallStatus::NotFound),
+                }
+            };
+            let grant = match self.decode_caller_authority(
+                frame.arg0,
+                CapClass::ENDPOINT_SEND,
+                ep_epoch,
+            ) {
                 Ok(g) => g,
                 Err(status) => return (0, status),
             };
@@ -1190,13 +1251,14 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         let sub_sel = frame.arg1;
         match sub_sel {
             cap_invoke::IMAGE_READ_LEN => {
-                let grant = match self.decode_caller_authority(slot_raw, CapClass::IMAGE_READ) {
+                let grant = match self.decode_caller_authority(
+                    slot_raw,
+                    CapClass::IMAGE_READ,
+                    self.current_epoch,
+                ) {
                     Ok(g) => g,
                     Err(status) => return (0, status),
                 };
-                if grant.epoch.low32() != self.current_epoch.low32() {
-                    return (0, SyscallStatus::StaleEpoch);
-                }
                 let Some(reg) = self.modules else {
                     return (0, SyscallStatus::NotFound);
                 };
@@ -1206,13 +1268,14 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 }
             }
             cap_invoke::IMAGE_READ_SLICE => {
-                let grant = match self.decode_caller_authority(slot_raw, CapClass::IMAGE_READ) {
+                let grant = match self.decode_caller_authority(
+                    slot_raw,
+                    CapClass::IMAGE_READ,
+                    self.current_epoch,
+                ) {
                     Ok(g) => g,
                     Err(status) => return (0, status),
                 };
-                if grant.epoch.low32() != self.current_epoch.low32() {
-                    return (0, SyscallStatus::StaleEpoch);
-                }
                 let offset = frame.arg2;
                 let user_dst_ptr = frame.arg3;
                 let Ok(req_len) = usize::try_from(frame.arg4) else {
@@ -1321,7 +1384,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     Err(err) => return (0, err.to_syscall_status()),
                 };
                 let cap = authority.mint_authority(module_id, target_epoch, CapClass::IMAGE_READ);
-                match cspace.insert(CSpaceEntry::authority(cap)) {
+                match cspace.insert(CSpaceEntry::authority_with_epoch(cap, target_epoch)) {
                     Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
                     Err(err) => (0, err.to_syscall_status()),
                 }
@@ -1373,7 +1436,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     Err(err) => return (0, err.to_syscall_status()),
                 };
                 let cap = authority.mint_authority(ep_id.0, ep_epoch, class);
-                match cspace.insert(CSpaceEntry::authority(cap)) {
+                match cspace.insert(CSpaceEntry::authority_with_epoch(cap, ep_epoch)) {
                     Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
                     Err(err) => (0, err.to_syscall_status()),
                 }
@@ -1475,7 +1538,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     Err(err) => return (0, err.to_syscall_status()),
                 };
                 let cap = authority.mint_device_io(device_id, target_epoch, rights);
-                match cspace.insert(CSpaceEntry::device_io(cap)) {
+                match cspace.insert(CSpaceEntry::device_io_with_epoch(cap, target_epoch)) {
                     Ok(slot) => (slot.0 as u64, SyscallStatus::Ok),
                     Err(err) => (0, err.to_syscall_status()),
                 }
@@ -1562,6 +1625,43 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
         (count as u64, SyscallStatus::Ok)
     }
 
+    fn handle_capture_frame(&mut self, frame: &SyscallFrame) -> (u64, SyscallStatus) {
+        let required = CapClass::OBSERVE.union(CapClass::PROC_LIFECYCLE);
+        if let Err(status) = self.validate_caller_authority(
+            frame.arg0,
+            self.current_pid.0,
+            self.current_epoch,
+            required,
+        ) {
+            return (0, status);
+        }
+        let target_pid = ProcessId(frame.arg1);
+        let target_epoch = Epoch(frame.arg2);
+        let user_dst_ptr = frame.arg3;
+        let Ok(user_dst_cap) = usize::try_from(frame.arg4) else {
+            return (0, SyscallStatus::InvalidArgument);
+        };
+        if user_dst_cap == 0 {
+            return (0, SyscallStatus::InvalidArgument);
+        }
+        let cap_len = user_dst_cap.min(FRAME_SCRATCH_BYTES);
+        let mut scratch = SYSCALL_FRAME_SCRATCH.lock();
+        let captured_len = match self.coord.capture_process_frame(
+            target_pid,
+            target_epoch,
+            self.mapper,
+            &mut scratch[..cap_len],
+        ) {
+            Ok(n) => n,
+            Err(KernelError::Ipc(e)) => return (0, e.to_syscall_status()),
+            Err(KernelError::Mem(e)) => return (0, e.to_syscall_status()),
+        };
+        if uaccess::copy_to_user(user_dst_ptr, &scratch[..captured_len]).is_err() {
+            return (0, SyscallStatus::InvalidArgument);
+        }
+        (captured_len as u64, SyscallStatus::Ok)
+    }
+
     fn handle_privileged_command(
         &mut self,
         selector: OpSelector,
@@ -1599,6 +1699,11 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 let Ok(cmd) = CreateProcess::decode_exact(payload) else {
                     return (0, SyscallStatus::InvalidArgument);
                 };
+                // Reject raw 128-bit wire tokens from Ring 3 once epoch exceeds 32 bits
+                // (prevents 32-bit wire token laundering across epoch wraparound).
+                if !cmd.initial_caps().is_empty() && cmd.epoch.0 >= (1u64 << 32) {
+                    return (0, SyscallStatus::StaleEpoch);
+                }
                 if frame.arg3 != 0
                     && frame.arg3 != cmd.pid.0
                     && !CapClass::SANDBOX.is_subset_of(caller_grant.class)
@@ -1628,6 +1733,9 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 if reader.remaining() != 0 {
                     return (0, SyscallStatus::InvalidArgument);
                 }
+                if decoded.cap_count > 0 && decoded.epoch.0 >= (1u64 << 32) {
+                    return (0, SyscallStatus::StaleEpoch);
+                }
                 if decoded.ep_count > 0 && !CapClass::IPC_ROUTE.is_subset_of(caller_grant.class) {
                     return (0, SyscallStatus::PermissionDenied);
                 }
@@ -1644,6 +1752,41 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     rec.bytes
                 };
 
+                let frame_ptr = frame.arg4;
+                let frame_len = (frame.arg5 & 0x00FF_FFFF) as usize;
+                let synth_va_page = frame.arg5 >> 24;
+                let synth_va_base = if synth_va_page == 0 {
+                    DEFAULT_SYNTH_VA_BASE
+                } else {
+                    let Some(va_u64) = synth_va_page.checked_shl(12) else {
+                        return (0, SyscallStatus::InvalidArgument);
+                    };
+                    if va_u64 < USER_VA_MIN as u64
+                        || va_u64 >= USER_IO_DMA_BASE
+                        || !(va_u64 as usize).is_multiple_of(FRAME_SIZE)
+                    {
+                        return (0, SyscallStatus::InvalidArgument);
+                    }
+                    va_u64 as usize
+                };
+
+                let mut frame_scratch = SYSCALL_FRAME_SCRATCH.lock();
+                let initial_frame: Option<&[u8]> = if frame_ptr != 0 || frame_len > 0 {
+                    if frame_ptr == 0 || frame_len == 0 {
+                        return (0, SyscallStatus::InvalidArgument);
+                    }
+                    if frame_len > FRAME_SCRATCH_BYTES {
+                        return (0, SyscallStatus::CapacityExceeded);
+                    }
+                    if uaccess::copy_from_user(frame_ptr, &mut frame_scratch[..frame_len]).is_err()
+                    {
+                        return (0, SyscallStatus::InvalidArgument);
+                    }
+                    Some(&frame_scratch[..frame_len])
+                } else {
+                    None
+                };
+
                 let req = ConstructRequest {
                     pid: decoded.pid,
                     epoch: decoded.epoch,
@@ -1654,18 +1797,21 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                     ipc_endpoints: &decoded.ipc_endpoints[..decoded.ep_count],
                     allow_systemv_amd64: false,
                     load_bias: 0,
-                    synth_va_base: DEFAULT_SYNTH_VA_BASE,
-                    synth_va_limit: USER_VA_LIMIT,
+                    synth_va_base,
+                    synth_va_limit: USER_IO_DMA_BASE as usize,
                     core: 0,
                 };
                 let mut staging = SYSCALL_STAGING_SCRATCH.lock();
-                match self
-                    .coord
-                    .construct_process(&req, self.mapper, self.frame_alloc, &mut *staging)
-                {
+                match self.coord.construct_process_with_rehydration(
+                    &req,
+                    initial_frame,
+                    self.mapper,
+                    self.frame_alloc,
+                    &mut *staging,
+                ) {
                     Ok(_) => (decoded.pid.0, SyscallStatus::Ok),
                     Err(KernelError::Ipc(e)) => (0, e.to_syscall_status()),
-                    Err(KernelError::Mem(_)) => (0, SyscallStatus::OutOfMemory),
+                    Err(KernelError::Mem(e)) => (0, e.to_syscall_status()),
                 }
             }
             OpSelector::ActivateProcess => {
@@ -1723,6 +1869,9 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                 let Ok(cmd) = RebindCapabilities::decode_exact(payload) else {
                     return (0, SyscallStatus::InvalidArgument);
                 };
+                if !cmd.new_caps().is_empty() && cmd.epoch.0 >= (1u64 << 32) {
+                    return (0, SyscallStatus::StaleEpoch);
+                }
                 match self
                     .coord
                     .runtime_mut()
@@ -1747,6 +1896,7 @@ impl<'a, const MAX_PROCS: usize> LiveKernelSession<'a, MAX_PROCS> {
                                             && let Ok(g) = auth.decode_device_io(entry.cap)
                                             && g.device_id == dev_id
                                             && g.epoch.low32() == cmd.epoch.low32()
+                                            && entry.check_full_epoch(cmd.epoch).is_ok()
                                         {
                                             granted = granted.union(g.rights);
                                         }
@@ -1828,7 +1978,11 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
                         frame.arg5,
                     );
                 }
-                if self.completion_trace_ids.contains(&Some(event_id)) {
+                if self
+                    .completion_trace_pid
+                    .is_none_or(|owner| owner == self.current_pid)
+                    && self.completion_trace_ids.contains(&Some(event_id))
+                {
                     self.completion_observed = true;
                     let _ = self
                         .coord
@@ -1846,6 +2000,7 @@ impl<const MAX_PROCS: usize> SyscallSessionOps for LiveKernelSession<'_, MAX_PRO
                 (n, SyscallStatus::Ok)
             }
             OpSelector::QueryProcessTable => self.handle_query_process_table(frame),
+            OpSelector::CaptureFrame => self.handle_capture_frame(frame),
             OpSelector::CreateProcess
             | OpSelector::ConstructAddressSpace
             | OpSelector::ActivateProcess
