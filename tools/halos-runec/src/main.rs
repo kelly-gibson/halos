@@ -3,6 +3,8 @@
 //!
 //! Usage: `halos-runec --in <file.rn> --out <file.unit>`
 
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;

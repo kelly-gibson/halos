@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "halos-abi",
     "halos-hash",
+    "halos-sign",
     "halos-rt",
     "halos-cap",
     "halos-berth",

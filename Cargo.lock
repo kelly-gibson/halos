@@ -32,6 +32,7 @@ dependencies = [
  "halos-mem",
  "halos-rt",
  "halos-sentinel-core",
+ "halos-sign",
  "halos-vfs-svc",
  "lazy_static",
  "spin",
@@ -90,6 +91,14 @@ name = "halos-sentinel-core"
 version = "0.5.0"
 dependencies = [
  "halos-abi",
+]
+
+[[package]]
+name = "halos-sign"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+ "halos-hash",
 ]
 
 [[package]]

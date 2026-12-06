@@ -1,0 +1,21 @@
+{
+  "boot-source": {
+    "kernel_image_path": "./target/x86_64-halos/release/halos",
+    "initrd_path": "./target/halos-m5-bundle.signed.img",
+    "boot_args": "console=ttyS0"
+  },
+  "drives": [
+    {
+      "drive_id": "halos_vfs",
+      "path_on_host": "./target/halos-vfs.img",
+      "is_root_device": false,
+      "is_read_only": false
+    }
+  ],
+  "machine-config": {
+    "vcpu_count": 4,
+    "mem_size_mib": 256,
+    "smt": false,
+    "track_dirty_pages": false
+  }
+}

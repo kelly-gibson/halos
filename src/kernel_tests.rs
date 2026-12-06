@@ -2143,3 +2143,582 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
         feat.md_clear,
     );
 }
+
+#[test_case]
+fn x86_m6_ed25519_signed_bundle_and_tamper_rejection() {
+    use halos_sign::{SIG_TRAILER_SIZE, SignError, SigningKey, sign_bundle_trailer};
+
+    serial_print!("x86_m6_ed25519_signed_bundle_and_tamper_rejection... ");
+
+    static mut M6_SIGNED_BUF: [u8; 512] = [0u8; 512];
+    static mut M6_TAMPER_BUF: [u8; 512] = [0u8; 512];
+
+    let payload = b"\x7fELF-halos-m6-ring0-ed25519-signed-core";
+    let data_start = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
+    let bundle_len = data_start + payload.len();
+    let signed_len = bundle_len + SIG_TRAILER_SIZE;
+
+    let sk = SigningKey::from_bytes([
+        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
+        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
+        0x7f, 0x60,
+    ]);
+    let pk = sk.verifying_key().to_bytes();
+    assert_eq!(pk, crate::boot::modules::TRUSTED_BOOT_PUBKEY);
+    let wrong_pk = SigningKey::from_bytes([0x5A; 32]).verifying_key().to_bytes();
+
+    let signed_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M6_SIGNED_BUF);
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 1,
+            total_size: bundle_len as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let entry = BundleEntry {
+            name: encode_name("sentinel-core.elf").unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: data_start as u64,
+            len: payload.len() as u64,
+            entry_blake3: halos_hash::hash(payload),
+        };
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE..data_start], &entry).unwrap();
+        buf[data_start..bundle_len].copy_from_slice(payload);
+
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..bundle_len]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+
+        let trailer = sign_bundle_trailer(&sk, &hdr.bundle_blake3);
+        buf[bundle_len..signed_len].copy_from_slice(&trailer);
+        &buf[..signed_len]
+    };
+
+    // 1. Valid signed bundle verifies cleanly in Ring 0 with pinned pubkey & unpinned mode.
+    let reg = BootModuleRegistry::parse_from_slice(signed_slice, Some(&pk))
+        .expect("Ed25519-signed HALOS_BUNDLE must verify cleanly in Ring 0");
+    assert!(reg.signed);
+    assert_eq!(reg.signer_pubkey, Some(pk));
+    assert_eq!(reg.len(), 1);
+    assert_eq!(reg.find_by_name("sentinel-core.elf").unwrap().bytes, payload);
+
+    let reg_unpinned = BootModuleRegistry::parse_from_slice(signed_slice, None)
+        .expect("unpinned Ed25519 verification must still verify HLOSSIG1 trailer");
+    assert!(reg_unpinned.signed);
+    assert_eq!(reg_unpinned.signer_pubkey, Some(pk));
+
+    // 2(a). Flip 1 bit in payload -> fails closed!
+    let bad_payload_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M6_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[data_start] ^= 0x01;
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        BootModuleRegistry::parse_from_slice(bad_payload_slice, Some(&pk)).unwrap_err(),
+        BootModuleError::InvalidSignature(SignError::DigestMismatch),
+    );
+
+    // Recomputing whole-bundle BLAKE3 without updating entry_blake3 -> per-entry BLAKE3 fails closed!
+    let forged_bundle_only_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M6_TAMPER_BUF);
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..bundle_len]);
+        buf[24..56].copy_from_slice(&h.finalize());
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        BootModuleRegistry::parse_from_slice(forged_bundle_only_slice, Some(&pk)).unwrap_err(),
+        BootModuleError::InvalidSignature(SignError::EntryDigestMismatch(0)),
+    );
+
+    // Even if attacker recomputes BOTH entry_blake3 AND whole-bundle BLAKE3 without signing key -> Ed25519 fails closed!
+    let forged_digest_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M6_TAMPER_BUF);
+        let new_entry_hash = halos_hash::hash(&buf[data_start..bundle_len]);
+        let forged_entry = BundleEntry {
+            name: encode_name("sentinel-core.elf").unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: data_start as u64,
+            len: payload.len() as u64,
+            entry_blake3: new_entry_hash,
+        };
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE..data_start], &forged_entry).unwrap();
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..bundle_len]);
+        buf[24..56].copy_from_slice(&h.finalize());
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        BootModuleRegistry::parse_from_slice(forged_digest_slice, Some(&pk)).unwrap_err(),
+        BootModuleError::InvalidSignature(SignError::InvalidSignature),
+    );
+
+    // 2(b). Flip 1 bit in Ed25519 signature -> fails closed!
+    let bad_sig_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M6_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[signed_len - 1] ^= 0x01;
+        &buf[..signed_len]
+    };
+    assert!(matches!(
+        BootModuleRegistry::parse_from_slice(bad_sig_slice, Some(&pk)),
+        Err(BootModuleError::InvalidSignature(_))
+    ));
+
+    // 2(c). Wrong expected pubkey -> fails closed!
+    assert_eq!(
+        BootModuleRegistry::parse_from_slice(signed_slice, Some(&wrong_pk)).unwrap_err(),
+        BootModuleError::InvalidSignature(SignError::PublicKeyMismatch),
+    );
+
+    // 2(d). Truncated trailer -> fails closed!
+    assert_eq!(
+        BootModuleRegistry::parse_from_slice(&signed_slice[..signed_len - 1], Some(&pk))
+            .unwrap_err(),
+        BootModuleError::InvalidSignature(SignError::TruncatedTrailer),
+    );
+
+    serial_println!("[ok] (RFC 8032 Ed25519 Ring-0 verify + payload/digest/sig/key/truncation fail-closed)");
+}
+
+#[test_case]
+fn x86_m6_chaos_fault_injection_soak() {
+    use halos_abi::FrameHeader;
+    use halos_mem::{encode_frame_header_bytes, read_frame_header};
+
+    serial_print!("x86_m6_chaos_fault_injection_soak... ");
+
+    static CHAOS_COORD: Mutex<KernelCoordinator<4>> =
+        Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static CHAOS_STAGING: Mutex<[StagedFrame; 32]> = Mutex::new([StagedFrame::EMPTY; 32]);
+    static CHAOS_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static CHAOS_BULK: Mutex<BulkTransferPool> = Mutex::new(BulkTransferPool::new());
+    static CHAOS_TX_BULK: Mutex<[u8; 8192]> = Mutex::new([0u8; 8192]);
+    static CHAOS_RX_BULK: Mutex<[u8; 8192]> = Mutex::new([0u8; 8192]);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut coord = CHAOS_COORD.lock();
+    coord.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+    let (mut staging, mut manifest) = (CHAOS_STAGING.lock(), CHAOS_MANIFEST.lock());
+    let mut bulk = CHAOS_BULK.lock();
+
+    let (pid_a, pid_b, domain, ep) = (ProcessId(801), ProcessId(802), DomainId(80), EndpointId(800));
+    coord.create_endpoint(ep, domain, Epoch(1)).unwrap();
+
+    // Fault stubs covering hardware #PF (guard, W^X, null), #UD, #DE, and non-canonical RSP.
+    let guard_addr = 0x0040_F008u64;
+    let img_pf_guard = stub_write_u64(guard_addr, 0x99);
+    let img_pf_wx = stub_write_u64(CODE_VA, 0x55);
+    let img_pf_null = stub_read_u64(0);
+    let img_ud: [u8; 2] = [0x0F, 0x0B];
+    #[rustfmt::skip]
+    let img_de: [u8; 12] = [
+        0x31, 0xD2,                   // xor edx, edx
+        0x31, 0xC9,                   // xor ecx, ecx
+        0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+        0x48, 0xF7, 0xF1,             // div rcx -> #DE
+    ];
+    #[rustfmt::skip]
+    let img_nc_rsp: [u8; 18] = [
+        0x48, 0xC7, 0xC4, 0xFF, 0xFF, 0xFF, 0xFF, // mov rsp, -1
+        0x48, 0xC7, 0xC0, 0x04, 0x00, 0x00, 0x00, // mov rax, 4 (Yield)
+        0x0F, 0x05,                               // syscall
+        0x0F, 0x0B,                               // ud2
+    ];
+    let img_ret: [u8; 6] = [0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3];
+
+    // Pre-built Tier-A (300B) + Tier-B (8192B) sender/receiver Ring-3 stubs.
+    const BULK_VA: u64 = 0x0042_0000;
+    const BULK_VA_PAGE2: u64 = 0x0042_1000;
+    const INLINE_VA: u64 = 0x0042_2000;
+    let ipc_rw_pages = [STACK_VA, BULK_VA, BULK_VA_PAGE2, INLINE_VA];
+    let mut sender_asm = R3Asm::new();
+    sender_asm.emit_syscall_expect(SyscallExpect {
+        sel: 0,
+        args: [1, 0xA001, INLINE_VA, 300, 0],
+        expect_rax: 300,
+        expect_rdx: 0,
+    });
+    sender_asm.emit_syscall_expect(SyscallExpect {
+        sel: 0,
+        args: [1, 0xB002, BULK_VA, 8192, 0],
+        expect_rax: 8192,
+        expect_rdx: 0,
+    });
+    sender_asm.emit_ud2();
+
+    let mut recv_asm = R3Asm::new();
+    recv_asm.emit_syscall_expect(SyscallExpect {
+        sel: 1,
+        args: [1, 0, INLINE_VA, 512, 0],
+        expect_rax: (0xA001u64 << 32) | 300,
+        expect_rdx: 0,
+    });
+    recv_asm.emit_syscall_expect(SyscallExpect {
+        sel: 1,
+        args: [1, 0, BULK_VA, 8192, 0],
+        expect_rax: (0xB002u64 << 32) | 8192,
+        expect_rdx: 0,
+    });
+    recv_asm.emit_ud2();
+
+    let mut tx_inline = [0u8; 300];
+    for (i, b) in tx_inline.iter_mut().enumerate() {
+        *b = ((i * 29 + 7) & 0xFF) as u8;
+    }
+    let mut tx_bulk = CHAOS_TX_BULK.lock();
+    for (i, b) in tx_bulk.iter_mut().enumerate() {
+        *b = (((i * 73 + 19) ^ (i >> 5)) & 0xFF) as u8;
+    }
+    let mut rx_bulk = CHAOS_RX_BULK.lock();
+
+    let mut rng: u64 = 0x5EED_C4A0_5000_0006;
+    let mut next_rand = || -> u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    const CYCLES: u64 = 250;
+    let mut epoch_a = 1u64;
+    let mut epoch_b = 1u64;
+    let mut fault_cycles = 0u64;
+    let mut ipc_cycles = 0u64;
+    let mut rehydrate_cycles = 0u64;
+    let tsc_start = idt::read_tsc();
+
+    for cycle in 0..CYCLES {
+        let mode = (next_rand() % 8) as u8;
+        match mode {
+            0..=4 => {
+                fault_cycles += 1;
+                let (img, expected_kind): (&[u8], FaultKind) = match mode {
+                    0 => (&img_pf_guard, FaultKind::PageFault),
+                    1 => (&img_pf_wx, FaultKind::PageFault),
+                    2 => (&img_pf_null, FaultKind::PageFault),
+                    3 => (&img_ud, FaultKind::IllegalInstruction),
+                    _ => (&img_de, FaultKind::IllegalInstruction),
+                };
+                let ep_cur = Epoch(epoch_a);
+                let user_cr3 = spawn_coord_worker(
+                    &mut coord,
+                    &mut mapper,
+                    phys_alloc,
+                    &mut manifest,
+                    &mut *staging,
+                    &WorkerSpec {
+                        pid: pid_a,
+                        epoch: ep_cur,
+                        domain,
+                        ep,
+                        priority: Priority::DEFAULT,
+                        image: img,
+                        rw_pages: &[STACK_VA],
+                        create_ep: false,
+                    },
+                );
+                let (d_pid, d_ep, _, _) = coord.dispatch_next().unwrap();
+                assert_eq!((d_pid, d_ep), (pid_a, ep_cur));
+
+                let fault = run_r3_fault(pid_a, ep_cur, user_cr3, "chaos fault cycle");
+                assert!(fault.from_ring3);
+                assert_eq!(fault.notification.fault, expected_kind);
+
+                coord
+                    .report_fault(
+                        pid_a,
+                        ep_cur,
+                        fault.notification.fault,
+                        fault.notification.instruction_pointer,
+                        fault.notification.timestamp,
+                    )
+                    .unwrap();
+                let _ = coord.pop_kernel_event();
+                let next_ep = coord
+                    .destroy_process(pid_a, ep_cur, &mut mapper, phys_alloc)
+                    .unwrap();
+                assert_eq!(next_ep, Epoch(epoch_a + 1));
+                epoch_a += 1;
+            }
+            5 => {
+                // Non-canonical RSP isolation via run_live_slice.
+                fault_cycles += 1;
+                let ep_cur = Epoch(epoch_a);
+                let user_cr3 = spawn_coord_worker(
+                    &mut coord,
+                    &mut mapper,
+                    phys_alloc,
+                    &mut manifest,
+                    &mut *staging,
+                    &WorkerSpec {
+                        pid: pid_a,
+                        epoch: ep_cur,
+                        domain,
+                        ep,
+                        priority: Priority::DEFAULT,
+                        image: &img_nc_rsp,
+                        rw_pages: &[STACK_VA],
+                        create_ep: false,
+                    },
+                );
+                let _ = coord.dispatch_next().unwrap();
+                let mut regs = SavedRegs::new_user(CODE_VA, STACK_TOP);
+                let mut fpu = FxSaveArea::new_clean();
+                {
+                    let mut session = LiveKernelSession::new(
+                        &mut coord,
+                        &mut mapper,
+                        phys_alloc,
+                        None,
+                        &mut bulk,
+                    );
+                    session.set_current(pid_a, ep_cur);
+                    let guard = unsafe { attach_live_session(&mut session) };
+                    let ex1 = unsafe {
+                        run_live_slice(pid_a, ep_cur, user_cr3, &mut regs, &mut fpu, 0)
+                    };
+                    assert!(matches!(ex1, LiveSliceExit::SyscallReschedule));
+                    let ex2 = unsafe {
+                        run_live_slice(pid_a, ep_cur, user_cr3, &mut regs, &mut fpu, 0)
+                    };
+                    drop(guard);
+                    match ex2 {
+                        LiveSliceExit::Faulted(f) => {
+                            assert!(f.from_ring3);
+                            assert_eq!(f.notification.fault, FaultKind::CapabilityViolation);
+                        }
+                        other => panic!("expected CapabilityViolation for non-canonical RSP, got {:?}", other),
+                    }
+                }
+                let next_ep = coord
+                    .destroy_process(pid_a, ep_cur, &mut mapper, phys_alloc)
+                    .unwrap();
+                assert_eq!(next_ep, Epoch(epoch_a + 1));
+                epoch_a += 1;
+            }
+            6 => {
+                // Tier-A (300B) + Tier-B (8192B) cross-CR3 IPC + full reclamation.
+                ipc_cycles += 1;
+                let ep_s = Epoch(epoch_a);
+                let ep_r = Epoch(epoch_b);
+                let s_cr3 = spawn_coord_worker(
+                    &mut coord,
+                    &mut mapper,
+                    phys_alloc,
+                    &mut manifest,
+                    &mut *staging,
+                    &WorkerSpec {
+                        pid: pid_a,
+                        epoch: ep_s,
+                        domain,
+                        ep,
+                        priority: Priority::DEFAULT,
+                        image: sender_asm.as_slice(),
+                        rw_pages: &ipc_rw_pages,
+                        create_ep: false,
+                    },
+                );
+                let r_cr3 = spawn_coord_worker(
+                    &mut coord,
+                    &mut mapper,
+                    phys_alloc,
+                    &mut manifest,
+                    &mut *staging,
+                    &WorkerSpec {
+                        pid: pid_b,
+                        epoch: ep_r,
+                        domain,
+                        ep,
+                        priority: Priority::DEFAULT,
+                        image: recv_asm.as_slice(),
+                        rw_pages: &ipc_rw_pages,
+                        create_ep: false,
+                    },
+                );
+                unsafe {
+                    copy_to_user_in_cr3(s_cr3, INLINE_VA, &tx_inline).unwrap();
+                    copy_to_user_in_cr3(s_cr3, BULK_VA, &*tx_bulk).unwrap();
+                }
+
+                assert_eq!(coord.dispatch_next().unwrap().0, pid_a);
+                {
+                    let mut session = LiveKernelSession::new(
+                        &mut coord,
+                        &mut mapper,
+                        phys_alloc,
+                        None,
+                        &mut bulk,
+                    );
+                    session.set_current(pid_a, ep_s);
+                    let guard = unsafe { attach_live_session(&mut session) };
+                    let sf = run_r3_fault(pid_a, ep_s, s_cr3, "chaos IPC sender ud2");
+                    assert_eq!(sf.notification.fault, FaultKind::IllegalInstruction);
+                    drop(guard);
+                }
+                coord.yield_running(pid_a, ep_s).unwrap();
+
+                assert_eq!(coord.dispatch_next().unwrap().0, pid_b);
+                {
+                    let mut session = LiveKernelSession::new(
+                        &mut coord,
+                        &mut mapper,
+                        phys_alloc,
+                        None,
+                        &mut bulk,
+                    );
+                    session.set_current(pid_b, ep_r);
+                    let guard = unsafe { attach_live_session(&mut session) };
+                    let rf = run_r3_fault(pid_b, ep_r, r_cr3, "chaos IPC receiver ud2");
+                    assert_eq!(rf.notification.fault, FaultKind::IllegalInstruction);
+                    drop(guard);
+                }
+                assert_eq!(bulk.active_count(), 0);
+                assert_eq!(bulk.held_frame_count(), 0);
+
+                let mut rx_inline = [0u8; 300];
+                unsafe {
+                    copy_from_user_in_cr3(r_cr3, INLINE_VA, &mut rx_inline).unwrap();
+                    copy_from_user_in_cr3(r_cr3, BULK_VA, &mut *rx_bulk).unwrap();
+                }
+                assert_eq!(rx_inline, tx_inline);
+                assert_eq!(&*rx_bulk, &*tx_bulk);
+
+                assert_eq!(
+                    coord.destroy_process(pid_a, ep_s, &mut mapper, phys_alloc).unwrap(),
+                    Epoch(epoch_a + 1)
+                );
+                assert_eq!(
+                    coord.destroy_process(pid_b, ep_r, &mut mapper, phys_alloc).unwrap(),
+                    Epoch(epoch_b + 1)
+                );
+                epoch_a += 1;
+                epoch_b += 1;
+            }
+            _ => {
+                // Cross-ASLR CaptureFrame + rehydration across randomized synth_va_base!
+                rehydrate_cycles += 1;
+                let ep1 = Epoch(epoch_a);
+                let ep2 = Epoch(epoch_a + 1);
+                let base_a = 0x4000_0000usize + (((next_rand() as usize) & 0x3F) << 16);
+                let base_b = 0x4100_0000usize + (((next_rand() as usize) & 0x3F) << 16);
+                let state_val = ((cycle & 0xFF) as u32) + 1;
+                let canary = 0xCAFE_0000_0000_0000u64 ^ (cycle.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+
+                coord.create_process_shell(pid_a, ep1, domain, &[]).unwrap();
+                fill_native_manifest(&mut manifest, pid_a, ep1, CODE_VA, img_ret.len() as u64, &[]);
+                let req1 = ConstructRequest {
+                    pid: pid_a,
+                    epoch: ep1,
+                    manifest: &manifest,
+                    budget: DEFAULT_BUDGET,
+                    image_bytes: &img_ret,
+                    install_caps: &[],
+                    ipc_endpoints: core::slice::from_ref(&ep),
+                    allow_systemv_amd64: false,
+                    load_bias: 0,
+                    synth_va_base: base_a,
+                    synth_va_limit: USER_VA_LIMIT,
+                    core: 0,
+                };
+                coord.construct_process(&req1, &mut mapper, phys_alloc, &mut *staging).unwrap();
+                coord.activate_process(pid_a, ep1, ep, Priority::DEFAULT).unwrap();
+                coord.runtime_mut().suspend_process(pid_a, ep1).unwrap();
+
+                let (cr3_1, frame_va_1) = {
+                    let pm1 = coord.memory().get(pid_a, ep1).unwrap();
+                    let ExecModel::Stackless { frame } = pm1.exec else {
+                        panic!("expected stackless");
+                    };
+                    (pm1.space.root.pml4_phys(), (pm1.heap_range.start.as_usize() + frame.offset) as u64)
+                };
+                let hdr = FrameHeader {
+                    state: state_val,
+                    size: 64,
+                    poll_entry: CODE_VA as usize,
+                };
+                unsafe {
+                    copy_to_user_in_cr3(cr3_1, frame_va_1, &encode_frame_header_bytes(&hdr)).unwrap();
+                    copy_to_user_in_cr3(cr3_1, frame_va_1 + 16, &canary.to_le_bytes()).unwrap();
+                }
+
+                let mut captured = [0u8; 64];
+                let cap_len = coord.capture_process_frame(pid_a, ep1, &mapper, &mut captured).unwrap();
+                assert_eq!(cap_len, 64);
+                assert_eq!(coord.destroy_process(pid_a, ep1, &mut mapper, phys_alloc).unwrap(), ep2);
+
+                coord.create_process_shell(pid_a, ep2, domain, &[]).unwrap();
+                fill_native_manifest(&mut manifest, pid_a, ep2, CODE_VA, img_ret.len() as u64, &[]);
+                let req2 = ConstructRequest {
+                    pid: pid_a,
+                    epoch: ep2,
+                    manifest: &manifest,
+                    budget: DEFAULT_BUDGET,
+                    image_bytes: &img_ret,
+                    install_caps: &[],
+                    ipc_endpoints: core::slice::from_ref(&ep),
+                    allow_systemv_amd64: false,
+                    load_bias: 0,
+                    synth_va_base: base_b,
+                    synth_va_limit: USER_VA_LIMIT,
+                    core: 0,
+                };
+                coord
+                    .construct_process_with_rehydration(&req2, Some(&captured), &mut mapper, phys_alloc, &mut *staging)
+                    .unwrap();
+                {
+                    let pm2 = coord.memory().get(pid_a, ep2).unwrap();
+                    assert_eq!(pm2.heap_range.start, VirtAddr(base_b));
+                    let ExecModel::Stackless { frame } = pm2.exec else {
+                        panic!("expected stackless");
+                    };
+                    let frame_va_2 = (pm2.heap_range.start.as_usize() + frame.offset) as u64;
+                    let hdr2 = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va_2 as usize)).unwrap();
+                    assert_eq!(hdr2.state, state_val);
+                    let mut read_canary = [0u8; 8];
+                    read_virt_bytes(&mapper, &pm2.space.root, frame_va_2 + 16, &mut read_canary).unwrap();
+                    assert_eq!(u64::from_le_bytes(read_canary), canary);
+                }
+                assert_eq!(
+                    coord.destroy_process(pid_a, ep2, &mut mapper, phys_alloc).unwrap(),
+                    Epoch(epoch_a + 2)
+                );
+                epoch_a += 2;
+            }
+        }
+
+        if (cycle + 1) % 25 == 0 {
+            assert!(coord.verify_invariants().is_ok());
+            assert_eq!(phys_alloc.free_frame_count(), free_before);
+        }
+    }
+
+    let elapsed_tsc = idt::read_tsc().wrapping_sub(tsc_start);
+    let _ = coord.close_endpoint(ep).unwrap();
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(bulk.active_count(), 0);
+    assert_eq!(bulk.held_frame_count(), 0);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "250-cycle chaos soak must leak zero physical frames"
+    );
+
+    serial_println!(
+        "[ok] ({} chaos cycles: faults={}, ipc={}, aslr_rehydrate={}, avg={} cycles/restart, 0 leaks)",
+        CYCLES,
+        fault_cycles,
+        ipc_cycles,
+        rehydrate_cycles,
+        elapsed_tsc / CYCLES,
+    );
+}

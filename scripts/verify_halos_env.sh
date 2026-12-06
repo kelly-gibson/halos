@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
-# Portable 9-gate HALOS v0.5.0 local verification harness:
-#   1. Host workspace unit + adversarial fuzz tests (`crates/Cargo.toml`) & tools (`halos-runec`, `mkinitrd`)
-#   2. Workspace, tools, root PVH kernel, & ALL 8 Ring-3 service/app binaries Clippy (`-D warnings`)
-#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`) + isolated feature-gate checks
+# Portable 10-gate HALOS v0.5.0 local verification harness:
+#   1. Host workspace unit + RFC 8032 Ed25519 + adversarial fuzz tests & ALL 4 tools
+#      (`halos-runec`, `mkinitrd`, `halos-sign`, `halos-trace-replay`)
+#   2. Workspace, ALL 4 tools, root PVH kernel (default + `require-signed-boot`),
+#      & ALL 8 Ring-3 service/app binaries Clippy (`-D warnings`)
+#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`, incl. `halos-sign`)
+#      + isolated feature-gate checks
 #   4. Miri UB / provenance / atomic ordering audit (`halos-rt --features kernel-frame-alloc`)
-#   5. Bare-metal Xen PVH kernel build + 4-core SMP QEMU KVM/TCG `kernel-test`
+#   5. Bare-metal Xen PVH kernel build (default + `require-signed-boot`)
+#      + 4-core SMP QEMU KVM/TCG `kernel-test` (18/18 incl. Ring-0 Ed25519 & 250-cycle chaos soak)
 #   6. Milestone M3 bundle build (`halos-runec`, 6 Ring-3 ELF64s, `mkinitrd`, Exit Gate #1 audit)
 #   7. Live QEMU Milestone M3 initrd boot verification (`target/halos-m3-bundle.img`)
 #   8. Live 4-core SMP Milestone M4 2-boot VirtIO-blk + VFS persistence & driver crash-isolation proof
 #   9. Formal specs check + Live 4-core SMP Milestone M5 cross-ASLR rehydration & VFS checkpointing
+#  10. Milestone M6 TCB & zero-dep supply-chain audit (`audit_tcb.sh`) + bit-for-bit reproducible
+#      build, Ed25519 signing, live signed-bundle KVM boot & `halos-trace-replay` audit
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,45 +25,59 @@ if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
 fi
 
 HOST_TRIPLE="${HALOS_HOST_TRIPLE:-$(rustc -vV | awk '/host:/ {print $2}')}"
+QEMU_SMP="${HALOS_QEMU_SMP:-4}"
 WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
 USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
 
-echo "=== [1/9] Workspace & Host Tool Tests (crates, halos-runec, mkinitrd) ==="
+echo "=== [1/10] Workspace & All 4 Host Tool Tests (crates, halos-runec, mkinitrd, halos-sign, halos-trace-replay) ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
   --workspace \
   -- --test-threads=1
-cargo +nightly test \
-  --manifest-path "$REPO_ROOT/tools/halos-runec/Cargo.toml" \
-  --target "$HOST_TRIPLE"
-cargo +nightly test \
-  --manifest-path "$REPO_ROOT/tools/mkinitrd/Cargo.toml" \
-  --target "$HOST_TRIPLE"
+for tool_crate in \
+  tools/halos-runec \
+  tools/mkinitrd \
+  tools/halos-sign \
+  tools/halos-trace-replay
+do
+  cargo +nightly test \
+    --manifest-path "$REPO_ROOT/${tool_crate}/Cargo.toml" \
+    --target "$HOST_TRIPLE"
+done
 
 echo ""
-echo "=== [2/9] Workspace, Tools, Root Kernel & All 8 Ring-3 Binaries Clippy (-D warnings) ==="
+echo "=== [2/10] Workspace, All 4 Tools, Root Kernel & All 8 Ring-3 Binaries Clippy (-D warnings) ==="
 cargo +nightly clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
   --workspace \
   --all-targets \
   -- -D warnings
-cargo +nightly clippy \
-  --manifest-path "$REPO_ROOT/tools/halos-runec/Cargo.toml" \
-  --target "$HOST_TRIPLE" \
-  --all-targets \
-  -- -D warnings
-cargo +nightly clippy \
-  --manifest-path "$REPO_ROOT/tools/mkinitrd/Cargo.toml" \
-  --target "$HOST_TRIPLE" \
-  --all-targets \
-  -- -D warnings
+for tool_crate in \
+  tools/halos-runec \
+  tools/mkinitrd \
+  tools/halos-sign \
+  tools/halos-trace-replay
+do
+  cargo +nightly clippy \
+    --manifest-path "$REPO_ROOT/${tool_crate}/Cargo.toml" \
+    --target "$HOST_TRIPLE" \
+    --all-targets \
+    -- -D warnings
+done
 cargo +nightly clippy \
   --target x86_64-halos.json \
   -Z build-std=core,compiler_builtins \
   -Z build-std-features=compiler-builtins-mem \
   --all-targets \
+  -- -D warnings
+cargo +nightly clippy \
+  --target x86_64-halos.json \
+  --features require-signed-boot \
+  -Z build-std=core,compiler_builtins \
+  -Z build-std-features=compiler-builtins-mem \
+  --bins \
   -- -D warnings
 for ring3_crate in \
   services/sentinel-core \
@@ -80,7 +100,7 @@ do
 done
 
 echo ""
-echo "=== [3/9] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
+echo "=== [3/10] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
@@ -97,9 +117,13 @@ cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-rt --no-default-features
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  -p halos-sign
 
 echo ""
-echo "=== [4/9] Miri Audit (halos-rt --features kernel-frame-alloc) ==="
+echo "=== [4/10] Miri Audit (halos-rt --features kernel-frame-alloc) ==="
 MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   -p halos-rt \
@@ -107,24 +131,25 @@ MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
   --target "$HOST_TRIPLE"
 
 echo ""
-echo "=== [5/9] Bare-Metal Xen PVH Kernel Build & 4-Core SMP QEMU Tests ==="
+echo "=== [5/10] Bare-Metal Xen PVH Kernel Build (default + require-signed-boot) & ${QEMU_SMP}-Core SMP QEMU Tests ==="
 cargo +nightly kernel-build
-HALOS_QEMU_SMP=4 cargo +nightly kernel-test
+cargo +nightly kernel-build --features require-signed-boot
+HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
 
 echo ""
-echo "=== [6/9] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
+echo "=== [6/10] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
 "$REPO_ROOT/scripts/build_m3_bundle.sh"
 
 echo ""
-echo "=== [7/9] Live QEMU Milestone M3 Initrd Verification ==="
+echo "=== [7/10] Live QEMU Milestone M3 Initrd Verification ==="
 HALOS_INITRD="$REPO_ROOT/target/halos-m3-bundle.img" cargo +nightly kernel-run
 
 echo ""
-echo "=== [8/9] Live 4-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
-"$REPO_ROOT/scripts/verify_m4_persistence.sh"
+echo "=== [8/10] Live ${QEMU_SMP}-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
+HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_m4_persistence.sh"
 
 echo ""
-echo "=== [9/9] Formal Specs Check & Live 4-Core SMP Milestone M5 Cross-ASLR Rehydration ==="
+echo "=== [9/10] Formal Specs Check & Live 4-Core SMP Milestone M5 Cross-ASLR Rehydration ==="
 for spec_file in \
   specs/README.md \
   specs/tla/Lifecycle.tla \
@@ -176,7 +201,7 @@ M5_DISK="$REPO_ROOT/target/m5-disk.img"
 M5_LOG="$REPO_ROOT/target/m5-kvm.log"
 rm -f "$M5_DISK" "$M5_LOG"
 truncate -s 1M "$M5_DISK"
-HALOS_QEMU_SMP=4 \
+HALOS_QEMU_SMP="$QEMU_SMP" \
   HALOS_DISK="$M5_DISK" \
   HALOS_INITRD="$REPO_ROOT/target/halos-m5-bundle.img" \
   cargo +nightly kernel-run | tee "$M5_LOG"
@@ -191,4 +216,9 @@ grep -q "leaked_frames=0" "$M5_LOG" || {
 }
 
 echo ""
-echo "ALL 9 HALOS VERIFICATION GATES PASSED."
+echo "=== [10/10] Milestone M6 TCB Audit, Reproducible Build, Ed25519 Signed Boot & Trace Replay ==="
+"$REPO_ROOT/scripts/audit_tcb.sh"
+"$REPO_ROOT/scripts/verify_reproducible_build.sh"
+
+echo ""
+echo "ALL 10 HALOS VERIFICATION GATES PASSED."

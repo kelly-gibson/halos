@@ -3,6 +3,8 @@
 //! Zero external crates (depends solely on `halos-abi`, `halos-cap`,
 //! `halos-hash`, and `halos-rune-vm`).
 
+#![forbid(unsafe_code)]
+
 pub mod ast;
 pub mod compiler;
 pub mod lexer;

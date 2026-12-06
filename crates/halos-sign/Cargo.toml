@@ -1,0 +1,9 @@
+[package]
+name = "halos-sign"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency, #![no_std], #![forbid(unsafe_code)] pure-Rust RFC 8032 Ed25519 signing and HALOS_BUNDLE verification for HALOS v0.5.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }

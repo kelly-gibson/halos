@@ -1,0 +1,16 @@
+[package]
+name = "halos-sign-cli"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency RFC 8032 Ed25519 signing, verification, and deterministic BLAKE3 hashing CLI for HALOS v0.5.0"
+
+[[bin]]
+name = "halos-sign"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi" }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-sign = { path = "../../crates/halos-sign" }

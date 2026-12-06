@@ -9,10 +9,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  SOURCE_DATE_EPOCH: "1700000000"
 
 jobs:
   verify:
-    name: Workspace, Bare-Metal, Miri, and QEMU PVH
+    name: Full 10-Gate Verification (Workspace, Tools, Miri, PVH SMP, M3-M6)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,71 +25,21 @@ jobs:
           components: rustfmt,clippy,llvm-tools-preview,rust-src,miri
           targets: x86_64-unknown-none
 
-      - name: Cache Cargo registry and target
+      - name: Cache Cargo registry and targets
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             .
             crates
+            tools/mkinitrd
+            tools/halos-runec
+            tools/halos-sign
+            tools/halos-trace-replay
 
       - name: Install QEMU x86_64
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86
 
-      - name: 1. Workspace host tests
-        run: >
-          cargo +nightly test
-          --manifest-path crates/Cargo.toml
-          --target x86_64-unknown-linux-gnu
-          --workspace
-          -- --test-threads=1
-
-      - name: 2. Workspace & root kernel Clippy (-D warnings)
-        run: |
-          cargo +nightly clippy \
-            --manifest-path crates/Cargo.toml \
-            --target x86_64-unknown-linux-gnu \
-            --workspace \
-            --all-targets \
-            -- -D warnings
-          cargo +nightly clippy \
-            --target x86_64-halos.json \
-            -Z build-std=core,compiler_builtins \
-            -Z build-std-features=compiler-builtins-mem \
-            --all-targets \
-            -- -D warnings
-
-      - name: 3. Bare-metal x86_64-unknown-none & isolated feature-gate checks
-        run: |
-          cargo +nightly check \
-            --manifest-path crates/Cargo.toml \
-            --target x86_64-unknown-none \
-            --workspace
-          cargo +nightly check \
-            --manifest-path crates/Cargo.toml \
-            --target x86_64-unknown-none \
-            -p halos-abi --no-default-features
-          cargo +nightly check \
-            --manifest-path crates/Cargo.toml \
-            --target x86_64-unknown-none \
-            -p halos-berth
-          cargo +nightly check \
-            --manifest-path crates/Cargo.toml \
-            --target x86_64-unknown-none \
-            -p halos-rt --no-default-features
-
-      - name: 4. Miri audit (halos-rt --features kernel-frame-alloc)
-        env:
-          MIRIFLAGS: "-Zmiri-ignore-leaks"
-        run: >
-          cargo +nightly miri test
-          --manifest-path crates/Cargo.toml
-          -p halos-rt
-          --features kernel-frame-alloc
-          --target x86_64-unknown-linux-gnu
-
-      - name: 5. Bare-metal PVH kernel build & QEMU tests
-        run: |
-          cargo +nightly kernel-build
-          cargo +nightly kernel-test
+      - name: Run full 10-gate HALOS verification harness
+        run: HALOS_QEMU_SMP=2 ./scripts/verify_halos_env.sh

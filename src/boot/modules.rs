@@ -1,20 +1,83 @@
-//! Verified immutable PVH boot-module registry backed by `HALOS_BUNDLE` + BLAKE3.
+//! Verified immutable PVH boot-module registry backed by `HALOS_BUNDLE` + BLAKE3
+//! and optional RFC 8032 Ed25519 signed-bundle verification (`HLOSSIG1`).
 //!
-//! Reads the first PVH boot module (passed via QEMU `-initrd`) through the
-//! higher-half physical direct-map (`PHYS_MAP_BASE`), parses its `BundleView`,
-//! verifies BOTH the whole-bundle domain-separated BLAKE3 digest AND every
-//! per-entry BLAKE3 digest in constant time, and exposes an immutable
-//! `BootModuleRegistry` for `CAP_IMAGE_READ` syscalls and measured boot launch.
+//! Reads the first PVH boot module (passed via QEMU `-initrd` or Firecracker/
+//! Cloud Hypervisor PVH initrd) through the higher-half physical direct-map
+//! (`PHYS_MAP_BASE`). When the module carries a trailing 104-byte `HLOSSIG1`
+//! trailer, the domain-separated Ed25519 signature over `BUNDLE_SIG_DOMAIN ||
+//! bundle_blake3` is verified in a single pass BEFORE any entry is trusted.
+//! Under `--features require-signed-boot`, unsigned bundles, missing initrds,
+//! and untrusted signing keys are rejected fail-closed against the compile-time
+//! pinned [`TRUSTED_BOOT_PUBKEY`].
 
-use core::hint::black_box;
 use halos_abi::{
-    BUNDLE_HASH_DOMAIN, BUNDLE_NAME_SIZE, BundleError, BundleKind, BundleView, MAX_BUNDLE_ENTRIES,
+    BUNDLE_HEADER_SIZE, BUNDLE_NAME_SIZE, BundleError, BundleKind, BundleView, MAX_BUNDLE_ENTRIES,
+    parse_bundle_header,
 };
-use halos_hash::Hasher;
+use halos_sign::{
+    SIG_TRAILER_MAGIC, SignError, has_sig_trailer, verify_bundle_digests, verify_signed_bundle,
+};
 use spin::Once;
+
+pub use halos_sign::ct_eq_32;
 
 use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
 use crate::boot::boot_info::BootInfo;
+
+/// Default HALOS v0.5.0 qualification release verifying key (RFC 8032 §7.1 Test-1
+/// qualification seed). Override at compile time with `HALOS_BOOT_PUBKEY_HEX=<64-hex>`.
+const DEFAULT_QUAL_BOOT_PUBKEY_HEX: &str =
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
+const fn hex_nibble_const(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => panic!("HALOS_BOOT_PUBKEY_HEX contains invalid hex character"),
+    }
+}
+
+/// Parse a canonical 64-character hex string into a 32-byte key at compile time,
+/// panicking during compilation if `s.len() != 64` or any byte is invalid hex.
+const fn parse_hex_32_const(s: &str) -> [u8; 32] {
+    let bytes = s.as_bytes();
+    assert!(
+        bytes.len() == 64,
+        "HALOS_BOOT_PUBKEY_HEX must be exactly 64 hex characters"
+    );
+    let mut out = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let hi = hex_nibble_const(bytes[2 * i]);
+        let lo = hex_nibble_const(bytes[2 * i + 1]);
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    out
+}
+
+/// Compile-time pinned Ed25519 boot-bundle verifying key.
+///
+/// Configured via `HALOS_BOOT_PUBKEY_HEX=<64-hex>` at build time, defaulting to
+/// the HALOS v0.5.0 qualification release verifying key when unset.
+pub const TRUSTED_BOOT_PUBKEY: [u8; 32] = parse_hex_32_const(
+    match option_env!("HALOS_BOOT_PUBKEY_HEX") {
+        Some(hex) => hex,
+        None => DEFAULT_QUAL_BOOT_PUBKEY_HEX,
+    },
+);
+
+/// Returns the compile-time pinned Ed25519 boot trust anchor whenever
+/// `require-signed-boot` is compiled in or `HALOS_BOOT_PUBKEY_HEX` was provided.
+#[inline]
+pub fn pinned_boot_pubkey() -> Option<&'static [u8; 32]> {
+    if cfg!(feature = "require-signed-boot") || option_env!("HALOS_BOOT_PUBKEY_HEX").is_some() {
+        Some(&TRUSTED_BOOT_PUBKEY)
+    } else {
+        None
+    }
+}
 
 /// Errors returned while loading or verifying a `HALOS_BUNDLE` boot module.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -27,7 +90,14 @@ pub enum BootModuleError {
     BundleDigestMismatch,
     /// Per-entry BLAKE3 digest failed constant-time verification at `index`.
     EntryDigestMismatch(usize),
+    /// RFC 8032 Ed25519 signature or `HLOSSIG1` trailer verification failed.
+    InvalidSignature(SignError),
+    /// Unsigned bundle rejected (either `require-signed-boot` enabled or expected pubkey pinned).
+    UnsignedBundleRejected,
 }
+
+/// Alias for [`BootModuleError`] matching M6 release-verification terminology.
+pub type BundleLoadError = BootModuleError;
 
 impl From<BundleError> for BootModuleError {
     #[inline]
@@ -36,34 +106,16 @@ impl From<BundleError> for BootModuleError {
     }
 }
 
-/// Constant-time 32-byte digest comparison (no early exit on mismatch).
-#[inline]
-pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= black_box(a[i]) ^ black_box(b[i]);
-    }
-    black_box(diff) == 0
-}
-
 /// Verify BOTH the whole-bundle domain-separated BLAKE3 digest AND every
-/// per-entry BLAKE3 digest of `view` in constant time.
+/// per-entry BLAKE3 digest of `view` in constant time in a single pass.
 pub fn verify_bundle_blake3(view: &BundleView<'_>) -> Result<(), BootModuleError> {
-    let mut hasher = Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
-    hasher.update(view.header_prefix_bytes());
-    hasher.update(view.body_bytes());
-    let actual_bundle = hasher.finalize();
-    if !ct_eq_32(&actual_bundle, &view.header().bundle_blake3) {
-        return Err(BootModuleError::BundleDigestMismatch);
-    }
-
-    for (idx, entry) in view.entries().iter().enumerate() {
-        let actual_entry = halos_hash::hash(view.entry_data(entry));
-        if !ct_eq_32(&actual_entry, &entry.entry_blake3) {
-            return Err(BootModuleError::EntryDigestMismatch(idx));
-        }
-    }
-    Ok(())
+    verify_bundle_digests(view)
+        .map(|_| ())
+        .map_err(|err| match err {
+            SignError::DigestMismatch => BootModuleError::BundleDigestMismatch,
+            SignError::EntryDigestMismatch(idx) => BootModuleError::EntryDigestMismatch(idx),
+            other => BootModuleError::InvalidSignature(other),
+        })
 }
 
 /// One verified immutable boot-module entry registered in [`BootModuleRegistry`].
@@ -86,11 +138,16 @@ impl BootModuleRecord {
     }
 }
 
-/// Immutable registry of BLAKE3-verified `HALOS_BUNDLE` boot modules.
+/// Immutable registry of BLAKE3-verified (and optionally Ed25519-signed)
+/// `HALOS_BUNDLE` boot modules.
 #[derive(Copy, Clone, Debug)]
 pub struct BootModuleRegistry {
     records: [Option<BootModuleRecord>; MAX_BUNDLE_ENTRIES],
     count: usize,
+    /// `true` iff the loaded bundle carried a verified RFC 8032 Ed25519 `HLOSSIG1` trailer.
+    pub signed: bool,
+    /// 32-byte compressed Ed25519 signer public key when [`Self::signed`] is `true`.
+    pub signer_pubkey: Option<[u8; 32]>,
 }
 
 impl BootModuleRegistry {
@@ -100,15 +157,62 @@ impl BootModuleRegistry {
         Self {
             records: [None; MAX_BUNDLE_ENTRIES],
             count: 0,
+            signed: false,
+            signer_pubkey: None,
         }
     }
 
-    /// Parse and cryptographically verify a `'static` `HALOS_BUNDLE` byte slice.
-    pub fn load_from_bundle_slice(bytes: &'static [u8]) -> Result<Self, BootModuleError> {
-        let view = BundleView::parse(bytes)?;
-        verify_bundle_blake3(&view)?;
+    /// Parse and cryptographically verify a `'static` `HALOS_BUNDLE` byte slice,
+    /// enforcing an optional pinned Ed25519 `expected_pubkey`.
+    ///
+    /// If `bytes` carries a `HLOSSIG1` trailer, `verify_signed_bundle` parses,
+    /// checks all BLAKE3 digests, and verifies the domain-separated RFC 8032
+    /// Ed25519 signature in a single pass BEFORE any entry is trusted.
+    pub fn parse_from_slice(
+        bytes: &'static [u8],
+        expected_pubkey: Option<&[u8; 32]>,
+    ) -> Result<Self, BootModuleError> {
+        let (view, signed, signer_pubkey) = if has_sig_trailer(bytes) {
+            let (view, pubkey) = verify_signed_bundle(bytes, expected_pubkey)
+                .map_err(BootModuleError::InvalidSignature)?;
+            (view, true, Some(pubkey))
+        } else {
+            // Detect truncated `HLOSSIG1` trailer appended after a bundle header.
+            if bytes.len() >= BUNDLE_HEADER_SIZE
+                && let Ok(hdr) = parse_bundle_header(bytes)
+                && let Ok(total) = usize::try_from(hdr.total_size)
+                && total < bytes.len()
+            {
+                let trailing = &bytes[total..];
+                if trailing.len() >= SIG_TRAILER_MAGIC.len()
+                    && trailing[..SIG_TRAILER_MAGIC.len()] == SIG_TRAILER_MAGIC
+                {
+                    return Err(BootModuleError::InvalidSignature(
+                        SignError::TruncatedTrailer,
+                    ));
+                }
+            }
+
+            #[cfg(feature = "require-signed-boot")]
+            {
+                let _ = expected_pubkey;
+                return Err(BootModuleError::UnsignedBundleRejected);
+            }
+
+            #[cfg(not(feature = "require-signed-boot"))]
+            {
+                if expected_pubkey.is_some() {
+                    return Err(BootModuleError::UnsignedBundleRejected);
+                }
+                let view = BundleView::parse(bytes)?;
+                verify_bundle_blake3(&view)?;
+                (view, false, None)
+            }
+        };
 
         let mut reg = Self::empty();
+        reg.signed = signed;
+        reg.signer_pubkey = signer_pubkey;
         for (idx, entry) in view.entries().iter().enumerate() {
             let name_str = entry.name_str()?;
             let data = view.entry_data(entry);
@@ -125,13 +229,29 @@ impl BootModuleRegistry {
         Ok(reg)
     }
 
+    /// Parse and cryptographically verify a `'static` `HALOS_BUNDLE` byte slice
+    /// without pinning a specific public key (still verifying any `HLOSSIG1`
+    /// trailer present and enforcing `require-signed-boot` when compiled in).
+    pub fn load_from_bundle_slice(bytes: &'static [u8]) -> Result<Self, BootModuleError> {
+        Self::parse_from_slice(bytes, None)
+    }
+
     /// Load and verify the first PVH boot module (if present) via `PHYS_MAP_BASE`.
     ///
-    /// Returns an empty registry when no PVH boot modules were provided.
+    /// Under `--features require-signed-boot` (non-test builds), a missing PVH boot
+    /// module is rejected fail-closed with [`BootModuleError::UnsignedBundleRejected`],
+    /// and any present bundle is verified against [`pinned_boot_pubkey()`].
     /// Caller must have already sealed all boot-module frames in `init_phys_memory`.
     pub fn load_from_boot_info(boot: &BootInfo) -> Result<Self, BootModuleError> {
         let Some(first) = boot.modules().first() else {
-            return Ok(Self::empty());
+            #[cfg(all(feature = "require-signed-boot", not(test)))]
+            {
+                return Err(BootModuleError::UnsignedBundleRejected);
+            }
+            #[cfg(not(all(feature = "require-signed-boot", not(test))))]
+            {
+                return Ok(Self::empty());
+            }
         };
         if first.phys_start == 0 || first.len == 0 {
             return Err(BootModuleError::OutOfDirectMap(first.phys_start));
@@ -149,7 +269,7 @@ impl BootModuleRegistry {
         // SAFETY: `init_phys_memory` sealed all PVH boot module physical frames so
         // they remain immutable for the lifetime of the kernel.
         let slice = unsafe { core::slice::from_raw_parts(ptr, len_usize) };
-        Self::load_from_bundle_slice(slice)
+        Self::parse_from_slice(slice, pinned_boot_pubkey())
     }
 
     /// Number of verified modules registered.

@@ -108,10 +108,23 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
             match boot::modules::init_boot_modules(&boot_info) {
                 Ok(mods) => {
                     if !mods.is_empty() {
-                        serial_println!(
-                            "BootModuleRegistry OK ({} BLAKE3-verified entries)",
-                            mods.len(),
-                        );
+                        if let Some(pk) = mods.signer_pubkey {
+                            serial_println!(
+                                "BootModuleRegistry OK ({} BLAKE3-verified entries, Ed25519-signed pubkey={:02x}{:02x}{:02x}{:02x}..{:02x}{:02x})",
+                                mods.len(),
+                                pk[0],
+                                pk[1],
+                                pk[2],
+                                pk[3],
+                                pk[30],
+                                pk[31],
+                            );
+                        } else {
+                            serial_println!(
+                                "BootModuleRegistry OK ({} BLAKE3-verified entries, unsigned)",
+                                mods.len(),
+                            );
+                        }
                         #[cfg(not(test))]
                         if let Err(msg) = kernel::init::run_init_system(phys_alloc) {
                             serial_println!("ERROR: kernel Init system failed: {}", msg);
