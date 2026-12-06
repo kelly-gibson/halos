@@ -21,13 +21,16 @@ use crate::types::{
     ProcessId, RegionId,
 };
 
-#[cfg(feature = "privileged")]
+#[cfg(feature = "manifest")]
 use crate::privileged::{
-    ActivateProcess, BerthCommand, BerthEvent, ConstructAddressSpace, CreateProcess,
-    DestroyProcess, ImageParsed, KernelCommand, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS,
-    MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, ParseImage, ProgramAbi,
-    RebindCapabilities, Relocation, RelocationKind, RuneMode, Segment, SegmentPerms, StackRequest,
-    SuspendProcess, TlsTemplate,
+    BerthCommand, BerthEvent, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError,
+    ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind, RuneMode, Segment,
+    SegmentPerms, StackRequest, TlsTemplate,
+};
+#[cfg(feature = "kernel-cmd")]
+use crate::privileged::{
+    ActivateProcess, ConstructAddressSpace, CreateProcess, DestroyProcess, KernelCommand,
+    MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, RebindCapabilities, SuspendProcess,
 };
 
 /// Wire serialization / deserialization error.
@@ -39,6 +42,8 @@ pub enum WireError {
     UnexpectedEof,
     /// Enum discriminant did not match any defined variant.
     InvalidDiscriminant(u32),
+    /// Bitflags word contained unknown or reserved bits.
+    InvalidFlags(u32),
     /// `Option<T>` tag byte was neither `0` (`None`) nor `1` (`Some`).
     InvalidOptionTag(u8),
     /// Bounded count exceeded the type's normative maximum capacity.
@@ -316,81 +321,39 @@ pub trait WireCodec: Sized {
 
 // ── Primitives ──
 
-impl WireCodec for u8 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u8(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_u8()
-    }
+macro_rules! impl_le_int_codec {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl WireCodec for $ty {
+                #[inline]
+                fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+                    w.write_bytes(&self.to_le_bytes())
+                }
+                #[inline]
+                fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+                    Ok(<$ty>::from_le_bytes(r.read_bytes()?))
+                }
+            }
+        )*
+    };
 }
 
-impl WireCodec for u16 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u16(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_u16()
-    }
-}
+impl_le_int_codec!(u8, u16, u32, i32, u64, i64, u128);
 
-impl WireCodec for u32 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_u32()
-    }
-}
-
-impl WireCodec for i32 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_i32(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_i32()
-    }
-}
-
-impl WireCodec for u64 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u64(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_u64()
-    }
-}
-
-impl WireCodec for i64 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_i64(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_i64()
-    }
-}
-
-impl WireCodec for u128 {
-    #[inline]
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u128(*self)
-    }
-    #[inline]
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        r.read_u128()
-    }
+macro_rules! impl_u32_enum_codec {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl WireCodec for $ty {
+                fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+                    w.write_u32(*self as u32)
+                }
+                fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+                    let disc = r.read_u32()?;
+                    <$ty>::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
+                }
+            }
+        )*
+    };
 }
 
 // ── Transparent ABI newtypes ──
@@ -443,20 +406,11 @@ impl WireCodec for RegionAttrs {
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let bits = r.read_u32()?;
-        Ok(RegionAttrs::from_bits_truncate(bits))
+        RegionAttrs::from_bits(bits).ok_or(WireError::InvalidFlags(bits))
     }
 }
 
-impl WireCodec for HandleKind {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        HandleKind::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
+impl_u32_enum_codec!(HandleKind);
 
 impl WireCodec for StartHandle {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -520,16 +474,7 @@ impl WireCodec for StartRecord {
 
 // ── Syscall / Trace types ──
 
-impl WireCodec for TraceLevel {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        TraceLevel::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
+impl_u32_enum_codec!(TraceLevel);
 
 impl WireCodec for TraceRecord {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -557,38 +502,7 @@ impl WireCodec for TraceRecord {
 
 // ── Event & Logic ↔ Core types ──
 
-impl WireCodec for LifecycleState {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        LifecycleState::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-impl WireCodec for EdgeKind {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        EdgeKind::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-impl WireCodec for FaultKind {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        FaultKind::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
+impl_u32_enum_codec!(LifecycleState, EdgeKind, FaultKind);
 
 impl WireCodec for FaultNotification {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -828,486 +742,445 @@ impl WireCodec for TopologyRequest {
     }
 }
 
-// ── Privileged types (SENTINEL §5.3–§5.4, §5.6.1) ──
+// ── Manifest & Berth types (`feature = "manifest"`, SENTINEL §5.4, §5.6.1) ──
 
-#[cfg(feature = "privileged")]
-impl WireCodec for RuneMode {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match *self {
-            RuneMode::Stackless {
-                root_frame_size,
-                initial_state,
-            } => {
-                w.write_u32(0)?;
-                w.write_u32(root_frame_size)?;
-                w.write_u32(initial_state)
+#[cfg(feature = "manifest")]
+mod manifest_codecs {
+    use super::*;
+
+    impl WireCodec for RuneMode {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            match *self {
+                RuneMode::Stackless {
+                    root_frame_size,
+                    initial_state,
+                } => {
+                    w.write_u32(0)?;
+                    w.write_u32(root_frame_size)?;
+                    w.write_u32(initial_state)
+                }
+                RuneMode::Stackful => w.write_u32(1),
             }
-            RuneMode::Stackful => w.write_u32(1),
         }
-    }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(RuneMode::Stackless {
-                root_frame_size: r.read_u32()?,
-                initial_state: r.read_u32()?,
-            }),
-            1 => Ok(RuneMode::Stackful),
-            other => Err(WireError::InvalidDiscriminant(other)),
-        }
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ProgramAbi {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match *self {
-            ProgramAbi::HalosNative {
-                root_frame_size,
-                initial_state,
-            } => {
-                w.write_u32(0)?;
-                w.write_u32(root_frame_size)?;
-                w.write_u32(initial_state)
-            }
-            ProgramAbi::HalosRune(mode) => {
-                w.write_u32(1)?;
-                mode.encode(w)
-            }
-            ProgramAbi::SystemVAmd64 => w.write_u32(2),
-        }
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(ProgramAbi::HalosNative {
-                root_frame_size: r.read_u32()?,
-                initial_state: r.read_u32()?,
-            }),
-            1 => Ok(ProgramAbi::HalosRune(RuneMode::decode(r)?)),
-            2 => Ok(ProgramAbi::SystemVAmd64),
-            other => Err(WireError::InvalidDiscriminant(other)),
-        }
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for SegmentPerms {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        SegmentPerms::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for Segment {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u64(self.virt_addr)?;
-        w.write_u64(self.file_size)?;
-        w.write_u64(self.mem_size)?;
-        w.write_u64(self.source_offset)?;
-        self.perms.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            virt_addr: r.read_u64()?,
-            file_size: r.read_u64()?,
-            mem_size: r.read_u64()?,
-            source_offset: r.read_u64()?,
-            perms: SegmentPerms::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for StackRequest {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u64(self.size)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self { size: r.read_u64()? })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for TlsTemplate {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u64(self.source_offset)?;
-        w.write_u64(self.file_size)?;
-        w.write_u64(self.mem_size)?;
-        w.write_u64(self.align)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            source_offset: r.read_u64()?,
-            file_size: r.read_u64()?,
-            mem_size: r.read_u64()?,
-            align: r.read_u64()?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for RelocationKind {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        RelocationKind::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for Relocation {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u64(self.at_virt_addr)?;
-        self.kind.encode(w)?;
-        w.write_i64(self.addend)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            at_virt_addr: r.read_u64()?,
-            kind: RelocationKind::decode(r)?,
-            addend: r.read_i64()?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ManifestBuf {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.abi.encode(w)?;
-        w.write_u64(self.entry_point)?;
-        w.write_bounded_slice(&self.segments, self.segment_count, MAX_SEGMENTS)?;
-        w.write_bounded_slice(&self.relocations, self.relocation_count, MAX_RELOCATIONS)?;
-        self.stack.encode(w)?;
-        w.write_option(&self.tls)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let pid = ProcessId::decode(r)?;
-        let epoch = Epoch::decode(r)?;
-        let abi = ProgramAbi::decode(r)?;
-        let entry_point = r.read_u64()?;
-        let mut segments = [Segment::EMPTY; MAX_SEGMENTS];
-        let segment_count = r.read_bounded_array(&mut segments)?;
-        let mut relocations = [Relocation::EMPTY; MAX_RELOCATIONS];
-        let relocation_count = r.read_bounded_array(&mut relocations)?;
-        let stack = StackRequest::decode(r)?;
-        let tls = r.read_option()?;
-        Ok(Self {
-            pid,
-            epoch,
-            abi,
-            entry_point,
-            segments,
-            segment_count,
-            relocations,
-            relocation_count,
-            stack,
-            tls,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ParseError {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        ParseError::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ParseImage {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.elf_image.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-            elf_image: Capability::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for BerthCommand {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match self {
-            BerthCommand::ParseImage(cmd) => {
-                w.write_u32(0)?;
-                cmd.encode(w)
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            match r.read_u32()? {
+                0 => Ok(RuneMode::Stackless {
+                    root_frame_size: r.read_u32()?,
+                    initial_state: r.read_u32()?,
+                }),
+                1 => Ok(RuneMode::Stackful),
+                other => Err(WireError::InvalidDiscriminant(other)),
             }
         }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(BerthCommand::ParseImage(ParseImage::decode(r)?)),
-            other => Err(WireError::InvalidDiscriminant(other)),
-        }
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ImageParsed {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.manifest.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-            manifest: ManifestBuf::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for ParseFailed {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.reason.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-            reason: ParseError::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for BerthEvent {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match self {
-            BerthEvent::ImageParsed(ev) => {
-                w.write_u32(0)?;
-                ev.encode(w)
+    impl WireCodec for ProgramAbi {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            match *self {
+                ProgramAbi::HalosNative {
+                    root_frame_size,
+                    initial_state,
+                } => {
+                    w.write_u32(0)?;
+                    w.write_u32(root_frame_size)?;
+                    w.write_u32(initial_state)
+                }
+                ProgramAbi::HalosRune(mode) => {
+                    w.write_u32(1)?;
+                    mode.encode(w)
+                }
+                ProgramAbi::SystemVAmd64 => w.write_u32(2),
             }
-            BerthEvent::ParseFailed(ev) => {
-                w.write_u32(1)?;
-                ev.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            match r.read_u32()? {
+                0 => Ok(ProgramAbi::HalosNative {
+                    root_frame_size: r.read_u32()?,
+                    initial_state: r.read_u32()?,
+                }),
+                1 => Ok(ProgramAbi::HalosRune(RuneMode::decode(r)?)),
+                2 => Ok(ProgramAbi::SystemVAmd64),
+                other => Err(WireError::InvalidDiscriminant(other)),
             }
         }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(BerthEvent::ImageParsed(ImageParsed::decode(r)?)),
-            1 => Ok(BerthEvent::ParseFailed(ParseFailed::decode(r)?)),
-            other => Err(WireError::InvalidDiscriminant(other)),
+    impl_u32_enum_codec!(SegmentPerms, RelocationKind, ParseError);
+
+    impl WireCodec for Segment {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            w.write_u64(self.virt_addr)?;
+            w.write_u64(self.file_size)?;
+            w.write_u64(self.mem_size)?;
+            w.write_u64(self.source_offset)?;
+            self.perms.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                virt_addr: r.read_u64()?,
+                file_size: r.read_u64()?,
+                mem_size: r.read_u64()?,
+                source_offset: r.read_u64()?,
+                perms: SegmentPerms::decode(r)?,
+            })
         }
     }
-}
 
-#[cfg(feature = "privileged")]
-impl WireCodec for CreateProcess {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        w.write_bounded_slice(
-            &self.initial_caps,
-            self.initial_cap_count,
-            MAX_INSTALL_CAPS,
-        )
+    impl WireCodec for StackRequest {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            w.write_u64(self.size)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self { size: r.read_u64()? })
+        }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let pid = ProcessId::decode(r)?;
-        let epoch = Epoch::decode(r)?;
-        let mut initial_caps = [Capability(0); MAX_INSTALL_CAPS];
-        let initial_cap_count = r.read_bounded_array(&mut initial_caps)?;
-        Ok(Self {
-            pid,
-            epoch,
-            initial_caps,
-            initial_cap_count,
-        })
-    }
-}
+    impl WireCodec for TlsTemplate {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            w.write_u64(self.source_offset)?;
+            w.write_u64(self.file_size)?;
+            w.write_u64(self.mem_size)?;
+            w.write_u64(self.align)
+        }
 
-#[cfg(feature = "privileged")]
-impl WireCodec for ConstructAddressSpace {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.manifest.encode(w)?;
-        self.budget.encode(w)?;
-        w.write_bounded_slice(
-            &self.install_caps,
-            self.install_cap_count,
-            MAX_INSTALL_CAPS,
-        )?;
-        w.write_bounded_slice(
-            &self.ipc_endpoints,
-            self.ipc_endpoint_count,
-            MAX_INSTALL_ENDPOINTS,
-        )
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                source_offset: r.read_u64()?,
+                file_size: r.read_u64()?,
+                mem_size: r.read_u64()?,
+                align: r.read_u64()?,
+            })
+        }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let pid = ProcessId::decode(r)?;
-        let epoch = Epoch::decode(r)?;
-        let manifest = ManifestBuf::decode(r)?;
-        let budget = ResourceBudget::decode(r)?;
-        let mut install_caps = [Capability(0); MAX_INSTALL_CAPS];
-        let install_cap_count = r.read_bounded_array(&mut install_caps)?;
-        let mut ipc_endpoints = [EndpointId(0); MAX_INSTALL_ENDPOINTS];
-        let ipc_endpoint_count = r.read_bounded_array(&mut ipc_endpoints)?;
-        Ok(Self {
-            pid,
-            epoch,
-            manifest,
-            budget,
-            install_caps,
-            install_cap_count,
-            ipc_endpoints,
-            ipc_endpoint_count,
-        })
-    }
-}
+    impl WireCodec for Relocation {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            w.write_u64(self.at_virt_addr)?;
+            self.kind.encode(w)?;
+            w.write_i64(self.addend)
+        }
 
-#[cfg(feature = "privileged")]
-impl WireCodec for ActivateProcess {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        self.entry_endpoint.encode(w)
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                at_virt_addr: r.read_u64()?,
+                kind: RelocationKind::decode(r)?,
+                addend: r.read_i64()?,
+            })
+        }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-            entry_endpoint: EndpointId::decode(r)?,
-        })
-    }
-}
+    impl WireCodec for ManifestBuf {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.abi.encode(w)?;
+            w.write_u64(self.entry_point)?;
+            w.write_bounded_slice(&self.segments, self.segment_count, MAX_SEGMENTS)?;
+            w.write_bounded_slice(&self.relocations, self.relocation_count, MAX_RELOCATIONS)?;
+            self.stack.encode(w)?;
+            w.write_option(&self.tls)
+        }
 
-#[cfg(feature = "privileged")]
-impl WireCodec for SuspendProcess {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for DestroyProcess {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-        })
-    }
-}
-
-#[cfg(feature = "privileged")]
-impl WireCodec for RebindCapabilities {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        w.write_bounded_slice(&self.new_caps, self.new_cap_count, MAX_INSTALL_CAPS)
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            let pid = ProcessId::decode(r)?;
+            let epoch = Epoch::decode(r)?;
+            let abi = ProgramAbi::decode(r)?;
+            let entry_point = r.read_u64()?;
+            let mut segments = [Segment::EMPTY; MAX_SEGMENTS];
+            let segment_count = r.read_bounded_array(&mut segments)?;
+            let mut relocations = [Relocation::EMPTY; MAX_RELOCATIONS];
+            let relocation_count = r.read_bounded_array(&mut relocations)?;
+            let stack = StackRequest::decode(r)?;
+            let tls = r.read_option()?;
+            Ok(Self {
+                pid,
+                epoch,
+                abi,
+                entry_point,
+                segments,
+                segment_count,
+                relocations,
+                relocation_count,
+                stack,
+                tls,
+            })
+        }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let pid = ProcessId::decode(r)?;
-        let epoch = Epoch::decode(r)?;
-        let mut new_caps = [Capability(0); MAX_INSTALL_CAPS];
-        let new_cap_count = r.read_bounded_array(&mut new_caps)?;
-        Ok(Self {
-            pid,
-            epoch,
-            new_caps,
-            new_cap_count,
-        })
-    }
-}
+    impl WireCodec for ParseImage {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.elf_image.encode(w)
+        }
 
-#[cfg(feature = "privileged")]
-impl WireCodec for KernelCommand {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match self {
-            KernelCommand::CreateProcess(c) => {
-                w.write_u32(0)?;
-                c.encode(w)
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+                elf_image: Capability::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for BerthCommand {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            match self {
+                BerthCommand::ParseImage(cmd) => {
+                    w.write_u32(0)?;
+                    cmd.encode(w)
+                }
             }
-            KernelCommand::ConstructAddressSpace(c) => {
-                w.write_u32(1)?;
-                c.encode(w)
-            }
-            KernelCommand::ActivateProcess(c) => {
-                w.write_u32(2)?;
-                c.encode(w)
-            }
-            KernelCommand::SuspendProcess(c) => {
-                w.write_u32(3)?;
-                c.encode(w)
-            }
-            KernelCommand::DestroyProcess(c) => {
-                w.write_u32(4)?;
-                c.encode(w)
-            }
-            KernelCommand::RebindCapabilities(c) => {
-                w.write_u32(5)?;
-                c.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            match r.read_u32()? {
+                0 => Ok(BerthCommand::ParseImage(ParseImage::decode(r)?)),
+                other => Err(WireError::InvalidDiscriminant(other)),
             }
         }
     }
 
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(KernelCommand::CreateProcess(CreateProcess::decode(r)?)),
-            1 => Ok(KernelCommand::ConstructAddressSpace(
-                ConstructAddressSpace::decode(r)?,
-            )),
-            2 => Ok(KernelCommand::ActivateProcess(ActivateProcess::decode(r)?)),
-            3 => Ok(KernelCommand::SuspendProcess(SuspendProcess::decode(r)?)),
-            4 => Ok(KernelCommand::DestroyProcess(DestroyProcess::decode(r)?)),
-            5 => Ok(KernelCommand::RebindCapabilities(
-                RebindCapabilities::decode(r)?,
-            )),
-            other => Err(WireError::InvalidDiscriminant(other)),
+    impl WireCodec for ImageParsed {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.manifest.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+                manifest: ManifestBuf::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for ParseFailed {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.reason.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+                reason: ParseError::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for BerthEvent {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            match self {
+                BerthEvent::ImageParsed(ev) => {
+                    w.write_u32(0)?;
+                    ev.encode(w)
+                }
+                BerthEvent::ParseFailed(ev) => {
+                    w.write_u32(1)?;
+                    ev.encode(w)
+                }
+            }
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            match r.read_u32()? {
+                0 => Ok(BerthEvent::ImageParsed(ImageParsed::decode(r)?)),
+                1 => Ok(BerthEvent::ParseFailed(ParseFailed::decode(r)?)),
+                other => Err(WireError::InvalidDiscriminant(other)),
+            }
+        }
+    }
+}
+
+// ── Kernel command types (`feature = "kernel-cmd"`, SENTINEL §5.3, §5.6.1) ──
+
+#[cfg(feature = "kernel-cmd")]
+mod kernel_cmd_codecs {
+    use super::*;
+
+    impl WireCodec for CreateProcess {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            w.write_bounded_slice(
+                &self.initial_caps,
+                self.initial_cap_count,
+                MAX_INSTALL_CAPS,
+            )
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            let pid = ProcessId::decode(r)?;
+            let epoch = Epoch::decode(r)?;
+            let mut initial_caps = [Capability(0); MAX_INSTALL_CAPS];
+            let initial_cap_count = r.read_bounded_array(&mut initial_caps)?;
+            Ok(Self {
+                pid,
+                epoch,
+                initial_caps,
+                initial_cap_count,
+            })
+        }
+    }
+
+    impl WireCodec for ConstructAddressSpace {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.manifest.encode(w)?;
+            self.budget.encode(w)?;
+            w.write_bounded_slice(
+                &self.install_caps,
+                self.install_cap_count,
+                MAX_INSTALL_CAPS,
+            )?;
+            w.write_bounded_slice(
+                &self.ipc_endpoints,
+                self.ipc_endpoint_count,
+                MAX_INSTALL_ENDPOINTS,
+            )
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            let pid = ProcessId::decode(r)?;
+            let epoch = Epoch::decode(r)?;
+            let manifest = ManifestBuf::decode(r)?;
+            let budget = ResourceBudget::decode(r)?;
+            let mut install_caps = [Capability(0); MAX_INSTALL_CAPS];
+            let install_cap_count = r.read_bounded_array(&mut install_caps)?;
+            let mut ipc_endpoints = [EndpointId(0); MAX_INSTALL_ENDPOINTS];
+            let ipc_endpoint_count = r.read_bounded_array(&mut ipc_endpoints)?;
+            Ok(Self {
+                pid,
+                epoch,
+                manifest,
+                budget,
+                install_caps,
+                install_cap_count,
+                ipc_endpoints,
+                ipc_endpoint_count,
+            })
+        }
+    }
+
+    impl WireCodec for ActivateProcess {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.entry_endpoint.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+                entry_endpoint: EndpointId::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for SuspendProcess {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for DestroyProcess {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            Ok(Self {
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+            })
+        }
+    }
+
+    impl WireCodec for RebindCapabilities {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            w.write_bounded_slice(&self.new_caps, self.new_cap_count, MAX_INSTALL_CAPS)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            let pid = ProcessId::decode(r)?;
+            let epoch = Epoch::decode(r)?;
+            let mut new_caps = [Capability(0); MAX_INSTALL_CAPS];
+            let new_cap_count = r.read_bounded_array(&mut new_caps)?;
+            Ok(Self {
+                pid,
+                epoch,
+                new_caps,
+                new_cap_count,
+            })
+        }
+    }
+
+    impl WireCodec for KernelCommand {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            match self {
+                KernelCommand::CreateProcess(c) => {
+                    w.write_u32(0)?;
+                    c.encode(w)
+                }
+                KernelCommand::ConstructAddressSpace(c) => {
+                    w.write_u32(1)?;
+                    c.encode(w)
+                }
+                KernelCommand::ActivateProcess(c) => {
+                    w.write_u32(2)?;
+                    c.encode(w)
+                }
+                KernelCommand::SuspendProcess(c) => {
+                    w.write_u32(3)?;
+                    c.encode(w)
+                }
+                KernelCommand::DestroyProcess(c) => {
+                    w.write_u32(4)?;
+                    c.encode(w)
+                }
+                KernelCommand::RebindCapabilities(c) => {
+                    w.write_u32(5)?;
+                    c.encode(w)
+                }
+            }
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+            match r.read_u32()? {
+                0 => Ok(KernelCommand::CreateProcess(CreateProcess::decode(r)?)),
+                1 => Ok(KernelCommand::ConstructAddressSpace(
+                    ConstructAddressSpace::decode(r)?,
+                )),
+                2 => Ok(KernelCommand::ActivateProcess(ActivateProcess::decode(r)?)),
+                3 => Ok(KernelCommand::SuspendProcess(SuspendProcess::decode(r)?)),
+                4 => Ok(KernelCommand::DestroyProcess(DestroyProcess::decode(r)?)),
+                5 => Ok(KernelCommand::RebindCapabilities(
+                    RebindCapabilities::decode(r)?,
+                )),
+                other => Err(WireError::InvalidDiscriminant(other)),
+            }
         }
     }
 }

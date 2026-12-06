@@ -34,8 +34,6 @@ dependencies = [
  "halos-vfs-svc",
  "lazy_static",
  "spin",
- "uart_16550",
- "volatile 0.2.7",
  "x86_64",
 ]
 
@@ -117,21 +115,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e63cff320ae2c57904679ba7cb63280a3dc4613885beafb148ee7bf9aa9042d"
 
 [[package]]
-name = "uart_16550"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ee77075ecbc5e1c9b1236d03ff013dd77c7bb06da181c5c44f1f39b6cf3ff2"
-dependencies = [
- "bitflags",
-]
-
-[[package]]
-name = "volatile"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b06ad3ed06fef1713569d547cdbdb439eafed76341820fb0e0344f29a41945"
-
-[[package]]
 name = "volatile"
 version = "0.4.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -147,5 +130,5 @@ dependencies = [
  "bitflags",
  "const_fn",
  "rustversion",
- "volatile 0.4.6",
+ "volatile",
 ]

@@ -9,16 +9,18 @@
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use halos_abi::{
-    CapPair, Capability, OpSelector, ProcessId, Epoch, RecvMode, SyscallStatus, TraceLevel,
+    CapPair, Capability, Epoch, OpSelector, ProcessId, RecvMode, SyscallStatus, TraceLevel,
     TraceRecord,
 };
-use halos_ipc::AuditRing;
-use spin::Mutex;
+use halos_cap::CapClass;
+use halos_ipc::{AuditRing, ProcessSnapshot};
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
 use crate::arch::gdt::Selectors;
 use crate::arch::idt::{self, ArmedExecContext, HardwareFaultRecord};
+use crate::kernel::KernelCoordinator;
+use crate::serial::IrqSpinLock;
 
 /// Register frame saved by `_halos_syscall_entry` on the kernel syscall stack.
 #[repr(C)]
@@ -39,8 +41,9 @@ pub struct SyscallFrame {
 
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 static YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
-static LAST_CAP_PAIR: Mutex<Option<CapPair>> = Mutex::new(None);
-static KERNEL_TRACE_RING: Mutex<AuditRing<TraceRecord, 32>> = Mutex::new(AuditRing::new());
+static LAST_CAP_PAIR: IrqSpinLock<Option<CapPair>> = IrqSpinLock::new(None);
+static KERNEL_TRACE_RING: IrqSpinLock<AuditRing<TraceRecord, 32>> =
+    IrqSpinLock::new(AuditRing::new());
 
 /// Program `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, and `IA32_FMASK` for x86_64 `SYSCALL`/`SYSRETQ`.
 pub fn init(selectors: Selectors) {
@@ -84,6 +87,26 @@ pub fn latest_trace_record() -> Option<TraceRecord> {
 /// Last `CapPair` observed across `OpSelector::CapInvoke` (proves `(lo, hi)` register-pair marshalling).
 pub fn last_cap_pair() -> Option<CapPair> {
     *LAST_CAP_PAIR.lock()
+}
+
+/// Privileged kernel handler backing `OpSelector::QueryProcessTable`, gated on
+/// a validated `CAP_OBSERVE` authority capability (`SENTINEL §5.2, §6.3`).
+pub fn dispatch_query_process_table<const MAX_PROCS: usize>(
+    coord: &KernelCoordinator<MAX_PROCS>,
+    observe_cap: Capability,
+    expected_subject: u64,
+    live_epoch: Epoch,
+    out: &mut [ProcessSnapshot],
+) -> (usize, SyscallStatus) {
+    match coord.runtime().authority().validate_authority(
+        observe_cap,
+        expected_subject,
+        live_epoch,
+        CapClass::OBSERVE,
+    ) {
+        Ok(_) => (coord.query_process_table(out), SyscallStatus::Ok),
+        Err(err) => (0, err.to_syscall_status()),
+    }
 }
 
 /// Rust syscall dispatcher invoked by `_halos_syscall_entry` (`SENTINEL-SPEC §5.3.1`).
@@ -152,7 +175,8 @@ pub extern "C" fn halos_syscall_dispatch(frame: &mut SyscallFrame) {
             frame.ret_val = 0;
             frame.ret_status = SyscallStatus::NotFound as u64;
         }
-        // Privileged Sentinel-Core primitives require Ring-0/CAP_CONSTRUCT gate.
+        // Privileged Sentinel-Core primitives (including `QueryProcessTable`, which
+        // requires a validated `CAP_OBSERVE` authority capability) require Ring-0/CAP_CONSTRUCT/CAP_OBSERVE gate.
         s if s.is_privileged() => {
             frame.ret_val = 0;
             frame.ret_status = SyscallStatus::PermissionDenied as u64;
@@ -275,11 +299,37 @@ _halos_syscall_entry:
     pop r12
     pop rbp
     pop rbx
+
+    /* Zero caller-saved kernel scratch registers before returning to Ring 3 */
+    xor edi, edi
+    xor esi, esi
+    xor r8d, r8d
+    xor r9d, r9d
+
+    /* Guard SYSRETQ against non-canonical RCX (CVE-2012-0217): must be < 0x0000_8000_0000_0000 */
+    mov r10, rcx
+    shr r10, 47
+    test r10, r10
+    jnz .Lsysret_non_canonical
+
+    xor r10d, r10d
     pop rsp                 /* restore user RSP directly */
 
     /* Restore user GS_BASE and return to Ring 3 */
     swapgs
     sysretq
+
+.Lsysret_non_canonical:
+    /* Build Ring-3 IRETQ frame on kernel stack so any #GP on non-canonical RCX faults on kernel RSP */
+    pop r10                 /* user RSP */
+    push 0x1B               /* USER_SS */
+    push r10                /* user RSP */
+    push r11                /* user RFLAGS */
+    push 0x23               /* USER_CS */
+    push rcx                /* user RIP */
+    xor r10d, r10d
+    swapgs
+    iretq
 
 /*
  * _halos_enter_ring3_catch_fault(

@@ -3,9 +3,10 @@
 //! Emits:
 //! - `.note.Xen`: `XEN_ELFNOTE_PHYS32_ENTRY` (`type = 18`, name `"Xen\0"`, desc = `_pvh_start32`)
 //! - `.text.boot`: 32-bit flat protected-mode entry (`EBX = &hvm_start_info`), builds 4 GiB
-//!   2 MiB-page identity map, enables PAE + IA32_EFER.LME + paging, loads 64-bit GDT,
-//!   switches to 64-bit long mode, sets 64 KiB boot stack, and jumps to `pvh_rust_entry(rdi)`.
+//!   2 MiB-page identity map, enables PAE + IA32_EFER.{LME,NXE} + CR0.{PG,WP,PE}, loads 64-bit GDT,
+//!   switches to 64-bit long mode, sets 128 KiB boot stack, and jumps to `pvh_rust_entry(rdi)`.
 
+pub mod boot_info;
 pub mod pvh_info;
 
 use core::arch::global_asm;
@@ -85,15 +86,15 @@ _pvh_start32:
     lea eax, [_pvh_pml4]
     mov cr3, eax
 
-    /* Enable Long Mode in IA32_EFER (MSR 0xC0000080, bit 8 = LME) */
+    /* Enable Long Mode (LME = bit 8) and No-Execute (NXE = bit 11) in IA32_EFER (MSR 0xC0000080) */
     mov ecx, 0xC0000080
     rdmsr
-    or eax, (1 << 8)
+    or eax, (1 << 8) | (1 << 11)
     wrmsr
 
-    /* Enable Paging (CR0.PG = bit 31) and Protected Mode (CR0.PE = bit 0) */
+    /* Enable Paging (CR0.PG = bit 31), Write Protect (CR0.WP = bit 16), and Protected Mode (CR0.PE = bit 0) */
     mov eax, cr0
-    or eax, 0x80000001
+    or eax, 0x80010001
     mov cr0, eax
 
     /* Load 64-bit GDT and far-jump (EA <imm32> <imm16>) into 64-bit long mode (CS = 0x08) */
@@ -113,7 +114,7 @@ _pvh_start64:
     mov gs, ax
     mov ss, ax
 
-    /* Establish 16-byte-aligned 512 KiB boot stack */
+    /* Establish 16-byte-aligned 128 KiB boot stack */
     lea rsp, [rip + _pvh_stack_top]
     and rsp, -16
     xor rbp, rbp
@@ -138,8 +139,12 @@ _pvh_gdt_desc:
     .word (_pvh_gdt_end - _pvh_gdt - 1)
     .quad _pvh_gdt
 
-/* ---------- Boot Page Tables & Stack (4 KiB aligned in .bss.boot) ---------- */
+/* ---------- Boot Stack & Page Tables (4 KiB aligned in .bss.boot) ---------- */
 .section .bss.boot, "aw", @nobits
+.balign 4096
+_pvh_stack_bottom:
+    .skip 131072
+_pvh_stack_top:
 .balign 4096
 _pvh_pml4:
     .skip 4096
@@ -153,9 +158,5 @@ _pvh_pd2:
     .skip 4096
 _pvh_pd3:
     .skip 4096
-.balign 4096
-_pvh_stack_bottom:
-    .skip 524288
-_pvh_stack_top:
 "#
 );

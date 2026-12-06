@@ -13,11 +13,11 @@ use halos_abi::{
     PageRange, PhysFrame, ProcessId, Protection, RegionAttrs, RegionId, ResourceBudget,
     START_RECORD_MAGIC, START_RECORD_VERSION, StartHandle, StartRecord, SyscallStatus, VirtAddr,
 };
-use halos_cap::{CapAuthority, CapSecret};
+use halos_cap::{CSpace, CapAuthority, CapSecret};
 use halos_mem::{
-    AddressSpace, ConstructRequest, DEFAULT_SYNTH_VA_BASE, FRAME_HEADER_BYTES, MAX_STAGED_FRAMES,
-    MemError, PageMapper, ProcessMemoryTable, Region, START_RECORD_BYTES, SoftwarePageMapper,
-    USER_VA_LIMIT, USER_VA_MIN, construct_address_space, decode_auxv_handle,
+    AddressSpace, ConstructRequest, DEFAULT_STAGING_FRAMES, DEFAULT_SYNTH_VA_BASE,
+    FRAME_HEADER_BYTES, MemError, PageMapper, ProcessMemoryTable, Region, START_RECORD_BYTES,
+    SoftwarePageMapper, USER_VA_LIMIT, USER_VA_MIN, construct_address_space, decode_auxv_handle,
     decode_frame_header_bytes, decode_start_record_bytes, encode_auxv_handle,
     encode_frame_header_bytes, encode_start_record_bytes, read_virt_bytes,
     synthesized_region_count, write_virt_bytes,
@@ -28,7 +28,8 @@ const TEST_SECRET: CapSecret = CapSecret::new([0x5Au8; 32]);
 
 #[test]
 fn no_std_layout_and_constants_hygiene() {
-    assert_eq!(MAX_STAGED_FRAMES, 512);
+    assert_eq!(DEFAULT_STAGING_FRAMES, 512);
+    assert_eq!(USER_VA_LIMIT, halos_abi::USER_VA_LIMIT as usize);
     assert_eq!(START_RECORD_BYTES, size_of::<StartRecord>());
     assert_eq!(START_RECORD_BYTES, 24 + MAX_START_HANDLES * 8);
     assert_eq!(align_of::<StartRecord>(), 8);
@@ -197,7 +198,7 @@ fn address_space_reserve_skips_fixed_segments_and_detects_exhaustion() {
     // Place a fixed segment directly at 0x4000_0000..0x4000_2000 and another at 0x4000_3000..0x4000_4000.
     let seg_a = PageRange::new(VirtAddr(0x4000_0000), 2 * FRAME_SIZE).unwrap();
     let seg_b = PageRange::new(VirtAddr(0x4000_3000), FRAME_SIZE).unwrap();
-    space.record_fixed_range(seg_a).unwrap();
+    space.record_range(seg_a).unwrap();
 
     let mut existing: [Option<Region>; MAX_REGIONS] = [None; MAX_REGIONS];
     existing[0] = Some(Region::new(
@@ -244,6 +245,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     let auth = CapAuthority::new(TEST_SECRET);
     let mut mapper = SoftwarePageMapper::<16, 16>::new();
     let mut table = ProcessMemoryTable::<_, 4>::new();
+    let mut cspace = CSpace::new();
 
     let image = [0x90u8; 256];
     let base_budget = ResourceBudget {
@@ -285,9 +287,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::ManifestIdentityMismatch)
     );
 
@@ -304,9 +310,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::InvalidBudget)
     );
 
@@ -323,9 +333,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::InvalidEntryPoint(0x0040_1080))
     );
 
@@ -348,9 +362,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::OverlappingSegments {
             first: 0,
             second: 1
@@ -379,9 +397,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[EndpointId(1)],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::UnsupportedAbi)
     );
 
@@ -400,9 +422,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::InvalidRootFrame)
     );
 
@@ -439,10 +465,35 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::InvalidTls)
+    );
+
+    // 8. Unaligned load_bias rejected pre-allocation.
+    let m = make_valid_stackless();
+    let req = ConstructRequest {
+        pid: ProcessId(1),
+        epoch: Epoch(1),
+        manifest: &m,
+        budget: base_budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[],
+        allow_systemv_amd64: false,
+        load_bias: 0x123,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    assert_eq!(
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
+        Err(MemError::UnalignedAddress(VirtAddr(0x123)))
     );
 
     // None of the rejected pre-checks allocated any frame or page-table root!

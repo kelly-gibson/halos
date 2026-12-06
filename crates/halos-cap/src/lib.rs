@@ -29,4 +29,5 @@ pub mod token;
 pub use cspace::*;
 pub use domain::*;
 pub use error::*;
+pub use sha256::sha256;
 pub use token::*;

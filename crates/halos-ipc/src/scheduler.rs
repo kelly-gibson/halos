@@ -1,6 +1,6 @@
-//! Kernel `ProcessTable`, BORE-ready bounded `RunQueue`, stackless proactive
-//! state-0 poll driver, exact-once `KernelEvent` queue, and bidirectional
-//! cross-table invariant auditor.
+//! Kernel `ProcessTable`, deterministic O(1) `BitmapRunQueue` scheduler,
+//! stackless proactive state-0 poll driver, exact-once `KernelEvent` queue,
+//! and bidirectional cross-table invariant auditor.
 //!
 //! Implements `EXEC-MODEL-SPEC v0.5.0 §4.2–§4.4` and `SENTINEL-SPEC v0.5.0
 //! §5.3, §6.2–§6.3`.
@@ -13,12 +13,17 @@ use halos_abi::{
 use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapError, CapSecret};
 
 use crate::audit::AuditRing;
-use crate::endpoint::{EndpointTable, EvictedWaiters, IpcMessage, RecvOutcome, SendOutcome};
+use crate::endpoint::{
+    EndpointTable, EvictedWaiters, IpcCaller, IpcMessage, RecvOutcome, SendOutcome,
+};
 use crate::error::{InvariantError, IpcError};
 
 /// System upper bound on concurrently live processes in [`ProcessTable`] and
-/// [`RunQueue`].
+/// [`BitmapRunQueue`].
 pub const MAX_PROCESSES: usize = 64;
+
+/// Number of fixed scheduler priority levels (`0` = highest, `63` = lowest).
+pub const NUM_PRIORITIES: usize = 64;
 
 /// Power-of-two capacity of the kernel's overwriting [`AuditRing`] of
 /// [`TraceRecord`] entries (`SENTINEL §4.4, §8`).
@@ -26,8 +31,16 @@ pub const KERNEL_AUDIT_CAP: usize = 64;
 
 /// Power-of-two capacity of Sentinel-Core's exact-once [`KernelEvent`] queue
 /// (`SENTINEL §6.3`).
-pub const KERNEL_EVENT_QUEUE_CAP: usize = 64;
+pub const KERNEL_EVENT_QUEUE_CAP: usize = 128;
 
+const _: () = assert!(
+    NUM_PRIORITIES == 64,
+    "NUM_PRIORITIES must match the 64-bit BitmapRunQueue bitmap"
+);
+const _: () = assert!(
+    MAX_PROCESSES <= u8::MAX as usize,
+    "MAX_PROCESSES must fit in u8 intrusive queue indices"
+);
 const _: () = assert!(
     KERNEL_EVENT_QUEUE_CAP > 0 && KERNEL_EVENT_QUEUE_CAP.is_power_of_two(),
     "KERNEL_EVENT_QUEUE_CAP must be a non-zero power of two"
@@ -53,6 +66,54 @@ pub mod trace_event {
     pub const PROCESS_RESUMED: u32 = 13;
     pub const PROCESS_YIELDED: u32 = 14;
     pub const ENDPOINT_CLOSED: u32 = 15;
+    pub const PROCESS_PRIORITY_CHANGED: u32 = 16;
+}
+
+/// Fixed scheduler priority level (`0` = highest, `63` = lowest).
+///
+/// Out-of-range levels (`>= NUM_PRIORITIES`) are structurally unrepresentable
+/// via [`Priority::new`]. Ordering matches urgency: `HIGHEST < DEFAULT < LOWEST`.
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct Priority(u8);
+
+impl Priority {
+    /// Highest scheduling priority (`0`).
+    pub const HIGHEST: Self = Self(0);
+    /// Default scheduling priority (`32`).
+    pub const DEFAULT: Self = Self(32);
+    /// Lowest scheduling priority (`63`).
+    pub const LOWEST: Self = Self(63);
+
+    /// Construct a valid [`Priority`] in `0..64`, returning `None` for any
+    /// out-of-range level.
+    #[inline]
+    pub const fn new(level: u8) -> Option<Self> {
+        if (level as usize) < NUM_PRIORITIES {
+            Some(Self(level))
+        } else {
+            None
+        }
+    }
+
+    /// Raw priority level in `0..64`.
+    #[inline]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+
+    /// Array index in `0..NUM_PRIORITIES`.
+    #[inline]
+    pub const fn as_index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl Default for Priority {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Kernel execution & lifecycle state of a process in [`ProcessTable`].
@@ -62,7 +123,7 @@ pub enum ProcessState {
     ShellReserved,
     /// `ConstructAddressSpace` committed; ready for `ActivateProcess`.
     Constructed,
-    /// Admitted to the scheduler [`RunQueue`] waiting for dispatch.
+    /// Admitted to the scheduler [`BitmapRunQueue`] waiting for dispatch.
     Runnable,
     /// Currently executing on a CPU core (single execution context per process).
     Running,
@@ -86,6 +147,18 @@ impl ProcessState {
     }
 }
 
+/// Read-only snapshot of one live process for `OpSelector::QueryProcessTable`
+/// and Sentinel-Core recovery reconciliation (`SENTINEL §6.3`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ProcessSnapshot {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub domain: DomainId,
+    pub state: ProcessState,
+    pub priority: Priority,
+    pub entry_endpoint: Option<EndpointId>,
+}
+
 /// Per-process kernel control block stored inside [`ProcessTable`].
 #[derive(Clone, Debug)]
 pub struct ProcessEntry {
@@ -93,6 +166,7 @@ pub struct ProcessEntry {
     pub epoch: Epoch,
     pub domain: DomainId,
     pub state: ProcessState,
+    pub priority: Priority,
     pub cspace: CSpace,
     pub exec: Option<ExecModel>,
     pub resume: Option<ResumeContext>,
@@ -171,12 +245,31 @@ impl ProcessTable {
 
     /// Look up a live process and validate its [`Epoch`].
     pub fn get_live(&self, pid: ProcessId, epoch: Epoch) -> Result<&ProcessEntry, IpcError> {
-        let idx = self.find_live_idx(pid).ok_or(IpcError::ProcessNotFound)?;
-        let entry = self.slots[idx].as_ref().ok_or(IpcError::ProcessNotFound)?;
-        if entry.epoch != epoch {
-            return Err(IpcError::StaleEpoch);
+        Ok(self.find_live_checked(pid, epoch)?.1)
+    }
+
+    /// Copy read-only snapshots of all live (non-`Destroyed`) processes into
+    /// `out`, returning the exact number of snapshots written.
+    pub fn snapshot_processes(&self, out: &mut [ProcessSnapshot]) -> usize {
+        let mut written = 0usize;
+        for entry in self.slots.iter().flatten() {
+            if !entry.state.is_live() {
+                continue;
+            }
+            if written >= out.len() {
+                break;
+            }
+            out[written] = ProcessSnapshot {
+                pid: entry.pid,
+                epoch: entry.epoch,
+                domain: entry.domain,
+                state: entry.state,
+                priority: entry.priority,
+                entry_endpoint: entry.entry_endpoint,
+            };
+            written += 1;
         }
-        Ok(entry)
+        written
     }
 
     /// Mutably look up a live process and validate its [`Epoch`].
@@ -185,35 +278,33 @@ impl ProcessTable {
         pid: ProcessId,
         epoch: Epoch,
     ) -> Result<&mut ProcessEntry, IpcError> {
+        let (idx, _) = self.find_live_checked(pid, epoch)?;
+        self.slots[idx].as_mut().ok_or(IpcError::ProcessNotFound)
+    }
+
+    fn find_live_checked(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<(usize, &ProcessEntry), IpcError> {
         let idx = self.find_live_idx(pid).ok_or(IpcError::ProcessNotFound)?;
-        let entry = self.slots[idx].as_mut().ok_or(IpcError::ProcessNotFound)?;
+        let entry = self.slots[idx].as_ref().ok_or(IpcError::ProcessNotFound)?;
         if entry.epoch != epoch {
             return Err(IpcError::StaleEpoch);
         }
-        Ok(entry)
+        Ok((idx, entry))
     }
 
     fn find_slot_by_pid(&self, pid: ProcessId) -> Option<usize> {
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot
-                && entry.pid == pid
-            {
-                return Some(idx);
-            }
-        }
-        None
+        self.slots
+            .iter()
+            .position(|slot| matches!(slot, Some(entry) if entry.pid == pid))
     }
 
     fn find_live_idx(&self, pid: ProcessId) -> Option<usize> {
-        for (idx, slot) in self.slots.iter().enumerate() {
-            if let Some(entry) = slot
-                && entry.pid == pid
-                && entry.state.is_live()
-            {
-                return Some(idx);
-            }
-        }
-        None
+        self.slots
+            .iter()
+            .position(|slot| matches!(slot, Some(entry) if entry.pid == pid && entry.state.is_live()))
     }
 
     #[inline]
@@ -222,37 +313,54 @@ impl ProcessTable {
     }
 }
 
-/// One runnable process queued in [`RunQueue`].
+/// One runnable process slot returned when dequeuing or removing from
+/// [`BitmapRunQueue`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct RunEntry {
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub enqueue_seq: u64,
+    pub slot: usize,
+    pub priority: Priority,
 }
 
-/// Bounded scheduler run queue (`MAX_PROCESSES = 64`) with monotonic
-/// `enqueue_seq: u64` FIFO tie-breaking and BORE-compatible score selection.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct RunNode {
+    priority: Priority,
+    prev: Option<u8>,
+    next: Option<u8>,
+}
+
+/// Deterministic O(1) 64-level bitmap priority run queue (`NUM_PRIORITIES = 64`).
+///
+/// - Bit `p` of `bitmap` is `1` iff priority level `p` (`0` = highest, `63` = lowest)
+///   is non-empty.
+/// - Per-priority FIFO queues are intrusive doubly-linked index lists over
+///   `nodes[slot]`, indexed directly by process-table slot (`0..MAX_PROCESSES`).
+/// - `enqueue`, `dequeue` (`bitmap.trailing_zeros()`), and `remove_slot` are all
+///   strictly O(1) with zero floating-point, zero heuristics, and zero allocation.
 #[derive(Clone, Debug)]
-pub struct RunQueue {
-    entries: [Option<RunEntry>; MAX_PROCESSES],
+pub struct BitmapRunQueue {
+    bitmap: u64,
+    head: [Option<u8>; NUM_PRIORITIES],
+    tail: [Option<u8>; NUM_PRIORITIES],
+    nodes: [Option<RunNode>; MAX_PROCESSES],
     len: usize,
-    next_seq: u64,
 }
 
-impl Default for RunQueue {
+impl Default for BitmapRunQueue {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RunQueue {
-    /// Create an empty [`RunQueue`].
+impl BitmapRunQueue {
+    /// Construct an empty [`BitmapRunQueue`].
     #[inline]
     pub const fn new() -> Self {
         Self {
-            entries: [None; MAX_PROCESSES],
+            bitmap: 0,
+            head: [None; NUM_PRIORITIES],
+            tail: [None; NUM_PRIORITIES],
+            nodes: [None; MAX_PROCESSES],
             len: 0,
-            next_seq: 1,
         }
     }
 
@@ -268,82 +376,174 @@ impl RunQueue {
         self.len == 0
     }
 
-    /// Enqueue `(pid, epoch)` with a fresh monotonic `enqueue_seq`.
-    pub fn push(&mut self, pid: ProcessId, epoch: Epoch) -> Result<u64, IpcError> {
-        if self.find_idx(pid).is_some() {
+    /// Raw 64-bit active-priority occupancy bitmap (bit `p` = priority `p`).
+    #[inline]
+    pub const fn bitmap(&self) -> u64 {
+        self.bitmap
+    }
+
+    /// Highest currently non-empty [`Priority`] in O(1), or `None` if empty.
+    #[inline]
+    pub const fn highest_priority(&self) -> Option<Priority> {
+        if self.bitmap == 0 {
+            None
+        } else {
+            Priority::new(self.bitmap.trailing_zeros() as u8)
+        }
+    }
+
+    /// Append `slot` to the FIFO tail of `priority` in O(1).
+    pub fn enqueue(&mut self, slot: usize, priority: Priority) -> Result<(), IpcError> {
+        if slot >= MAX_PROCESSES {
+            return Err(IpcError::RunQueueFull);
+        }
+        if self.nodes[slot].is_some() {
             return Err(IpcError::ProcessAlreadyExists);
         }
-        let free_idx = self
-            .entries
-            .iter()
-            .position(|slot| slot.is_none())
-            .ok_or(IpcError::RunQueueFull)?;
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.wrapping_add(1);
-        self.entries[free_idx] = Some(RunEntry {
-            pid,
-            epoch,
-            enqueue_seq: seq,
+
+        let p = priority.as_index();
+        let slot_u8 = slot as u8;
+        let prev = self.tail[p];
+
+        self.nodes[slot] = Some(RunNode {
+            priority,
+            prev,
+            next: None,
         });
-        self.len += 1;
-        Ok(seq)
-    }
 
-    /// Pop the highest-priority runnable entry according to `score_fn`
-    /// (**lowest score wins**), breaking ties strictly FIFO by `enqueue_seq`.
-    pub fn pop_next<F>(&mut self, score_fn: F) -> Option<RunEntry>
-    where
-        F: Fn(ProcessId, Epoch) -> u64,
-    {
-        let mut best: Option<(usize, u64, u64)> = None;
-        for (idx, slot) in self.entries.iter().enumerate() {
-            let Some(entry) = slot else {
-                continue;
-            };
-            let score = score_fn(entry.pid, entry.epoch);
-            let replace = match best {
-                None => true,
-                Some((_, best_score, best_seq)) => {
-                    score < best_score || (score == best_score && entry.enqueue_seq < best_seq)
+        match prev {
+            Some(prev_idx) => {
+                if let Some(prev_node) = &mut self.nodes[prev_idx as usize] {
+                    prev_node.next = Some(slot_u8);
                 }
+            }
+            None => self.head[p] = Some(slot_u8),
+        }
+        self.tail[p] = Some(slot_u8);
+        self.bitmap |= 1u64 << p;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Pop the oldest runnable process slot from the highest non-empty priority
+    /// level in O(1) via `bitmap.trailing_zeros()`.
+    pub fn dequeue(&mut self) -> Option<RunEntry> {
+        if self.bitmap == 0 {
+            return None;
+        }
+        let p = self.bitmap.trailing_zeros() as usize;
+        let head_idx = self.head[p]? as usize;
+        self.remove_slot(head_idx)
+    }
+
+    /// Unlink and return the queued entry at `slot` in O(1).
+    pub fn remove_slot(&mut self, slot: usize) -> Option<RunEntry> {
+        if slot >= MAX_PROCESSES {
+            return None;
+        }
+        let node = self.nodes[slot].take()?;
+        let p = node.priority.as_index();
+
+        match node.prev {
+            Some(prev_idx) => {
+                if let Some(prev_node) = &mut self.nodes[prev_idx as usize] {
+                    prev_node.next = node.next;
+                }
+            }
+            None => self.head[p] = node.next,
+        }
+
+        match node.next {
+            Some(next_idx) => {
+                if let Some(next_node) = &mut self.nodes[next_idx as usize] {
+                    next_node.prev = node.prev;
+                }
+            }
+            None => self.tail[p] = node.prev,
+        }
+
+        if self.head[p].is_none() {
+            self.bitmap &= !(1u64 << p);
+        }
+
+        self.len -= 1;
+        Some(RunEntry {
+            slot,
+            priority: node.priority,
+        })
+    }
+
+    /// Returns `true` if `slot` is currently queued (O(1)).
+    #[inline]
+    pub const fn contains_slot(&self, slot: usize) -> bool {
+        slot < MAX_PROCESSES && self.nodes[slot].is_some()
+    }
+
+    /// Audit every internal bitmap, head/tail, doubly-linked symmetry,
+    /// acyclicity, orphan-node, and length invariant of this [`BitmapRunQueue`].
+    pub fn verify_invariants(&self) -> Result<(), InvariantError> {
+        let mut visited = [false; MAX_PROCESSES];
+        let mut traversed = 0usize;
+
+        for p in 0..NUM_PRIORITIES {
+            let bit_set = (self.bitmap & (1u64 << p)) != 0;
+            let (head_u8, tail_u8) = match (bit_set, self.head[p], self.tail[p]) {
+                (false, None, None) => continue,
+                (true, Some(h), Some(t)) => (h, t),
+                _ => return Err(InvariantError::RunQueueBitmapMismatch(p as u8)),
             };
-            if replace {
-                best = Some((idx, score, entry.enqueue_seq));
+
+            let mut cur = head_u8;
+            let mut expected_prev: Option<u8> = None;
+            loop {
+                let idx = cur as usize;
+                if idx >= MAX_PROCESSES || visited[idx] {
+                    return Err(InvariantError::RunQueueLinkCorrupt(p as u8));
+                }
+                visited[idx] = true;
+                traversed += 1;
+
+                let Some(node) = self.nodes[idx] else {
+                    return Err(InvariantError::RunQueueLinkCorrupt(p as u8));
+                };
+                if node.priority.as_index() != p || node.prev != expected_prev {
+                    return Err(InvariantError::RunQueueLinkCorrupt(p as u8));
+                }
+
+                match node.next {
+                    Some(next_u8) => {
+                        expected_prev = Some(cur);
+                        cur = next_u8;
+                    }
+                    None => {
+                        if cur != tail_u8 {
+                            return Err(InvariantError::RunQueueLinkCorrupt(p as u8));
+                        }
+                        break;
+                    }
+                }
             }
         }
-        let (best_idx, _, _) = best?;
-        let entry = self.entries[best_idx].take()?;
-        self.len -= 1;
-        Some(entry)
-    }
 
-    /// Remove `pid` from the run queue if present.
-    pub fn remove(&mut self, pid: ProcessId) -> Option<RunEntry> {
-        let idx = self.find_idx(pid)?;
-        let entry = self.entries[idx].take()?;
-        self.len -= 1;
-        Some(entry)
-    }
-
-    /// Returns `true` if `pid` is currently queued.
-    pub fn contains(&self, pid: ProcessId) -> bool {
-        self.find_idx(pid).is_some()
-    }
-
-    fn find_idx(&self, pid: ProcessId) -> Option<usize> {
-        for (idx, slot) in self.entries.iter().enumerate() {
-            if let Some(entry) = slot
-                && entry.pid == pid
-            {
-                return Some(idx);
+        let mut occupied = 0usize;
+        for (idx, slot) in self.nodes.iter().enumerate() {
+            if let Some(node) = slot {
+                if !visited[idx] {
+                    return Err(InvariantError::RunQueueLinkCorrupt(node.priority.as_u8()));
+                }
+                occupied += 1;
             }
         }
-        None
+
+        if traversed != self.len || occupied != self.len {
+            return Err(InvariantError::RunQueueCountDrift);
+        }
+        Ok(())
     }
 
     #[inline]
-    fn entries_raw(&self) -> &[Option<RunEntry>; MAX_PROCESSES] {
-        &self.entries
+    fn nodes_raw(&self) -> &[Option<RunNode>; MAX_PROCESSES] {
+        &self.nodes
     }
 }
 
@@ -400,18 +600,12 @@ impl KernelEventQueue {
         if self.len > KERNEL_EVENT_QUEUE_CAP || self.head >= KERNEL_EVENT_QUEUE_CAP {
             return false;
         }
-        let mut occupied = 0usize;
-        for slot in &self.buf {
-            if slot.is_some() {
-                occupied += 1;
-            }
-        }
+        let occupied = self.buf.iter().filter(|slot| slot.is_some()).count();
         if occupied != self.len {
             return false;
         }
         for i in 0..self.len {
-            let idx = (self.head + i) & KERNEL_EVENT_QUEUE_MASK;
-            if self.buf[idx].is_none() {
+            if self.buf[(self.head + i) & KERNEL_EVENT_QUEUE_MASK].is_none() {
                 return false;
             }
         }
@@ -420,12 +614,12 @@ impl KernelEventQueue {
 }
 
 /// Integrated fixed-capacity kernel IPC, process table, stackless proactive
-/// poll driver, scheduler run queue, audit ring, and Sentinel-Core event queue.
+/// poll driver, O(1) bitmap run queue, audit ring, and Sentinel-Core event queue.
 #[derive(Clone, Debug)]
 pub struct KernelRuntime {
     authority: CapAuthority,
     processes: ProcessTable,
-    run_queue: RunQueue,
+    run_queue: BitmapRunQueue,
     endpoints: EndpointTable,
     audit: AuditRing<TraceRecord, KERNEL_AUDIT_CAP>,
     events: KernelEventQueue,
@@ -446,7 +640,7 @@ impl KernelRuntime {
         Self {
             authority,
             processes: ProcessTable::new(),
-            run_queue: RunQueue::new(),
+            run_queue: BitmapRunQueue::new(),
             endpoints: EndpointTable::new(),
             audit: AuditRing::new(),
             events: KernelEventQueue::new(),
@@ -466,9 +660,9 @@ impl KernelRuntime {
         &self.processes
     }
 
-    /// Borrow the kernel [`RunQueue`].
+    /// Borrow the kernel O(1) [`BitmapRunQueue`].
     #[inline]
-    pub const fn run_queue(&self) -> &RunQueue {
+    pub const fn run_queue(&self) -> &BitmapRunQueue {
         &self.run_queue
     }
 
@@ -503,6 +697,72 @@ impl KernelRuntime {
         self.events.len()
     }
 
+    /// Copy read-only snapshots of all live processes into `out`, backing
+    /// `OpSelector::QueryProcessTable` for Sentinel-Core recovery reconciliation.
+    #[inline]
+    pub fn snapshot_processes(&self, out: &mut [ProcessSnapshot]) -> usize {
+        self.processes.snapshot_processes(out)
+    }
+
+    /// Replace the kernel capability secret key before any live processes or
+    /// open endpoints exist (e.g., during early boot entropy reseeding).
+    pub fn reseed_secret(&mut self, secret: CapSecret) -> Result<(), IpcError> {
+        if self.processes.live_count() != 0 || self.endpoints.open_count() != 0 {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        self.authority.reseed_secret(secret);
+        Ok(())
+    }
+
+    /// Borrow a live process's authoritative [`CSpace`] under its current epoch.
+    pub fn cspace(&self, pid: ProcessId, epoch: Epoch) -> Result<&CSpace, IpcError> {
+        Ok(&self.processes.get_live(pid, epoch)?.cspace)
+    }
+
+    /// Mutably borrow a live process's authoritative [`CSpace`] under its
+    /// current epoch so the unified kernel PCB shares one `CSpace`.
+    pub fn cspace_mut(&mut self, pid: ProcessId, epoch: Epoch) -> Result<&mut CSpace, IpcError> {
+        Ok(&mut self.processes.get_live_mut(pid, epoch)?.cspace)
+    }
+
+    /// Simultaneously borrow `&CapAuthority` and a live process's `&mut CSpace`
+    /// without cloning `CapSecret` onto the kernel stack.
+    pub fn authority_and_cspace_mut(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<(&CapAuthority, &mut CSpace), IpcError> {
+        let cspace = &mut self.processes.get_live_mut(pid, epoch)?.cspace;
+        Ok((&self.authority, cspace))
+    }
+
+    /// Atomically replace a live process's [`CSpace`] preserving explicit slot
+    /// indices after verifying every occupied slot against [`CapAuthority`].
+    pub fn rebind_process_cspace(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        cspace: &CSpace,
+    ) -> Result<usize, IpcError> {
+        let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
+        for (_, entry) in cspace.iter() {
+            let verified = self.classify_cap(entry.cap)?;
+            if verified.kind != entry.kind {
+                return Err(IpcError::Cap(CapError::KindMismatch));
+            }
+        }
+        let count = cspace.len();
+        if let Some(entry_mut) = &mut self.processes.slots[idx] {
+            entry_mut.cspace = cspace.clone();
+        }
+        self.log_trace(
+            trace_event::CAPABILITIES_REBOUND,
+            TraceLevel::Info,
+            &[pid.0, epoch.0, count as u64],
+        );
+        Ok(count)
+    }
+
     /// Create a strictly domain-scoped IPC endpoint.
     pub fn create_endpoint(
         &mut self,
@@ -526,7 +786,7 @@ impl KernelRuntime {
     }
 
     /// Close an endpoint and transition all evicted parked waiters back to
-    /// `Runnable` on the scheduler [`RunQueue`].
+    /// `Runnable` on the scheduler [`BitmapRunQueue`].
     pub fn close_endpoint(&mut self, id: EndpointId) -> Result<EvictedWaiters, IpcError> {
         let evicted = self.endpoints.close_endpoint(id)?;
         self.wake_evicted_waiters(&evicted);
@@ -539,7 +799,7 @@ impl KernelRuntime {
     }
 
     /// Close every endpoint belonging to `domain` and wake all evicted parked
-    /// waiters cleanly back onto the scheduler [`RunQueue`].
+    /// waiters cleanly back onto the scheduler [`BitmapRunQueue`].
     pub fn teardown_domain_endpoints(&mut self, domain: DomainId) -> EvictedWaiters {
         let evicted = self.endpoints.teardown_domain_endpoints(domain);
         self.wake_evicted_waiters(&evicted);
@@ -558,8 +818,7 @@ impl KernelRuntime {
         pid: ProcessId,
         epoch: Epoch,
     ) -> Result<Option<IpcMessage>, IpcError> {
-        let proc_entry = self.processes.get_live_mut(pid, epoch)?;
-        Ok(proc_entry.delivered_msg.take())
+        Ok(self.processes.get_live_mut(pid, epoch)?.delivered_msg.take())
     }
 
     // ── Normative Lifecycle Operations (SENTINEL §5.3, EXEC-MODEL §4.2–§4.4) ──
@@ -604,16 +863,14 @@ impl KernelRuntime {
         };
 
         let mut cspace = CSpace::new();
-        for &cap in initial_caps {
-            let entry = self.classify_cap(cap)?;
-            cspace.insert(entry)?;
-        }
+        self.install_caps(&mut cspace, initial_caps)?;
 
         self.processes.slots[target_idx] = Some(ProcessEntry {
             pid,
             epoch,
             domain,
             state: ProcessState::ShellReserved,
+            priority: Priority::DEFAULT,
             cspace,
             exec: None,
             resume: None,
@@ -654,32 +911,28 @@ impl KernelRuntime {
             return Err(IpcError::CapacityExceeded);
         }
 
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        let entry = self.processes.slots[idx]
-            .as_ref()
-            .ok_or(IpcError::ProcessNotFound)?;
-        if entry.epoch != epoch {
-            return Err(IpcError::StaleEpoch);
-        }
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
         if entry.state != ProcessState::ShellReserved {
             return Err(IpcError::InvalidStateTransition);
         }
 
-        // Stage capability installation atomically before mutating the slot.
-        let mut staged_cspace = entry.cspace.clone();
-        for &cap in install_caps {
-            let cap_entry = self.classify_cap(cap)?;
-            staged_cspace.insert(cap_entry)?;
-        }
+        // Stage capability installation atomically before mutating the slot;
+        // skip the 2 KiB CSpace clone when no new caps are being installed.
+        let staged_cspace = if install_caps.is_empty() {
+            None
+        } else {
+            let mut staged = entry.cspace.clone();
+            self.install_caps(&mut staged, install_caps)?;
+            Some(staged)
+        };
 
         let mut wired_endpoints = [EndpointId(0); MAX_INSTALL_ENDPOINTS];
         wired_endpoints[..ipc_endpoints.len()].copy_from_slice(ipc_endpoints);
 
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.cspace = staged_cspace;
+            if let Some(cspace) = staged_cspace {
+                entry_mut.cspace = cspace;
+            }
             entry_mut.exec = Some(exec);
             entry_mut.resume = Some(resume);
             entry_mut.ipc_endpoints = wired_endpoints;
@@ -700,36 +953,52 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Validate `Constructed`, store `entry_endpoint`, transition to `Runnable`,
-    /// and **for stackless arms unconditionally enqueue one proactive state-0
-    /// poll** (`EXEC-MODEL §4.3`: first poll is NOT gated on an incoming message;
-    /// `entry_endpoint` is only where the first `endpoint_recv` parks).
+    /// Activate a `Constructed` process preserving its current [`Priority`]
+    /// (which defaults to [`Priority::DEFAULT`] in `create_process_shell`, or
+    /// any priority configured via `set_priority` prior to activation),
+    /// enqueuing one unconditional proactive state-0 poll for stackless arms
+    /// (`EXEC-MODEL §4.3`).
     pub fn activate_process(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
         entry_endpoint: EndpointId,
     ) -> Result<(), IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        let is_stackless = {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if entry.state != ProcessState::Constructed {
-                return Err(IpcError::InvalidStateTransition);
-            }
-            matches!(entry.exec, Some(ExecModel::Stackless { .. }))
-        };
+        self.activate_inner(pid, epoch, entry_endpoint, None)
+    }
 
-        self.run_queue.push(pid, epoch)?;
+    /// Validate `Constructed`, assign `priority`, store `entry_endpoint`,
+    /// transition to `Runnable` on [`BitmapRunQueue`] in O(1), and **for
+    /// stackless arms unconditionally enqueue one proactive state-0 poll**
+    /// (`EXEC-MODEL §4.3`).
+    pub fn activate_process_with_priority(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        entry_endpoint: EndpointId,
+        priority: Priority,
+    ) -> Result<(), IpcError> {
+        self.activate_inner(pid, epoch, entry_endpoint, Some(priority))
+    }
+
+    fn activate_inner(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        entry_endpoint: EndpointId,
+        override_priority: Option<Priority>,
+    ) -> Result<(), IpcError> {
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
+        if entry.state != ProcessState::Constructed {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        let is_stackless = matches!(entry.exec, Some(ExecModel::Stackless { .. }));
+        let priority = override_priority.unwrap_or(entry.priority);
+
+        self.run_queue.enqueue(idx, priority)?;
 
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
+            entry_mut.priority = priority;
             entry_mut.entry_endpoint = Some(entry_endpoint);
             entry_mut.proactive_state0_pending = is_stackless;
             entry_mut.state = ProcessState::Runnable;
@@ -743,83 +1012,107 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Pop the highest-priority (lowest score, FIFO `enqueue_seq` tie-break)
-    /// runnable process, transitioning `Runnable -> Running` and returning
-    /// `(pid, epoch, ResumeContext, is_proactive_state0)`.
-    pub fn dispatch_next<F>(&mut self, score_fn: F) -> Option<(ProcessId, Epoch, ResumeContext, bool)>
-    where
-        F: Fn(ProcessId, Epoch) -> u64,
-    {
-        let run_entry = self.run_queue.pop_next(score_fn)?;
-        let idx = self.processes.find_live_idx(run_entry.pid)?;
-        let (resume, is_proactive_state0) = {
-            let proc_mut = self.processes.slots[idx].as_mut()?;
+    /// Update a live process's scheduler [`Priority`].
+    ///
+    /// If currently `Runnable`, atomically moves the process to the FIFO tail
+    /// of the new priority queue in O(1). If `ParkedOnEndpoint`, updates its
+    /// wait-queue priority immediately. Rejects `Faulted` processes.
+    pub fn set_priority(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        priority: Priority,
+    ) -> Result<(), IpcError> {
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
+        if entry.state == ProcessState::Faulted {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        let (state, prev_priority) = (entry.state, entry.priority);
+
+        if prev_priority == priority {
+            return Ok(());
+        }
+
+        match state {
+            ProcessState::Runnable => {
+                self.run_queue.remove_slot(idx);
+                self.run_queue.enqueue(idx, priority)?;
+            }
+            ProcessState::ParkedOnEndpoint(_) => {
+                self.endpoints.set_waiter_priority(pid, priority);
+            }
+            _ => {}
+        }
+
+        if let Some(entry_mut) = &mut self.processes.slots[idx] {
+            entry_mut.priority = priority;
+        }
+        self.log_trace(
+            trace_event::PROCESS_PRIORITY_CHANGED,
+            TraceLevel::Trace,
+            &[
+                pid.0,
+                epoch.0,
+                prev_priority.as_u8() as u64,
+                priority.as_u8() as u64,
+            ],
+        );
+        Ok(())
+    }
+
+    /// Pop the highest-priority (lowest [`Priority`] level, strict per-level
+    /// FIFO) runnable process in O(1), transitioning `Runnable -> Running` and
+    /// returning `(pid, epoch, ResumeContext, is_proactive_state0)`.
+    pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+        let run_entry = self.run_queue.dequeue()?;
+        let (pid, epoch, resume, is_proactive_state0) = {
+            let proc_mut = self.processes.slots[run_entry.slot].as_mut()?;
+            if proc_mut.state != ProcessState::Runnable {
+                return None;
+            }
             let resume = proc_mut.resume?;
             let is_proactive_state0 = proc_mut.proactive_state0_pending;
             proc_mut.proactive_state0_pending = false;
             proc_mut.state = ProcessState::Running;
-            (resume, is_proactive_state0)
+            (proc_mut.pid, proc_mut.epoch, resume, is_proactive_state0)
         };
 
         self.log_trace(
             trace_event::PROCESS_DISPATCHED,
             TraceLevel::Trace,
-            &[run_entry.pid.0, run_entry.epoch.0, is_proactive_state0 as u64],
+            &[
+                pid.0,
+                epoch.0,
+                is_proactive_state0 as u64,
+                run_entry.priority.as_u8() as u64,
+            ],
         );
-        Some((run_entry.pid, run_entry.epoch, resume, is_proactive_state0))
+        Some((pid, epoch, resume, is_proactive_state0))
     }
 
-    /// Cooperatively yield a `Running` process back to `Runnable` on the
-    /// scheduler [`RunQueue`] (`OpSelector::Yield`).
+    /// Cooperatively yield a `Running` process back to the FIFO tail of its
+    /// priority queue in O(1) (`OpSelector::Yield`), providing natural
+    /// round-robin scheduling within each priority level.
     pub fn yield_running(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if entry.state != ProcessState::Running {
-                return Err(IpcError::InvalidStateTransition);
-            }
-        }
-        self.run_queue.push(pid, epoch)?;
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.state = ProcessState::Runnable;
-        }
-        self.log_trace(
+        self.requeue_from_state(
+            pid,
+            epoch,
+            ProcessState::Running,
             trace_event::PROCESS_YIELDED,
             TraceLevel::Trace,
-            &[pid.0, epoch.0],
-        );
-        Ok(())
+        )
     }
 
     /// Suspend a `Running`, `Runnable`, or `ParkedOnEndpoint` process
     /// (`SENTINEL §5.3` `SuspendProcess`).
     pub fn suspend_process(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        let prev_state = {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            entry.state
-        };
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
+        let prev_state = entry.state;
 
         match prev_state {
             ProcessState::Running => {}
             ProcessState::Runnable => {
-                self.run_queue.remove(pid);
+                self.run_queue.remove_slot(idx);
             }
             ProcessState::ParkedOnEndpoint(_) => {
                 self.endpoints.remove_waiter_by_pid(pid);
@@ -838,39 +1131,22 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Resume a `Suspended` process back onto the scheduler [`RunQueue`].
+    /// Resume a `Suspended` process back onto the FIFO tail of its priority
+    /// queue in [`BitmapRunQueue`] in O(1).
     pub fn resume_suspended(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if entry.state != ProcessState::Suspended {
-                return Err(IpcError::InvalidStateTransition);
-            }
-        }
-        self.run_queue.push(pid, epoch)?;
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.state = ProcessState::Runnable;
-        }
-        self.log_trace(
+        self.requeue_from_state(
+            pid,
+            epoch,
+            ProcessState::Suspended,
             trace_event::PROCESS_RESUMED,
             TraceLevel::Info,
-            &[pid.0, epoch.0],
-        );
-        Ok(())
+        )
     }
 
     /// Execute `endpoint_recv` on behalf of a currently `Running` process.
     ///
     /// If the target endpoint's mailbox is empty and `mode == RecvMode::Blocking`,
-    /// parks `(pid, epoch)` in the endpoint wait queue and transitions
+    /// parks `(pid, epoch, priority)` in the endpoint wait queue and transitions
     /// `Running -> ParkedOnEndpoint(ep)`.
     pub fn park_on_recv(
         &mut self,
@@ -879,31 +1155,20 @@ impl KernelRuntime {
         slot: CapSlot,
         mode: RecvMode,
     ) -> Result<RecvOutcome, IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-
-        let (ep_id, outcome) = {
-            let proc_ref = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if proc_ref.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if proc_ref.state != ProcessState::Running {
-                return Err(IpcError::InvalidStateTransition);
-            }
-            self.endpoints.recv_with_endpoint(
-                &self.authority,
-                &proc_ref.cspace,
-                proc_ref.domain,
-                pid,
-                epoch,
-                slot,
-                mode,
-            )?
+        let (idx, proc_ref) = self.processes.find_live_checked(pid, epoch)?;
+        if proc_ref.state != ProcessState::Running {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        let caller = IpcCaller {
+            cspace: &proc_ref.cspace,
+            domain: proc_ref.domain,
+            pid,
+            epoch,
+            priority: proc_ref.priority,
         };
+        let (ep_id, outcome) =
+            self.endpoints
+                .recv_with_endpoint(&self.authority, caller, slot, mode)?;
 
         match outcome {
             RecvOutcome::Parked => {
@@ -933,48 +1198,31 @@ impl KernelRuntime {
     /// currently `Running` sender.
     ///
     /// If a receiver is parked on the target endpoint, atomically removes the
-    /// selected waiter (lowest `score_fn`, FIFO `enqueue_seq` tie-break),
-    /// delivers the message to its pending buffer, and transitions it
-    /// `ParkedOnEndpoint -> Runnable` on the [`RunQueue`].
-    pub fn send_message<F>(
+    /// highest-priority (strict FIFO `enqueue_seq` tie-break) waiter, delivers
+    /// the message to its pending buffer, and transitions it
+    /// `ParkedOnEndpoint -> Runnable` on [`BitmapRunQueue`] in O(1).
+    pub fn send_message(
         &mut self,
         sender_pid: ProcessId,
         sender_epoch: Epoch,
         slot: CapSlot,
         tag: u32,
         payload: &[u8],
-        score_fn: F,
-    ) -> Result<SendOutcome, IpcError>
-    where
-        F: Fn(ProcessId, Epoch) -> u64,
-    {
-        let sender_idx = self
-            .processes
-            .find_live_idx(sender_pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-
-        let outcome = {
-            let sender_ref = self.processes.slots[sender_idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if sender_ref.epoch != sender_epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if sender_ref.state != ProcessState::Running {
-                return Err(IpcError::InvalidStateTransition);
-            }
-            self.endpoints.send(
-                &self.authority,
-                &sender_ref.cspace,
-                sender_ref.domain,
-                sender_pid,
-                sender_epoch,
-                slot,
-                tag,
-                payload,
-                score_fn,
-            )?
+    ) -> Result<SendOutcome, IpcError> {
+        let (_, sender_ref) = self.processes.find_live_checked(sender_pid, sender_epoch)?;
+        if sender_ref.state != ProcessState::Running {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        let caller = IpcCaller {
+            cspace: &sender_ref.cspace,
+            domain: sender_ref.domain,
+            pid: sender_pid,
+            epoch: sender_epoch,
+            priority: sender_ref.priority,
         };
+        let outcome = self
+            .endpoints
+            .send(&self.authority, caller, slot, tag, payload)?;
 
         match outcome {
             SendOutcome::DeliveredToWaiter {
@@ -986,9 +1234,11 @@ impl KernelRuntime {
                     && let Some(waiter_mut) = &mut self.processes.slots[waiter_idx]
                     && waiter_mut.epoch == woken_epoch
                 {
+                    let priority = waiter_mut.priority;
                     waiter_mut.state = ProcessState::Runnable;
                     waiter_mut.delivered_msg = Some(msg);
-                    let _ = self.run_queue.push(woken_pid, woken_epoch);
+                    let res = self.run_queue.enqueue(waiter_idx, priority);
+                    debug_assert!(res.is_ok(), "woken waiter slot must not already be queued");
                 }
                 self.log_trace(
                     trace_event::PROCESS_WOKEN,
@@ -1011,7 +1261,7 @@ impl KernelRuntime {
     /// Report a hardware or capability fault for `(pid, epoch)` (`SENTINEL §6.3`).
     ///
     /// Immediately purges the offending process from BOTH the scheduler
-    /// [`RunQueue`] AND any [`EndpointTable`] wait queue, marks it
+    /// [`BitmapRunQueue`] (O(1)) AND any [`EndpointTable`] wait queue, marks it
     /// [`ProcessState::Faulted`] while preserving address-space metadata for
     /// inspection, and enqueues an exact-once [`KernelEvent::Fault`] for
     /// Sentinel-Core. Zero further instructions can execute.
@@ -1023,27 +1273,15 @@ impl KernelRuntime {
         ip: u64,
         timestamp: u64,
     ) -> Result<FaultNotification, IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-            if entry.state == ProcessState::Faulted || entry.fault_reported {
-                return Err(IpcError::AlreadyFaulted);
-            }
-        }
-        if self.events.is_full() {
-            return Err(IpcError::EventQueueFull);
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
+        if entry.state == ProcessState::Faulted || entry.fault_reported {
+            return Err(IpcError::AlreadyFaulted);
         }
 
-        // Purge from scheduler and endpoint wait queues immediately.
-        self.run_queue.remove(pid);
+        // Unconditionally isolate and record the faulting process BEFORE
+        // pushing to the Sentinel-Core event queue (SENTINEL §6.3): even if the
+        // event queue is full, zero further instructions may execute.
+        self.run_queue.remove_slot(idx);
         self.endpoints.remove_waiter_by_pid(pid);
 
         let notif = FaultNotification {
@@ -1062,14 +1300,14 @@ impl KernelRuntime {
             entry_mut.last_fault = Some(notif);
         }
 
-        self.events.push(KernelEvent::Fault(notif))?;
-
         self.audit.push(TraceRecord::new(
             trace_event::PROCESS_FAULTED,
             TraceLevel::Error,
             timestamp,
             &[pid.0, epoch.0, fault_kind as u64, ip],
         ));
+
+        self.events.push(KernelEvent::Fault(notif))?;
         Ok(notif)
     }
 
@@ -1084,24 +1322,10 @@ impl KernelRuntime {
         epoch: Epoch,
         new_caps: &[Capability],
     ) -> Result<usize, IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-        }
+        let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
 
         let mut staged = CSpace::new();
-        for &cap in new_caps {
-            let cap_entry = self.classify_cap(cap)?;
-            staged.insert(cap_entry)?;
-        }
+        self.install_caps(&mut staged, new_caps)?;
         let count = staged.len();
 
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
@@ -1116,25 +1340,14 @@ impl KernelRuntime {
         Ok(count)
     }
 
-    /// Tear down `(pid, epoch)`: immediately removes it from [`RunQueue`] and
-    /// any [`EndpointTable`] wait queue, clears its [`CSpace`], and marks it
-    /// [`ProcessState::Destroyed`] (preserving its epoch watermark so only a
-    /// strictly newer epoch may reuse `pid`).
+    /// Tear down `(pid, epoch)`: immediately removes it from [`BitmapRunQueue`]
+    /// (O(1)) and any [`EndpointTable`] wait queue, clears its [`CSpace`], and
+    /// marks it [`ProcessState::Destroyed`] (preserving its epoch watermark so
+    /// only a strictly newer epoch may reuse `pid`).
     pub fn destroy_process(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let idx = self
-            .processes
-            .find_live_idx(pid)
-            .ok_or(IpcError::ProcessNotFound)?;
-        {
-            let entry = self.processes.slots[idx]
-                .as_ref()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if entry.epoch != epoch {
-                return Err(IpcError::StaleEpoch);
-            }
-        }
+        let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
 
-        self.run_queue.remove(pid);
+        self.run_queue.remove_slot(idx);
         self.endpoints.remove_waiter_by_pid(pid);
 
         if let Some(entry_mut) = &mut self.processes.slots[idx] {
@@ -1143,6 +1356,7 @@ impl KernelRuntime {
             entry_mut.resume = None;
             entry_mut.entry_endpoint = None;
             entry_mut.ipc_endpoint_count = 0;
+            entry_mut.priority = Priority::DEFAULT;
             entry_mut.proactive_state0_pending = false;
             entry_mut.delivered_msg = None;
             entry_mut.fault_reported = false;
@@ -1162,26 +1376,27 @@ impl KernelRuntime {
     // ── Bidirectional Cross-Table Invariant Auditor ──────────────────────────
 
     /// Verify every structural and bidirectional bijection invariant across
-    /// `ProcessTable`, `EndpointTable`, `RunQueue`, `KernelEventQueue`, and
-    /// `AuditRing`:
+    /// `ProcessTable`, `EndpointTable`, `BitmapRunQueue`, `KernelEventQueue`,
+    /// and `AuditRing`:
     ///
     /// - Zero duplicate live PIDs and zero duplicate `EndpointId`s.
     /// - Exact bijection between active endpoint waiters and live processes in
-    ///   `ProcessState::ParkedOnEndpoint(ep)` with matching `Epoch`.
+    ///   `ProcessState::ParkedOnEndpoint(ep)` with matching `Epoch` & `Priority`.
     /// - No endpoint simultaneously has queued messages and parked waiters.
-    /// - Exact bijection between [`RunQueue`] entries and live processes in
-    ///   `ProcessState::Runnable` with matching `Epoch` (no `Faulted`,
-    ///   `Destroyed`, or `ParkedOnEndpoint` process can ever appear in `RunQueue`).
+    /// - Complete [`BitmapRunQueue`] bitmap/head/tail/doubly-linked/acyclic
+    ///   audit AND exact slot-for-slot bijection with `ProcessState::Runnable`
+    ///   processes with matching `Epoch` & `Priority`.
     /// - Every `Destroyed` process has an empty `CSpace`; every `Faulted`
     ///   process has its recorded `FaultNotification`.
     pub fn verify_invariants(&self) -> Result<(), InvariantError> {
-        // 1. AuditRing and KernelEventQueue internal consistency.
+        // 1. AuditRing, KernelEventQueue, and BitmapRunQueue internal structure.
         if !self.audit.is_structurally_valid() {
             return Err(InvariantError::AuditRingCorrupt);
         }
         if !self.events.is_structurally_valid() {
             return Err(InvariantError::EventQueueCorrupt);
         }
+        self.run_queue.verify_invariants()?;
 
         // 2. EndpointTable uniqueness & closed-endpoint cleanliness.
         let ep_slots = self.endpoints.endpoints_raw();
@@ -1222,7 +1437,6 @@ impl KernelRuntime {
             }
             live_counted += 1;
 
-            // Zero duplicate live PIDs.
             for slot_j in proc_slots.iter().skip(i + 1) {
                 if let Some(p_j) = slot_j
                     && p_j.state.is_live()
@@ -1232,7 +1446,6 @@ impl KernelRuntime {
                 }
             }
 
-            // State-specific metadata consistency.
             match p_i.state {
                 ProcessState::ShellReserved => {
                     if p_i.exec.is_some() || p_i.resume.is_some() {
@@ -1243,12 +1456,10 @@ impl KernelRuntime {
                 | ProcessState::Runnable
                 | ProcessState::Running
                 | ProcessState::ParkedOnEndpoint(_)
-                | ProcessState::Suspended => {
-                    match (p_i.exec, p_i.resume) {
-                        (Some(exec), Some(resume)) if exec_matches_resume(exec, resume) => {}
-                        _ => return Err(InvariantError::InvalidProcessMetadata(p_i.pid)),
-                    }
-                }
+                | ProcessState::Suspended => match (p_i.exec, p_i.resume) {
+                    (Some(exec), Some(resume)) if exec_matches_resume(exec, resume) => {}
+                    _ => return Err(InvariantError::InvalidProcessMetadata(p_i.pid)),
+                },
                 ProcessState::Faulted => {
                     if !p_i.fault_reported || p_i.last_fault.is_none() {
                         return Err(InvariantError::FaultedProcessMissingRecord(p_i.pid));
@@ -1269,8 +1480,7 @@ impl KernelRuntime {
             return Err(InvariantError::LiveProcessCountDrift);
         }
 
-        // 4. Forward check: every active endpoint waiter -> open endpoint + live
-        //    ParkedOnEndpoint(ep) process with matching epoch, zero duplicates.
+        // 4. Endpoint waiter bijection: every active waiter <-> ParkedOnEndpoint(ep).
         let waiter_slots = self.endpoints.waiters_raw();
         let mut active_waiters = 0usize;
         for (i, w_slot) in waiter_slots.iter().enumerate() {
@@ -1308,13 +1518,15 @@ impl KernelRuntime {
             if proc_entry.state != ProcessState::ParkedOnEndpoint(w.endpoint) {
                 return Err(InvariantError::WaiterStateMismatch(w.pid));
             }
+            if proc_entry.priority != w.priority {
+                return Err(InvariantError::WaiterPriorityMismatch(w.pid));
+            }
         }
 
         if active_waiters != self.endpoints.active_waiter_count() {
             return Err(InvariantError::WaiterCountDrift);
         }
 
-        // Per-endpoint cached waiter count check.
         for ep in ep_slots.iter().flatten() {
             let actual = waiter_slots
                 .iter()
@@ -1326,14 +1538,17 @@ impl KernelRuntime {
             }
         }
 
-        // Reverse check: every ParkedOnEndpoint(ep) process appears exactly once
-        // in `ep`'s wait queue with matching epoch.
         for p in proc_slots.iter().flatten() {
             if let ProcessState::ParkedOnEndpoint(ep) = p.state {
                 let matches = waiter_slots
                     .iter()
                     .flatten()
-                    .filter(|w| w.pid == p.pid && w.endpoint == ep && w.epoch == p.epoch)
+                    .filter(|w| {
+                        w.pid == p.pid
+                            && w.endpoint == ep
+                            && w.epoch == p.epoch
+                            && w.priority == p.priority
+                    })
                     .count();
                 if matches != 1 {
                     return Err(InvariantError::ParkedProcessMissingFromWaitQueue(p.pid));
@@ -1344,33 +1559,27 @@ impl KernelRuntime {
             return Err(InvariantError::WaiterCountDrift);
         }
 
-        // 5. Forward check: every RunQueue entry -> live Runnable process with
-        //    matching epoch, zero duplicates.
-        let rq_slots = self.run_queue.entries_raw();
+        // 5. BitmapRunQueue bijection: every queued node[slot] <-> live Runnable
+        //    ProcessTable[slot] with matching priority.
+        let rq_nodes = self.run_queue.nodes_raw();
         let mut active_rq = 0usize;
-        for (i, r_slot) in rq_slots.iter().enumerate() {
-            let Some(r) = r_slot else {
+        for (slot_idx, node_slot) in rq_nodes.iter().enumerate() {
+            let Some(node) = node_slot else {
                 continue;
             };
             active_rq += 1;
 
-            for other_slot in rq_slots.iter().skip(i + 1) {
-                if let Some(other) = other_slot
-                    && other.pid == r.pid
-                {
-                    return Err(InvariantError::DuplicateRunQueuePid(r.pid));
-                }
-            }
-
-            let proc_entry = self
-                .processes
-                .get(r.pid)
-                .ok_or(InvariantError::RunQueueProcessMissing(r.pid))?;
-            if proc_entry.epoch != r.epoch {
-                return Err(InvariantError::RunQueueEpochMismatch(r.pid));
-            }
+            let proc_entry = proc_slots[slot_idx]
+                .as_ref()
+                .filter(|p| p.state.is_live())
+                .ok_or(InvariantError::RunQueueProcessMissing(ProcessId(
+                    slot_idx as u64,
+                )))?;
             if proc_entry.state != ProcessState::Runnable {
-                return Err(InvariantError::RunQueueStateMismatch(r.pid));
+                return Err(InvariantError::RunQueueStateMismatch(proc_entry.pid));
+            }
+            if proc_entry.priority != node.priority {
+                return Err(InvariantError::RunQueuePriorityMismatch(proc_entry.pid));
             }
         }
 
@@ -1378,15 +1587,16 @@ impl KernelRuntime {
             return Err(InvariantError::RunQueueCountDrift);
         }
 
-        // Reverse check: every Runnable process appears exactly once in RunQueue.
-        for p in proc_slots.iter().flatten() {
+        for (slot_idx, proc_slot) in proc_slots.iter().enumerate() {
+            let Some(p) = proc_slot else {
+                continue;
+            };
             if p.state == ProcessState::Runnable {
-                let matches = rq_slots
-                    .iter()
-                    .flatten()
-                    .filter(|r| r.pid == p.pid && r.epoch == p.epoch)
-                    .count();
-                if matches != 1 {
+                let matched = matches!(
+                    rq_nodes[slot_idx],
+                    Some(node) if node.priority == p.priority
+                );
+                if !matched {
                     return Err(InvariantError::RunnableProcessMissingFromRunQueue(p.pid));
                 }
             }
@@ -1400,6 +1610,27 @@ impl KernelRuntime {
 
     // ── Internal Helpers ─────────────────────────────────────────────────────
 
+    fn requeue_from_state(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        expected: ProcessState,
+        event_id: u32,
+        level: TraceLevel,
+    ) -> Result<(), IpcError> {
+        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
+        if entry.state != expected {
+            return Err(IpcError::InvalidStateTransition);
+        }
+        let priority = entry.priority;
+        self.run_queue.enqueue(idx, priority)?;
+        if let Some(entry_mut) = &mut self.processes.slots[idx] {
+            entry_mut.state = ProcessState::Runnable;
+        }
+        self.log_trace(event_id, level, &[pid.0, epoch.0]);
+        Ok(())
+    }
+
     fn wake_evicted_waiters(&mut self, evicted: &EvictedWaiters) {
         for &(pid, epoch) in evicted.as_slice() {
             if let Some(idx) = self.processes.find_live_idx(pid)
@@ -1407,10 +1638,20 @@ impl KernelRuntime {
                 && entry_mut.epoch == epoch
                 && matches!(entry_mut.state, ProcessState::ParkedOnEndpoint(_))
             {
+                let priority = entry_mut.priority;
                 entry_mut.state = ProcessState::Runnable;
-                let _ = self.run_queue.push(pid, epoch);
+                let res = self.run_queue.enqueue(idx, priority);
+                debug_assert!(res.is_ok(), "evicted waiter slot must not already be queued");
             }
         }
+    }
+
+    fn install_caps(&self, target: &mut CSpace, caps: &[Capability]) -> Result<(), IpcError> {
+        for &cap in caps {
+            let entry = self.classify_cap(cap)?;
+            target.insert(entry)?;
+        }
+        Ok(())
     }
 
     fn classify_cap(&self, cap: Capability) -> Result<CSpaceEntry, IpcError> {

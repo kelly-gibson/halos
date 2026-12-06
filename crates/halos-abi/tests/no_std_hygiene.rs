@@ -146,6 +146,7 @@ fn region_attrs_const_bitflags() {
     assert!(truncated.contains(RegionAttrs::GUARD));
     assert!(truncated.contains(RegionAttrs::TLS));
     assert!(truncated.contains(RegionAttrs::HEAP));
+    assert_eq!(truncated, RegionAttrs::ALL_KNOWN);
     assert_eq!(truncated.bits(), 0b11_1111);
     assert_eq!(RegionAttrs::from_bits(1 << 31), None);
     assert_eq!(RegionAttrs::from_bits(truncated.bits()), Some(truncated));
@@ -216,8 +217,10 @@ fn syscall_selectors_and_trace_record() {
     assert!(OpSelector::SuspendProcess.is_privileged());
     assert!(OpSelector::DestroyProcess.is_privileged());
     assert!(OpSelector::RebindCapabilities.is_privileged());
+    assert!(OpSelector::QueryProcessTable.is_privileged());
 
     assert_eq!(OpSelector::from_u64(0x101), Some(OpSelector::ConstructAddressSpace));
+    assert_eq!(OpSelector::from_u64(0x106), Some(OpSelector::QueryProcessTable));
     assert_eq!(OpSelector::from_u64(0x999), None);
     assert_eq!(RecvMode::from_u64(0), Some(RecvMode::NonBlocking));
     assert_eq!(RecvMode::from_u64(1), Some(RecvMode::Blocking));
@@ -235,7 +238,7 @@ fn syscall_selectors_and_trace_record() {
     assert_eq!(fref.region, RegionId(3));
 }
 
-#[cfg(feature = "privileged")]
+#[cfg(feature = "manifest")]
 #[test]
 fn privileged_surface_helpers_and_conversions() {
     use core::convert::TryFrom;

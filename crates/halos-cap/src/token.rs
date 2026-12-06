@@ -204,6 +204,16 @@ impl CapAuthority {
         Self { secret }
     }
 
+    /// Replace the kernel-private 256-bit secret key.
+    ///
+    /// Callers must ensure no live capabilities authenticated under the
+    /// previous key remain active (e.g., during early boot before processes or
+    /// endpoints exist).
+    #[inline]
+    pub fn reseed_secret(&mut self, secret: CapSecret) {
+        self.secret = secret;
+    }
+
     // ── Memory Capabilities (HALOS-MEMORY §6) ──────────────────────────────
 
     /// Mint an authenticated 128-bit memory capability for `(region, epoch, rights)`.
@@ -330,6 +340,26 @@ impl CapAuthority {
         })
     }
 
+    /// Perform constant-time subject, low-32 epoch, and monotonic rights
+    /// verification on an already MAC-verified [`AuthorityGrant`].
+    pub fn verify_decoded_authority(
+        grant: &AuthorityGrant,
+        expected_subject: u64,
+        live_epoch: Epoch,
+        required: CapClass,
+    ) -> Result<(), CapError> {
+        if !ct_eq_u64(grant.subject, expected_subject) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !required.is_subset_of(grant.class) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(())
+    }
+
     /// Perform O(1) constant-time validation of a non-memory authority
     /// capability against `(expected_subject, live_epoch, required)`.
     pub fn validate_authority(
@@ -340,15 +370,7 @@ impl CapAuthority {
         required: CapClass,
     ) -> Result<AuthorityGrant, CapError> {
         let grant = self.decode_authority(cap)?;
-        if !ct_eq_u64(grant.subject, expected_subject) {
-            return Err(CapError::TargetMismatch);
-        }
-        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
-            return Err(CapError::StaleEpoch);
-        }
-        if !required.is_subset_of(grant.class) {
-            return Err(CapError::InsufficientRights);
-        }
+        Self::verify_decoded_authority(&grant, expected_subject, live_epoch, required)?;
         Ok(AuthorityGrant {
             subject: grant.subject,
             class: grant.class,

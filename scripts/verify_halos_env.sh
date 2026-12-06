@@ -1,74 +1,75 @@
 #!/usr/bin/env bash
-# 4-tier HALOS local dev verification harness:
-#   Tier 1: Host `cargo test` (unit + hidden adversarial suites)
-#   Tier 2: `cargo clippy -- -D warnings`
-#   Tier 3: Bare-metal `#![no_std]` cross-check (`--target x86_64-halos.json -Z build-std=core,compiler_builtins`)
-#   Tier 4: `cargo +nightly miri test` (UB / pointer provenance / atomic ordering audit)
+# Portable 5-gate HALOS v0.5.0 local verification harness:
+#   1. Host workspace unit + adversarial tests (`crates/Cargo.toml`)
+#   2. Workspace + root PVH kernel Clippy (`-D warnings`)
+#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`) + isolated feature-gate checks
+#   4. Miri UB / provenance / atomic ordering audit (`halos-rt --features kernel-frame-alloc`)
+#   5. Bare-metal Xen PVH kernel build + QEMU KVM/TCG `kernel-test`
 set -euo pipefail
-export PATH="/home/kellz/.cargo/bin:$PATH"
 
-DEV_DIR="/mnt/9904TB/dev/halos-dev"
-TARGET_JSON="$DEV_DIR/x86_64-halos.json"
-HOST_TRIPLE="x86_64-unknown-linux-gnu"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
 
-echo "=== [KERNEL] Bare-metal HALOS Xen PVH (x86_64-halos.json + QEMU KVM) ==="
-(cd "$DEV_DIR" && cargo +nightly kernel-build && cargo +nightly kernel-test)
-echo "  KERNEL BUILD + QEMU PVH TESTS: PASS"
+if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
+  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+fi
 
-echo ""
-echo "=== [REFERENCE] crates/halos-rt (user v0.5.0 spike) ==="
-(
-  cd "$DEV_DIR/crates/halos-rt"
-  cargo +nightly test --target "$HOST_TRIPLE" -q
-  echo "  halos-rt host test : PASS"
-  cargo +nightly clippy --target "$HOST_TRIPLE" --lib -q -- -D warnings
-  echo "  halos-rt clippy    : PASS"
-  cargo +nightly check -q -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -Z json-target-spec --target "$TARGET_JSON"
-  echo "  halos-rt no_std    : PASS"
-  MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test --target "$HOST_TRIPLE" -q
-  echo "  halos-rt miri      : PASS (0 UB, 0 data races)"
-)
+HOST_TRIPLE="${HALOS_HOST_TRIPLE:-$(rustc -vV | awk '/host:/ {print $2}')}"
+WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
+
+echo "=== [1/5] Workspace Host Tests (crates/Cargo.toml) ==="
+cargo +nightly test \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target "$HOST_TRIPLE" \
+  --workspace \
+  -- --test-threads=1
 
 echo ""
-echo "=== [CANDIDATES] S2.2-beta, S2.2-alpha, and Kimi K3.1 Pro ==="
-for cdir in "$DEV_DIR"/candidates/*; do
-  [ -f "$cdir/Cargo.toml" ] || continue
-  cname=$(basename "$cdir")
-  echo ""
-  echo "--- Candidate: $cname ---"
-  (
-    cd "$cdir"
-    if cargo +nightly test --target "$HOST_TRIPLE" -q -- --test-threads=1; then
-      echo "  [T1 host+adv test] PASS"
-    else
-      echo "  [T1 host+adv test] FAIL"
-    fi
-    if cargo +nightly clippy --target "$HOST_TRIPLE" --lib -q -- -D warnings 2>/tmp/clippy_"$cname".err; then
-      echo "  [T2 clippy -D W]   PASS"
-    else
-      echo "  [T2 clippy -D W]   WARN ($(grep -c 'error:' /tmp/clippy_"$cname".err || true) diagnostics)"
-    fi
-    if grep -q 'no_std' src/lib.rs 2>/dev/null; then
-      if cargo +nightly check -q -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem -Z json-target-spec --target "$TARGET_JSON" 2>/tmp/nostd_"$cname".err; then
-        echo "  [T3 x86_64-halos]  PASS (true bare-metal #![no_std])"
-      else
-        echo "  [T3 x86_64-halos]  FAIL ($(head -n 3 /tmp/nostd_"$cname".err | tr '\n' ' '))"
-      fi
-    else
-      echo "  [T3 x86_64-halos]  N/A (std crate — needs #![no_std] port)"
-    fi
-  )
-done
+echo "=== [2/5] Workspace & Root Kernel Clippy (-D warnings) ==="
+cargo +nightly clippy \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target "$HOST_TRIPLE" \
+  --workspace \
+  --all-targets \
+  -- -D warnings
+cargo +nightly clippy \
+  --target x86_64-halos.json \
+  -Z build-std=core,compiler_builtins \
+  -Z build-std-features=compiler-builtins-mem \
+  --all-targets \
+  -- -D warnings
 
 echo ""
-echo "=== [T4 MIRI] Running Miri on pure #![no_std] candidates ==="
-for cname in s22_beta_region_vfs s22_alpha_berth_elf64 s22_alpha_process_arena; do
-  cdir="$DEV_DIR/candidates/$cname"
-  [ -f "$cdir/Cargo.toml" ] || continue
-  echo "--- Miri: $cname ---"
-  if (cd "$cdir" && MIRIFLAGS="-Zmiri-ignore-leaks -Zmiri-disable-isolation" cargo +nightly miri test --target "$HOST_TRIPLE" --tests -q 2>/tmp/miri_"$cname".err); then
-    echo "  [T4 miri --tests]  PASS"
-  else
-    echo "  [T4 miri --tests]  FAIL ($(tail -n 6 /tmp/miri_"$cname".err | tr '\n' ' '))"
-  fi
-done
+echo "=== [3/5] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  --workspace
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  -p halos-abi --no-default-features
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  -p halos-berth
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  -p halos-rt --no-default-features
+
+echo ""
+echo "=== [4/5] Miri Audit (halos-rt --features kernel-frame-alloc) ==="
+MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  -p halos-rt \
+  --features kernel-frame-alloc \
+  --target "$HOST_TRIPLE"
+
+echo ""
+echo "=== [5/5] Bare-Metal Xen PVH Kernel Build & QEMU Tests ==="
+cargo +nightly kernel-build
+cargo +nightly kernel-test
+
+echo ""
+echo "ALL 5 HALOS VERIFICATION GATES PASSED."

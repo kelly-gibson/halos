@@ -17,11 +17,12 @@ use halos_abi::{
     MAX_REGIONS, ProcessId, Protection, RegionId, ResourceBudget,
     ResumeContext, StartHandle, VirtAddr,
 };
-use halos_cap::{CapAuthority, CapClass, CapError, CapSecret};
+use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapClass, CapError, CapSecret};
 use halos_mem::{
-    ConstructRequest, MemError, PageMapper, ProcessMemoryTable, SoftwarePageMapper,
-    construct_address_space, construct_address_space_with_bounds, decode_auxv_handle,
-    read_frame_header, read_start_record, read_virt_bytes,
+    ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper, ProcessMemoryTable,
+    SoftwareMapping, SoftwarePageMapper, StagedFrame, USER_VA_LIMIT, construct_address_space,
+    construct_address_space_with_staging, decode_auxv_handle, read_frame_header,
+    read_start_record, read_virt_bytes,
 };
 use halos_rt::{FrameAllocator, parse_start_record};
 
@@ -130,9 +131,14 @@ fn verify_stackless_end_to_end(
         install_caps: &[rodata_cap],
         ipc_endpoints: &[EndpointId(77), EndpointId(88)],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
 
-    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0)
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
         .expect("stackless construction succeeds");
 
     // Expected physical frames: 1 (.text) + 1 (.rodata) + 2 (.data+BSS) + 2 (HEAP) = 6 frames.
@@ -250,29 +256,27 @@ fn verify_stackless_end_to_end(
 
     // 5. Verify O(1) capability validation in CSpace.
     let heap_grant = proc_mem
-        .validate_memory_cap(&auth, CapSlot(0), heap_reg.id, Protection::ReadWrite)
+        .validate_memory_cap(&cspace, &auth, CapSlot(0), heap_reg.id, Protection::ReadWrite)
         .expect("slot 0 grants RW on HEAP");
     assert_eq!(heap_grant.epoch, epoch);
     assert_eq!(
-        proc_mem.validate_memory_cap(&auth, CapSlot(0), heap_reg.id, Protection::ReadExecute),
+        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(0), heap_reg.id, Protection::ReadExecute),
         Err(MemError::Cap(CapError::InsufficientRights))
     );
     let ro_grant = proc_mem
-        .validate_memory_cap(&auth, CapSlot(3), RegionId(1), Protection::ReadOnly)
+        .validate_memory_cap(&cspace, &auth, CapSlot(3), RegionId(1), Protection::ReadOnly)
         .expect("slot 3 grants RO on rodata");
     assert_eq!(ro_grant.region, RegionId(1));
     assert_eq!(
-        proc_mem.validate_memory_cap(&auth, CapSlot(3), RegionId(1), Protection::ReadWrite),
+        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(3), RegionId(1), Protection::ReadWrite),
         Err(MemError::Cap(CapError::InsufficientRights))
     );
 
     // Validate wired endpoint slots via CSpace directly.
-    proc_mem
-        .cspace
+    cspace
         .validate_slot_authority(&auth, CapSlot(1), 77, epoch, CapClass::ENDPOINT_RECV)
         .expect("endpoint 77 bound in slot 1");
-    proc_mem
-        .cspace
+    cspace
         .validate_slot_authority(&auth, CapSlot(2), 88, epoch, CapClass::ENDPOINT_SEND)
         .expect("endpoint 88 bound in slot 2");
 
@@ -376,9 +380,14 @@ fn verify_stackful_end_to_end(
         install_caps: &[],
         ipc_endpoints: &[EndpointId(901)],
         allow_systemv_amd64: allow_sysv,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
 
-    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0)
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
         .expect("stackful construction succeeds");
 
     // Expected physical frames: 1 (.text) + 0 (GUARD!) + 2 (STACK) + 1 (TLS) + 1 (HEAP) = 5 frames!
@@ -399,7 +408,7 @@ fn verify_stackful_end_to_end(
         "GUARD page must have zero physical frame mapped"
     );
     assert_eq!(
-        proc_mem.validate_memory_cap(&auth, CapSlot(0), guard.id, Protection::ReadOnly),
+        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(0), guard.id, Protection::ReadOnly),
         Err(MemError::GuardRegionAccess(guard.id))
     );
 
@@ -566,12 +575,12 @@ fn cross_page_8byte_relocation_with_negative_addend_and_overflow_rejection() {
         })
         .unwrap();
 
-    // Cross-page Relative64 at 0x2FFC with negative i64 addend: 0x2FFC + (-0x2FC) = 0x2D00!
+    // 1. ET_EXEC (`load_bias == 0`): Relative64 computes `B + A = 0 + addend` across page boundary `0x2FFC`.
     manifest
         .push_relocation(Relocation {
             at_virt_addr: 0x2FFC,
             kind: RelocationKind::Relative64,
-            addend: -0x2FC,
+            addend: 0x0040_2D00,
         })
         .unwrap();
     // Absolute64 at 0x3010 with positive 64-bit addend:
@@ -598,15 +607,20 @@ fn cross_page_8byte_relocation_with_negative_addend_and_overflow_rejection() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
 
-    construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0)
-        .expect("cross-page relocation succeeds");
+    let mut cspace = CSpace::new();
+    construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
+        .expect("load_bias == 0 cross-page relocation succeeds");
 
     let proc_mem = table.get(pid, epoch).unwrap();
     let mut got_rel = [0u8; 8];
     read_virt_bytes(&mapper, &proc_mem.space.root, 0x2FFC, &mut got_rel).unwrap();
-    assert_eq!(u64::from_le_bytes(got_rel), 0x2D00);
+    assert_eq!(u64::from_le_bytes(got_rel), 0x0040_2D00);
 
     let mut got_abs = [0u8; 8];
     read_virt_bytes(&mapper, &proc_mem.space.root, 0x3010, &mut got_abs).unwrap();
@@ -617,32 +631,178 @@ fn cross_page_8byte_relocation_with_negative_addend_and_overflow_rejection() {
         .unwrap();
     assert_eq!(alloc.free_frame_count(), 32);
 
-    // Now test underflowing negative addend triggers RelocationOverflow + full rollback!
+    // 2. PIE/ASLR (`load_bias != 0`): segment mapping, entry point, AND cross-page B+A relocation
+    //    must ALL be shifted by `load_bias`!
+    let load_bias = 0x0000_0001_0000_0000u64;
+    let mut pie_manifest = manifest;
+    pie_manifest.epoch = Epoch(2);
+    pie_manifest.relocations[0] = Relocation {
+        at_virt_addr: 0x2FFC, // straddles biased 0x2000 | 0x3000
+        kind: RelocationKind::Relative64,
+        addend: -0x2FC,
+    };
+    pie_manifest.relocations[1] = Relocation {
+        at_virt_addr: 0x3008,
+        kind: RelocationKind::Relative64,
+        addend: 0x1234,
+    };
+    let pie_req = ConstructRequest {
+        pid,
+        epoch: Epoch(2),
+        manifest: &pie_manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[],
+        allow_systemv_amd64: false,
+        load_bias,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    let mut pie_cspace = CSpace::new();
+    let pie_resume =
+        construct_address_space(&pie_req, &mut table, &mut mapper, &alloc, &auth, &mut pie_cspace)
+            .expect("non-zero load_bias cross-page relocation succeeds");
+    {
+        let pm = table.get(pid, Epoch(2)).unwrap();
+        // Unbiased addresses must NOT be mapped; biased addresses MUST be mapped.
+        assert!(mapper.lookup(&pm.space.root, VirtAddr(0x1000)).is_none());
+        let (_, text_prot) = mapper
+            .lookup(&pm.space.root, VirtAddr((load_bias + 0x1000) as usize))
+            .expect("biased .text page mapped");
+        assert_eq!(text_prot, Protection::ReadExecute);
+
+        // Root FrameHeader poll_entry must carry `manifest.entry_point + load_bias`.
+        let ResumeContext::Stackless { frame } = pie_resume else {
+            panic!("expected stackless resume");
+        };
+        let heap = pm.heap_region().unwrap();
+        let hdr = read_frame_header(
+            &mapper,
+            &pm.space.root,
+            VirtAddr(heap.pages.start.as_usize() + frame.offset),
+        )
+        .unwrap();
+        assert_eq!(hdr.poll_entry, (load_bias + 0x1000) as usize);
+
+        let mut neg_bytes = [0u8; 8];
+        read_virt_bytes(&mapper, &pm.space.root, load_bias + 0x2FFC, &mut neg_bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(neg_bytes),
+            load_bias - 0x2FC,
+            "R_X86_64_RELATIVE must compute B + A at biased VA"
+        );
+        let mut pos_bytes = [0u8; 8];
+        read_virt_bytes(&mapper, &pm.space.root, load_bias + 0x3008, &mut pos_bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(pos_bytes), load_bias + 0x1234);
+    }
+    table
+        .destroy_process(pid, Epoch(2), &mut mapper, &alloc)
+        .unwrap();
+    assert_eq!(alloc.free_frame_count(), 32);
+
+    // 3. Underflowing negative addend (`B + A < 0`) triggers RelocationOverflow + full rollback!
     let mut bad_manifest = manifest;
-    bad_manifest.epoch = Epoch(2);
+    bad_manifest.epoch = Epoch(3);
     bad_manifest.relocations[0] = Relocation {
         at_virt_addr: 0x2FFC,
         kind: RelocationKind::Relative64,
-        addend: -0x5000, // 0x2FFC - 0x5000 < 0 -> i128 -> u64::try_from fails!
+        addend: -0x5000, // 0x4000 - 0x5000 < 0 -> i128 -> u64::try_from fails!
     };
     let bad_req = ConstructRequest {
         pid,
-        epoch: Epoch(2),
+        epoch: Epoch(3),
         manifest: &bad_manifest,
         budget,
         image_bytes: &image,
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0x4000,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
+    let mut bad_cspace = CSpace::new();
     assert_eq!(
-        construct_address_space(&bad_req, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&bad_req, &mut table, &mut mapper, &alloc, &auth, &mut bad_cspace),
         Err(MemError::RelocationOverflow { index: 0 })
     );
     assert_eq!(alloc.free_frame_count(), 32, "zero leaked frames on reloc overflow");
     assert_eq!(table.live_count(), 0);
     assert_eq!(mapper.active_roots(), 0);
     assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+
+    // 4. Relocation straddling TWO adjacent segments (`[0x1FFC, 0x2004)`) MUST be rejected
+    //    pre-allocation without claiming any frame or page-table root!
+    let mut straddle_manifest = ManifestBuf::new(
+        pid,
+        Epoch(3),
+        ProgramAbi::HalosNative {
+            root_frame_size: 64,
+            initial_state: 0,
+        },
+        0x1000,
+    );
+    straddle_manifest
+        .push_segment(Segment {
+            virt_addr: 0x1000,
+            file_size: 64,
+            mem_size: FRAME_SIZE as u64, // [0x1000, 0x2000)
+            source_offset: 0,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+    straddle_manifest
+        .push_segment(Segment {
+            virt_addr: 0x2000,
+            file_size: 0,
+            mem_size: FRAME_SIZE as u64, // [0x2000, 0x3000)
+            source_offset: 0,
+            perms: SegmentPerms::ReadWrite,
+        })
+        .unwrap();
+    straddle_manifest
+        .push_relocation(Relocation {
+            at_virt_addr: 0x1FFC, // straddles seg 0 | seg 1!
+            kind: RelocationKind::Absolute64,
+            addend: 0x1234,
+        })
+        .unwrap();
+    let straddle_req = ConstructRequest {
+        pid,
+        epoch: Epoch(3),
+        manifest: &straddle_manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[],
+        allow_systemv_amd64: false,
+        load_bias: 0x10000,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    let prev_destroyed = mapper.destroyed_roots();
+    assert_eq!(
+        construct_address_space(
+            &straddle_req,
+            &mut table,
+            &mut mapper,
+            &alloc,
+            &auth,
+            &mut bad_cspace,
+        ),
+        Err(MemError::RelocationTargetInvalid { index: 0 })
+    );
+    assert_eq!(
+        mapper.destroyed_roots(),
+        prev_destroyed,
+        "straddling relocation must fail in validate_request BEFORE creating a page-table root"
+    );
+    assert_eq!(alloc.free_frame_count(), 32);
+    assert_eq!(mapper.active_roots(), 0);
 }
 
 #[test]
@@ -680,8 +840,13 @@ fn rollback_atomicity_torture_oom_sweep_every_frame_count() {
             install_caps: &[],
             ipc_endpoints: &[EndpointId(1)],
             allow_systemv_amd64: false,
+            load_bias: 0,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_VA_LIMIT,
+            core: 0,
         };
-        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0);
+        let mut cspace = CSpace::new();
+        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace);
         assert_eq!(res, Err(MemError::OutOfFrames), "avail={avail} must OOM");
         assert_eq!(
             alloc.free_frame_count(),
@@ -705,8 +870,13 @@ fn rollback_atomicity_torture_oom_sweep_every_frame_count() {
             install_caps: &[],
             ipc_endpoints: &[EndpointId(1)],
             allow_systemv_amd64: false,
+            load_bias: 0,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_VA_LIMIT,
+            core: 0,
         };
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0)
+        let mut cspace = CSpace::new();
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
             .expect("exact frame count must succeed");
         assert_eq!(alloc.free_frame_count(), 0);
         table
@@ -761,8 +931,13 @@ fn rollback_atomicity_torture_oom_sweep_every_frame_count() {
             install_caps: &[],
             ipc_endpoints: &[],
             allow_systemv_amd64: false,
+            load_bias: 0,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_VA_LIMIT,
+            core: 0,
         };
-        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0);
+        let mut cspace = CSpace::new();
+        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace);
         assert_eq!(res, Err(MemError::OutOfFrames), "stackful avail={avail} must OOM");
         assert_eq!(
             alloc.free_frame_count(),
@@ -786,8 +961,13 @@ fn rollback_atomicity_torture_oom_sweep_every_frame_count() {
             install_caps: &[],
             ipc_endpoints: &[],
             allow_systemv_amd64: false,
+            load_bias: 0,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_VA_LIMIT,
+            core: 0,
         };
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, 0)
+        let mut cspace = CSpace::new();
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
             .expect("exact stackful frame count must succeed");
         assert_eq!(alloc.free_frame_count(), 0);
         table
@@ -858,9 +1038,14 @@ fn rollback_on_straddling_unmapped_relocation_va_exhaustion_and_cap_bind_failure
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
+    let mut cspace = CSpace::new();
     assert_eq!(
-        construct_address_space(&req_reloc, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req_reloc, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::RelocationTargetInvalid { index: 0 })
     );
     assert_eq!(alloc.free_frame_count(), 32);
@@ -896,19 +1081,14 @@ fn rollback_on_straddling_unmapped_relocation_va_exhaustion_and_cap_bind_failure
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        // Synth window of 2 pages fits GUARD (1) + STACK (1), then HEAP (1) exhausts VA!
+        synth_va_base: 0x4000_0000,
+        synth_va_limit: 0x4000_2000,
+        core: 0,
     };
-    // Synth window of 2 pages fits GUARD (1) + STACK (1), then HEAP (1) exhausts VA!
     assert_eq!(
-        construct_address_space_with_bounds(
-            &req_va,
-            &mut table,
-            &mut mapper,
-            &alloc,
-            &auth,
-            0,
-            0x4000_0000,
-            0x4000_2000,
-        ),
+        construct_address_space(&req_va, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::VirtualSpaceExhausted)
     );
     assert_eq!(alloc.free_frame_count(), 32);
@@ -935,9 +1115,13 @@ fn rollback_on_straddling_unmapped_relocation_va_exhaustion_and_cap_bind_failure
         install_caps: &[forged_cap],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req_forged, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req_forged, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::Cap(CapError::InvalidMac))
     );
     assert_eq!(alloc.free_frame_count(), 32);
@@ -956,9 +1140,13 @@ fn rollback_on_straddling_unmapped_relocation_va_exhaustion_and_cap_bind_failure
         install_caps: &[stale_cap],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
     assert_eq!(
-        construct_address_space(&req_stale, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req_stale, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
         Err(MemError::Cap(CapError::StaleEpoch))
     );
     assert_eq!(alloc.free_frame_count(), 32);
@@ -998,14 +1186,19 @@ fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
-    construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, 0).unwrap();
+    let mut cspace1 = CSpace::new();
+    construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, &mut cspace1).unwrap();
 
     let (old_heap_id, old_heap_token) = {
         let pm = table.get(pid, Epoch(1)).unwrap();
         let heap_id = pm.heap_region().unwrap().id;
-        let cap = pm.cspace.get(CapSlot(0)).unwrap().cap;
-        pm.validate_memory_cap(&auth, CapSlot(0), heap_id, Protection::ReadWrite)
+        let cap = cspace1.get(CapSlot(0)).unwrap().cap;
+        pm.validate_memory_cap(&cspace1, &auth, CapSlot(0), heap_id, Protection::ReadWrite)
             .expect("gen-1 cap valid in gen-1");
         pm.validate_memory_token(&auth, cap, heap_id, Protection::ReadWrite)
             .expect("gen-1 token valid in gen-1");
@@ -1020,8 +1213,9 @@ fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
     assert_eq!(alloc.free_frame_count(), 32);
 
     // Attempting to replay construction under retired Epoch(1) is rejected!
+    let mut replay_cs = CSpace::new();
     assert_eq!(
-        construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, 0),
+        construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, &mut replay_cs),
         Err(MemError::StaleEpoch {
             expected_min: Epoch(2),
             found: Epoch(1)
@@ -1040,8 +1234,13 @@ fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
         install_caps: &[],
         ipc_endpoints: &[],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
-    construct_address_space(&req2, &mut table, &mut mapper, &alloc, &auth, 0).unwrap();
+    let mut cspace2 = CSpace::new();
+    construct_address_space(&req2, &mut table, &mut mapper, &alloc, &auth, &mut cspace2).unwrap();
 
     let pm2 = table.get(pid, Epoch(2)).unwrap();
     assert!(table.get(pid, Epoch(1)).is_none());
@@ -1055,11 +1254,30 @@ fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
 
     // Fresh Epoch(2) CSpace slot validates in O(1).
     let fresh_grant = pm2
-        .validate_memory_cap(&auth, CapSlot(0), old_heap_id, Protection::ReadWrite)
+        .validate_memory_cap(&cspace2, &auth, CapSlot(0), old_heap_id, Protection::ReadWrite)
         .expect("fresh epoch-2 capability validates");
     assert_eq!(fresh_grant.epoch, Epoch(2));
 
-    // Final teardown restores 100% frames.
+    // abort_commit rolls back WITHOUT bumping next_epoch so Epoch(2) can be re-constructed!
+    table
+        .abort_commit(pid, Epoch(2), &mut mapper, &alloc)
+        .expect("abort_commit reclaims frames without advancing epoch");
+    assert_eq!(table.next_epoch(pid), Some(Epoch(2)));
+    assert_eq!(alloc.free_frame_count(), 32);
+    assert_eq!(mapper.active_roots(), 0);
+
+    let mut cspace2_retry = CSpace::new();
+    construct_address_space(
+        &req2,
+        &mut table,
+        &mut mapper,
+        &alloc,
+        &auth,
+        &mut cspace2_retry,
+    )
+    .expect("re-construct at same Epoch(2) succeeds after abort_commit");
+
+    // Final teardown restores 100% frames and bumps to Epoch(3).
     let next_epoch_3 = table
         .destroy_process(pid, Epoch(2), &mut mapper, &alloc)
         .unwrap();
@@ -1067,4 +1285,409 @@ fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
     assert_eq!(alloc.free_frame_count(), 32);
     assert_eq!(mapper.active_roots(), 0);
     assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+}
+
+/// Lightweight `#![no_std]` `PageMapper` supporting > 1,024 mappings without
+/// allocating 4+ MiB of frame byte arrays on the stack; keeps backing storage
+/// for the first `TRACKED_BYTES` physical frames so `StartRecord` / `FrameHeader`
+/// bytes are verified verbatim.
+struct SparseLargeRoot<const MAX_MAPPINGS: usize> {
+    entries: [Option<SoftwareMapping>; MAX_MAPPINGS],
+    count: usize,
+}
+
+struct SparseLargeMapper<const MAX_MAPPINGS: usize> {
+    backing: [[u8; FRAME_SIZE]; 4],
+    active_roots: usize,
+    leaked_mappings_on_destroy: usize,
+}
+
+impl<const MAX_MAPPINGS: usize> SparseLargeMapper<MAX_MAPPINGS> {
+    const fn new() -> Self {
+        Self {
+            backing: [[0u8; FRAME_SIZE]; 4],
+            active_roots: 0,
+            leaked_mappings_on_destroy: 0,
+        }
+    }
+}
+
+impl<const MAX_MAPPINGS: usize> PageMapper for SparseLargeMapper<MAX_MAPPINGS> {
+    type Root = SparseLargeRoot<MAX_MAPPINGS>;
+
+    fn create_root(&mut self) -> Result<Self::Root, MemError> {
+        self.active_roots += 1;
+        Ok(SparseLargeRoot {
+            entries: [None; MAX_MAPPINGS],
+            count: 0,
+        })
+    }
+
+    fn destroy_root(&mut self, root: Self::Root) {
+        self.leaked_mappings_on_destroy += root.count;
+        self.active_roots = self.active_roots.saturating_sub(1);
+    }
+
+    fn map_page(
+        &mut self,
+        root: &mut Self::Root,
+        virt: VirtAddr,
+        frame: halos_abi::PhysFrame,
+        prot: Protection,
+    ) -> Result<(), MemError> {
+        if !virt.is_page_aligned() {
+            return Err(MemError::UnalignedAddress(virt));
+        }
+        let mut free_slot = None;
+        for (i, slot) in root.entries.iter().enumerate() {
+            match slot {
+                Some(e) if e.virt == virt => return Err(MemError::AlreadyMapped(virt)),
+                Some(_) => {}
+                None if free_slot.is_none() => free_slot = Some(i),
+                None => {}
+            }
+        }
+        let idx = free_slot.ok_or(MemError::MapperCapacityExceeded)?;
+        root.entries[idx] = Some(SoftwareMapping { virt, frame, prot });
+        root.count += 1;
+        Ok(())
+    }
+
+    fn reseal_page(
+        &mut self,
+        root: &mut Self::Root,
+        virt: VirtAddr,
+        prot: Protection,
+    ) -> Result<(), MemError> {
+        for e in root.entries.iter_mut().flatten() {
+            if e.virt == virt {
+                e.prot = prot;
+                return Ok(());
+            }
+        }
+        Err(MemError::UnmappedAddress(virt))
+    }
+
+    fn unmap_page(
+        &mut self,
+        root: &mut Self::Root,
+        virt: VirtAddr,
+    ) -> Result<Option<halos_abi::PhysFrame>, MemError> {
+        for slot in root.entries.iter_mut() {
+            if let Some(e) = slot
+                && e.virt == virt
+            {
+                let frame = e.frame;
+                *slot = None;
+                root.count -= 1;
+                return Ok(Some(frame));
+            }
+        }
+        Ok(None)
+    }
+
+    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(halos_abi::PhysFrame, Protection)> {
+        root.entries
+            .iter()
+            .flatten()
+            .find(|e| e.virt == virt)
+            .map(|e| (e.frame, e.prot))
+    }
+
+    fn write_frame(
+        &mut self,
+        frame: halos_abi::PhysFrame,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), MemError> {
+        if let Some(buf) = self.backing.get_mut(frame.0 as usize) {
+            buf[offset..offset + data.len()].copy_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn zero_frame(&mut self, frame: halos_abi::PhysFrame) -> Result<(), MemError> {
+        if let Some(buf) = self.backing.get_mut(frame.0 as usize) {
+            buf.fill(0);
+        }
+        Ok(())
+    }
+
+    fn read_frame(
+        &self,
+        frame: halos_abi::PhysFrame,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), MemError> {
+        if let Some(buf) = self.backing.get(frame.0 as usize) {
+            out.copy_from_slice(&buf[offset..offset + out.len()]);
+        } else {
+            out.fill(0);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn large_arena_over_4mib_with_caller_staging_constructs_and_tears_down_cleanly() {
+    const LARGE_HEAP_FRAMES: usize = 1028; // 4 MiB + 16 KiB (> 4 MiB, > 1,024 frames!)
+    const TOTAL_NEEDED: usize = 1 + LARGE_HEAP_FRAMES; // 1 .text + 1028 HEAP = 1,029 frames
+    const BITMAP_WORDS: usize = TOTAL_NEEDED.div_ceil(64);
+    static BITMAP: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+
+    let reset_alloc = |count: usize| -> FrameAllocator {
+        for w in &BITMAP {
+            w.store(0, Ordering::Relaxed);
+        }
+        HINTS[0].store(0, Ordering::Relaxed);
+        let words = count.div_ceil(64);
+        FrameAllocator::new(&BITMAP[..words], count, &HINTS)
+    };
+
+    let auth = CapAuthority::new(TEST_SECRET);
+    let mut mapper = SparseLargeMapper::<1100>::new();
+    let mut table = ProcessMemoryTable::<_, 2>::new();
+    let mut staging_buf = [StagedFrame::EMPTY; 1100];
+
+    let image = [0x90u8; 64];
+    let pid = ProcessId(70);
+    let epoch = Epoch(1);
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::HalosNative {
+            root_frame_size: 64,
+            initial_state: 0,
+        },
+        0x0040_1000,
+    );
+    manifest
+        .push_segment(Segment {
+            virt_addr: 0x0040_1000,
+            file_size: 64,
+            mem_size: 64,
+            source_offset: 0,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+
+    let budget = ResourceBudget {
+        arena_bytes: (LARGE_HEAP_FRAMES * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: MAX_REGIONS as u32,
+    };
+    let req = ConstructRequest {
+        pid,
+        epoch,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(5)],
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+
+    // 0. Empty `&mut []` staging slice fails in O(1) pre-allocation with StagingCapacityExceeded!
+    let alloc = reset_alloc(TOTAL_NEEDED);
+    let mut cspace = CSpace::new();
+    assert_eq!(
+        construct_address_space_with_staging(
+            &req,
+            &mut table,
+            &mut mapper,
+            &alloc,
+            &auth,
+            &mut [],
+            &mut cspace,
+        ),
+        Err(MemError::StagingCapacityExceeded)
+    );
+    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
+    assert_eq!(mapper.active_roots, 0);
+
+    // 1. Default 512-frame wrapper rejects in O(1) with StagingCapacityExceeded and zero leaks.
+    assert_eq!(
+        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
+        Err(MemError::StagingCapacityExceeded)
+    );
+    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
+    assert_eq!(mapper.active_roots, 0);
+    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
+
+    // 2. OOM at 1 frame short rolls back all 1,028 staged frames cleanly.
+    let short_alloc = reset_alloc(TOTAL_NEEDED - 1);
+    assert_eq!(
+        construct_address_space_with_staging(
+            &req,
+            &mut table,
+            &mut mapper,
+            &short_alloc,
+            &auth,
+            &mut staging_buf,
+            &mut cspace,
+        ),
+        Err(MemError::OutOfFrames)
+    );
+    assert_eq!(short_alloc.free_frame_count(), TOTAL_NEEDED - 1);
+    assert_eq!(mapper.active_roots, 0);
+    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
+
+    // 3. Exact frame count succeeds with caller-supplied staging slice (> 4 MiB arena, > 1,024 frames).
+    let alloc = reset_alloc(TOTAL_NEEDED);
+    construct_address_space_with_staging(
+        &req,
+        &mut table,
+        &mut mapper,
+        &alloc,
+        &auth,
+        &mut staging_buf,
+        &mut cspace,
+    )
+    .expect("> 4 MiB construction succeeds with caller staging buffer");
+    assert_eq!(alloc.free_frame_count(), 0);
+    assert_eq!(mapper.active_roots, 1);
+
+    let pm = table.get(pid, epoch).unwrap();
+    let heap = pm.heap_region().unwrap();
+    assert_eq!(heap.pages.page_count(), LARGE_HEAP_FRAMES);
+    let start_rec = read_start_record(&mapper, &pm.space.root, heap.pages.start).unwrap();
+    let validated = parse_start_record(&start_rec).unwrap();
+    assert!(validated.heap_len() > 4 * 1024 * 1024);
+
+    // 4. Bulk teardown reclaims 100% of all 1,029 physical frames with zero leaked mappings.
+    table
+        .destroy_process(pid, epoch, &mut mapper, &alloc)
+        .expect("bulk teardown of > 4 MiB process succeeds");
+    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
+    assert_eq!(mapper.active_roots, 0);
+    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
+}
+
+#[test]
+fn unified_cspace_construct_preserves_existing_slots_and_rolls_back_atomically() {
+    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+    let alloc = make_allocator(&BITMAP, &HINTS, 32);
+    let auth = CapAuthority::new(TEST_SECRET);
+    let mut mapper = SoftwarePageMapper::<32, 32>::new();
+    let mut table = ProcessMemoryTable::<_, 4>::new();
+    let mut staging_buf = [StagedFrame::EMPTY; 32];
+
+    let pid = ProcessId(80);
+    let epoch = Epoch(1);
+    let (manifest, image) = build_stackless_fixture(
+        pid,
+        epoch,
+        ProgramAbi::HalosNative {
+            root_frame_size: 64,
+            initial_state: 0,
+        },
+    );
+    let budget = ResourceBudget {
+        arena_bytes: FRAME_SIZE as u64,
+        stack_bytes: 0,
+        max_regions: MAX_REGIONS as u32,
+    };
+
+    // Simulate a kernel PCB whose unified CSpace already holds an initial identity cap at slot 0.
+    let mut pcb_cspace = CSpace::new();
+    let identity_cap = auth.mint_authority(999, epoch, CapClass::ENDPOINT_SEND);
+    let id_slot = pcb_cspace.insert(CSpaceEntry::authority(identity_cap)).unwrap();
+    assert_eq!(id_slot, CapSlot(0));
+
+    // 1. Failure (forged install cap) must leave `pcb_cspace` completely untouched.
+    let bad_req = ConstructRequest {
+        pid,
+        epoch,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[Capability(0xBAD)],
+        ipc_endpoints: &[EndpointId(42)],
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    assert_eq!(
+        construct_address_space_with_staging(
+            &bad_req,
+            &mut table,
+            &mut mapper,
+            &alloc,
+            &auth,
+            &mut staging_buf,
+            &mut pcb_cspace,
+        ),
+        Err(MemError::Cap(CapError::InvalidMac))
+    );
+    assert_eq!(pcb_cspace.len(), 1, "rollback must not pollute unified CSpace");
+    assert_eq!(alloc.free_frame_count(), 32);
+
+    // 2. Valid construction populates `pcb_cspace` at slots 1 & 2!
+    let ok_req = ConstructRequest {
+        pid,
+        epoch,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(42)],
+        allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
+    };
+    construct_address_space_with_staging(
+        &ok_req,
+        &mut table,
+        &mut mapper,
+        &alloc,
+        &auth,
+        &mut staging_buf,
+        &mut pcb_cspace,
+    )
+    .expect("unified CSpace construction succeeds");
+
+    let pm = table.get(pid, epoch).unwrap();
+    assert_eq!(pcb_cspace.len(), 3);
+
+    // Slot 0 preserved; slot 1 is HEAP RegionGrant; slot 2 is EndpointId(42).
+    pcb_cspace
+        .validate_slot_authority(&auth, CapSlot(0), 999, epoch, CapClass::ENDPOINT_SEND)
+        .expect("pre-installed slot 0 preserved");
+    let heap = pm.heap_region().unwrap();
+    pm.validate_memory_cap(&pcb_cspace, &auth, CapSlot(1), heap.id, Protection::ReadWrite)
+        .expect("slot 1 validates against unified PCB CSpace in O(1)");
+    pcb_cspace
+        .validate_slot_authority(&auth, CapSlot(2), 42, epoch, CapClass::ENDPOINT_RECV)
+        .expect("endpoint 42 bound in slot 2");
+
+    // StartRecord handles must match the exact non-colliding slot indices (1 and 2)!
+    let sr = read_start_record(&mapper, &pm.space.root, heap.pages.start).unwrap();
+    assert_eq!(
+        sr.handles(),
+        &[
+            StartHandle {
+                slot: 1,
+                kind: HandleKind::RegionGrant,
+            },
+            StartHandle {
+                slot: 2,
+                kind: HandleKind::Endpoint,
+            },
+        ]
+    );
+
+    table
+        .destroy_process(pid, epoch, &mut mapper, &alloc)
+        .unwrap();
+    assert_eq!(alloc.free_frame_count(), 32);
 }

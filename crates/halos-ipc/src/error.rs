@@ -115,6 +115,8 @@ pub enum InvariantError {
     WaiterEpochMismatch(ProcessId),
     /// An active endpoint waiter's process is not in `ParkedOnEndpoint(ep)`.
     WaiterStateMismatch(ProcessId),
+    /// An active endpoint waiter's priority disagrees with the live process priority.
+    WaiterPriorityMismatch(ProcessId),
     /// The same [`ProcessId`] appears more than once in endpoint wait queues.
     DuplicateWaiterPid(ProcessId),
     /// Global active waiter count diverges from occupied waiter slots.
@@ -123,10 +125,18 @@ pub enum InvariantError {
     EndpointWaiterCountDrift(EndpointId),
     /// A `ParkedOnEndpoint` process is missing from its endpoint's wait queue.
     ParkedProcessMissingFromWaitQueue(ProcessId),
+    /// Run-queue bitmap bit disagrees with priority queue head/tail presence.
+    RunQueueBitmapMismatch(u8),
+    /// Run-queue intrusive doubly-linked list has corrupt links, priority, or cycle.
+    RunQueueLinkCorrupt(u8),
     /// A run-queue entry references a missing or destroyed process.
     RunQueueProcessMissing(ProcessId),
+    /// A run-queue entry's slot index disagrees with its process-table slot.
+    RunQueueSlotMismatch(ProcessId),
     /// A run-queue entry's epoch disagrees with the live process epoch.
     RunQueueEpochMismatch(ProcessId),
+    /// A run-queue entry's priority disagrees with the live process priority.
+    RunQueuePriorityMismatch(ProcessId),
     /// A run-queue entry's process is not in `ProcessState::Runnable`.
     RunQueueStateMismatch(ProcessId),
     /// The same [`ProcessId`] appears more than once in the run queue.

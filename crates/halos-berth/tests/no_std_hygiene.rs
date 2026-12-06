@@ -8,12 +8,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use halos_abi::privileged::{BerthEvent, ParseError, ProgramAbi, SegmentPerms, StackRequest};
+use halos_abi::privileged::{
+    BerthEvent, ManifestBuf, ParseError, ProgramAbi, Relocation, Segment, SegmentPerms,
+    StackRequest,
+};
 use halos_abi::types::{ELFOSABI_SYSV, Epoch, ProcessId};
 use halos_abi::wire::WireCodec;
 use halos_berth::{
-    DEFAULT_STACK_SIZE, USER_VA_LIMIT, decode_perms, parse_elf64, parse_image_to_wire,
-    synthesized_regions,
+    DEFAULT_STACK_SIZE, USER_VA_LIMIT, decode_perms, parse_elf64, parse_elf64_into,
+    parse_image_to_wire, synthesized_regions,
 };
 
 /// Build a tiny valid ELF64 image entirely on the stack (zero `std`, zero `alloc`).
@@ -55,7 +58,7 @@ fn build_minimal_stack_elf() -> [u8; 0x1040] {
 #[test]
 fn no_std_parse_and_wire_roundtrip() {
     assert_eq!(DEFAULT_STACK_SIZE, 64 * 1024);
-    assert_eq!(USER_VA_LIMIT, 0x0000_8000_0000_0000);
+    assert_eq!(USER_VA_LIMIT, 0x0000_7FFF_FFFF_F000);
     assert_eq!(decode_perms(0x5), Ok(SegmentPerms::ReadExecute));
     assert_eq!(decode_perms(0x7), Err(ParseError::MalformedSegments));
     assert_eq!(synthesized_regions(ProgramAbi::SystemVAmd64, false), 3);
@@ -69,6 +72,18 @@ fn no_std_parse_and_wire_roundtrip() {
     assert_eq!(manifest.entry_point, 0x0040_1000);
     assert_eq!(manifest.segment_count, 1);
     assert_eq!(manifest.stack, StackRequest { size: DEFAULT_STACK_SIZE });
+
+    // Verify in-place parse_elf64_into overwrites stale state identically.
+    let mut reused = ManifestBuf::new(ProcessId(99), Epoch(99), ProgramAbi::SystemVAmd64, 0xDEAD);
+    reused.push_segment(Segment::EMPTY).unwrap();
+    reused.push_relocation(Relocation::EMPTY).unwrap();
+    parse_elf64_into(pid, epoch, &img, &mut reused).expect("in-place parse_elf64_into");
+    assert_eq!(reused, manifest);
+
+    // Verify failed parse_elf64_into clears segment_count & relocation_count.
+    assert!(parse_elf64_into(pid, epoch, &[0u8; 8], &mut reused).is_err());
+    assert_eq!(reused.segment_count, 0);
+    assert_eq!(reused.relocation_count, 0);
 
     let mut wire = [0u8; 4096];
     let written = parse_image_to_wire(pid, epoch, &img, &mut wire).expect("wire encode");

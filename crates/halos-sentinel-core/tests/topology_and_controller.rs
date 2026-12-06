@@ -6,8 +6,8 @@
 #![forbid(unsafe_code)]
 
 use halos_abi::privileged::{
-    DestroyProcess, ImageParsed, KernelCommand, ManifestBuf, ParseError, ParseFailed, ProgramAbi,
-    Segment, SegmentPerms,
+    ConstructAddressSpace, DestroyProcess, ImageParsed, KernelCommand, ManifestBuf, ParseError,
+    ParseFailed, ProgramAbi, Segment, SegmentPerms,
 };
 use halos_abi::{
     Capability, DefineRestartScopeBuf, DomainId, EdgeKind, EndpointId, Epoch, FaultKind,
@@ -670,5 +670,52 @@ fn controller_handles_link_monitor_parse_failed_and_sentinel_fault() {
         }
     );
 
+    assert_eq!(ctrl.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn on_berth_image_parsed_into_populates_in_place_and_preserves_out_on_error() {
+    let mut ctrl = CoreController::with_default_policy();
+    let dom = DomainId(1);
+    ctrl.topology_mut().create_domain(dom, false).unwrap();
+
+    let (pid, epoch, _) = ctrl
+        .begin_start_program(dom, default_budget(), EndpointId(9), &[])
+        .unwrap();
+    ctrl.dispatch_parse_image(pid, epoch, Capability(5)).unwrap();
+
+    let sentinel_out = ConstructAddressSpace::new(
+        ProcessId(999),
+        Epoch(99),
+        minimal_manifest(ProcessId(999), Epoch(99)),
+        ResourceBudget::default(),
+    );
+    let mut slot = sentinel_out;
+
+    // Stale epoch must fail without mutating `slot` or topology.
+    let stale = ImageParsed {
+        pid,
+        epoch: Epoch(77),
+        manifest: minimal_manifest(pid, Epoch(77)),
+    };
+    assert!(ctrl.on_berth_image_parsed_into(&stale, &[], &[], &mut slot).is_err());
+    assert_eq!(slot, sentinel_out);
+    assert_eq!(ctrl.topology().get_node(pid).unwrap().state, LifecycleState::Parsing);
+
+    // Valid manifest populates `slot` in-place with exact caps, endpoints, budget, and manifest.
+    let parsed = ImageParsed {
+        pid,
+        epoch,
+        manifest: minimal_manifest(pid, epoch),
+    };
+    ctrl.on_berth_image_parsed_into(&parsed, &[Capability(0xAA)], &[EndpointId(9)], &mut slot)
+        .expect("in-place validation succeeds");
+    assert_eq!(slot.pid, pid);
+    assert_eq!(slot.epoch, epoch);
+    assert_eq!(slot.manifest, parsed.manifest);
+    assert_eq!(slot.budget, default_budget());
+    assert_eq!(slot.install_caps(), &[Capability(0xAA)]);
+    assert_eq!(slot.ipc_endpoints(), &[EndpointId(9)]);
+    assert_eq!(ctrl.topology().get_node(pid).unwrap().state, LifecycleState::Validated);
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 }

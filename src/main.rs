@@ -10,9 +10,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 pub mod arch;
 pub mod boot;
+pub mod kernel;
 mod serial;
-pub mod vga_buffer;
 
+use boot::boot_info::BootInfo;
 #[cfg(test)]
 use boot::pvh_info::HVM_MEMMAP_TYPE_RAM;
 use boot::pvh_info::PvhBootInfo;
@@ -31,8 +32,9 @@ pub fn pvh_boot_info() -> Option<PvhBootInfo> {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    serial_println!("[PANIC] {}", info);
+    serial::serial_panic_write(format_args!("[PANIC] {}\n", info));
     exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -41,24 +43,26 @@ fn panic(info: &PanicInfo) -> ! {
 /// 64-bit Rust entry point reached from `_pvh_start32 -> _pvh_start64` (Xen HVM/PVH Direct Boot ABI).
 #[unsafe(no_mangle)]
 pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
+    serial::init();
     PVH_START_INFO_PHYS.store(start_info_phys, Ordering::Release);
 
     serial_println!("HALOS x86_64 booting via Xen PVH direct boot ABI...");
     match pvh_boot_info() {
         Some(info) => {
+            let boot_info = BootInfo::from_pvh(&info, start_info_phys);
             serial_println!(
-                "PVH hvm_start_info OK (v={}, flags={:#x}, memmap_entries={}, usable_ram={} MiB, rsdp={:#x?}, frame_size={} B)",
+                "BootInfo OK (pvh_v={}, usable_regions={}, usable_ram={} MiB, rsdp={:#x?}, frame_size={} B)",
                 info.version(),
-                info.flags(),
-                info.memmap().len(),
-                info.total_usable_ram_bytes() / (1024 * 1024),
-                info.rsdp_paddr(),
+                boot_info.usable_regions().len(),
+                boot_info.total_usable_ram / (1024 * 1024),
+                boot_info.rsdp_paddr,
                 halos_rt::FRAME_SIZE,
             );
-            let (hw, _phys_alloc) = arch::init(&info, start_info_phys);
+            let (hw, _phys_alloc) = arch::init(&boot_info);
             serial_println!(
-                "x86_64 HW bring-up OK (CR3={:#x}, NXE+WP+SCE+GDT+TSS+IDT active, phys_free={}/{} frames)",
+                "x86_64 HW bring-up OK (CR3={:#x}, NXE+WP+SCE+GDT+TSS+IDT active, entropy={:?}, phys_free={}/{} frames)",
                 hw.boot_cr3_phys,
+                hw.entropy_source,
                 hw.free_phys_frames,
                 hw.total_phys_frames,
             );
@@ -92,7 +96,7 @@ pub fn test_runner(tests: &[&dyn Fn()]) {
 #[test_case]
 fn trivial_assertion() {
     serial_print!("trivial_assertion... ");
-    assert_eq!(1 + 1, 2);
+    assert_eq!(core::hint::black_box(1) + 1, 2);
     serial_println!("[ok]");
 }
 
@@ -105,8 +109,9 @@ fn pvh_start_info_and_memmap_valid() {
     assert!(!entries.is_empty(), "PVH memmap must contain entries");
     let ram_regions = entries.iter().filter(|e| e.entry_type == HVM_MEMMAP_TYPE_RAM).count();
     assert!(ram_regions > 0, "PVH memmap must advertise usable RAM");
-    assert!(info.total_usable_ram_bytes() >= 64 * 1024 * 1024);
-    serial_println!("[ok] ({} RAM regions, {} MiB)", ram_regions, info.total_usable_ram_bytes() / (1024 * 1024));
+    let boot = BootInfo::from_pvh(&info, PVH_START_INFO_PHYS.load(Ordering::Acquire));
+    assert!(boot.total_usable_ram >= 64 * 1024 * 1024);
+    serial_println!("[ok] ({} RAM regions, {} MiB)", ram_regions, boot.total_usable_ram / (1024 * 1024));
 }
 
 #[test_case]
@@ -146,11 +151,12 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
         HALOS_NOTE_TYPE_ABI, LifecycleState, Protection, ResourceBudget, ResumeContext, VirtAddr,
     };
     use halos_berth::{HALOS_NOTE_ABI_TAG_NATIVE, parse_elf64};
-    use halos_cap::{CapAuthority, CapClass, CapSecret};
+    use halos_cap::{CSpace, CapAuthority, CapClass, CapSecret};
     use halos_ipc::{KernelRuntime, ProcessState};
     use halos_mem::{
-        ConstructRequest, PageMapper, ProcessMemoryTable, SoftwarePageMapper, SoftwareRoot,
-        construct_address_space,
+        ConstructRequest, DEFAULT_SYNTH_VA_BASE, PageMapper, ProcessMemoryTable,
+        SoftwarePageMapper, SoftwareRoot, StagedFrame, USER_VA_LIMIT,
+        construct_address_space_with_staging,
     };
     use halos_rt::FrameAllocator;
     use halos_sentinel_core::{CoreController, CoreFactEvent, CorePolicyBounds};
@@ -168,7 +174,7 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
     static MAPPER: Mutex<SoftwarePageMapper<16, 32>> = Mutex::new(SoftwarePageMapper::new());
     static MEM_TABLE: Mutex<ProcessMemoryTable<SoftwareRoot<32>, 4>> =
         Mutex::new(ProcessMemoryTable::new());
-    static IPC_RT: Mutex<KernelRuntime> = Mutex::new(KernelRuntime::new(CapSecret::new([0x5A; 32])));
+    static IPC_RT: Mutex<KernelRuntime> = Mutex::new(KernelRuntime::new(CapSecret::new([0; 32])));
     static BITMAP: [AtomicU64; 1] = [AtomicU64::new(0)];
     static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
 
@@ -222,7 +228,8 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
     // Executable code byte at file offset 0x1000
     img[0x1000] = 0xC3; // ret
 
-    let auth = CapAuthority::new(CapSecret::new([0x5A; 32]));
+    let boot_secret = arch::entropy::boot_cap_secret().expect("boot CapSecret initialized");
+    let auth = CapAuthority::new(boot_secret.clone());
     let frame_alloc = FrameAllocator::new(&BITMAP, 16, &HINTS);
     let initial_free = frame_alloc.free_frame_count();
     let domain = DomainId(1);
@@ -233,47 +240,95 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
         max_regions: 8,
     };
 
-    // 1. Sentinel-Core creates domain + reserves process shell
-    let mut ctrl = CORE_CTRL.lock();
-    ctrl.topology_mut().create_domain(domain, false).unwrap();
-    let (pid, epoch, create_cmd) = ctrl
-        .begin_start_program(domain, budget, entry_ep, &[])
-        .unwrap();
-    assert!(matches!(create_cmd, KernelCommand::CreateProcess(_)));
-    let img_cap = auth.mint_authority(1, epoch, CapClass::IMAGE_READ);
-    let _parse_cmd = ctrl.dispatch_parse_image(pid, epoch, img_cap).unwrap();
+    // 1–3. Sentinel-Core domain + shell reservation -> Berth ELF64 parse + §5.6.1 wire
+    //      round-trip -> Sentinel-Core manifest validation (isolated into small phases so
+    //      unoptimized debug temporaries are popped before constructor staging).
+    #[inline(never)]
+    fn phase1_reserve(
+        ctrl: &mut CoreController,
+        auth: &CapAuthority,
+        domain: DomainId,
+        budget: ResourceBudget,
+        entry_ep: EndpointId,
+    ) -> (halos_abi::ProcessId, halos_abi::Epoch) {
+        ctrl.topology_mut().create_domain(domain, false).unwrap();
+        let (pid, epoch, create_cmd) = ctrl
+            .begin_start_program(domain, budget, entry_ep, &[])
+            .unwrap();
+        assert!(matches!(create_cmd, KernelCommand::CreateProcess(_)));
+        let img_cap = auth.mint_authority(1, epoch, CapClass::IMAGE_READ);
+        let _parse_cmd = ctrl.dispatch_parse_image(pid, epoch, img_cap).unwrap();
+        (pid, epoch)
+    }
 
-    // 2. Unprivileged Berth parses ELF64 -> ManifestBuf, round-tripped over §5.6.1 wire codec
-    let parsed_manifest = parse_elf64(pid, epoch, &*img).expect("Berth must parse valid HalosNative ELF64");
-    assert_eq!(
-        parsed_manifest.abi,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0
-        }
-    );
-    let mut wire = WIRE_BUF.lock();
-    let wire_len = {
-        let mut w = WireWriter::new(&mut *wire);
+    #[inline(never)]
+    fn phase2_parse_and_wire(
+        pid: halos_abi::ProcessId,
+        epoch: halos_abi::Epoch,
+        img: &[u8],
+        wire: &mut [u8],
+    ) -> usize {
+        let parsed_manifest =
+            parse_elf64(pid, epoch, img).expect("Berth must parse valid HalosNative ELF64");
+        assert_eq!(
+            parsed_manifest.abi,
+            ProgramAbi::HalosNative {
+                root_frame_size: 64,
+                initial_state: 0
+            }
+        );
+        let mut w = WireWriter::new(wire);
         parsed_manifest.encode(&mut w).unwrap();
         w.written().len()
-    };
-    let manifest_from_wire = {
-        let mut r = WireReader::new(&wire[..wire_len]);
-        ManifestBuf::decode(&mut r).unwrap()
-    };
-    assert_eq!(manifest_from_wire.entry_point, 0x0040_0000);
+    }
 
-    // 3. Sentinel-Core independently validates manifest & emits ConstructAddressSpace
-    let parsed_evt = ImageParsed {
-        pid,
-        epoch,
-        manifest: manifest_from_wire,
-    };
-    let construct_cmd = ctrl
-        .on_berth_image_parsed(&parsed_evt, &[], &[entry_ep])
-        .unwrap();
-    assert!(matches!(construct_cmd, KernelCommand::ConstructAddressSpace(_)));
+    #[inline(never)]
+    fn phase3_decode_and_validate(
+        ctrl: &mut CoreController,
+        pid: halos_abi::ProcessId,
+        epoch: halos_abi::Epoch,
+        wire: &[u8],
+        entry_ep: EndpointId,
+        out_manifest: &mut Option<ManifestBuf>,
+    ) {
+        let manifest_from_wire = {
+            let mut r = WireReader::new(wire);
+            ManifestBuf::decode(&mut r).unwrap()
+        };
+        assert_eq!(manifest_from_wire.entry_point, 0x0040_0000);
+
+        let parsed_evt = ImageParsed {
+            pid,
+            epoch,
+            manifest: manifest_from_wire,
+        };
+        let construct_cmd = ctrl
+            .on_berth_image_parsed(&parsed_evt, &[], &[entry_ep])
+            .unwrap();
+        assert!(matches!(
+            construct_cmd,
+            KernelCommand::ConstructAddressSpace(_)
+        ));
+        *out_manifest = Some(parsed_evt.manifest);
+    }
+
+    static VALIDATED_MANIFEST: Mutex<Option<ManifestBuf>> = Mutex::new(None);
+    let mut ctrl = CORE_CTRL.lock();
+    let (pid, epoch) = phase1_reserve(&mut ctrl, &auth, domain, budget, entry_ep);
+    let mut manifest_slot = VALIDATED_MANIFEST.lock();
+    {
+        let mut wire = WIRE_BUF.lock();
+        let wire_len = phase2_parse_and_wire(pid, epoch, &*img, &mut *wire);
+        phase3_decode_and_validate(
+            &mut ctrl,
+            pid,
+            epoch,
+            &wire[..wire_len],
+            entry_ep,
+            &mut manifest_slot,
+        );
+    }
+    let validated_manifest = manifest_slot.as_ref().unwrap();
 
     // 4. Kernel atomic 8-step ConstructAddressSpace (W^X sealed + StartRecord + FrameHeader)
     let mut mapper = MAPPER.lock();
@@ -281,22 +336,30 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
     let req = ConstructRequest {
         pid,
         epoch,
-        manifest: &parsed_evt.manifest,
+        manifest: validated_manifest,
         budget,
         image_bytes: &*img,
         install_caps: &[],
         ipc_endpoints: &[entry_ep],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
-    let resume = construct_address_space(
+    let mut staging = [StagedFrame::EMPTY; 16];
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space_with_staging(
         &req,
         &mut *mem_table,
         &mut *mapper,
         &frame_alloc,
         &auth,
-        0,
+        &mut staging,
+        &mut cspace,
     )
     .expect("atomic constructor must succeed");
+    assert_eq!(cspace.len(), 2);
     let frame_ref = match resume {
         ResumeContext::Stackless { frame } => frame,
         _ => panic!("expected stackless resume context"),
@@ -310,6 +373,7 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
 
     // 5. Kernel IPC / Scheduler activates process -> proactive state-0 poll -> fault -> Sentinel-Core
     let mut rt = IPC_RT.lock();
+    rt.reseed_secret(boot_secret).unwrap();
     rt.create_endpoint(entry_ep, domain, epoch).unwrap();
     rt.create_process_shell(pid, epoch, domain, &[]).unwrap();
     rt.commit_constructed(
@@ -324,7 +388,7 @@ fn halos_v050_end_to_end_pvh_lifecycle() {
     let _act_cmd = ctrl.on_construct_committed(pid, epoch).unwrap();
     rt.activate_process(pid, epoch, entry_ep).unwrap();
     let (d_pid, d_epoch, _d_resume, is_proactive_state0) = rt
-        .dispatch_next(|_, _| 0)
+        .dispatch_next()
         .expect("proactive state-0 poll must be scheduled without inbound message");
     assert_eq!(d_pid, pid);
     assert_eq!(d_epoch, epoch);
@@ -434,10 +498,10 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
     use halos_abi::{
         EndpointId, Epoch, ProcessId, Protection, ResourceBudget, ResumeContext, VirtAddr,
     };
-    use halos_cap::{CapAuthority, CapSecret};
+    use halos_cap::{CSpace, CapAuthority};
     use halos_mem::{
-        ConstructRequest, PageMapper, ProcessMemoryTable, USER_VA_LIMIT,
-        construct_address_space_with_bounds, read_virt_bytes,
+        ConstructRequest, PageMapper, ProcessMemoryTable, StagedFrame, USER_VA_LIMIT,
+        construct_address_space_with_staging, read_virt_bytes,
     };
     use spin::Mutex;
 
@@ -456,7 +520,7 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
         Mutex::new(ProcessMemoryTable::new());
 
     let mut mapper = X86PageMapper::new(phys_alloc, 0, true);
-    let auth = CapAuthority::new(CapSecret::new([0x77; 32]));
+    let auth = CapAuthority::new(arch::entropy::try_seed_cap_secret().unwrap().0);
     let pid = ProcessId(42);
     let epoch = Epoch(1);
     let code_va = (USER_PML4_1_BASE + 0x0040_0000) as u64;
@@ -499,21 +563,27 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
         install_caps: &[],
         ipc_endpoints: &[EndpointId(9)],
         allow_systemv_amd64: false,
+        load_bias: 0,
+        synth_va_base: synth_base,
+        synth_va_limit: USER_VA_LIMIT,
+        core: 0,
     };
 
     let mut table = HW_MEM_TABLE.lock();
-    let resume = construct_address_space_with_bounds(
+    let mut staging = [StagedFrame::EMPTY; 16];
+    let mut cspace = CSpace::new();
+    let resume = construct_address_space_with_staging(
         &req,
         &mut *table,
         &mut mapper,
         phys_alloc,
         &auth,
-        0,
-        synth_base,
-        USER_VA_LIMIT,
+        &mut staging,
+        &mut cspace,
     )
     .expect("hardware X86PageMapper atomic constructor must succeed");
     assert!(matches!(resume, ResumeContext::Stackless { .. }));
+    assert_eq!(cspace.len(), 2);
 
     let pm = table.get(pid, epoch).expect("committed in HW table");
     let (_code_frame, code_prot) = mapper
@@ -568,7 +638,7 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     serial_print!("x86_ring3_syscall_and_ud_fault_to_notification... ");
 
     static LIVE_IPC: Mutex<KernelRuntime> =
-        Mutex::new(KernelRuntime::new(CapSecret::new([0x33; 32])));
+        Mutex::new(KernelRuntime::new(CapSecret::new([0; 32])));
     static LIVE_CORE: Mutex<CoreController> =
         Mutex::new(CoreController::new(CorePolicyBounds::v0_5_default()));
 
@@ -599,40 +669,47 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     //   1) Trace(event=0xCAFE, level=2, a0=0x11, a1=0x22, a2=0x33, a3=0x44) -> expect RAX=0xCAFE, RDX=0
     //   2) CapInvoke(slot=7, sub=9, r10=0x1122334455667788, r8=0x99AABBCCDDEEFF00)
     //   3) Privileged ConstructAddressSpace(0x101) -> expect RDX=6 (PermissionDenied)
-    //   4) ud2 -> triggers real hardware #UD from CPL=3!
+    //   4) Privileged QueryProcessTable(0x106) -> expect RDX=6 (PermissionDenied)
+    //   5) ud2 -> triggers real hardware #UD from CPL=3!
     #[rustfmt::skip]
     let stub: &[u8] = &[
         // --- Syscall 1: OpSelector::Trace (3) ---
-        0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00,             // mov rax, 3
-        0x48, 0xC7, 0xC7, 0xFE, 0xCA, 0x00, 0x00,             // mov rdi, 0xCAFE
-        0x48, 0xC7, 0xC6, 0x02, 0x00, 0x00, 0x00,             // mov rsi, 2 (Info)
-        0x48, 0xC7, 0xC2, 0x11, 0x00, 0x00, 0x00,             // mov rdx, 0x11
-        0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00,             // mov r10, 0x22
-        0x49, 0xC7, 0xC0, 0x33, 0x00, 0x00, 0x00,             // mov r8,  0x33
-        0x49, 0xC7, 0xC1, 0x44, 0x00, 0x00, 0x00,             // mov r9,  0x44
-        0x0F, 0x05,                                           // syscall
-        // Check RAX == 0xCAFE and RDX == 0 (if not, trigger #GP via cli)
-        0x48, 0x3D, 0xFE, 0xCA, 0x00, 0x00,                   // cmp rax, 0xCAFE
-        0x75, 0x33,                                           // jne bad_path
-        0x48, 0x85, 0xD2,                                     // test rdx, rdx
-        0x75, 0x2E,                                           // jnz bad_path
+        0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00,             // [0..7]   mov rax, 3
+        0x48, 0xC7, 0xC7, 0xFE, 0xCA, 0x00, 0x00,             // [7..14]  mov rdi, 0xCAFE
+        0x48, 0xC7, 0xC6, 0x02, 0x00, 0x00, 0x00,             // [14..21] mov rsi, 2 (Info)
+        0x48, 0xC7, 0xC2, 0x11, 0x00, 0x00, 0x00,             // [21..28] mov rdx, 0x11
+        0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00,             // [28..35] mov r10, 0x22
+        0x49, 0xC7, 0xC0, 0x33, 0x00, 0x00, 0x00,             // [35..42] mov r8,  0x33
+        0x49, 0xC7, 0xC1, 0x44, 0x00, 0x00, 0x00,             // [42..49] mov r9,  0x44
+        0x0F, 0x05,                                           // [49..51] syscall
+        // Check RAX == 0xCAFE and RDX == 0 (if not, trigger #GP via cli at offset 139)
+        0x48, 0x3D, 0xFE, 0xCA, 0x00, 0x00,                   // [51..57] cmp rax, 0xCAFE
+        0x75, 0x50,                                           // [57..59] jne bad_path (+80 -> 139)
+        0x48, 0x85, 0xD2,                                     // [59..62] test rdx, rdx
+        0x75, 0x4B,                                           // [62..64] jnz bad_path (+75 -> 139)
         // --- Syscall 2: OpSelector::CapInvoke (2) with 128-bit CapPair in (R10, R8) ---
-        0x48, 0xC7, 0xC0, 0x02, 0x00, 0x00, 0x00,             // mov rax, 2
-        0x48, 0xC7, 0xC7, 0x07, 0x00, 0x00, 0x00,             // mov rdi, 7 (slot)
-        0x48, 0xC7, 0xC6, 0x09, 0x00, 0x00, 0x00,             // mov rsi, 9 (sub_sel)
-        0x49, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // mov r10, 0x1122334455667788
-        0x49, 0xB8, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, // mov r8,  0x99AABBCCDDEEFF00
-        0x0F, 0x05,                                           // syscall
-        // --- Syscall 3: Privileged selector (0x101) denied from Ring 3 ---
-        0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00,             // mov rax, 0x101
-        0x0F, 0x05,                                           // syscall
-        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, // cmp rdx, PermissionDenied (6)
-        0x75, 0x02,                                           // jne bad_path
+        0x48, 0xC7, 0xC0, 0x02, 0x00, 0x00, 0x00,             // [64..71] mov rax, 2
+        0x48, 0xC7, 0xC7, 0x07, 0x00, 0x00, 0x00,             // [71..78] mov rdi, 7 (slot)
+        0x48, 0xC7, 0xC6, 0x09, 0x00, 0x00, 0x00,             // [78..85] mov rsi, 9 (sub_sel)
+        0x49, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // [85..95]  mov r10, 0x1122334455667788
+        0x49, 0xB8, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, // [95..105] mov r8,  0x99AABBCCDDEEFF00
+        0x0F, 0x05,                                           // [105..107] syscall
+        // --- Syscall 3: Privileged ConstructAddressSpace (0x101) denied from Ring 3 ---
+        0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00,             // [107..114] mov rax, 0x101
+        0x0F, 0x05,                                           // [114..116] syscall
+        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, // [116..120] cmp rdx, PermissionDenied (6)
+        0x75, 0x11,                                           // [120..122] jne bad_path (+17 -> 139)
+        // --- Syscall 4: Privileged QueryProcessTable (0x106) denied from Ring 3 ---
+        0x48, 0xC7, 0xC0, 0x06, 0x01, 0x00, 0x00,             // [122..129] mov rax, 0x106
+        0x0F, 0x05,                                           // [129..131] syscall
+        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, // [131..135] cmp rdx, PermissionDenied (6)
+        0x75, 0x02,                                           // [135..137] jne bad_path (+2 -> 139)
         // --- Trigger real Ring-3 #UD ---
-        0x0F, 0x0B,                                           // ud2  (offset = stub.len() - 3)
+        0x0F, 0x0B,                                           // [137..139] ud2  (offset = stub.len() - 3)
         // bad_path: cli (#GP in Ring 3 -> distinct FaultKind::CapabilityViolation so test catches failure!)
-        0xFA,                                                 // cli
+        0xFA,                                                 // [139] cli
     ];
+    assert_eq!(stub.len(), 140);
     let ud2_rip = (code_va + stub.len() - 3) as u64;
 
     mapper.write_frame(code_frame, 0, stub).unwrap();
@@ -668,6 +745,8 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     };
     {
         let mut rt = LIVE_IPC.lock();
+        rt.reseed_secret(arch::entropy::boot_cap_secret().unwrap())
+            .unwrap();
         rt.create_endpoint(ep, domain, epoch).unwrap();
         rt.create_process_shell(pid, epoch, domain, &[]).unwrap();
         let frame_ref = FrameRef {
@@ -684,7 +763,7 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
         )
         .unwrap();
         rt.activate_process(pid, epoch, ep).unwrap();
-        let _ = rt.dispatch_next(|_, _| 0).unwrap();
+        let _ = rt.dispatch_next().unwrap();
     }
 
     let sc_before = syscall_count();
@@ -702,8 +781,8 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     .expect("Ring-3 ud2 must trigger hardware #UD fault");
     idt::set_fault_sink(None);
 
-    // Verify all 3 real Ring-3 SYSCALLs executed cleanly and returned via SYSRETQ!
-    assert_eq!(syscall_count(), sc_before + 3);
+    // Verify all 4 real Ring-3 SYSCALLs executed cleanly and returned via SYSRETQ!
+    assert_eq!(syscall_count(), sc_before + 4);
     let rec = latest_trace_record().expect("TraceRecord emitted by Ring-3 SYSCALL");
     assert_eq!(rec.event_id, 0xCAFE);
     assert_eq!(rec.args(), &[0x11, 0x22, 0x33, 0x44]);
@@ -744,7 +823,7 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     phys_alloc.free_frame(f2);
     mapper.destroy_root(root);
     assert_eq!(phys_alloc.free_frame_count(), free_before);
-    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x3 + #UD -> FaultNotification -> Crashed)");
+    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x4 + #UD -> FaultNotification -> Crashed)");
 }
 
 #[test_case]
@@ -865,6 +944,178 @@ fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
     mapper.destroy_root(root);
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!("[ok] (GUARD #PF + W^X #PF + Ring-0 isolation #PF)");
+}
+
+#[test_case]
+fn x86_m0_unified_pcb_bitmap_sched_and_entropy() {
+    use crate::arch::entropy::{EntropySource, boot_cap_secret, try_seed_cap_secret};
+    use crate::arch::paging::{USER_PML4_1_BASE, X86PageMapper, phys_frame_allocator};
+    use crate::arch::syscall::dispatch_query_process_table;
+    use crate::kernel::KernelCoordinator;
+    use crate::kernel::pcb::X86_SYNTH_VA_BASE;
+    use halos_abi::privileged::{ManifestBuf, ProgramAbi, Segment, SegmentPerms};
+    use halos_abi::{
+        DomainId, EndpointId, Epoch, ProcessId, Protection, RegionId, ResourceBudget,
+        ResumeContext, SyscallStatus,
+    };
+    use halos_cap::{CapAuthority, CapClass, CapError, CapSecret};
+    use halos_ipc::{Priority, ProcessSnapshot, ProcessState};
+    use halos_mem::{ConstructRequest, StagedFrame, USER_VA_LIMIT};
+    use spin::Mutex;
+
+    serial_print!("x86_m0_unified_pcb_bitmap_sched_and_entropy... ");
+
+    // 1. Verify hardware entropy bootstrap produces distinct 256-bit secrets.
+    assert!(boot_cap_secret().is_some(), "boot CapSecret must be seeded in arch::init");
+    let (secret1, src1) = try_seed_cap_secret().expect("hardware RNG must succeed");
+    let (secret2, src2) = try_seed_cap_secret().expect("hardware RNG must succeed");
+    assert_eq!(src1, src2);
+    assert!(
+        matches!(src1, EntropySource::Rdseed | EntropySource::Rdrand),
+        "expected hardware RDSEED/RDRAND in QEMU, got {:?}",
+        src1
+    );
+    let auth1 = CapAuthority::new(secret1.clone());
+    let auth2 = CapAuthority::new(secret2);
+    let mut mac_mismatches = 0usize;
+    for id in 1..=4u64 {
+        let cap = auth1.mint_memory(RegionId(id), Epoch(1), Protection::ReadOnly);
+        if auth2.decode_memory(cap) == Err(CapError::InvalidMac) {
+            mac_mismatches += 1;
+        }
+    }
+    assert!(mac_mismatches > 0, "two consecutive try_seed_cap_secret calls must yield distinct keys");
+
+    // 2. Unified KernelCoordinator over real X86PageMapper + single authoritative CSpace.
+    static STAGING: Mutex<[StagedFrame; 16]> = Mutex::new([StagedFrame::EMPTY; 16]);
+    static COORD: Mutex<KernelCoordinator<4>> =
+        Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator initialized");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0, true);
+
+    let mut coord = COORD.lock();
+    coord.reseed_secret(secret1).unwrap();
+
+    let domain = DomainId(3);
+    let ep_low = EndpointId(30);
+    let ep_high = EndpointId(31);
+    let pid_low = ProcessId(201);
+    let pid_high = ProcessId(202);
+    let epoch = Epoch(1);
+
+    coord.create_endpoint(ep_low, domain, epoch).unwrap();
+    coord.create_endpoint(ep_high, domain, epoch).unwrap();
+
+    let code_va = (USER_PML4_1_BASE + 0x0080_0000) as u64;
+    let mut image = [0u8; 32];
+    image[0] = 0xC3; // ret
+    let budget = ResourceBudget {
+        arena_bytes: 4096,
+        stack_bytes: 0,
+        max_regions: 8,
+    };
+
+    let build_manifest = |pid: ProcessId| {
+        let mut m = ManifestBuf::new(
+            pid,
+            epoch,
+            ProgramAbi::HalosNative {
+                root_frame_size: 64,
+                initial_state: 0,
+            },
+            code_va,
+        );
+        m.push_segment(Segment {
+            virt_addr: code_va,
+            file_size: 16,
+            mem_size: 4096,
+            source_offset: 0,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+        m
+    };
+
+    let mut staging = STAGING.lock();
+
+    // Construct & activate LOW-priority process FIRST, HIGH-priority process SECOND.
+    let low_prio = Priority::new(40).unwrap();
+    let high_prio = Priority::new(5).unwrap();
+    for (pid, ep, prio) in [(pid_low, ep_low, low_prio), (pid_high, ep_high, high_prio)] {
+        let manifest = build_manifest(pid);
+        let req = ConstructRequest {
+            pid,
+            epoch,
+            manifest: &manifest,
+            budget,
+            image_bytes: &image,
+            install_caps: &[],
+            ipc_endpoints: &[ep],
+            allow_systemv_amd64: false,
+            load_bias: 0,
+            synth_va_base: X86_SYNTH_VA_BASE,
+            synth_va_limit: USER_VA_LIMIT,
+            core: 0,
+        };
+        coord.create_process_shell(pid, epoch, domain, &[]).unwrap();
+        let resume = coord
+            .construct_process(&req, &mut mapper, phys_alloc, &mut *staging)
+            .expect("unified PCB construct_process must succeed");
+        assert!(matches!(resume, ResumeContext::Stackless { .. }));
+
+        // Verify single authoritative CSpace owned exclusively by KernelRuntime.
+        let pm = coord.memory().get(pid, epoch).expect("committed in memory table");
+        assert!(pm.heap_region().is_some(), "HEAP region synthesized");
+        let auth_cs = coord.runtime().cspace(pid, epoch).expect("runtime CSpace present");
+        assert_eq!(auth_cs.len(), 2, "authoritative CSpace must hold HEAP + Endpoint caps");
+
+        coord.activate_process(pid, epoch, ep, prio).unwrap();
+    }
+
+    // 3. O(1) BitmapRunQueue dispatches HIGH priority (5) before LOW priority (40).
+    let (d1_pid, d1_epoch, _, d1_state0) = coord.dispatch_next().expect("high-prio dispatch");
+    assert_eq!((d1_pid, d1_epoch, d1_state0), (pid_high, epoch, true));
+
+    let (d2_pid, d2_epoch, _, d2_state0) = coord.dispatch_next().expect("low-prio dispatch");
+    assert_eq!((d2_pid, d2_epoch, d2_state0), (pid_low, epoch, true));
+    assert!(coord.dispatch_next().is_none());
+
+    // 4. Snapshot via query_process_table & CAP_OBSERVE privileged syscall gate.
+    let mut snaps = [ProcessSnapshot {
+        pid: ProcessId(0),
+        epoch: Epoch(0),
+        domain: DomainId(0),
+        state: ProcessState::Destroyed,
+        priority: Priority::DEFAULT,
+        entry_endpoint: None,
+    }; 4];
+    let observe_cap = coord.runtime().authority().mint_authority(1, epoch, CapClass::OBSERVE);
+    let denied_cap = coord.runtime().authority().mint_authority(1, epoch, CapClass::IMAGE_READ);
+
+    let (denied_n, denied_st) =
+        dispatch_query_process_table(&coord, denied_cap, 1, epoch, &mut snaps);
+    assert_eq!((denied_n, denied_st), (0, SyscallStatus::PermissionDenied));
+
+    let (ok_n, ok_st) = dispatch_query_process_table(&coord, observe_cap, 1, epoch, &mut snaps);
+    assert_eq!((ok_n, ok_st), (2, SyscallStatus::Ok));
+    assert_eq!(coord.query_process_table(&mut snaps), 2);
+    assert!(snaps[..2].iter().any(|s| s.pid == pid_high && s.priority == high_prio && s.state == ProcessState::Running));
+    assert!(snaps[..2].iter().any(|s| s.pid == pid_low && s.priority == low_prio && s.state == ProcessState::Running));
+    assert!(coord.verify_invariants().is_ok());
+
+    // 5. Teardown both processes and verify ZERO leaked frames.
+    assert_eq!(coord.destroy_process(pid_high, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    assert_eq!(coord.destroy_process(pid_low, epoch, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    assert_eq!(coord.query_process_table(&mut snaps), 0);
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "unified PCB teardown must leak ZERO frames"
+    );
+    serial_println!("[ok] (entropy={:?} + single CSpace + O(1) BitmapRunQueue + 0 leaked frames)", src1);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

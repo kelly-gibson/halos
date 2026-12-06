@@ -84,10 +84,6 @@ impl PvhBootInfo {
         self.info.version
     }
 
-    pub fn flags(&self) -> u32 {
-        self.info.flags
-    }
-
     pub fn rsdp_paddr(&self) -> Option<u64> {
         (self.info.rsdp_paddr != 0).then_some(self.info.rsdp_paddr)
     }
@@ -106,15 +102,5 @@ impl PvhBootInfo {
         }
         let ptr = self.info.modlist_paddr as usize as *const HvmModlistEntry;
         unsafe { slice::from_raw_parts(ptr, self.info.nr_modules as usize) }
-    }
-
-    pub fn total_usable_ram_bytes(&self) -> u64 {
-        let mut total: u64 = 0;
-        for e in self.memmap() {
-            if e.entry_type == HVM_MEMMAP_TYPE_RAM {
-                total = total.saturating_add(e.size);
-            }
-        }
-        total
     }
 }

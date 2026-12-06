@@ -14,16 +14,18 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 
+[features]
+default = []
+insecure-tsc-entropy = []
+
 [dependencies]
 halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
-halos-rt = { path = "crates/halos-rt" }
+halos-rt = { path = "crates/halos-rt", features = ["kernel-frame-alloc"] }
 halos-cap = { path = "crates/halos-cap" }
 halos-mem = { path = "crates/halos-mem" }
 halos-ipc = { path = "crates/halos-ipc" }
-volatile = "0.2.6"
 spin = { version = "0.5.2" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
-uart_16550 = "0.6.0"
 
 [dependencies.lazy_static]
 version = "1.0"

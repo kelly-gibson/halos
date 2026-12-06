@@ -6,8 +6,12 @@ description = "Normative HALOS v0.5.0 ABI types, syscall conventions, and canoni
 
 [features]
 default = []
-# Gates manifest, Berth, and kernel-command types (SENTINEL §5.6.1) so ordinary
-# unprivileged application builds cannot link the constructor-facing surface.
-privileged = []
+# Gates manifest and Berth parser types so Berth can parse ELF images without
+# referencing privileged kernel lifecycle commands.
+manifest = []
+# Gates Sentinel-Core -> Kernel lifecycle/constructor commands (implies `manifest`).
+kernel-cmd = ["manifest"]
+# Convenience umbrella enabling both manifest and kernel-command surfaces (SENTINEL §5.6.1).
+privileged = ["manifest", "kernel-cmd"]
 
 [dependencies]

@@ -11,8 +11,8 @@ use halos_abi::{
 };
 use halos_cap::{CSpace, CSpaceEntry, CapClass, CapError, CapSecret};
 use halos_ipc::{
-    ENDPOINT_QUEUE_CAP, EndpointTable, IpcError, KernelRuntime, ProcessState, RecvOutcome,
-    SendOutcome,
+    BitmapRunQueue, ENDPOINT_QUEUE_CAP, EndpointTable, IpcError, KernelRuntime, MAX_PROCESSES,
+    NUM_PRIORITIES, Priority, ProcessSnapshot, ProcessState, RecvOutcome, SendOutcome,
 };
 
 const SECRET: CapSecret = CapSecret::new([
@@ -28,6 +28,18 @@ fn spawn_stackless(
     entry_ep: EndpointId,
     caps: &[Capability],
 ) {
+    spawn_stackless_prio(rt, pid, epoch, domain, entry_ep, caps, Priority::DEFAULT);
+}
+
+fn spawn_stackless_prio(
+    rt: &mut KernelRuntime,
+    pid: ProcessId,
+    epoch: Epoch,
+    domain: DomainId,
+    entry_ep: EndpointId,
+    caps: &[Capability],
+    priority: Priority,
+) {
     rt.create_process_shell(pid, epoch, domain, caps).unwrap();
     let frame = FrameRef {
         region: RegionId(100 + pid.0),
@@ -42,7 +54,8 @@ fn spawn_stackless(
         &[entry_ep],
     )
     .unwrap();
-    rt.activate_process(pid, epoch, entry_ep).unwrap();
+    rt.activate_process_with_priority(pid, epoch, entry_ep, priority)
+        .unwrap();
 }
 
 fn spawn_stackful(
@@ -107,7 +120,7 @@ fn stackless_activate_enqueues_proactive_state0_poll_before_any_message() {
     assert_eq!(rt.verify_invariants(), Ok(()));
 
     // Proactive state-0 poll dispatches IMMEDIATELY with zero messages on ep!
-    let (pid, epoch, resume, is_proactive_state0) = rt.dispatch_next(|_, _| 0).unwrap();
+    let (pid, epoch, resume, is_proactive_state0) = rt.dispatch_next().unwrap();
     assert_eq!(pid, ProcessId(1));
     assert_eq!(epoch, Epoch(1));
     assert!(matches!(resume, ResumeContext::Stackless { .. }));
@@ -143,21 +156,14 @@ fn stackless_activate_enqueues_proactive_state0_poll_before_any_message() {
 
     // Spawn a sender process and dispatch it.
     spawn_stackful(&mut rt, ProcessId(2), Epoch(1), domain, ep, &[send_cap]);
-    let (spid, sepoch, sresume, s_proactive) = rt.dispatch_next(|_, _| 0).unwrap();
+    let (spid, sepoch, sresume, s_proactive) = rt.dispatch_next().unwrap();
     assert_eq!((spid, sepoch), (ProcessId(2), Epoch(1)));
     assert!(matches!(sresume, ResumeContext::Stackful { .. }));
     assert!(!s_proactive, "stackful arms do NOT get proactive state-0");
 
     // Capability-validated send wakes the parked stackless receiver directly!
     let outcome = rt
-        .send_message(
-            ProcessId(2),
-            Epoch(1),
-            CapSlot(0),
-            0xCAFE,
-            b"hello-halos",
-            |_, _| 0,
-        )
+        .send_message(ProcessId(2), Epoch(1), CapSlot(0), 0xCAFE, b"hello-halos")
         .unwrap();
     match outcome {
         SendOutcome::DeliveredToWaiter {
@@ -183,7 +189,7 @@ fn stackless_activate_enqueues_proactive_state0_poll_before_any_message() {
 
     // Next dispatch resumes ProcessId(1) with is_proactive_state0 == false and
     // its delivered copy-only message intact.
-    let (rpid, repoch, _, r_proactive) = rt.dispatch_next(|_, _| 0).unwrap();
+    let (rpid, repoch, _, r_proactive) = rt.dispatch_next().unwrap();
     assert_eq!((rpid, repoch), (ProcessId(1), Epoch(1)));
     assert!(!r_proactive);
     let msg = rt
@@ -200,7 +206,7 @@ fn stackless_activate_enqueues_proactive_state0_poll_before_any_message() {
 }
 
 #[test]
-fn bore_score_selection_and_fifo_enqueue_seq_tie_breaking() {
+fn bitmap_priority_selection_and_fifo_waiter_wakeup() {
     let mut rt = KernelRuntime::new(SECRET);
     let domain = DomainId(1);
     let ep = EndpointId(5);
@@ -213,25 +219,32 @@ fn bore_score_selection_and_fifo_enqueue_seq_tie_breaking() {
         .authority()
         .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_SEND);
 
-    // Enqueue 4 runnable processes: PIDs 1, 2, 3, 4.
+    // Enqueue 4 runnable processes with explicit priorities:
+    // PID 1 (prio 20), PID 2 (prio 50), PID 3 (prio 5), PID 4 (prio 20).
+    let prio_for = |id: u64| match id {
+        3 => Priority::new(5).unwrap(),
+        1 | 4 => Priority::new(20).unwrap(),
+        2 => Priority::new(50).unwrap(),
+        _ => Priority::DEFAULT,
+    };
     for id in 1..=4u64 {
-        spawn_stackless(&mut rt, ProcessId(id), Epoch(1), domain, ep, &[recv_cap]);
+        spawn_stackless_prio(
+            &mut rt,
+            ProcessId(id),
+            Epoch(1),
+            domain,
+            ep,
+            &[recv_cap],
+            prio_for(id),
+        );
     }
 
-    // Dynamic BORE score closure: PID 3 has lowest score (10), PIDs 1 & 4 tie
-    // at 50 (FIFO puts PID 1 before PID 4), PID 2 has highest score (90).
-    let score_fn = |pid: ProcessId, _: Epoch| match pid.0 {
-        3 => 10,
-        1 | 4 => 50,
-        2 => 90,
-        _ => 100,
-    };
-
+    // Strict O(1) bitmap selection: PID 3 (5), then FIFO within prio 20 -> PID 1, PID 4, then PID 2 (50).
     let order = [
-        rt.dispatch_next(score_fn).unwrap().0,
-        rt.dispatch_next(score_fn).unwrap().0,
-        rt.dispatch_next(score_fn).unwrap().0,
-        rt.dispatch_next(score_fn).unwrap().0,
+        rt.dispatch_next().unwrap().0,
+        rt.dispatch_next().unwrap().0,
+        rt.dispatch_next().unwrap().0,
+        rt.dispatch_next().unwrap().0,
     ];
     assert_eq!(
         order,
@@ -248,22 +261,16 @@ fn bore_score_selection_and_fifo_enqueue_seq_tie_breaking() {
 
     // Spawn sender PID 10.
     spawn_stackful(&mut rt, ProcessId(10), Epoch(1), domain, ep, &[send_cap]);
-    assert_eq!(rt.dispatch_next(|_, _| 0).unwrap().0, ProcessId(10));
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(10));
 
-    // Score closure for waiter wakeups: PID 1 & PID 4 tie at score 20, but PID 4
-    // parked BEFORE PID 1 so FIFO enqueue_seq MUST wake PID 4 before PID 1!
-    // PID 3 has score 5 (wakes first), PID 2 has score 80 (wakes last).
-    let wake_score = |pid: ProcessId, _: Epoch| match pid.0 {
-        3 => 5,
-        1 | 4 => 20,
-        2 => 80,
-        _ => 100,
-    };
-
+    // Waiter wakeups use deterministic (Priority, enqueue_seq):
+    // PID 3 (prio 5) wakes first; PID 4 & PID 1 tie at prio 20, and PID 4
+    // parked BEFORE PID 1 so FIFO enqueue_seq wakes PID 4 before PID 1;
+    // PID 2 (prio 50) wakes last!
     let mut woken = [ProcessId(0); 4];
     for slot in &mut woken {
         match rt
-            .send_message(ProcessId(10), Epoch(1), CapSlot(0), 1, b"wake", wake_score)
+            .send_message(ProcessId(10), Epoch(1), CapSlot(0), 1, b"wake")
             .unwrap()
         {
             SendOutcome::DeliveredToWaiter { woken_pid, .. } => *slot = woken_pid,
@@ -273,6 +280,229 @@ fn bore_score_selection_and_fifo_enqueue_seq_tie_breaking() {
     assert_eq!(
         woken,
         [ProcessId(3), ProcessId(4), ProcessId(1), ProcessId(2)]
+    );
+
+    // Promote a parked waiter in-place via set_priority and verify wakeup order updates!
+    for id in [2u64, 1] {
+        // Dispatch and re-park PID 1 (prio 20) and PID 2 (prio 50)
+        assert!(rt.dispatch_next().is_some());
+        let _ = id;
+    }
+    // Drain remaining runnable (4 and 3)
+    while rt.dispatch_next().is_some() {}
+    rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking)
+        .unwrap();
+    rt.park_on_recv(ProcessId(2), Epoch(1), CapSlot(0), RecvMode::Blocking)
+        .unwrap();
+    // Promote PID 2 from 50 -> HIGHEST (0) while parked!
+    rt.set_priority(ProcessId(2), Epoch(1), Priority::HIGHEST)
+        .unwrap();
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    match rt
+        .send_message(ProcessId(10), Epoch(1), CapSlot(0), 2, b"promo")
+        .unwrap()
+    {
+        SendOutcome::DeliveredToWaiter { woken_pid, .. } => assert_eq!(woken_pid, ProcessId(2)),
+        other => panic!("expected PID 2 wakeup, got {other:?}"),
+    }
+    assert_eq!(rt.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn bitmap_run_queue_all_64_priorities_round_robin_reprioritize_and_o1_removal() {
+    // 1. Standalone BitmapRunQueue: all 64 priority levels + O(1) unlink (head, middle, tail).
+    let mut rq = BitmapRunQueue::new();
+    let mut level_to_slot = [0usize; NUM_PRIORITIES];
+    for step in 0..NUM_PRIORITIES {
+        // Insert in scrambled order: (step * 17 + 5) % 64 covers every 0..64 bijectively.
+        let level = ((step * 17 + 5) % NUM_PRIORITIES) as u8;
+        let prio = Priority::new(level).unwrap();
+        rq.enqueue(step, prio).unwrap();
+        level_to_slot[level as usize] = step;
+    }
+    assert_eq!(rq.len(), NUM_PRIORITIES);
+    assert_eq!(rq.bitmap(), u64::MAX);
+    assert_eq!(rq.highest_priority(), Some(Priority::HIGHEST));
+    assert_eq!(rq.verify_invariants(), Ok(()));
+
+    // Duplicate slot and out-of-range slot are rejected cleanly.
+    assert_eq!(
+        rq.enqueue(0, Priority::HIGHEST),
+        Err(IpcError::ProcessAlreadyExists)
+    );
+    assert_eq!(
+        rq.enqueue(MAX_PROCESSES, Priority::HIGHEST),
+        Err(IpcError::RunQueueFull)
+    );
+
+    // Dequeue pops strictly in ascending numeric priority order 0..=63.
+    for expected in 0..NUM_PRIORITIES as u8 {
+        assert_eq!(rq.highest_priority(), Priority::new(expected));
+        let entry = rq.dequeue().unwrap();
+        assert_eq!(entry.priority.as_u8(), expected);
+        assert_eq!(entry.slot, level_to_slot[expected as usize]);
+    }
+    assert!(rq.is_empty());
+    assert_eq!(rq.bitmap(), 0);
+    assert_eq!(rq.dequeue(), None);
+    assert_eq!(rq.verify_invariants(), Ok(()));
+
+    // 2. KernelRuntime: strict FIFO round-robin on yield_running within one priority level.
+    let mut rt = KernelRuntime::new(SECRET);
+    let dom = DomainId(1);
+    let ep = EndpointId(1);
+    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
+    let p10 = Priority::new(10).unwrap();
+
+    for id in 1..=3u64 {
+        spawn_stackless_prio(&mut rt, ProcessId(id), Epoch(1), dom, ep, &[], p10);
+    }
+    assert_eq!(rt.run_queue().bitmap(), 1u64 << 10);
+
+    // Two full round-robin rotations: 1 -> 2 -> 3 -> 1 -> 2 -> 3.
+    for expected in [1u64, 2, 3, 1, 2, 3] {
+        let (pid, epoch, _, _) = rt.dispatch_next().unwrap();
+        assert_eq!(pid, ProcessId(expected));
+        rt.yield_running(pid, epoch).unwrap();
+        assert_eq!(rt.verify_invariants(), Ok(()));
+    }
+
+    // 3. O(1) set_priority promotion & demotion while Runnable.
+    // Current queue at prio 10 is [1, 2, 3].
+    // Promote PID 3 -> prio 2 (moves to front of global dispatch).
+    rt.set_priority(ProcessId(3), Epoch(1), Priority::new(2).unwrap())
+        .unwrap();
+    // Demote PID 1 -> prio 40.
+    rt.set_priority(ProcessId(1), Epoch(1), Priority::new(40).unwrap())
+        .unwrap();
+    assert_eq!(rt.run_queue().bitmap(), (1u64 << 2) | (1u64 << 10) | (1u64 << 40));
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(3));
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(2));
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(1));
+    assert_eq!(rt.run_queue().bitmap(), 0);
+
+    // 4. O(1) removal on suspend_process (head), report_fault (middle), destroy_process (tail)
+    //    within a 5-element shared priority queue [10, 11, 12, 13, 14].
+    let p25 = Priority::new(25).unwrap();
+    for id in 10..=14u64 {
+        spawn_stackless_prio(&mut rt, ProcessId(id), Epoch(1), dom, ep, &[], p25);
+    }
+    assert_eq!(rt.run_queue().len(), 5);
+
+    // Remove head (10) via suspend_process.
+    rt.suspend_process(ProcessId(10), Epoch(1)).unwrap();
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // Remove middle (12) via report_fault.
+    rt.report_fault(ProcessId(12), Epoch(1), FaultKind::PageFault, 0x1000, 1)
+        .unwrap();
+    // Faulted process rejects set_priority.
+    assert_eq!(
+        rt.set_priority(ProcessId(12), Epoch(1), Priority::HIGHEST),
+        Err(IpcError::InvalidStateTransition)
+    );
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // Remove tail (14) via destroy_process.
+    rt.destroy_process(ProcessId(14), Epoch(1)).unwrap();
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // Remaining FIFO order must be [11, 13], then bitmap bit 25 clears!
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(11));
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(13));
+    assert_eq!(rt.run_queue().bitmap(), 0);
+    assert_eq!(rt.dispatch_next(), None);
+
+    // Resume suspended PID 10 -> re-enqueued at its preserved priority 25.
+    rt.resume_suspended(ProcessId(10), Epoch(1)).unwrap();
+    assert_eq!(rt.run_queue().highest_priority(), Some(p25));
+    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(10));
+    assert_eq!(rt.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn process_snapshot_and_cspace_rebind_seams() {
+    let mut rt = KernelRuntime::new(SECRET);
+    let dom = DomainId(3);
+    let ep = EndpointId(9);
+    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
+
+    let send_cap = rt
+        .authority()
+        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_SEND);
+    let recv_cap = rt
+        .authority()
+        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
+    let forged = Capability(send_cap.0 ^ (1u128 << 100));
+
+    let p4 = Priority::new(4).unwrap();
+    let p60 = Priority::new(60).unwrap();
+    spawn_stackless_prio(&mut rt, ProcessId(1), Epoch(1), dom, ep, &[send_cap], p4);
+    spawn_stackless_prio(&mut rt, ProcessId(2), Epoch(1), dom, ep, &[recv_cap], p60);
+    spawn_stackless(&mut rt, ProcessId(3), Epoch(1), dom, ep, &[]);
+    rt.destroy_process(ProcessId(3), Epoch(1)).unwrap();
+
+    // Snapshot excludes Destroyed PID 3 and captures live metadata.
+    let mut snaps = [ProcessSnapshot {
+        pid: ProcessId(0),
+        epoch: Epoch::INITIAL,
+        domain: DomainId(0),
+        state: ProcessState::Destroyed,
+        priority: Priority::DEFAULT,
+        entry_endpoint: None,
+    }; 8];
+    let n = rt.snapshot_processes(&mut snaps);
+    assert_eq!(n, 2);
+    assert_eq!(snaps[0].pid, ProcessId(1));
+    assert_eq!(snaps[0].priority, p4);
+    assert_eq!(snaps[0].state, ProcessState::Runnable);
+    assert_eq!(snaps[0].entry_endpoint, Some(ep));
+    assert_eq!(snaps[1].pid, ProcessId(2));
+    assert_eq!(snaps[1].priority, p60);
+
+    // Bounded output slice truncates cleanly without panic.
+    let mut small = [snaps[0]; 1];
+    assert_eq!(rt.snapshot_processes(&mut small), 1);
+
+    // cspace / cspace_mut share the single authoritative CSpace.
+    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 1);
+    assert_eq!(
+        rt.cspace(ProcessId(1), Epoch(99)).err(),
+        Some(IpcError::StaleEpoch)
+    );
+    rt.cspace_mut(ProcessId(1), Epoch(1))
+        .unwrap()
+        .insert_at(CapSlot(7), CSpaceEntry::authority(recv_cap))
+        .unwrap();
+    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 2);
+
+    // rebind_process_cspace rejects forged caps atomically without clobbering existing CSpace.
+    let mut bad_cspace = CSpace::new();
+    bad_cspace
+        .insert_at(CapSlot(5), CSpaceEntry::authority(forged))
+        .unwrap();
+    assert_eq!(
+        rt.rebind_process_cspace(ProcessId(1), Epoch(1), &bad_cspace),
+        Err(IpcError::Cap(CapError::InvalidMac))
+    );
+    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 2);
+
+    // Valid rebind_process_cspace preserves explicit slot index 12.
+    let mut good_cspace = CSpace::new();
+    good_cspace
+        .insert_at(CapSlot(12), CSpaceEntry::authority(send_cap))
+        .unwrap();
+    assert_eq!(
+        rt.rebind_process_cspace(ProcessId(1), Epoch(1), &good_cspace),
+        Ok(1)
+    );
+    assert!(
+        rt.cspace(ProcessId(1), Epoch(1))
+            .unwrap()
+            .get(CapSlot(12))
+            .is_ok()
     );
     assert_eq!(rt.verify_invariants(), Ok(()));
 }
@@ -309,30 +539,19 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
         table.create_endpoint(ep1, dom1, Epoch(1)).unwrap();
         let mut forged_cspace = CSpace::new();
         forged_cspace.insert(CSpaceEntry::authority(forged)).unwrap();
+        let caller = halos_ipc::IpcCaller {
+            cspace: &forged_cspace,
+            domain: dom1,
+            pid: ProcessId(1),
+            epoch: Epoch(1),
+            priority: Priority::DEFAULT,
+        };
         assert_eq!(
-            table.send(
-                rt.authority(),
-                &forged_cspace,
-                dom1,
-                ProcessId(1),
-                Epoch(1),
-                CapSlot(0),
-                1,
-                b"x",
-                |_, _| 0,
-            ),
+            table.send(rt.authority(), caller, CapSlot(0), 1, b"x"),
             Err(IpcError::Cap(CapError::InvalidMac))
         );
         assert_eq!(
-            table.recv(
-                rt.authority(),
-                &forged_cspace,
-                dom1,
-                ProcessId(1),
-                Epoch(1),
-                CapSlot(0),
-                RecvMode::NonBlocking,
-            ),
+            table.recv(rt.authority(), caller, CapSlot(0), RecvMode::NonBlocking),
             Err(IpcError::Cap(CapError::InvalidMac))
         );
     }
@@ -346,7 +565,7 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
         ep1,
         &[send_only, recv_only, mem_cap],
     );
-    rt.dispatch_next(|_, _| 0).unwrap();
+    rt.dispatch_next().unwrap();
 
     // Wrong slot: out-of-range, empty, and memory-cap kind mismatch.
     assert_eq!(
@@ -356,22 +575,21 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
             CapSlot(MAX_CSPACE_SLOTS as u32),
             1,
             b"a",
-            |_, _| 0
         ),
         Err(IpcError::Cap(CapError::InvalidSlot))
     );
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(5), 1, b"a", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(5), 1, b"a"),
         Err(IpcError::Cap(CapError::SlotEmpty))
     );
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(2), 1, b"a", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(2), 1, b"a"),
         Err(IpcError::Cap(CapError::KindMismatch))
     );
 
     // Missing ENDPOINT_SEND on recv_only slot, and missing ENDPOINT_RECV on send_only slot.
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(1), 1, b"a", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(1), 1, b"a"),
         Err(IpcError::Cap(CapError::InsufficientRights))
     );
     assert_eq!(
@@ -388,9 +606,9 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
         ep1,
         &[send_only, recv_only],
     );
-    rt.dispatch_next(|_, _| 0).unwrap();
+    rt.dispatch_next().unwrap();
     assert_eq!(
-        rt.send_message(ProcessId(2), Epoch(1), CapSlot(0), 1, b"x", |_, _| 0),
+        rt.send_message(ProcessId(2), Epoch(1), CapSlot(0), 1, b"x"),
         Err(IpcError::CrossDomainDenied)
     );
     assert_eq!(
@@ -409,7 +627,7 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
 
     // Process 1's slot 0 still holds Epoch(1) cap -> rejected as StaleEpoch!
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"old", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"old"),
         Err(IpcError::Cap(CapError::StaleEpoch))
     );
 
@@ -437,7 +655,7 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
     );
     // Same slot 0 now works under Epoch(2) with zero user-memory fix-up!
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 7, b"fresh", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 7, b"fresh"),
         Ok(SendOutcome::Enqueued { queued_len: 1 })
     );
     match rt
@@ -454,7 +672,7 @@ fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
     // Destroy process 1 -> stale epoch reuse is rejected; strictly newer epoch succeeds.
     rt.destroy_process(ProcessId(1), Epoch(1)).unwrap();
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"dead", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"dead"),
         Err(IpcError::ProcessNotFound)
     );
     assert_eq!(
@@ -491,22 +709,15 @@ fn mailbox_ring_capacity_and_domain_teardown_evicts_all_waiters() {
 
     // Fill ep_a mailbox to ENDPOINT_QUEUE_CAP (8).
     spawn_stackful(&mut rt, ProcessId(1), Epoch(1), dom, ep_a, &[send_a, recv_a]);
-    rt.dispatch_next(|_, _| 0).unwrap();
+    rt.dispatch_next().unwrap();
     for i in 0..ENDPOINT_QUEUE_CAP {
         assert_eq!(
-            rt.send_message(
-                ProcessId(1),
-                Epoch(1),
-                CapSlot(0),
-                i as u32,
-                &[i as u8],
-                |_, _| 0
-            ),
+            rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), i as u32, &[i as u8]),
             Ok(SendOutcome::Enqueued { queued_len: i + 1 })
         );
     }
     assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 99, b"full", |_, _| 0),
+        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 99, b"full"),
         Err(IpcError::MailboxFull)
     );
     // Drain oldest 8 FIFO.
@@ -531,7 +742,7 @@ fn mailbox_ring_capacity_and_domain_teardown_evicts_all_waiters() {
         (ProcessId(13), recv_b, ep_b),
     ] {
         spawn_stackless(&mut rt, pid, Epoch(1), dom, ep, &[cap]);
-        assert_eq!(rt.dispatch_next(|_, _| 0).unwrap().0, pid);
+        assert_eq!(rt.dispatch_next().unwrap().0, pid);
         assert_eq!(
             rt.park_on_recv(pid, Epoch(1), CapSlot(0), RecvMode::Blocking),
             Ok(RecvOutcome::Parked)
@@ -568,7 +779,7 @@ fn fault_isolation_purges_queues_preserves_metadata_and_emits_exact_once_event()
 
     // 1. Fault a PARKED process -> immediately evicted from endpoint wait queue!
     spawn_stackless(&mut rt, ProcessId(1), Epoch(1), dom, ep, &[recv_cap]);
-    rt.dispatch_next(|_, _| 0).unwrap();
+    rt.dispatch_next().unwrap();
     rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking)
         .unwrap();
     assert_eq!(rt.endpoints().active_waiter_count(), 1);
@@ -631,7 +842,7 @@ fn fault_isolation_purges_queues_preserves_metadata_and_emits_exact_once_event()
         )
         .unwrap();
     assert_eq!(rt.run_queue().len(), 0);
-    assert_eq!(rt.dispatch_next(|_, _| 0), None);
+    assert_eq!(rt.dispatch_next(), None);
     assert_eq!(rt.pop_kernel_event(), Some(KernelEvent::Fault(f2)));
     assert_eq!(rt.pop_kernel_event(), None);
 
@@ -688,5 +899,75 @@ fn exec_model_mismatch_and_invalid_transitions_rejected() {
         rt.processes().get(ProcessId(1)).unwrap().state,
         ProcessState::ShellReserved
     );
+    assert_eq!(rt.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn report_fault_isolates_when_event_queue_full_and_activate_preserves_priority() {
+    let mut rt = KernelRuntime::new(SECRET);
+    let new_secret = CapSecret::new([0x77u8; 32]);
+    // Reseeding succeeds while completely idle.
+    assert_eq!(rt.reseed_secret(new_secret.clone()), Ok(()));
+
+    let dom = DomainId(1);
+    let ep = EndpointId(1);
+    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
+    // Reseeding is rejected once an endpoint is open.
+    assert_eq!(
+        rt.reseed_secret(SECRET),
+        Err(IpcError::InvalidStateTransition)
+    );
+
+    // Pre-activation set_priority must NOT be clobbered by activate_process!
+    let pid = ProcessId(1);
+    rt.create_process_shell(pid, Epoch(1), dom, &[]).unwrap();
+    let high = Priority::new(5).unwrap();
+    rt.set_priority(pid, Epoch(1), high).unwrap();
+    {
+        let (auth, cs) = rt.authority_and_cspace_mut(pid, Epoch(1)).unwrap();
+        let cap = auth.mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
+        cs.insert(CSpaceEntry::authority(cap)).unwrap();
+    }
+    let frame = FrameRef {
+        region: RegionId(1),
+        offset: 0,
+    };
+    rt.commit_constructed(
+        pid,
+        Epoch(1),
+        ExecModel::Stackless { frame },
+        ResumeContext::Stackless { frame },
+        &[],
+        &[ep],
+    )
+    .unwrap();
+    rt.activate_process(pid, Epoch(1), ep).unwrap();
+    assert_eq!(rt.processes().get(pid).unwrap().priority, high);
+    assert_eq!(rt.run_queue().highest_priority(), Some(high));
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // Fill the 128-entry KernelEventQueue completely by faulting & destroying 128 epochs.
+    rt.destroy_process(pid, Epoch(1)).unwrap();
+    for g in 2..=(halos_ipc::KERNEL_EVENT_QUEUE_CAP as u64 + 1) {
+        let ep_gen = Epoch(g);
+        spawn_stackless(&mut rt, pid, ep_gen, dom, ep, &[]);
+        rt.report_fault(pid, ep_gen, FaultKind::PageFault, 0x1000, g)
+            .unwrap();
+        rt.destroy_process(pid, ep_gen).unwrap();
+    }
+    assert_eq!(rt.pending_event_count(), halos_ipc::KERNEL_EVENT_QUEUE_CAP);
+
+    // Next fault sees a full event queue, yet MUST still isolate & halt the process immediately!
+    let overflow_epoch = Epoch(halos_ipc::KERNEL_EVENT_QUEUE_CAP as u64 + 2);
+    spawn_stackless(&mut rt, pid, overflow_epoch, dom, ep, &[]);
+    assert_eq!(
+        rt.report_fault(pid, overflow_epoch, FaultKind::PageFault, 0xDEAD, 999),
+        Err(IpcError::EventQueueFull)
+    );
+    let p = rt.processes().get(pid).unwrap();
+    assert_eq!(p.state, ProcessState::Faulted);
+    assert!(p.last_fault().is_some());
+    assert!(rt.run_queue().is_empty());
+    assert_eq!(rt.dispatch_next(), None);
     assert_eq!(rt.verify_invariants(), Ok(()));
 }

@@ -7,11 +7,12 @@
 use core::fmt::Debug;
 
 use halos_abi::{
-    Capability, DefineRestartScopeBuf, FaultKind, FaultNotification, HandleKind, KernelEvent,
-    LifecycleState, LinkProcesses, MAX_SCOPE_MEMBERS, MAX_START_HANDLES, MonitorProcess,
-    PlacementHint, ProcessExit, ProcessId, ProposeRestart, ProposeTeardown, Protection,
-    ResourceBudget, SentinelFaultEvent, StartHandle, StartProgram, StartRecord, TopologyRequest,
-    TraceLevel, TraceRecord, WireCodec, WireError, WireReader, WireWriter, Epoch,
+    Capability, DefineRestartScopeBuf, Epoch, FaultKind, FaultNotification, HandleKind,
+    KernelEvent, LifecycleState, LinkProcesses, MAX_SCOPE_MEMBERS, MAX_START_HANDLES,
+    MonitorProcess, PlacementHint, ProcessExit, ProcessId, ProposeRestart, ProposeTeardown,
+    Protection, RegionAttrs, ResourceBudget, SentinelFaultEvent, StartHandle, StartProgram,
+    StartRecord, TopologyRequest, TraceLevel, TraceRecord, WireCodec, WireError, WireReader,
+    WireWriter,
 };
 
 /// Assert round-trip equality, exact-length decode, trailing-byte rejection,
@@ -232,6 +233,23 @@ fn reject_invalid_enum_discriminants_unprivileged() {
 }
 
 #[test]
+fn region_attrs_wire_round_trip_and_rejects_unknown_bits() {
+    let mut buf = [0u8; 16];
+    assert_round_trip_and_truncation(&RegionAttrs::NONE, &mut buf);
+    assert_round_trip_and_truncation(&RegionAttrs::ALL_KNOWN, &mut buf);
+    assert_round_trip_and_truncation(&RegionAttrs::STACK.union(RegionAttrs::GUARD), &mut buf);
+
+    for bad_bits in [1u32 << 6, 1u32 << 31, RegionAttrs::ALL_KNOWN.bits() | (1 << 7), u32::MAX] {
+        let raw = bad_bits.to_le_bytes();
+        assert_eq!(
+            RegionAttrs::decode_exact(&raw),
+            Err(WireError::InvalidFlags(bad_bits)),
+            "unknown RegionAttrs bits {bad_bits:#x} must fail decode"
+        );
+    }
+}
+
+#[test]
 fn reject_invalid_option_tag_bytes() {
     for bad_tag in [2u8, 3u8, 0x7F, 0xFF] {
         let raw = [bad_tag, 0, 0, 0, 0];
@@ -293,21 +311,16 @@ fn reject_count_exceeds_max_unprivileged() {
     );
 }
 
-#[cfg(feature = "privileged")]
-mod privileged_wire_tests {
+#[cfg(feature = "manifest")]
+mod manifest_wire_tests {
     use super::*;
-    use halos_abi::{
-        EndpointId,
-        privileged::{
-            ActivateProcess, BerthCommand, BerthEvent, ConstructAddressSpace, CreateProcess,
-            DestroyProcess, ImageParsed, KernelCommand, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS,
-            MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, ParseImage,
-            ProgramAbi, RebindCapabilities, Relocation, RelocationKind, RuneMode, Segment,
-            SegmentPerms, StackRequest, SuspendProcess, TlsTemplate,
-        },
+    use halos_abi::privileged::{
+        BerthCommand, BerthEvent, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf,
+        ParseError, ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind, RuneMode,
+        Segment, SegmentPerms, StackRequest, TlsTemplate,
     };
 
-    fn sample_manifest(abi: ProgramAbi, with_tls: bool) -> ManifestBuf {
+    pub(super) fn sample_manifest(abi: ProgramAbi, with_tls: bool) -> ManifestBuf {
         let mut m = ManifestBuf::new(ProcessId(77), Epoch(12), abi, 0x0040_1000);
         m.push_segment(Segment {
             virt_addr: 0x0040_0000,
@@ -425,6 +438,108 @@ mod privileged_wire_tests {
     }
 
     #[test]
+    fn reject_invalid_discriminants_manifest() {
+        let bad = 0xDEAD_BEEFu32.to_le_bytes();
+        assert_eq!(
+            ProgramAbi::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            RuneMode::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            SegmentPerms::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            RelocationKind::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            ParseError::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            BerthCommand::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            BerthEvent::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+
+        // Nested invalid RuneMode inside ProgramAbi::HalosRune (discriminant 1)
+        let mut nested = [0u8; 8];
+        nested[0..4].copy_from_slice(&1u32.to_le_bytes());
+        nested[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            ProgramAbi::decode_from_slice(&nested),
+            Err(WireError::InvalidDiscriminant(7))
+        );
+    }
+
+    #[test]
+    fn reject_invalid_manifest_tls_option_tag() {
+        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
+        let mut buf = [0u8; 256];
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // Last byte of a manifest with tls=None is the 0u8 Option tag.
+        assert_eq!(buf[len - 1], 0);
+        buf[len - 1] = 2;
+        assert_eq!(
+            ManifestBuf::decode_exact(&buf[..len]),
+            Err(WireError::InvalidOptionTag(2))
+        );
+    }
+
+    #[test]
+    fn reject_count_exceeds_max_manifest() {
+        let mut buf = [0u8; 256];
+
+        // 1. ManifestBuf segment_count > MAX_SEGMENTS
+        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // Layout for SystemVAmd64: pid(8) + epoch(8) + abi(4) + entry(8) = offset 28 for segment_count
+        let bad_segs = (MAX_SEGMENTS as u32) + 1;
+        buf[28..32].copy_from_slice(&bad_segs.to_le_bytes());
+        assert_eq!(
+            ManifestBuf::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_segs,
+                max: MAX_SEGMENTS as u32,
+            })
+        );
+
+        // 2. ManifestBuf relocation_count > MAX_RELOCATIONS
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // With 0 segments, relocation_count is at offset 32.
+        let bad_relocs = (MAX_RELOCATIONS as u32) + 1;
+        buf[32..36].copy_from_slice(&bad_relocs.to_le_bytes());
+        assert_eq!(
+            ManifestBuf::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_relocs,
+                max: MAX_RELOCATIONS as u32,
+            })
+        );
+    }
+}
+
+#[cfg(feature = "kernel-cmd")]
+mod kernel_cmd_wire_tests {
+    use super::manifest_wire_tests::sample_manifest;
+    use super::*;
+    use halos_abi::{
+        EndpointId,
+        privileged::{
+            ActivateProcess, ConstructAddressSpace, CreateProcess, DestroyProcess, KernelCommand,
+            MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf, ProgramAbi, RebindCapabilities,
+            SuspendProcess,
+        },
+    };
+
+    #[test]
     fn round_trip_all_kernel_commands() {
         let mut buf = [0u8; 4096];
 
@@ -480,101 +595,20 @@ mod privileged_wire_tests {
     }
 
     #[test]
-    fn reject_invalid_discriminants_privileged() {
+    fn reject_invalid_discriminant_and_counts_kernel_cmd() {
         let bad = 0xDEAD_BEEFu32.to_le_bytes();
-        assert_eq!(
-            ProgramAbi::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            RuneMode::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            SegmentPerms::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            RelocationKind::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            ParseError::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            BerthCommand::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            BerthEvent::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
         assert_eq!(
             KernelCommand::decode_from_slice(&bad),
             Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
         );
 
-        // Nested invalid RuneMode inside ProgramAbi::HalosRune (discriminant 1)
-        let mut nested = [0u8; 8];
-        nested[0..4].copy_from_slice(&1u32.to_le_bytes());
-        nested[4..8].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(
-            ProgramAbi::decode_from_slice(&nested),
-            Err(WireError::InvalidDiscriminant(7))
-        );
-    }
-
-    #[test]
-    fn reject_invalid_manifest_tls_option_tag() {
-        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
         let mut buf = [0u8; 256];
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // Last byte of a manifest with tls=None is the 0u8 Option tag.
-        assert_eq!(buf[len - 1], 0);
-        buf[len - 1] = 2;
-        assert_eq!(
-            ManifestBuf::decode_exact(&buf[..len]),
-            Err(WireError::InvalidOptionTag(2))
-        );
-    }
-
-    #[test]
-    fn reject_count_exceeds_max_privileged() {
-        let mut buf = [0u8; 256];
-
-        // 1. ManifestBuf segment_count > MAX_SEGMENTS
         let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // Layout for SystemVAmd64: pid(8) + epoch(8) + abi(4) + entry(8) = offset 28 for segment_count
-        let bad_segs = (MAX_SEGMENTS as u32) + 1;
-        buf[28..32].copy_from_slice(&bad_segs.to_le_bytes());
-        assert_eq!(
-            ManifestBuf::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_segs,
-                max: MAX_SEGMENTS as u32,
-            })
-        );
+        let bad_caps = (MAX_INSTALL_CAPS as u32) + 1;
 
-        // 2. ManifestBuf relocation_count > MAX_RELOCATIONS
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // With 0 segments, relocation_count is at offset 32.
-        let bad_relocs = (MAX_RELOCATIONS as u32) + 1;
-        buf[32..36].copy_from_slice(&bad_relocs.to_le_bytes());
-        assert_eq!(
-            ManifestBuf::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_relocs,
-                max: MAX_RELOCATIONS as u32,
-            })
-        );
-
-        // 3. CreateProcess initial_cap_count > MAX_INSTALL_CAPS
+        // 1. CreateProcess initial_cap_count > MAX_INSTALL_CAPS
         let create = KernelCommand::CreateProcess(CreateProcess::new(ProcessId(1), Epoch(1)));
         let len = create.encode_to_slice(&mut buf).unwrap();
-        // disc(4) + pid(8) + epoch(8) = offset 20
-        let bad_caps = (MAX_INSTALL_CAPS as u32) + 1;
         buf[20..24].copy_from_slice(&bad_caps.to_le_bytes());
         assert_eq!(
             KernelCommand::decode_from_slice(&buf[..len]),
@@ -584,7 +618,7 @@ mod privileged_wire_tests {
             })
         );
 
-        // 4. ConstructAddressSpace install_cap_count > MAX_INSTALL_CAPS
+        // 2. ConstructAddressSpace install_cap_count > MAX_INSTALL_CAPS
         let c = KernelCommand::ConstructAddressSpace(ConstructAddressSpace::new(
             ProcessId(1),
             Epoch(1),
@@ -592,7 +626,6 @@ mod privileged_wire_tests {
             ResourceBudget::default(),
         ));
         let len = c.encode_to_slice(&mut buf).unwrap();
-        // Trailing two u32 counts when empty: install_cap_count at len-8..len-4, ipc_endpoint_count at len-4..len
         buf[len - 8..len - 4].copy_from_slice(&bad_caps.to_le_bytes());
         assert_eq!(
             KernelCommand::decode_from_slice(&buf[..len]),
@@ -602,7 +635,7 @@ mod privileged_wire_tests {
             })
         );
 
-        // 5. ConstructAddressSpace ipc_endpoint_count > MAX_INSTALL_ENDPOINTS
+        // 3. ConstructAddressSpace ipc_endpoint_count > MAX_INSTALL_ENDPOINTS
         let len = c.encode_to_slice(&mut buf).unwrap();
         let bad_eps = (MAX_INSTALL_ENDPOINTS as u32) + 1;
         buf[len - 4..len].copy_from_slice(&bad_eps.to_le_bytes());
@@ -614,7 +647,7 @@ mod privileged_wire_tests {
             })
         );
 
-        // 6. RebindCapabilities new_cap_count > MAX_INSTALL_CAPS
+        // 4. RebindCapabilities new_cap_count > MAX_INSTALL_CAPS
         let rebind =
             KernelCommand::RebindCapabilities(RebindCapabilities::new(ProcessId(1), Epoch(1)));
         let len = rebind.encode_to_slice(&mut buf).unwrap();

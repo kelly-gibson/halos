@@ -16,9 +16,10 @@ use crate::region::Region;
 /// Lowest legal user-space virtual address (null page `[0, FRAME_SIZE)` is forbidden).
 pub const USER_VA_MIN: usize = FRAME_SIZE;
 
-/// Exclusive upper bound of the x86-64 lower canonical user-space virtual address half.
+/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
+/// addresses (`0x0000_7FFF_FFFF_F000`, structural CVE-2012-0217 `SYSRETQ` guard).
 #[cfg(target_pointer_width = "64")]
-pub const USER_VA_LIMIT: usize = 0x0000_8000_0000_0000;
+pub const USER_VA_LIMIT: usize = halos_abi::USER_VA_LIMIT as usize;
 
 /// Exclusive upper bound on 32-bit targets (fallback for non-64-bit host checks).
 #[cfg(not(target_pointer_width = "64"))]
@@ -42,12 +43,10 @@ pub struct AddressSpace<R> {
 }
 
 impl<R> AddressSpace<R> {
-    /// Construct an [`AddressSpace`] with explicit monotonic reservation bounds
-    /// `[next_base, limit)`.
-    ///
-    /// Both `next_base` and `limit` must be `FRAME_SIZE`-aligned and satisfy
-    /// `USER_VA_MIN <= next_base <= limit <= USER_VA_LIMIT`.
-    pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, MemError> {
+    /// Validate monotonic reservation bounds `[next_base, limit)`: both must be
+    /// `FRAME_SIZE`-aligned and satisfy `USER_VA_MIN <= next_base <= limit <= USER_VA_LIMIT`.
+    #[inline]
+    pub fn validate_bounds(next_base: usize, limit: usize) -> Result<(), MemError> {
         if !next_base.is_multiple_of(FRAME_SIZE)
             || !limit.is_multiple_of(FRAME_SIZE)
             || next_base < USER_VA_MIN
@@ -56,6 +55,16 @@ impl<R> AddressSpace<R> {
         {
             return Err(MemError::InvalidAddressSpaceBounds);
         }
+        Ok(())
+    }
+
+    /// Construct an [`AddressSpace`] with explicit monotonic reservation bounds
+    /// `[next_base, limit)`.
+    ///
+    /// Both `next_base` and `limit` must be `FRAME_SIZE`-aligned and satisfy
+    /// `USER_VA_MIN <= next_base <= limit <= USER_VA_LIMIT`.
+    pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, MemError> {
+        Self::validate_bounds(next_base, limit)?;
         Ok(Self {
             root,
             next_base,
@@ -106,13 +115,6 @@ impl<R> AddressSpace<R> {
     #[inline]
     pub fn into_root(self) -> R {
         self.root
-    }
-
-    /// Record a fixed-VA manifest segment range, verifying page alignment,
-    /// user-space bounds, capacity, and strict non-overlap against all
-    /// previously recorded ranges.
-    pub fn record_fixed_range(&mut self, range: PageRange) -> Result<(), MemError> {
-        self.record_range(range)
     }
 
     /// Record a validated non-overlapping mapped (or guard) [`PageRange`].
@@ -226,38 +228,11 @@ pub struct ProcessMemory<R> {
     pub heap_bump_start: usize,
     pub exec: ExecModel,
     pub resume: ResumeContext,
-    regions: [Option<Region>; MAX_REGIONS],
-    region_count: usize,
-    pub cspace: CSpace,
+    pub(crate) regions: [Option<Region>; MAX_REGIONS],
+    pub(crate) region_count: usize,
 }
 
 impl<R> ProcessMemory<R> {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        pid: ProcessId,
-        epoch: Epoch,
-        space: AddressSpace<R>,
-        heap_range: PageRange,
-        heap_bump_start: usize,
-        exec: ExecModel,
-        resume: ResumeContext,
-        regions: [Option<Region>; MAX_REGIONS],
-        region_count: usize,
-        cspace: CSpace,
-    ) -> Self {
-        Self {
-            pid,
-            epoch,
-            space,
-            heap_range,
-            heap_bump_start,
-            exec,
-            resume,
-            regions,
-            region_count,
-            cspace,
-        }
-    }
 
     /// Number of active regions in this process's region table.
     #[inline]
@@ -321,7 +296,7 @@ impl<R> ProcessMemory<R> {
     }
 
     /// Constant-time `O(1)` memory capability validation by CSpace slot index
-    /// (`HALOS-MEMORY §6`).
+    /// against the process's authoritative [`CSpace`] (`HALOS-MEMORY §6`).
     ///
     /// Probes `regions[region.0]` in `O(1)`, rejects unmapped `GUARD` regions,
     /// validates the MAC, `RegionId`, 32-bit epoch (`Epoch::low32()`), and
@@ -329,6 +304,7 @@ impl<R> ProcessMemory<R> {
     /// and verifies `required.is_subset_of(region.prot)`.
     pub fn validate_memory_cap(
         &self,
+        cspace: &CSpace,
         authority: &CapAuthority,
         slot: CapSlot,
         region: RegionId,
@@ -340,9 +316,8 @@ impl<R> ProcessMemory<R> {
         if reg.is_guard() {
             return Err(MemError::GuardRegionAccess(region));
         }
-        let grant = self
-            .cspace
-            .validate_slot_memory(authority, slot, region, reg.epoch, required)?;
+        let grant =
+            cspace.validate_slot_memory(authority, slot, region, reg.epoch, required)?;
         if !required.is_subset_of(reg.prot) {
             return Err(MemError::Cap(CapError::InsufficientRights));
         }
@@ -550,8 +525,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     /// 2. Iterates once over `regions[0..region_count]`, skipping unmapped
     ///    `GUARD` regions, unmapping every mapped virtual page, and calling
     ///    `frame_alloc.free_frame(frame)` **exactly once** per reclaimed frame.
-    /// 3. Clears `CSpace` and destroys the page-table root via
-    ///    `mapper.destroy_root(...)`.
+    /// 3. Destroys the page-table root via `mapper.destroy_root(...)`.
     /// 4. Returns the fresh successor [`Epoch`] for restart construction.
     pub fn destroy_process<M: PageMapper<Root = R>>(
         &mut self,
@@ -566,10 +540,11 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
             .find(|s| s.used && s.pid == pid)
             .ok_or(MemError::ProcessNotFound(pid))?;
 
-        let live_epoch = match slot.live.as_ref() {
-            Some(m) => m.epoch,
-            None => return Err(MemError::ProcessNotFound(pid)),
-        };
+        let live_epoch = slot
+            .live
+            .as_ref()
+            .ok_or(MemError::ProcessNotFound(pid))?
+            .epoch;
         if live_epoch != epoch {
             return Err(MemError::EpochMismatch {
                 expected: live_epoch,
@@ -580,31 +555,71 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         // Reserve successor generation BEFORE tearing down mappings (HALOS-MEMORY §8).
         let next_epoch = epoch.checked_next().ok_or(MemError::EpochExhausted)?;
 
-        let mut mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
+        let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
         slot.next_epoch = next_epoch;
         self.live_count -= 1;
 
-        // Single bounded loop over `regions[0..region_count]`.
-        for i in 0..mem.region_count {
-            if let Some(region) = mem.regions[i].take() {
-                if region.is_guard() {
-                    continue;
-                }
-                let page_count = region.pages.page_count();
-                let base = region.pages.start.as_usize();
-                for p in 0..page_count {
-                    let virt = VirtAddr(base + p * FRAME_SIZE);
-                    if let Ok(Some(frame)) = mapper.unmap_page(&mut mem.space.root, virt) {
-                        frame_alloc.free_frame(frame);
-                    }
+        reclaim_process_memory(mem, mapper, frame_alloc);
+        Ok(next_epoch)
+    }
+
+    /// Defense-in-depth rollback helper: unpublish `(pid, epoch)`, unmap and
+    /// free all frames, and destroy the page-table root **without** bumping
+    /// `slot.next_epoch` (e.g., if a higher-level coordinator fails to commit
+    /// process-table metadata after memory construction succeeded).
+    pub fn abort_commit<M: PageMapper<Root = R>>(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        mapper: &mut M,
+        frame_alloc: &FrameAllocator,
+    ) -> Result<(), MemError> {
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.used && s.pid == pid)
+            .ok_or(MemError::ProcessNotFound(pid))?;
+
+        let live_epoch = slot
+            .live
+            .as_ref()
+            .ok_or(MemError::ProcessNotFound(pid))?
+            .epoch;
+        if live_epoch != epoch {
+            return Err(MemError::EpochMismatch {
+                expected: live_epoch,
+                found: epoch,
+            });
+        }
+
+        let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
+        self.live_count -= 1;
+
+        reclaim_process_memory(mem, mapper, frame_alloc);
+        Ok(())
+    }
+}
+
+fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
+    mut mem: ProcessMemory<R>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+) {
+    for i in 0..mem.region_count {
+        if let Some(region) = mem.regions[i].take() {
+            if region.is_guard() {
+                continue;
+            }
+            let page_count = region.pages.page_count();
+            let base = region.pages.start.as_usize();
+            for p in 0..page_count {
+                let virt = VirtAddr(base + p * FRAME_SIZE);
+                if let Ok(Some(frame)) = mapper.unmap_page(&mut mem.space.root, virt) {
+                    frame_alloc.free_frame(frame);
                 }
             }
         }
-        mem.region_count = 0;
-
-        mem.cspace.clear();
-        mapper.destroy_root(mem.space.into_root());
-
-        Ok(next_epoch)
     }
+    mem.region_count = 0;
+    mapper.destroy_root(mem.space.into_root());
 }

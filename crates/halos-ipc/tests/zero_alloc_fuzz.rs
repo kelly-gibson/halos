@@ -13,8 +13,8 @@ use halos_abi::{
     CapSlot, DomainId, EndpointId, Epoch, ExecModel, FaultKind, FrameRef, ProcessId, RecvMode,
     RegionId, ResumeContext,
 };
-use halos_cap::{CapClass, CapSecret};
-use halos_ipc::{KernelRuntime, ProcessState};
+use halos_cap::{CSpace, CSpaceEntry, CapClass, CapSecret};
+use halos_ipc::{KernelRuntime, NUM_PRIORITIES, Priority, ProcessSnapshot, ProcessState};
 
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -84,9 +84,15 @@ fn hot_path_operations_zero_allocations() {
             &[ep],
         )
         .unwrap();
-        rt.activate_process(ProcessId(1), Epoch(1), ep).unwrap();
-        let (p1, e1, _, proactive) = rt.dispatch_next(|_, _| 0).unwrap();
+        rt.activate_process_with_priority(ProcessId(1), Epoch(1), ep, Priority::new(10).unwrap())
+            .unwrap();
+        rt.set_priority(ProcessId(1), Epoch(1), Priority::new(5).unwrap())
+            .unwrap();
+        let (p1, e1, _, proactive) = rt.dispatch_next().unwrap();
         assert_eq!((p1, e1, proactive), (ProcessId(1), Epoch(1), true));
+        rt.yield_running(ProcessId(1), Epoch(1)).unwrap();
+        let (p1b, e1b, _, proactive_b) = rt.dispatch_next().unwrap();
+        assert_eq!((p1b, e1b, proactive_b), (ProcessId(1), Epoch(1), false));
         rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking)
             .unwrap();
 
@@ -106,19 +112,29 @@ fn hot_path_operations_zero_allocations() {
         )
         .unwrap();
         rt.activate_process(ProcessId(2), Epoch(1), ep).unwrap();
-        rt.dispatch_next(|_, _| 0).unwrap();
+        rt.dispatch_next().unwrap();
 
-        rt.send_message(
-            ProcessId(2),
-            Epoch(1),
-            CapSlot(0),
-            7,
-            b"zero-alloc",
-            |_, _| 0,
-        )
-        .unwrap();
+        rt.send_message(ProcessId(2), Epoch(1), CapSlot(0), 7, b"zero-alloc")
+            .unwrap();
         rt.rebind_capabilities(ProcessId(2), Epoch(1), &[send_cap, recv_cap])
             .unwrap();
+        let mut custom_cspace = CSpace::new();
+        custom_cspace
+            .insert_at(CapSlot(3), CSpaceEntry::authority(send_cap))
+            .unwrap();
+        rt.rebind_process_cspace(ProcessId(2), Epoch(1), &custom_cspace)
+            .unwrap();
+
+        let mut snaps = [ProcessSnapshot {
+            pid: ProcessId(0),
+            epoch: Epoch::INITIAL,
+            domain: DomainId(0),
+            state: ProcessState::Destroyed,
+            priority: Priority::DEFAULT,
+            entry_endpoint: None,
+        }; 4];
+        assert_eq!(rt.snapshot_processes(&mut snaps), 2);
+
         rt.report_fault(ProcessId(1), Epoch(1), FaultKind::PageFault, 0x1234, 42)
             .unwrap();
         let _ = rt.pop_kernel_event();
@@ -167,7 +183,8 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
             let pid = ProcessId(pid_idx as u64 + 1);
             let ep_idx = ((rng >> 40) as usize) % NUM_EPS;
             let ep = EndpointId(ep_idx as u64 + 1);
-            let op = (rng >> 32) % 13;
+            let prio = Priority::new(((rng >> 24) as usize % NUM_PRIORITIES) as u8).unwrap();
+            let op = (rng >> 32) % 14;
 
             let cur_ep_epoch = Epoch(ep_epoch[ep_idx]);
             let cur_ep_dom = ep_domain[ep_idx];
@@ -227,17 +244,14 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                         );
                     }
                 }
-                // 2: Activate constructed process
+                // 2: Activate constructed process with random Priority(0..64)
                 2 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
-                    let _ = rt.activate_process(pid, cur_epoch, ep);
+                    let _ = rt.activate_process_with_priority(pid, cur_epoch, ep, prio);
                 }
-                // 3: Dispatch next runnable process with dynamic score closure
+                // 3: Dispatch next highest-priority runnable process in O(1)
                 3 => {
-                    let salt = rng;
-                    if let Some((dpid, depoch, _, _)) = rt.dispatch_next(|p, e| {
-                        (p.0.wrapping_mul(31) ^ e.0 ^ salt) & 0xFF
-                    }) {
+                    if let Some((dpid, depoch, _, _)) = rt.dispatch_next() {
                         let _ = rt.take_delivered_message(dpid, depoch);
                     }
                 }
@@ -252,21 +266,14 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                     let slot = CapSlot(((rng >> 8) & 1) as u32);
                     let _ = rt.park_on_recv(pid, cur_epoch, slot, mode);
                 }
-                // 5: send_message with dynamic score closure
+                // 5: send_message (deterministic Priority + FIFO enqueue_seq wakeup)
                 5 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
                     let payload = [(rng & 0xFF) as u8; 16];
                     let slot = CapSlot(((rng >> 8) & 1) as u32);
-                    let _ = rt.send_message(
-                        pid,
-                        cur_epoch,
-                        slot,
-                        (rng & 0xFFFF) as u32,
-                        &payload,
-                        |w_pid, _| w_pid.0 % 7,
-                    );
+                    let _ = rt.send_message(pid, cur_epoch, slot, (rng & 0xFFFF) as u32, &payload);
                 }
-                // 6: yield_running
+                // 6: yield_running (O(1) FIFO tail rotation at current priority)
                 6 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
                     let _ = rt.yield_running(pid, cur_epoch);
@@ -282,12 +289,14 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                         let _ = rt.suspend_process(pid, cur_epoch);
                     }
                 }
-                // 8: rebind_capabilities in-place under current epoch
+                // 8: set_priority (O(1) reprioritization across Runnable / Parked / Running)
                 8 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
-                    // Pick an endpoint belonging to the process's domain so rebind
-                    // keeps valid same-domain endpoints as well as occasional
-                    // cross-domain test caps.
+                    let _ = rt.set_priority(pid, cur_epoch, prio);
+                }
+                // 9: rebind_capabilities in-place under current epoch
+                9 => {
+                    let cur_epoch = Epoch(pid_epoch[pid_idx]);
                     let send_cap = rt.authority().mint_authority(
                         ep.0,
                         cur_ep_epoch,
@@ -300,8 +309,8 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                     );
                     let _ = rt.rebind_capabilities(pid, cur_epoch, &[send_cap, recv_cap]);
                 }
-                // 9: report_fault + drain Sentinel-Core event queue
-                9 => {
+                // 10: report_fault + drain Sentinel-Core event queue
+                10 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
                     let kind = match (rng >> 16) % 4 {
                         0 => FaultKind::PageFault,
@@ -314,19 +323,19 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                         while rt.pop_kernel_event().is_some() {}
                     }
                 }
-                // 10: destroy_process
-                10 => {
+                // 11: destroy_process
+                11 => {
                     let cur_epoch = Epoch(pid_epoch[pid_idx]);
                     let _ = rt.destroy_process(pid, cur_epoch);
                 }
-                // 11: close & reopen endpoint under fresh epoch
-                11 => {
+                // 12: close & reopen endpoint under fresh epoch
+                12 => {
                     if rt.close_endpoint(ep).is_ok() {
                         ep_epoch[ep_idx] += 1;
                         let _ = rt.create_endpoint(ep, cur_ep_dom, Epoch(ep_epoch[ep_idx]));
                     }
                 }
-                // 12: teardown entire domain's endpoints and immediately reopen them
+                // 13: teardown entire domain's endpoints and immediately reopen them
                 _ => {
                     let target_dom = DomainId(((rng >> 20) % NUM_DOMAINS) + 1);
                     let _ = rt.teardown_domain_endpoints(target_dom);

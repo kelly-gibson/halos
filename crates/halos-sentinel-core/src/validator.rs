@@ -18,10 +18,9 @@ const PAGE_SIZE: u64 = FRAME_SIZE as u64;
 /// Lowest legal user-space virtual address (null page `[0, FRAME_SIZE)` is forbidden).
 pub const USER_VA_MIN: u64 = PAGE_SIZE;
 
-/// Exclusive upper bound of the x86_64 lower canonical user-space virtual address half.
-///
-/// Any address `>= 0x0000_8000_0000_0000` is either non-canonical or kernel space.
-pub const USER_VA_MAX: u64 = 0x0000_8000_0000_0000;
+/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
+/// addresses (`0x0000_7FFF_FFFF_F000`, structural CVE-2012-0217 `SYSRETQ` guard).
+pub const USER_VA_MAX: u64 = halos_abi::USER_VA_LIMIT;
 
 /// Default policy ceiling on per-process synthesized `HEAP`/arena size (16 MiB).
 pub const DEFAULT_MAX_ARENA_BYTES: u64 = 16 * 1024 * 1024;
@@ -134,13 +133,7 @@ pub enum ValidationError {
 ///   plus 1 if a `TLS` template is present.
 #[inline]
 pub const fn synthesized_region_count(abi: ProgramAbi, has_tls: bool) -> usize {
-    if abi.is_stackless() {
-        1
-    } else if has_tls {
-        4
-    } else {
-        3
-    }
+    abi.synthesized_region_count(has_tls)
 }
 
 /// Align `addr` down to the containing [`FRAME_SIZE`] page boundary.
@@ -200,7 +193,7 @@ pub fn validate_manifest(
     }
 
     // 4. Region-table capacity check (mapped segments + constructor-synthesized regions).
-    let synthesized = synthesized_region_count(manifest.abi, manifest.tls.is_some());
+    let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
     let region_limit = MAX_REGIONS.min(budget.max_regions as usize);
     let required_regions = segments.len().saturating_add(synthesized);
     if required_regions > region_limit {

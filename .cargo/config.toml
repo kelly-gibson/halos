@@ -5,11 +5,8 @@ json-target-spec = true
 rustflags = ["-Znext-solver=globally"]
 
 [target.'cfg(target_os = "none")']
-runner = "/mnt/9904TB/dev/halos-dev/scripts/qemu_pvh_runner.sh"
-rustflags = [
-    "-Znext-solver=globally",
-    "-C", "link-arg=-T/mnt/9904TB/dev/halos-dev/linker/pvh.ld",
-]
+runner = "scripts/qemu_pvh_runner.sh"
+rustflags = ["-Znext-solver=globally"]
 
 [alias]
 kernel-build = "build --target x86_64-halos.json -Z build-std=core,compiler_builtins -Z build-std-features=compiler-builtins-mem"

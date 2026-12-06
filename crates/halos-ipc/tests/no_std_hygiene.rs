@@ -10,8 +10,9 @@ use halos_abi::{
 };
 use halos_cap::{CapClass, CapError, CapSecret};
 use halos_ipc::{
-    AuditRing, ENDPOINT_QUEUE_CAP, IpcError, IpcMessage, KERNEL_AUDIT_CAP, KERNEL_EVENT_QUEUE_CAP,
-    KernelRuntime, MAX_ENDPOINTS, MAX_MSG_BYTES, MAX_PROCESSES, MAX_WAITERS,
+    AuditRing, BitmapRunQueue, ENDPOINT_QUEUE_CAP, IpcError, IpcMessage, KERNEL_AUDIT_CAP,
+    KERNEL_EVENT_QUEUE_CAP, KernelRuntime, MAX_ENDPOINTS, MAX_MSG_BYTES, MAX_PROCESSES,
+    MAX_WAITERS, NUM_PRIORITIES, Priority,
 };
 
 const TEST_SECRET: CapSecret = CapSecret::new([
@@ -21,6 +22,7 @@ const TEST_SECRET: CapSecret = CapSecret::new([
 
 /// Compile-time construction of `AuditRing` and `KernelRuntime` in `const` context.
 const CONST_RING: AuditRing<u32, 8> = AuditRing::new();
+const CONST_RUN_QUEUE: BitmapRunQueue = BitmapRunQueue::new();
 static CONST_RUNTIME: KernelRuntime = KernelRuntime::new(TEST_SECRET);
 
 #[test]
@@ -30,14 +32,34 @@ fn no_std_constants_and_const_constructors_match_spec() {
     assert_eq!(ENDPOINT_QUEUE_CAP, 8);
     assert_eq!(MAX_WAITERS, 64);
     assert_eq!(MAX_PROCESSES, 64);
+    assert_eq!(NUM_PRIORITIES, 64);
     assert_eq!(KERNEL_AUDIT_CAP, 64);
-    assert_eq!(KERNEL_EVENT_QUEUE_CAP, 64);
+    assert_eq!(KERNEL_EVENT_QUEUE_CAP, 128);
+
+    assert_eq!(Priority::HIGHEST.as_u8(), 0);
+    assert_eq!(Priority::DEFAULT.as_u8(), 32);
+    assert_eq!(Priority::LOWEST.as_u8(), 63);
+    assert!(Priority::HIGHEST < Priority::DEFAULT);
+    assert!(Priority::DEFAULT < Priority::LOWEST);
+    for level in 0..64u8 {
+        let p = Priority::new(level).expect("0..64 must be valid");
+        assert_eq!(p.as_u8(), level);
+        assert_eq!(p.as_index(), level as usize);
+    }
+    for level in 64..=u8::MAX {
+        assert_eq!(Priority::new(level), None, "levels >= 64 must be rejected");
+    }
 
     assert_eq!(AuditRing::<u32, 8>::capacity(), 8);
     assert!(CONST_RING.is_empty());
     assert_eq!(CONST_RING.len(), 0);
     assert_eq!(CONST_RING.total_logged(), 0);
     assert_eq!(CONST_RING.dropped_count(), 0);
+
+    assert!(CONST_RUN_QUEUE.is_empty());
+    assert_eq!(CONST_RUN_QUEUE.bitmap(), 0);
+    assert_eq!(CONST_RUN_QUEUE.highest_priority(), None);
+    assert_eq!(CONST_RUN_QUEUE.verify_invariants(), Ok(()));
 
     assert_eq!(CONST_RUNTIME.processes().live_count(), 0);
     assert_eq!(CONST_RUNTIME.endpoints().open_count(), 0);

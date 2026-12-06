@@ -9,6 +9,13 @@ use crate::types::{
     START_RECORD_VERSION, VirtAddr,
 };
 
+/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
+/// addresses (`0x0000_0000_0000_1000..0x0000_7FFF_FFFF_F000`).
+///
+/// Leaves the top canonical lower-half page (`0x0000_7FFF_FFFF_F000..0x0000_8000_0000_0000`)
+/// permanently unmapped as a structural CVE-2012-0217 `SYSRETQ` guard.
+pub const USER_VA_LIMIT: u64 = 0x0000_7FFF_FFFF_F000;
+
 // ── Halos-private System V auxiliary vector tags (EXEC-MODEL §6, HALOS-MEMORY §7) ──
 
 /// Standard System V auxv terminator.
@@ -98,6 +105,9 @@ impl RegionAttrs {
 
     const ALL_BITS: u32 =
         Self::SHARED.0 | Self::STACK.0 | Self::IPC.0 | Self::GUARD.0 | Self::TLS.0 | Self::HEAP.0;
+
+    /// Bitwise union of every defined [`RegionAttrs`] flag.
+    pub const ALL_KNOWN: Self = Self(Self::ALL_BITS);
 
     /// Returns `true` if all bits in `other` are present in `self`.
     #[inline]

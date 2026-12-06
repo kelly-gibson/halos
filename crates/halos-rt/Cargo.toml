@@ -6,6 +6,9 @@ description = "HALOS v0.5.0 no_std memory runtime, StartRecord entry glue, and c
 
 [features]
 default = []
+# Gates kernel-only physical `FrameAllocator` so unprivileged user-space
+# processes never accidentally link it.
+kernel-frame-alloc = []
 # Opt-in unstable `core::alloc::Allocator` implementation on `ArenaAllocator`
 # (HALOS-MEMORY §5). Off by default so the crate builds without nightly
 # `allocator_api`.
@@ -21,3 +24,4 @@ path = "src/lib.rs"
 [[example]]
 name = "bitmap_viz"
 path = "examples/bitmap_viz.rs"
+required-features = ["kernel-frame-alloc"]

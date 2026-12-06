@@ -5,4 +5,4 @@ edition = "2024"
 description = "HALOS v0.5.0 Sentinel-Core: authoritative process topology, manifest validation, and privileged chokepoint controller"
 
 [dependencies]
-halos-abi = { path = "../halos-abi", features = ["privileged"] }
+halos-abi = { path = "../halos-abi", features = ["kernel-cmd"] }

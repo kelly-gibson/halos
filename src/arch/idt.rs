@@ -17,7 +17,6 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use halos_abi::{Epoch, FaultKind, FaultNotification, ProcessId};
 use lazy_static::lazy_static;
-use spin::Mutex;
 use x86_64::VirtAddr;
 use x86_64::registers::control::{Cr2, Cr3, Cr3Flags};
 use x86_64::registers::rflags::RFlags;
@@ -26,7 +25,8 @@ use x86_64::structures::paging::PhysFrame as X86PhysFrame;
 use x86_64::PhysAddr;
 
 use crate::arch::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS_RAW, KERNEL_SS_RAW};
-use crate::{QemuExitCode, exit_qemu, serial_println};
+use crate::serial::{IrqSpinLock, serial_panic_write};
+use crate::{QemuExitCode, exit_qemu};
 
 /// Last hardware fault observed by the IDT bridge, including x86_64 diagnostic metadata.
 #[derive(Copy, Clone, Debug)]
@@ -52,12 +52,12 @@ pub struct ArmedExecContext {
 
 static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
 static FAULT_CAPTURED: AtomicBool = AtomicBool::new(false);
-static ARMED_CTX: Mutex<Option<ArmedExecContext>> = Mutex::new(None);
-static LAST_FAULT: Mutex<Option<HardwareFaultRecord>> = Mutex::new(None);
+static ARMED_CTX: IrqSpinLock<Option<ArmedExecContext>> = IrqSpinLock::new(None);
+static LAST_FAULT: IrqSpinLock<Option<HardwareFaultRecord>> = IrqSpinLock::new(None);
 
 /// Optional sink hook invoked inside the fault bridge to forward directly into `KernelRuntime`.
 type FaultSinkFn = fn(FaultNotification);
-static FAULT_SINK: Mutex<Option<FaultSinkFn>> = Mutex::new(None);
+static FAULT_SINK: IrqSpinLock<Option<FaultSinkFn>> = IrqSpinLock::new(None);
 
 /// Read the hardware timestamp counter (`RDTSC`) for `FaultNotification::timestamp`.
 #[inline]
@@ -164,7 +164,8 @@ fn dispatch_hardware_fault(
     });
     FAULT_CAPTURED.store(true, Ordering::Release);
 
-    if let Some(sink) = *FAULT_SINK.lock() {
+    let sink = *FAULT_SINK.lock();
+    if let Some(sink) = sink {
         sink(notification);
     }
 
@@ -198,12 +199,13 @@ extern "x86-interrupt" fn invalid_opcode_handler(mut stack_frame: InterruptStack
     if dispatch_hardware_fault(&mut stack_frame, FaultKind::IllegalInstruction, 0, 0) {
         return;
     }
-    serial_println!(
-        "[FATAL #UD] Unhandled Invalid Opcode at RIP={:#x}\n{:#?}",
+    serial_panic_write(format_args!(
+        "[FATAL #UD] Unhandled Invalid Opcode at RIP={:#x}\n{:#?}\n",
         stack_frame.instruction_pointer.as_u64(),
         stack_frame
-    );
+    ));
     exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -221,13 +223,14 @@ extern "x86-interrupt" fn general_protection_handler(
     ) {
         return;
     }
-    serial_println!(
-        "[FATAL #GP] Unhandled General Protection Fault (err={:#x}) at RIP={:#x}\n{:#?}",
+    serial_panic_write(format_args!(
+        "[FATAL #GP] Unhandled General Protection Fault (err={:#x}) at RIP={:#x}\n{:#?}\n",
         error_code,
         stack_frame.instruction_pointer.as_u64(),
         stack_frame
-    );
+    ));
     exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -241,14 +244,15 @@ extern "x86-interrupt" fn page_fault_handler(
     if dispatch_hardware_fault(&mut stack_frame, FaultKind::PageFault, cr2, error_code.bits()) {
         return;
     }
-    serial_println!(
-        "[FATAL #PF] Unhandled Page Fault at CR2={:#x}, err={:?}, RIP={:#x}\n{:#?}",
+    serial_panic_write(format_args!(
+        "[FATAL #PF] Unhandled Page Fault at CR2={:#x}, err={:?}, RIP={:#x}\n{:#?}\n",
         cr2,
         error_code,
         stack_frame.instruction_pointer.as_u64(),
         stack_frame
-    );
+    ));
     exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
@@ -258,12 +262,13 @@ extern "x86-interrupt" fn double_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) -> ! {
-    serial_println!(
-        "[FATAL #DF] Double Fault (err={:#x})\n{:#?}",
+    serial_panic_write(format_args!(
+        "[FATAL #DF] Double Fault (err={:#x})\n{:#?}\n",
         error_code,
         stack_frame
-    );
+    ));
     exit_qemu(QemuExitCode::Failed);
+    x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }

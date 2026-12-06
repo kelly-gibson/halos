@@ -20,6 +20,7 @@
 pub mod alloc;
 pub mod arena;
 pub mod entry;
+#[cfg(feature = "kernel-frame-alloc")]
 pub mod frame;
 pub mod reactor;
 
@@ -43,6 +44,7 @@ pub use crate::alloc::{
 };
 pub use crate::arena::{ProcessArena, align_up};
 pub use crate::entry::{StartRecordError, ValidatedStartRecord, parse_start_record};
+#[cfg(feature = "kernel-frame-alloc")]
 pub use crate::frame::FrameAllocator;
 pub use crate::reactor::{
     EndpointPoller, EndpointRecvFuture, Reactor, ReactorError, RecvOutcome, TaskId, endpoint_recv,

@@ -37,5 +37,5 @@ elif [ "$rc" -eq 124 ]; then
   exit 124
 else
   echo "[qemu_pvh_runner] ERROR: QEMU exited with code $rc (expected 33 for QemuExitCode::Success)" >&2
-  exit "$rc"
+  exit $(( rc == 0 ? 1 : rc ))
 fi

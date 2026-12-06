@@ -31,6 +31,8 @@ pub enum OpSelector {
     SuspendProcess = 0x103,
     DestroyProcess = 0x104,
     RebindCapabilities = 0x105,
+    /// Read-only live process table snapshot for Core recovery reconciliation (`CAP_OBSERVE`).
+    QueryProcessTable = 0x106,
 }
 
 impl OpSelector {
@@ -49,6 +51,7 @@ impl OpSelector {
             0x103 => Some(Self::SuspendProcess),
             0x104 => Some(Self::DestroyProcess),
             0x105 => Some(Self::RebindCapabilities),
+            0x106 => Some(Self::QueryProcessTable),
             _ => None,
         }
     }

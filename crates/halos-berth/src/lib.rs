@@ -24,7 +24,7 @@ use halos_abi::privileged::{
     Segment, SegmentPerms, StackRequest, TlsTemplate,
 };
 use halos_abi::types::{ELFOSABI_SYSV, Epoch, MAX_REGIONS, ProcessId};
-use halos_abi::wire::{WireCodec, WireError};
+use halos_abi::wire::{WireCodec, WireError, WireWriter};
 
 use crate::elf::{
     Ehdr64, PF_R, PF_W, PF_X, PHDR64_SIZE, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE, PT_TLS,
@@ -41,9 +41,10 @@ pub use crate::note::{
 /// absent or carries `p_memsz == 0` (SENTINEL §5.4).
 pub const DEFAULT_STACK_SIZE: u64 = 64 * 1024;
 
-/// Exclusive upper bound of the canonical x86-64 user-space virtual address
-/// range (`0x0000_0000_0000_1000..0x0000_8000_0000_0000`).
-pub const USER_VA_LIMIT: u64 = 0x0000_8000_0000_0000;
+/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
+/// addresses (`0x0000_0000_0000_1000..0x0000_7FFF_FFFF_F000`, leaving the top
+/// canonical page unmapped as a CVE-2012-0217 `SYSRETQ` guard).
+pub use halos_abi::USER_VA_LIMIT;
 
 /// Decode ELF64 `p_flags` into structural W^X [`SegmentPerms`].
 ///
@@ -77,19 +78,46 @@ pub fn decode_perms(p_flags: u32) -> Result<SegmentPerms, ParseError> {
 ///   `GUARD`), plus 1 when `has_tls` is `true` (`TLS`).
 #[inline]
 pub const fn synthesized_regions(abi: ProgramAbi, has_tls: bool) -> usize {
-    if abi.is_stackless() {
-        1
-    } else {
-        3 + if has_tls { 1 } else { 0 }
-    }
+    abi.synthesized_region_count(has_tls)
 }
 
-/// Parse and validate an ELF64 program image into a fixed-capacity
-/// [`ManifestBuf`] without heap allocation or unsafe code.
-pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<ManifestBuf, ParseError> {
+/// Parse and validate an ELF64 program image directly into a caller-supplied
+/// [`ManifestBuf`] without heap allocation, unsafe code, or a 7.4 KiB stack
+/// return copy.
+///
+/// On error, resets `out.segment_count` and `out.relocation_count` to `0` so
+/// failed parses never leave dirty partial records in `out`.
+pub fn parse_elf64_into(
+    pid: ProcessId,
+    epoch: Epoch,
+    image: &[u8],
+    out: &mut ManifestBuf,
+) -> Result<(), ParseError> {
+    let res = parse_elf64_inner(pid, epoch, image, out);
+    if res.is_err() {
+        out.segment_count = 0;
+        out.relocation_count = 0;
+    }
+    res
+}
+
+fn parse_elf64_inner(
+    pid: ProcessId,
+    epoch: Epoch,
+    image: &[u8],
+    out: &mut ManifestBuf,
+) -> Result<(), ParseError> {
     let ehdr = Ehdr64::parse(image)?;
 
-    let mut manifest = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, ehdr.e_entry);
+    out.pid = pid;
+    out.epoch = epoch;
+    out.abi = ProgramAbi::SystemVAmd64;
+    out.entry_point = ehdr.e_entry;
+    out.segment_count = 0;
+    out.relocation_count = 0;
+    out.stack = StackRequest { size: 0 };
+    out.tls = None;
+
     let mut seg_pages = [(0u64, 0u64); MAX_SEGMENTS];
     let mut seen_gnu_stack = false;
     let mut stack_size = DEFAULT_STACK_SIZE;
@@ -182,16 +210,15 @@ pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<Manifes
                     return Err(ParseError::MalformedSegments);
                 }
 
-                let seg_idx = manifest.segment_count as usize;
-                manifest
-                    .push_segment(Segment {
-                        virt_addr: p_vaddr,
-                        file_size: p_filesz,
-                        mem_size: p_memsz,
-                        source_offset: p_offset,
-                        perms,
-                    })
-                    .map_err(|_| ParseError::ResourceExhaustion)?;
+                let seg_idx = out.segment_count as usize;
+                out.push_segment(Segment {
+                    virt_addr: p_vaddr,
+                    file_size: p_filesz,
+                    mem_size: p_memsz,
+                    source_offset: p_offset,
+                    perms,
+                })
+                .map_err(|_| ParseError::ResourceExhaustion)?;
                 seg_pages[seg_idx] = (page_start, page_end);
             }
             _ => {}
@@ -225,17 +252,17 @@ pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<Manifes
         None => return Err(ParseError::UnsupportedAbi),
     };
 
-    manifest.abi = abi;
-    manifest.stack = StackRequest { size: stack_size };
-    manifest.tls = tls;
+    out.abi = abi;
+    out.stack = StackRequest { size: stack_size };
+    out.tls = tls;
 
     // Cross-segment and region-budget invariants.
-    let seg_count = manifest.segment_count as usize;
+    let seg_count = out.segment_count as usize;
     if seg_count == 0 {
         return Err(ParseError::MalformedSegments);
     }
 
-    if seg_count.saturating_add(synthesized_regions(abi, tls.is_some())) > MAX_REGIONS {
+    if seg_count.saturating_add(abi.synthesized_region_count(tls.is_some())) > MAX_REGIONS {
         return Err(ParseError::ResourceExhaustion);
     }
 
@@ -251,7 +278,7 @@ pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<Manifes
 
     // Entry point must lie inside a `ReadExecute` segment's initialized
     // `file_size` range (never in zero-filled BSS or non-executable segments).
-    let entry_valid = manifest.segments().iter().any(|seg| {
+    let entry_valid = out.segments().iter().any(|seg| {
         seg.perms == SegmentPerms::ReadExecute
             && ehdr.e_entry >= seg.virt_addr
             && (ehdr.e_entry - seg.virt_addr) < seg.file_size
@@ -261,8 +288,16 @@ pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<Manifes
     }
 
     // Static relocation extraction (`SHT_RELA`).
-    reloc::extract_static_relocations(image, &ehdr, &mut manifest)?;
+    reloc::extract_static_relocations(image, &ehdr, out)?;
 
+    Ok(())
+}
+
+/// Parse and validate an ELF64 program image into a fixed-capacity
+/// [`ManifestBuf`] without heap allocation or unsafe code.
+pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<ManifestBuf, ParseError> {
+    let mut manifest = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0);
+    parse_elf64_into(pid, epoch, image, &mut manifest)?;
     Ok(manifest)
 }
 
@@ -280,7 +315,8 @@ pub fn parse_to_event(pid: ProcessId, epoch: Epoch, image: &[u8]) -> BerthEvent 
 }
 
 /// Parse an ELF64 image and encode the resulting [`BerthEvent`] directly into
-/// `out` using the canonical SENTINEL §5.6.1 wire codec.
+/// `out` using the canonical SENTINEL §5.6.1 wire codec from a single
+/// [`ManifestBuf`] (avoiding a second 7.4 KiB `BerthEvent` stack copy).
 ///
 /// Returns the number of wire bytes written to `out`, or [`WireError`] if `out`
 /// is too small.
@@ -290,6 +326,21 @@ pub fn parse_image_to_wire(
     image: &[u8],
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    let event = parse_to_event(pid, epoch, image);
-    event.encode_to_slice(out)
+    let mut manifest = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0);
+    let mut w = WireWriter::new(out);
+    match parse_elf64_into(pid, epoch, image, &mut manifest) {
+        Ok(()) => {
+            w.write_u32(0)?;
+            pid.encode(&mut w)?;
+            epoch.encode(&mut w)?;
+            manifest.encode(&mut w)?;
+        }
+        Err(reason) => {
+            w.write_u32(1)?;
+            pid.encode(&mut w)?;
+            epoch.encode(&mut w)?;
+            reason.encode(&mut w)?;
+        }
+    }
+    Ok(w.pos())
 }

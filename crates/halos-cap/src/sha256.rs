@@ -27,6 +27,13 @@ const H0: [u32; 8] = [
     0x5be0_cd19,
 ];
 
+/// Compute the FIPS 180-4 SHA-256 digest of `data`.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(data);
+    h.finalize()
+}
+
 pub(crate) struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],

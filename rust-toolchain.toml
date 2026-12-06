@@ -1,4 +1,5 @@
 [toolchain]
+# Tested baseline: rustc 1.102.0-nightly (2026-12-04)
 channel = "nightly"
 components = ["rustfmt", "clippy", "llvm-tools-preview", "rust-src", "miri"]
 profile = "default"

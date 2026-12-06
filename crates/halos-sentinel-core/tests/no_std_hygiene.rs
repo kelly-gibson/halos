@@ -77,7 +77,7 @@ fn no_std_hygiene_and_normative_constants() {
     assert_eq!(MAX_DOMAINS, 16);
     assert_eq!(MAX_GROUP_MEMBERS, 32);
     assert_eq!(USER_VA_MIN, FRAME_SIZE as u64);
-    assert_eq!(USER_VA_MAX, 0x0000_8000_0000_0000);
+    assert_eq!(USER_VA_MAX, 0x0000_7FFF_FFFF_F000);
 
     let bounds = CorePolicyBounds::default();
     assert!(!bounds.allow_systemv_amd64);

@@ -9,16 +9,17 @@
 //! - `HALOS-MEMORY-SPEC v0.5.0` (§4.1–§4.8, §6, §7)
 //! - `EXEC-MODEL-SPEC v0.5.0` (§2, §4.2–§4.3, §6)
 //!
-//! Constructor-facing manifest, Berth, and kernel-command types are gated
-//! behind the `privileged` Cargo feature (SENTINEL §5.6.1) so ordinary
-//! unprivileged applications cannot link them.
+//! Constructor-facing manifest and Berth types are gated behind `manifest`;
+//! kernel lifecycle/constructor commands are gated behind `kernel-cmd`
+//! (with `privileged` enabling both, SENTINEL §5.6.1) so unprivileged
+//! applications and Berth cannot link surfaces beyond their authority.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod event;
 pub mod memory;
-#[cfg(feature = "privileged")]
+#[cfg(feature = "manifest")]
 pub mod privileged;
 pub mod syscall;
 pub mod types;

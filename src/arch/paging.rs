@@ -22,7 +22,8 @@ use x86_64::registers::control::{Cr0, Cr0Flags, Cr3};
 use x86_64::registers::model_specific::{Efer, EferFlags};
 use x86_64::structures::paging::{PageTable, PageTableFlags};
 
-use crate::boot::pvh_info::{HVM_MEMMAP_TYPE_RAM, PvhBootInfo};
+use crate::boot::boot_info::BootInfo;
+use crate::boot::pvh_info::HvmStartInfo;
 
 /// Maximum physical frames managed by the boot physical bitmap (65,536 frames = 256 MiB).
 pub const MAX_PHYS_FRAMES: usize = 65_536;
@@ -32,7 +33,7 @@ const BITMAP_WORDS: usize = MAX_PHYS_FRAMES / 64; // 1024 words = 8 KiB
 pub const MAX_PT_FRAMES: usize = 64;
 
 /// Start of `PML4[1]` (512 GiB): clean user virtual window disjoint from the 0..4 GiB
-/// boot identity map in `PML4[0]`, strictly below `USER_VA_LIMIT` (`0x0000_8000_0000_0000`).
+/// boot identity map in `PML4[0]`, strictly below `halos_abi::USER_VA_LIMIT` (`0x0000_7FFF_FFFF_F000`).
 pub const USER_PML4_1_BASE: usize = 0x0000_0080_0000_0000;
 
 unsafe extern "C" {
@@ -42,11 +43,7 @@ unsafe extern "C" {
 
 /// Static physical frame bitmap (`1` = reserved/allocated, `0` = free).
 /// Initialized to all `1`s so only explicitly discovered free PVH RAM frames are released.
-static PHYS_BITMAP: [AtomicU64; BITMAP_WORDS] = {
-    #[allow(clippy::declare_interior_mutable_const)]
-    const ALL_RESERVED: AtomicU64 = AtomicU64::new(u64::MAX);
-    [ALL_RESERVED; BITMAP_WORDS]
-};
+static PHYS_BITMAP: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(u64::MAX) }; BITMAP_WORDS];
 static PHYS_HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
 static PHYS_ALLOC: Once<FrameAllocator> = Once::new();
 static PHYS_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -117,10 +114,10 @@ pub fn x86_flags_to_prot(flags: PageTableFlags) -> Option<Protection> {
     }
 }
 
-/// Initialize the global physical [`FrameAllocator`] from Xen PVH's E820 memmap.
+/// Initialize the global physical [`FrameAllocator`] from platform-neutral [`BootInfo`].
 ///
 /// Published via `spin::Once` (`Release`/`Acquire` edge per `ADR-0001` Decision 2).
-pub fn init_phys_memory(pvh: &PvhBootInfo, start_info_phys: u64) -> &'static FrameAllocator {
+pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
     PHYS_ALLOC.call_once(|| {
         let kernel_start = (&raw const _kernel_start) as u64;
         let kernel_end = ((&raw const _kernel_end) as u64).div_ceil(FRAME_SIZE as u64)
@@ -130,16 +127,13 @@ pub fn init_phys_memory(pvh: &PvhBootInfo, start_info_phys: u64) -> &'static Fra
         let min_usable_addr = kernel_end.max(0x0010_0000);
         let max_managed_addr = (MAX_PHYS_FRAMES as u64) * (FRAME_SIZE as u64);
 
-        // Release free frames within PVH usable RAM regions.
-        for entry in pvh.memmap() {
-            if entry.entry_type != HVM_MEMMAP_TYPE_RAM {
-                continue;
-            }
-            let Some(region_end) = entry.addr.checked_add(entry.size) else {
+        // Release free frames within usable RAM regions.
+        for region in boot.usable_regions() {
+            let Some(region_end) = region.phys_start.checked_add(region.len) else {
                 continue;
             };
-            let start = entry
-                .addr
+            let start = region
+                .phys_start
                 .max(min_usable_addr)
                 .div_ceil(FRAME_SIZE as u64)
                 * (FRAME_SIZE as u64);
@@ -157,16 +151,19 @@ pub fn init_phys_memory(pvh: &PvhBootInfo, start_info_phys: u64) -> &'static Fra
             }
         }
 
-        // Re-seal any frames overlapping hvm_start_info, memmap, or boot modules.
-        seal_phys_range(start_info_phys, 4096);
-        let memmap = pvh.memmap();
-        if !memmap.is_empty() {
-            let mm_start = memmap.as_ptr() as u64;
-            let mm_len = core::mem::size_of_val(memmap) as u64;
-            seal_phys_range(mm_start, mm_len);
+        // Re-seal any frames overlapping loader boot info, raw memmap, raw modlist, or boot modules.
+        if boot.source_info_phys != 0 {
+            seal_phys_range(
+                boot.source_info_phys,
+                core::mem::size_of::<HvmStartInfo>() as u64,
+            );
         }
-        for m in pvh.modules() {
-            seal_phys_range(m.paddr, m.size);
+        let (mm_start, mm_len) = boot.memmap_phys_range;
+        seal_phys_range(mm_start, mm_len);
+        let (modlist_start, modlist_len) = boot.modlist_phys_range;
+        seal_phys_range(modlist_start, modlist_len);
+        for m in boot.modules() {
+            seal_phys_range(m.phys_start, m.len);
         }
 
         // Ensure kernel range itself is never clear even if linker symbols fall weirdly.
@@ -276,12 +273,12 @@ impl X86PageMapper {
 
     #[inline]
     fn table_indices(virt: VirtAddr) -> Result<(usize, usize, usize, usize), MemError> {
-        if virt.0 % FRAME_SIZE != 0 {
+        if !virt.0.is_multiple_of(FRAME_SIZE) {
             return Err(MemError::UnalignedAddress(virt));
         }
         let v = virt.0 as u64;
-        // Canonical user-space half check
-        if v >= 0x0000_8000_0000_0000 {
+        // Canonical user-space half check (structural CVE-2012-0217 SYSRETQ guard)
+        if v >= halos_abi::USER_VA_LIMIT {
             return Err(MemError::InvalidVirtualAddress(v));
         }
         let p4 = ((v >> 39) & 0x1FF) as usize;

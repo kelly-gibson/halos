@@ -4,9 +4,10 @@
 //! Transforms a validated [`ManifestBuf`], [`ResourceBudget`], source image
 //! bytes, capability bundle, and IPC endpoint list into a committed
 //! [`ProcessMemory`] inside [`ProcessMemoryTable`]. Construction executes
-//! entirely against an unpublished [`AddressSpace`] tracked by an explicit
-//! staging list (`MAX_STAGED_FRAMES = 512`), guaranteeing zero leaked frames
-//! and zero observable state mutation on any failure before Step 8 commit.
+//! entirely against an unpublished [`AddressSpace`] tracked by a caller-supplied
+//! [`StagedFrame`] slice (with a default convenience wrapper sized at
+//! [`DEFAULT_STAGING_FRAMES`]), guaranteeing zero leaked frames and zero
+//! observable state mutation on any failure before Step 8 commit.
 
 use core::mem::{align_of, offset_of, size_of};
 
@@ -28,16 +29,29 @@ use crate::mapper::{
     PageMapper, page_ceil_u64, page_floor_u64, read_virt_bytes, write_virt_bytes,
 };
 use crate::region::Region;
-use crate::space::{
-    AddressSpace, DEFAULT_SYNTH_VA_BASE, ProcessMemory, ProcessMemoryTable, USER_VA_LIMIT,
-    USER_VA_MIN,
-};
+use crate::space::{AddressSpace, ProcessMemory, ProcessMemoryTable, USER_VA_LIMIT, USER_VA_MIN};
 
-/// Maximum number of physical frames staged during a single atomic construction.
+/// Default staging slice length used by [`construct_address_space`].
 ///
-/// Rollback frees **exactly** the frames recorded in this staging list, calling
-/// `FrameAllocator::free_frame` exactly once per staged frame (`HALOS-MEMORY §7`).
-pub const MAX_STAGED_FRAMES: usize = 512;
+/// Larger processes (> 2 MiB) pass an arbitrarily sized caller-owned
+/// `&mut [StagedFrame]` slice via [`construct_address_space_with_staging`].
+pub const DEFAULT_STAGING_FRAMES: usize = 512;
+
+/// One `(virtual_page, physical_frame)` pair staged during atomic address-space
+/// construction and reclaimed on rollback (`HALOS-MEMORY §7`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct StagedFrame {
+    pub virt: VirtAddr,
+    pub frame: PhysFrame,
+}
+
+impl StagedFrame {
+    /// Zero-initialized placeholder entry for static or caller-supplied staging slices.
+    pub const EMPTY: Self = Self {
+        virt: VirtAddr(0),
+        frame: PhysFrame(0),
+    };
+}
 
 /// Byte size of `#[repr(C)] StartRecord` (152 bytes).
 pub const START_RECORD_BYTES: usize = size_of::<StartRecord>();
@@ -78,23 +92,23 @@ pub struct ConstructRequest<'a> {
     pub install_caps: &'a [Capability],
     pub ipc_endpoints: &'a [EndpointId],
     pub allow_systemv_amd64: bool,
+    /// `FRAME_SIZE`-aligned image load bias (`B`) added to segment virtual
+    /// addresses, entry point, relocation targets, and `R_X86_64_RELATIVE`
+    /// (`B + A`) values (`0` for non-PIE `ET_EXEC` images).
+    pub load_bias: u64,
+    /// Monotonic synthesized-region VA window start (typically `DEFAULT_SYNTH_VA_BASE`).
+    pub synth_va_base: usize,
+    /// Monotonic synthesized-region VA window exclusive limit (typically `USER_VA_LIMIT`).
+    pub synth_va_limit: usize,
+    /// Per-core scan hint index for the physical [`FrameAllocator`].
+    pub core: usize,
 }
 
 /// Number of regions synthesized by the constructor beyond manifest segments
 /// (`HALOS-MEMORY §4.8, §7`).
-///
-/// - Stackless arms (`HalosNative`, `HalosRune(Stackless)`): 1 (`HEAP`).
-/// - Stackful arms (`HalosRune(Stackful)`, `SystemVAmd64`): 3 (`GUARD`, `STACK`,
-///   `HEAP`), plus 1 when `has_tls` is `true` (`TLS`).
 #[inline]
 pub const fn synthesized_region_count(abi: ProgramAbi, has_tls: bool) -> usize {
-    if abi.is_stackless() {
-        1
-    } else if has_tls {
-        4
-    } else {
-        3
-    }
+    abi.synthesized_region_count(has_tls)
 }
 
 /// Encode a [`StartHandle`] into the `u64` value carried by
@@ -229,9 +243,41 @@ pub fn read_frame_header<M: PageMapper>(
 /// Validated pre-check plan extracted from the kernel-copied [`ManifestBuf`].
 struct ValidatedPlan {
     seg_ranges: [PageRange; MAX_SEGMENTS],
+    seg_virt_addrs: [u64; MAX_SEGMENTS],
     seg_count: usize,
+    biased_entry: u64,
     heap_aligned_len: usize,
     model_plan: ModelPlan,
+}
+
+impl ValidatedPlan {
+    /// Total physical pages that will be allocated and mapped during construction
+    /// (`GUARD` is intentionally unmapped and consumes zero physical frames).
+    fn total_mapped_pages(&self) -> usize {
+        let mut pages = self.heap_aligned_len / FRAME_SIZE;
+        for range in &self.seg_ranges[..self.seg_count] {
+            pages = pages.saturating_add(range.page_count());
+        }
+        if let ModelPlan::Stackful {
+            stack_aligned_len,
+            tls_aligned_len,
+        } = self.model_plan
+        {
+            pages = pages.saturating_add(stack_aligned_len / FRAME_SIZE);
+            if let Some(tls_len) = tls_aligned_len {
+                pages = pages.saturating_add(tls_len / FRAME_SIZE);
+            }
+        }
+        pages
+    }
+}
+
+/// Internal constructor services bundle eliminating argument-list bloat.
+struct ConstructCtx<'a, M> {
+    mapper: &'a mut M,
+    frame_alloc: &'a FrameAllocator,
+    authority: &'a CapAuthority,
+    core: usize,
 }
 
 enum ModelPlan {
@@ -247,18 +293,19 @@ enum ModelPlan {
     },
 }
 
-/// Explicit staging tracker guaranteeing frame-exact rollback on any failure.
-struct StagingState<R> {
+/// Explicit staging tracker backed by a caller-supplied slice, guaranteeing
+/// frame-exact rollback on any failure with zero large stack arrays.
+struct StagingState<'s, R> {
     space: Option<AddressSpace<R>>,
-    staged: [(VirtAddr, PhysFrame); MAX_STAGED_FRAMES],
+    staged: &'s mut [StagedFrame],
     staged_count: usize,
 }
 
-impl<R> StagingState<R> {
-    fn new(space: AddressSpace<R>) -> Self {
+impl<'s, R> StagingState<'s, R> {
+    fn new(space: AddressSpace<R>, staged: &'s mut [StagedFrame]) -> Self {
         Self {
             space: Some(space),
-            staged: [(VirtAddr(0), PhysFrame(0)); MAX_STAGED_FRAMES],
+            staged,
             staged_count: 0,
         }
     }
@@ -291,35 +338,34 @@ impl<R> StagingState<R> {
     /// immediately (exactly once) before returning the error.
     fn claim_and_map_page<M: PageMapper<Root = R>>(
         &mut self,
-        mapper: &mut M,
-        frame_alloc: &FrameAllocator,
-        core: usize,
+        ctx: &mut ConstructCtx<'_, M>,
         virt: VirtAddr,
         prot: Protection,
     ) -> Result<PhysFrame, MemError> {
-        if self.staged_count >= MAX_STAGED_FRAMES {
+        if self.staged_count >= self.staged.len() {
             return Err(MemError::StagingCapacityExceeded);
         }
 
-        let frame = frame_alloc
-            .alloc_frame_from(core)
+        let frame = ctx
+            .frame_alloc
+            .alloc_frame_from(ctx.core)
             .ok_or(MemError::OutOfFrames)?;
 
-        if let Err(err) = mapper.zero_frame(frame) {
-            frame_alloc.free_frame(frame);
+        if let Err(err) = ctx.mapper.zero_frame(frame) {
+            ctx.frame_alloc.free_frame(frame);
             return Err(err);
         }
 
         let map_res = {
             let space = self.space_mut();
-            mapper.map_page(&mut space.root, virt, frame, prot)
+            ctx.mapper.map_page(&mut space.root, virt, frame, prot)
         };
         if let Err(err) = map_res {
-            frame_alloc.free_frame(frame);
+            ctx.frame_alloc.free_frame(frame);
             return Err(err);
         }
 
-        self.staged[self.staged_count] = (virt, frame);
+        self.staged[self.staged_count] = StagedFrame { virt, frame };
         self.staged_count += 1;
         Ok(frame)
     }
@@ -332,9 +378,9 @@ impl<R> StagingState<R> {
         frame_alloc: &FrameAllocator,
     ) {
         if let Some(mut space) = self.space.take() {
-            for &(virt, frame) in &self.staged[..self.staged_count] {
-                let _ = mapper.unmap_page(&mut space.root, virt);
-                frame_alloc.free_frame(frame);
+            for entry in &self.staged[..self.staged_count] {
+                let _ = mapper.unmap_page(&mut space.root, entry.virt);
+                frame_alloc.free_frame(entry.frame);
             }
             self.staged_count = 0;
             mapper.destroy_root(space.into_root());
@@ -343,9 +389,17 @@ impl<R> StagingState<R> {
 }
 
 /// Cheap kernel structural re-check independent of Sentinel-Core (`HALOS-MEMORY §7`).
-fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Result<ValidatedPlan, MemError> {
+fn validate_request(
+    req: &ConstructRequest<'_>,
+    manifest: &ManifestBuf,
+    staging_cap: usize,
+) -> Result<ValidatedPlan, MemError> {
     if manifest.pid != req.pid || manifest.epoch != req.epoch {
         return Err(MemError::ManifestIdentityMismatch);
+    }
+
+    if !(req.load_bias as usize).is_multiple_of(FRAME_SIZE) {
+        return Err(MemError::UnalignedAddress(VirtAddr(req.load_bias as usize)));
     }
 
     if req.budget.max_regions == 0 || (req.budget.max_regions as usize) > MAX_REGIONS {
@@ -360,7 +414,7 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
     let segments = manifest
         .try_segments()
         .ok_or(MemError::SegmentCountOverflow)?;
-    let _relocations = manifest
+    let relocations = manifest
         .try_relocations()
         .ok_or(MemError::RelocationCountOverflow)?;
 
@@ -372,13 +426,14 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
         return Err(MemError::UnsupportedAbi);
     }
 
-    let synthesized = synthesized_region_count(manifest.abi, manifest.tls.is_some());
+    let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
     let region_limit = MAX_REGIONS.min(req.budget.max_regions as usize);
     if segments.len().saturating_add(synthesized) > region_limit {
         return Err(MemError::RegionLimitExceeded);
     }
 
     let mut seg_ranges = [PageRange::default(); MAX_SEGMENTS];
+    let mut seg_virt_addrs = [0u64; MAX_SEGMENTS];
     let image_len_u64 = req.image_bytes.len() as u64;
 
     for (idx, seg) in segments.iter().enumerate() {
@@ -393,18 +448,21 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
             return Err(MemError::SourceOutOfBounds { index: idx });
         }
 
-        let seg_end = seg
+        let biased_va = seg
             .virt_addr
+            .checked_add(req.load_bias)
+            .ok_or(MemError::AddressOverflow)?;
+        let seg_end = biased_va
             .checked_add(seg.mem_size)
             .ok_or(MemError::AddressOverflow)?;
-        let page_start = page_floor_u64(seg.virt_addr);
+        let page_start = page_floor_u64(biased_va);
         let page_end = page_ceil_u64(seg_end).ok_or(MemError::AddressOverflow)?;
 
         if page_start < USER_VA_MIN as u64
             || page_end > USER_VA_LIMIT as u64
             || page_start >= page_end
         {
-            return Err(MemError::InvalidVirtualAddress(seg.virt_addr));
+            return Err(MemError::InvalidVirtualAddress(biased_va));
         }
 
         let start_usize = usize::try_from(page_start).map_err(|_| MemError::AddressOverflow)?;
@@ -422,17 +480,44 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
             }
         }
         seg_ranges[idx] = range;
+        seg_virt_addrs[idx] = biased_va;
     }
 
-    // Entry point must lie inside a `ReadExecute` segment's initialized `file_size`.
-    let entry_valid = segments.iter().any(|seg| {
+    // Entry point (with load_bias applied) must lie inside a `ReadExecute`
+    // segment's initialized `file_size`.
+    let biased_entry = manifest
+        .entry_point
+        .checked_add(req.load_bias)
+        .ok_or(MemError::AddressOverflow)?;
+    let entry_valid = segments.iter().enumerate().any(|(idx, seg)| {
+        let biased_va = seg_virt_addrs[idx];
         seg.perms == SegmentPerms::ReadExecute
             && seg.file_size > 0
-            && manifest.entry_point >= seg.virt_addr
-            && (manifest.entry_point - seg.virt_addr) < seg.file_size
+            && biased_entry >= biased_va
+            && (biased_entry - biased_va) < seg.file_size
     });
     if !entry_valid {
-        return Err(MemError::InvalidEntryPoint(manifest.entry_point));
+        return Err(MemError::InvalidEntryPoint(biased_entry));
+    }
+
+    // Independently verify every relocation target `[biased_at, biased_at + 8)`
+    // lies completely within a SINGLE declared segment before allocating frames.
+    for (idx, reloc) in relocations.iter().enumerate() {
+        let biased_at = reloc
+            .at_virt_addr
+            .checked_add(req.load_bias)
+            .ok_or(MemError::RelocationTargetInvalid { index: idx })?;
+        let reloc_end = biased_at
+            .checked_add(8)
+            .ok_or(MemError::RelocationTargetInvalid { index: idx })?;
+        let contained = segments.iter().enumerate().any(|(s_idx, seg)| {
+            let seg_va = seg_virt_addrs[s_idx];
+            let seg_end = seg_va + seg.mem_size;
+            biased_at >= seg_va && reloc_end <= seg_end
+        });
+        if !contained {
+            return Err(MemError::RelocationTargetInvalid { index: idx });
+        }
     }
 
     let model_plan = match manifest.abi.root_frame_descriptor() {
@@ -497,12 +582,20 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
         }
     };
 
-    Ok(ValidatedPlan {
+    let plan = ValidatedPlan {
         seg_ranges,
+        seg_virt_addrs,
         seg_count: segments.len(),
+        biased_entry,
         heap_aligned_len,
         model_plan,
-    })
+    };
+
+    if plan.total_mapped_pages() > staging_cap {
+        return Err(MemError::StagingCapacityExceeded);
+    }
+
+    Ok(plan)
 }
 
 /// Bind initial `HEAP` region grant, wired IPC endpoints, and `install_caps`
@@ -513,8 +606,8 @@ fn bind_initial_capabilities(
     heap_region_id: RegionId,
     regions: &[Option<Region>; MAX_REGIONS],
     authority: &CapAuthority,
-) -> Result<(CSpace, [StartHandle; MAX_START_HANDLES], usize), MemError> {
-    let mut cspace = CSpace::new();
+    cspace: &mut CSpace,
+) -> Result<([StartHandle; MAX_START_HANDLES], usize), MemError> {
     let mut handles = [StartHandle::EMPTY; MAX_START_HANDLES];
     let mut handle_count = 0usize;
 
@@ -575,23 +668,24 @@ fn bind_initial_capabilities(
         }
     }
 
-    Ok((cspace, handles, handle_count))
+    Ok((handles, handle_count))
 }
 
 /// Execute Steps 2–7 of the atomic constructor against an unpublished
 /// [`StagingState`]. Any error returns to the caller, which performs guaranteed
 /// frame-exact rollback.
-#[allow(clippy::too_many_arguments)]
+///
+/// Capabilities are staged atop a clone of `base_cspace` and returned
+/// separately so the caller publishes them into the unified PCB `CSpace` only
+/// after Step 8 commits.
 fn stage_address_space<M: PageMapper>(
     req: &ConstructRequest<'_>,
-    manifest: &ManifestBuf,
     plan: &ValidatedPlan,
-    staging: &mut StagingState<M::Root>,
-    mapper: &mut M,
-    frame_alloc: &FrameAllocator,
-    authority: &CapAuthority,
-    core: usize,
-) -> Result<ProcessMemory<M::Root>, MemError> {
+    staging: &mut StagingState<'_, M::Root>,
+    ctx: &mut ConstructCtx<'_, M>,
+    base_cspace: &CSpace,
+) -> Result<(ProcessMemory<M::Root>, CSpace), MemError> {
+    let manifest = req.manifest;
     let segments = manifest
         .try_segments()
         .ok_or(MemError::SegmentCountOverflow)?;
@@ -606,22 +700,19 @@ fn stage_address_space<M: PageMapper>(
         [(PageRange::default(), Protection::ReadOnly); MAX_SEGMENTS];
     let mut pending_reseal_count = 0usize;
 
-    // ── Step 2: Map segments at fixed VAs ────────────────────────────────────
-    // Every newly claimed frame is zeroed BEFORE mapping (clean BSS + zero
-    // stale-memory disclosure). Non-RW segments (`ReadExecute`, `ReadOnly`) are
-    // transiently mapped `ReadWrite` for byte copying and relocations, then
-    // resealed in Step 4.
+    // ── Step 2: Map segments at (virt_addr + load_bias) ──────────────────────
     for (idx, seg) in segments.iter().enumerate() {
         let range = plan.seg_ranges[idx];
+        let biased_va = plan.seg_virt_addrs[idx];
         let final_prot = Protection::from(seg.perms);
 
-        staging.space_mut().record_fixed_range(range)?;
+        staging.space_mut().record_range(range)?;
 
         let page_count = range.page_count();
         let base = range.start.as_usize();
         for p in 0..page_count {
             let virt = VirtAddr(base + p * FRAME_SIZE);
-            staging.claim_and_map_page(mapper, frame_alloc, core, virt, Protection::ReadWrite)?;
+            staging.claim_and_map_page(ctx, virt, Protection::ReadWrite)?;
         }
 
         if final_prot != Protection::ReadWrite {
@@ -630,10 +721,10 @@ fn stage_address_space<M: PageMapper>(
         }
 
         if seg.file_size > 0 {
-            let src_start =
-                usize::try_from(seg.source_offset).map_err(|_| MemError::SourceOutOfBounds { index: idx })?;
-            let src_len =
-                usize::try_from(seg.file_size).map_err(|_| MemError::SourceOutOfBounds { index: idx })?;
+            let src_start = usize::try_from(seg.source_offset)
+                .map_err(|_| MemError::SourceOutOfBounds { index: idx })?;
+            let src_len = usize::try_from(seg.file_size)
+                .map_err(|_| MemError::SourceOutOfBounds { index: idx })?;
             let src_end = src_start
                 .checked_add(src_len)
                 .ok_or(MemError::SourceOutOfBounds { index: idx })?;
@@ -641,7 +732,7 @@ fn stage_address_space<M: PageMapper>(
                 .image_bytes
                 .get(src_start..src_end)
                 .ok_or(MemError::SourceOutOfBounds { index: idx })?;
-            write_virt_bytes(mapper, &staging.space().root, seg.virt_addr, src_slice)?;
+            write_virt_bytes(ctx.mapper, &staging.space().root, biased_va, src_slice)?;
         }
 
         let reg_id = RegionId(region_count as u64);
@@ -656,19 +747,24 @@ fn stage_address_space<M: PageMapper>(
     }
 
     // ── Step 3: Apply static relocations (wide i128 math + two-phase cross-page write) ──
+    // System V AMD64 ABI: R_X86_64_RELATIVE = B + A (load_bias + addend) at (at_virt_addr + B).
     for (idx, reloc) in relocations.iter().enumerate() {
         let base: u64 = match reloc.kind {
             RelocationKind::Absolute64 => 0,
-            RelocationKind::Relative64 => reloc.at_virt_addr,
+            RelocationKind::Relative64 => req.load_bias,
         };
         let wide = i128::from(base) + i128::from(reloc.addend);
         let value =
             u64::try_from(wide).map_err(|_| MemError::RelocationOverflow { index: idx })?;
+        let biased_at = reloc
+            .at_virt_addr
+            .checked_add(req.load_bias)
+            .ok_or(MemError::RelocationTargetInvalid { index: idx })?;
 
         write_virt_bytes(
-            mapper,
+            ctx.mapper,
             &staging.space().root,
-            reloc.at_virt_addr,
+            biased_at,
             &value.to_le_bytes(),
         )
         .map_err(|_| MemError::RelocationTargetInvalid { index: idx })?;
@@ -680,7 +776,8 @@ fn stage_address_space<M: PageMapper>(
         let base = range.start.as_usize();
         for p in 0..page_count {
             let virt = VirtAddr(base + p * FRAME_SIZE);
-            mapper.reseal_page(&mut staging.space_mut().root, virt, final_prot)?;
+            ctx.mapper
+                .reseal_page(&mut staging.space_mut().root, virt, final_prot)?;
         }
     }
 
@@ -691,7 +788,8 @@ fn stage_address_space<M: PageMapper>(
         let base = reg.pages.start.as_usize();
         for p in 0..page_count {
             let virt = VirtAddr(base + p * FRAME_SIZE);
-            let (_frame, actual_prot) = mapper
+            let (_frame, actual_prot) = ctx
+                .mapper
                 .lookup(&staging.space().root, virt)
                 .ok_or(MemError::WxSealViolation(virt))?;
             if actual_prot != reg.prot {
@@ -706,7 +804,8 @@ fn stage_address_space<M: PageMapper>(
     }
 
     // ── Steps 5, 6, 7: Model-specific region synthesis, CSpace binding, handoff ──
-    let (heap_range, heap_bump_start, exec, resume, cspace) = match plan.model_plan {
+    let mut cspace = base_cspace.clone();
+    let (heap_range, heap_bump_start, exec, resume) = match plan.model_plan {
         ModelPlan::Stackless {
             root_frame_size,
             initial_state,
@@ -722,13 +821,7 @@ fn stage_address_space<M: PageMapper>(
 
             for p in 0..heap_range.page_count() {
                 let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
-                staging.claim_and_map_page(
-                    mapper,
-                    frame_alloc,
-                    core,
-                    virt,
-                    Protection::ReadWrite,
-                )?;
+                staging.claim_and_map_page(ctx, virt, Protection::ReadWrite)?;
             }
 
             let heap_region_id = RegionId(region_count as u64);
@@ -742,8 +835,8 @@ fn stage_address_space<M: PageMapper>(
             region_count += 1;
 
             // Step 7: Bind capabilities into CSpace.
-            let (cspace, handles, handle_count) =
-                bind_initial_capabilities(req, heap_region_id, &regions, authority)?;
+            let (handles, handle_count) =
+                bind_initial_capabilities(req, heap_region_id, &regions, ctx.authority, &mut cspace)?;
 
             // Populate & write StartRecord at base of HEAP region.
             let heap_bump_start = heap_range
@@ -768,7 +861,7 @@ fn stage_address_space<M: PageMapper>(
 
             let start_bytes = encode_start_record_bytes(&start_record);
             write_virt_bytes(
-                mapper,
+                ctx.mapper,
                 &staging.space().root,
                 heap_range.start.as_usize() as u64,
                 &start_bytes,
@@ -777,7 +870,7 @@ fn stage_address_space<M: PageMapper>(
             // Place aligned root FrameHeader immediately after StartRecord;
             // body bytes are already zeroed by claim_and_map_page.
             let entry_usize =
-                usize::try_from(manifest.entry_point).map_err(|_| MemError::AddressOverflow)?;
+                usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
             let frame_header = FrameHeader {
                 state: initial_state,
                 size: root_frame_size,
@@ -785,7 +878,7 @@ fn stage_address_space<M: PageMapper>(
             };
             let frame_header_bytes = encode_frame_header_bytes(&frame_header);
             let frame_va = (heap_range.start.as_usize() + root_frame_offset) as u64;
-            write_virt_bytes(mapper, &staging.space().root, frame_va, &frame_header_bytes)?;
+            write_virt_bytes(ctx.mapper, &staging.space().root, frame_va, &frame_header_bytes)?;
 
             let frame_ref = FrameRef {
                 region: heap_region_id,
@@ -794,7 +887,7 @@ fn stage_address_space<M: PageMapper>(
             let exec = ExecModel::Stackless { frame: frame_ref };
             let resume = ResumeContext::Stackless { frame: frame_ref };
 
-            (heap_range, heap_bump_start, exec, resume, cspace)
+            (heap_range, heap_bump_start, exec, resume)
         }
         ModelPlan::Stackful {
             stack_aligned_len,
@@ -837,13 +930,7 @@ fn stage_address_space<M: PageMapper>(
             // STACK region: mapped ReadWrite.
             for p in 0..stack_range.page_count() {
                 let virt = VirtAddr(stack_range.start.as_usize() + p * FRAME_SIZE);
-                staging.claim_and_map_page(
-                    mapper,
-                    frame_alloc,
-                    core,
-                    virt,
-                    Protection::ReadWrite,
-                )?;
+                staging.claim_and_map_page(ctx, virt, Protection::ReadWrite)?;
             }
             let stack_region_id = RegionId(region_count as u64);
             regions[region_count] = Some(Region::new(
@@ -865,13 +952,7 @@ fn stage_address_space<M: PageMapper>(
 
                 for p in 0..tls_range.page_count() {
                     let virt = VirtAddr(tls_range.start.as_usize() + p * FRAME_SIZE);
-                    staging.claim_and_map_page(
-                        mapper,
-                        frame_alloc,
-                        core,
-                        virt,
-                        Protection::ReadWrite,
-                    )?;
+                    staging.claim_and_map_page(ctx, virt, Protection::ReadWrite)?;
                 }
 
                 if tls.file_size > 0 {
@@ -887,7 +968,7 @@ fn stage_address_space<M: PageMapper>(
                         .get(src_start..src_end)
                         .ok_or(MemError::InvalidTls)?;
                     write_virt_bytes(
-                        mapper,
+                        ctx.mapper,
                         &staging.space().root,
                         tls_range.start.as_usize() as u64,
                         tls_bytes,
@@ -914,13 +995,7 @@ fn stage_address_space<M: PageMapper>(
 
             for p in 0..heap_range.page_count() {
                 let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
-                staging.claim_and_map_page(
-                    mapper,
-                    frame_alloc,
-                    core,
-                    virt,
-                    Protection::ReadWrite,
-                )?;
+                staging.claim_and_map_page(ctx, virt, Protection::ReadWrite)?;
             }
 
             let heap_region_id = RegionId(region_count as u64);
@@ -934,16 +1009,13 @@ fn stage_address_space<M: PageMapper>(
             region_count += 1;
 
             // Step 7: Bind capabilities into CSpace.
-            let (cspace, handles, handle_count) =
-                bind_initial_capabilities(req, heap_region_id, &regions, authority)?;
+            let (handles, handle_count) =
+                bind_initial_capabilities(req, heap_region_id, &regions, ctx.authority, &mut cspace)?;
 
             // Build minimal valid System V initial process image at stack top:
-            //   argc = 0
-            //   argv[0] = NULL
-            //   envp[0] = NULL
+            //   argc = 0, argv[0] = NULL, envp[0] = NULL,
             //   auxv: AT_PAGESZ, AT_HALOS_HEAP_START, AT_HALOS_HEAP_LEN,
             //         AT_HALOS_HANDLE_COUNT, AT_HALOS_HANDLE_BASE + i, AT_NULL
-            // Max words: 3 + 2 * (5 + MAX_START_HANDLES) = 45 words.
             const MAX_STACK_IMAGE_WORDS: usize = 3 + 2 * (5 + MAX_START_HANDLES);
             let mut words = [0u64; MAX_STACK_IMAGE_WORDS];
             let mut w = 0usize;
@@ -955,7 +1027,6 @@ fn stage_address_space<M: PageMapper>(
             words[w] = 0; // envp[0] = NULL
             w += 1;
 
-            // auxv pairs
             words[w] = AT_PAGESZ;
             words[w + 1] = FRAME_SIZE as u64;
             w += 2;
@@ -1000,14 +1071,14 @@ fn stage_address_space<M: PageMapper>(
             }
 
             write_virt_bytes(
-                mapper,
+                ctx.mapper,
                 &staging.space().root,
                 entry_sp as u64,
                 &stack_buf[..image_bytes_len],
             )?;
 
             let entry_ip =
-                usize::try_from(manifest.entry_point).map_err(|_| MemError::AddressOverflow)?;
+                usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
             let exec = ExecModel::Stackful {
                 stack: stack_region_id,
             };
@@ -1017,116 +1088,105 @@ fn stage_address_space<M: PageMapper>(
                 entry_sp,
             };
 
-            (heap_range, heap_range.start.as_usize(), exec, resume, cspace)
+            (heap_range, heap_range.start.as_usize(), exec, resume)
         }
     };
 
     let space = staging.take_space();
-    Ok(ProcessMemory::new(
-        req.pid,
-        req.epoch,
-        space,
-        heap_range,
-        heap_bump_start,
-        exec,
-        resume,
-        regions,
-        region_count,
+    Ok((
+        ProcessMemory {
+            pid: req.pid,
+            epoch: req.epoch,
+            space,
+            heap_range,
+            heap_bump_start,
+            exec,
+            resume,
+            regions,
+            region_count,
+        },
         cspace,
     ))
 }
 
-/// Execute the atomic 8-step kernel constructor primitive using default
-/// canonical user-space monotonic bounds (`[DEFAULT_SYNTH_VA_BASE, USER_VA_LIMIT)`).
+/// Execute the atomic 8-step kernel constructor primitive using a caller-supplied
+/// `staging_buf` slice and populating the process's authoritative [`CSpace`].
 ///
-/// On success, the fully constructed [`ProcessMemory`] is committed into `table`
-/// keyed by `(req.pid, req.epoch)` and its [`ResumeContext`] is returned.
+/// Any capabilities already installed in `cspace` (e.g., from `CreateProcess`)
+/// are preserved; newly minted HEAP, endpoint, and `install_caps` handles are
+/// inserted at non-colliding slots matching the process's `StartRecord` / auxv.
 /// On **any** failure before Step 8 commit, every staged page is unmapped,
 /// every claimed physical frame is freed **exactly once**, the unpublished
-/// page-table root is destroyed, and `table` remains completely unmodified.
+/// page-table root is destroyed, and both `table` and `cspace` remain unmodified.
+pub fn construct_address_space_with_staging<M: PageMapper, const MAX_PROCS: usize>(
+    req: &ConstructRequest<'_>,
+    table: &mut ProcessMemoryTable<M::Root, MAX_PROCS>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    authority: &CapAuthority,
+    staging_buf: &mut [StagedFrame],
+    cspace: &mut CSpace,
+) -> Result<ResumeContext, MemError> {
+    table.can_commit(req.pid, req.epoch)?;
+    let plan = validate_request(req, req.manifest, staging_buf.len())?;
+    AddressSpace::<M::Root>::validate_bounds(req.synth_va_base, req.synth_va_limit)?;
+
+    // Step 1: Allocate fresh unpublished AddressSpace.
+    let root = mapper.create_root()?;
+    let space = AddressSpace::new(root, req.synth_va_base, req.synth_va_limit)?;
+
+    let mut staging = StagingState::new(space, staging_buf);
+    let mut ctx = ConstructCtx {
+        mapper,
+        frame_alloc,
+        authority,
+        core: req.core,
+    };
+
+    match stage_address_space(req, &plan, &mut staging, &mut ctx, cspace) {
+        Ok((mem, staged_cspace)) => {
+            let resume = mem.resume;
+            let mut pending = Some(mem);
+            // Step 8: Atomic commit into ProcessMemoryTable.
+            match table.commit(&mut pending) {
+                Ok(()) => {
+                    *cspace = staged_cspace;
+                    Ok(resume)
+                }
+                Err(err) => {
+                    if let Some(uncommitted) = pending.take() {
+                        staging.restore_space(uncommitted.space);
+                    }
+                    staging.rollback(ctx.mapper, ctx.frame_alloc);
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => {
+            staging.rollback(ctx.mapper, ctx.frame_alloc);
+            Err(err)
+        }
+    }
+}
+
+/// Execute the atomic 8-step kernel constructor primitive with a default
+/// [`DEFAULT_STAGING_FRAMES`]-entry staging buffer.
 pub fn construct_address_space<M: PageMapper, const MAX_PROCS: usize>(
     req: &ConstructRequest<'_>,
     table: &mut ProcessMemoryTable<M::Root, MAX_PROCS>,
     mapper: &mut M,
     frame_alloc: &FrameAllocator,
     authority: &CapAuthority,
-    core: usize,
+    cspace: &mut CSpace,
 ) -> Result<ResumeContext, MemError> {
-    construct_address_space_with_bounds(
+    let mut staging_buf = [StagedFrame::EMPTY; DEFAULT_STAGING_FRAMES];
+    construct_address_space_with_staging(
         req,
         table,
         mapper,
         frame_alloc,
         authority,
-        core,
-        DEFAULT_SYNTH_VA_BASE,
-        USER_VA_LIMIT,
+        &mut staging_buf,
+        cspace,
     )
-}
-
-/// Execute the atomic 8-step kernel constructor primitive with explicit
-/// monotonic VA window bounds `[synth_va_base, synth_va_limit)`.
-#[allow(clippy::too_many_arguments)]
-pub fn construct_address_space_with_bounds<M: PageMapper, const MAX_PROCS: usize>(
-    req: &ConstructRequest<'_>,
-    table: &mut ProcessMemoryTable<M::Root, MAX_PROCS>,
-    mapper: &mut M,
-    frame_alloc: &FrameAllocator,
-    authority: &CapAuthority,
-    core: usize,
-    synth_va_base: usize,
-    synth_va_limit: usize,
-) -> Result<ResumeContext, MemError> {
-    // Copy manifest into kernel stack memory to close TOCTOU window (HALOS-MEMORY §7).
-    let manifest: ManifestBuf = *req.manifest;
-
-    // Cheap kernel structural re-check + pre-commit table eligibility check.
-    table.can_commit(req.pid, req.epoch)?;
-    let plan = validate_request(req, &manifest)?;
-
-    // Validate monotonic VA window bounds BEFORE allocating a page-table root.
-    if !synth_va_base.is_multiple_of(FRAME_SIZE)
-        || !synth_va_limit.is_multiple_of(FRAME_SIZE)
-        || synth_va_base < USER_VA_MIN
-        || synth_va_base > synth_va_limit
-        || synth_va_limit > USER_VA_LIMIT
-    {
-        return Err(MemError::InvalidAddressSpaceBounds);
-    }
-
-    // Step 1: Allocate fresh unpublished AddressSpace.
-    let root = mapper.create_root()?;
-    let space = AddressSpace::new(root, synth_va_base, synth_va_limit)?;
-
-    let mut staging = StagingState::new(space);
-    match stage_address_space(
-        req,
-        &manifest,
-        &plan,
-        &mut staging,
-        mapper,
-        frame_alloc,
-        authority,
-        core,
-    ) {
-        Ok(mem) => {
-            let resume = mem.resume;
-            let mut pending = Some(mem);
-            // Step 8: Atomic commit into ProcessMemoryTable.
-            match table.commit(&mut pending) {
-                Ok(()) => Ok(resume),
-                Err(err) => {
-                    if let Some(uncommitted) = pending.take() {
-                        staging.restore_space(uncommitted.space);
-                    }
-                    staging.rollback(mapper, frame_alloc);
-                    Err(err)
-                }
-            }
-        }
-        Err(err) => {
-            staging.rollback(mapper, frame_alloc);
-            Err(err)
-        }
-    }
 }

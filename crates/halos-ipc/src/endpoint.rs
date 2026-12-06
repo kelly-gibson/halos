@@ -9,14 +9,15 @@
 //!   isolation (`DomainId`).
 //! - Single receive operation parameterized by [`RecvMode`] (`NonBlocking` for
 //!   stackless `Future` polls, `Blocking` to park on the endpoint's wait queue).
-//! - Waiter selection uses a caller-supplied priority score closure (lower score
-//!   = higher priority, BORE-compatible) with strict monotonic `enqueue_seq: u64`
-//!   FIFO tie-breaking.
+//! - Waiter selection is strictly deterministic: highest [`Priority`] (lowest
+//!   numeric level `0..64`) first, breaking ties in strict monotonic FIFO
+//!   `enqueue_seq: u64` order.
 
 use halos_abi::{CapSlot, DomainId, EndpointId, Epoch, ProcessId, RecvMode};
 use halos_cap::{CSpace, CSpaceKind, CapAuthority, CapClass, CapError};
 
 use crate::error::IpcError;
+use crate::scheduler::Priority;
 
 /// System upper bound on concurrently registered IPC endpoints.
 pub const MAX_ENDPOINTS: usize = 32;
@@ -109,12 +110,23 @@ impl PartialEq for IpcMessage {
 
 impl Eq for IpcMessage {}
 
+/// Copy-only caller identity bundle for capability-validated IPC `send`/`recv`.
+#[derive(Copy, Clone, Debug)]
+pub struct IpcCaller<'a> {
+    pub cspace: &'a CSpace,
+    pub domain: DomainId,
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub priority: Priority,
+}
+
 /// One parked receiver entry in an endpoint wait queue.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct EndpointWaiter {
     pub endpoint: EndpointId,
     pub pid: ProcessId,
     pub epoch: Epoch,
+    pub priority: Priority,
     pub enqueue_seq: u64,
 }
 
@@ -222,7 +234,7 @@ pub struct Endpoint {
     pub peer_domain: Option<DomainId>,
     pub epoch: Epoch,
     pub open: bool,
-    mailbox: [Option<IpcMessage>; ENDPOINT_QUEUE_CAP],
+    mailbox: [IpcMessage; ENDPOINT_QUEUE_CAP],
     ring_head: usize,
     ring_len: usize,
     waiter_count: usize,
@@ -242,7 +254,7 @@ impl Endpoint {
             peer_domain,
             epoch,
             open: true,
-            mailbox: [None; ENDPOINT_QUEUE_CAP],
+            mailbox: [IpcMessage::EMPTY; ENDPOINT_QUEUE_CAP],
             ring_head: 0,
             ring_len: 0,
             waiter_count: 0,
@@ -293,7 +305,7 @@ impl Endpoint {
             return Err(IpcError::MailboxFull);
         }
         let tail = (self.ring_head + self.ring_len) & ENDPOINT_QUEUE_MASK;
-        self.mailbox[tail] = Some(msg);
+        self.mailbox[tail] = msg;
         self.ring_len += 1;
         Ok(self.ring_len)
     }
@@ -302,14 +314,15 @@ impl Endpoint {
         if self.ring_len == 0 {
             return None;
         }
-        let msg = self.mailbox[self.ring_head].take();
+        let msg = self.mailbox[self.ring_head];
+        self.mailbox[self.ring_head] = IpcMessage::EMPTY;
         self.ring_head = (self.ring_head + 1) & ENDPOINT_QUEUE_MASK;
         self.ring_len -= 1;
-        msg
+        Some(msg)
     }
 
     fn clear_mailbox(&mut self) {
-        self.mailbox = [None; ENDPOINT_QUEUE_CAP];
+        self.mailbox = [IpcMessage::EMPTY; ENDPOINT_QUEUE_CAP];
         self.ring_head = 0;
         self.ring_len = 0;
     }
@@ -428,43 +441,36 @@ impl EndpointTable {
 
     /// Capability-validated, copy-only message send (`SENTINEL §5.3.1, §5.6`).
     ///
-    /// Validates that `sender_cspace[slot]` holds an authenticated authority
+    /// Validates that `caller.cspace[slot]` holds an authenticated authority
     /// capability with `CapClass::ENDPOINT_SEND` for a live open endpoint,
-    /// matching that endpoint's current [`Epoch`] and permitting `sender_domain`.
+    /// matching that endpoint's current [`Epoch`] and permitting `caller.domain`.
     ///
     /// If one or more receivers are parked on the endpoint, selects the next
-    /// waiter minimizing `score_fn(pid, epoch)` with strict FIFO `enqueue_seq`
-    /// tie-breaking and delivers the message directly without touching the ring.
-    /// Otherwise appends the message to the endpoint's ring mailbox.
-    #[allow(clippy::too_many_arguments)]
-    pub fn send<F>(
+    /// waiter by highest [`Priority`] (lowest numeric level) with strict FIFO
+    /// `enqueue_seq` tie-breaking and delivers the message directly without
+    /// touching the ring. Otherwise appends the message to the endpoint's ring
+    /// mailbox.
+    pub fn send(
         &mut self,
         authority: &CapAuthority,
-        sender_cspace: &CSpace,
-        sender_domain: DomainId,
-        sender_pid: ProcessId,
-        sender_epoch: Epoch,
+        caller: IpcCaller<'_>,
         slot: CapSlot,
         tag: u32,
         payload: &[u8],
-        score_fn: F,
-    ) -> Result<SendOutcome, IpcError>
-    where
-        F: Fn(ProcessId, Epoch) -> u64,
-    {
+    ) -> Result<SendOutcome, IpcError> {
         let (ep_idx, ep_id) = self.validate_endpoint_cap(
             authority,
-            sender_cspace,
-            sender_domain,
+            caller.cspace,
+            caller.domain,
             slot,
             CapClass::ENDPOINT_SEND,
         )?;
 
-        let msg = IpcMessage::new(sender_pid, sender_epoch, tag, payload)?;
+        let msg = IpcMessage::new(caller.pid, caller.epoch, tag, payload)?;
 
         // If any waiter is parked on this endpoint, wake the highest-priority
-        // (lowest score, FIFO enqueue_seq tie-break) waiter directly.
-        if let Some(waiter_idx) = self.select_best_waiter(ep_id, score_fn)
+        // (FIFO enqueue_seq tie-break) waiter directly.
+        if let Some(waiter_idx) = self.select_best_waiter(ep_id)
             && let Some(waiter) = self.waiters[waiter_idx].take()
         {
             self.active_waiters -= 1;
@@ -490,49 +496,33 @@ impl EndpointTable {
     /// Validates `CapClass::ENDPOINT_RECV`, live endpoint [`Epoch`], and domain
     /// isolation. Pops the oldest queued message immediately if available;
     /// otherwise returns [`RecvOutcome::WouldBlock`] for [`RecvMode::NonBlocking`]
-    /// or parks `(receiver_pid, receiver_epoch)` in the endpoint's wait queue
-    /// for [`RecvMode::Blocking`].
-    #[allow(clippy::too_many_arguments)]
+    /// or parks `(caller.pid, caller.epoch, caller.priority)` in the endpoint's
+    /// wait queue for [`RecvMode::Blocking`].
     pub fn recv(
         &mut self,
         authority: &CapAuthority,
-        receiver_cspace: &CSpace,
-        receiver_domain: DomainId,
-        receiver_pid: ProcessId,
-        receiver_epoch: Epoch,
+        caller: IpcCaller<'_>,
         slot: CapSlot,
         mode: RecvMode,
     ) -> Result<RecvOutcome, IpcError> {
-        let (_, outcome) = self.recv_with_endpoint(
-            authority,
-            receiver_cspace,
-            receiver_domain,
-            receiver_pid,
-            receiver_epoch,
-            slot,
-            mode,
-        )?;
+        let (_, outcome) = self.recv_with_endpoint(authority, caller, slot, mode)?;
         Ok(outcome)
     }
 
     /// Internal variant of [`Self::recv`] that also returns the validated
     /// [`EndpointId`] so [`crate::KernelRuntime`] can record
     /// `ProcessState::ParkedOnEndpoint(ep_id)` without re-decoding the token.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recv_with_endpoint(
         &mut self,
         authority: &CapAuthority,
-        receiver_cspace: &CSpace,
-        receiver_domain: DomainId,
-        receiver_pid: ProcessId,
-        receiver_epoch: Epoch,
+        caller: IpcCaller<'_>,
         slot: CapSlot,
         mode: RecvMode,
     ) -> Result<(EndpointId, RecvOutcome), IpcError> {
         let (ep_idx, ep_id) = self.validate_endpoint_cap(
             authority,
-            receiver_cspace,
-            receiver_domain,
+            caller.cspace,
+            caller.domain,
             slot,
             CapClass::ENDPOINT_RECV,
         )?;
@@ -546,7 +536,7 @@ impl EndpointTable {
         match mode {
             RecvMode::NonBlocking => Ok((ep_id, RecvOutcome::WouldBlock)),
             RecvMode::Blocking => {
-                if self.find_waiter_idx_by_pid(receiver_pid).is_some() {
+                if self.find_waiter_idx_by_pid(caller.pid).is_some() {
                     return Err(IpcError::AlreadyParked);
                 }
                 let free_idx = self
@@ -557,8 +547,9 @@ impl EndpointTable {
                 let seq = self.alloc_seq();
                 self.waiters[free_idx] = Some(EndpointWaiter {
                     endpoint: ep_id,
-                    pid: receiver_pid,
-                    epoch: receiver_epoch,
+                    pid: caller.pid,
+                    epoch: caller.epoch,
+                    priority: caller.priority,
                     enqueue_seq: seq,
                 });
                 self.active_waiters += 1;
@@ -583,7 +574,7 @@ impl EndpointTable {
         }
 
         let mut evicted = EvictedWaiters::new();
-        self.evict_endpoint_waiters_fifo(id, &mut evicted);
+        self.evict_endpoint_waiters(id, &mut evicted);
 
         if let Some(ep) = &mut self.endpoints[ep_idx] {
             ep.open = false;
@@ -603,7 +594,7 @@ impl EndpointTable {
                 _ => None,
             };
             if let Some(ep_id) = target_id {
-                self.evict_endpoint_waiters_fifo(ep_id, &mut evicted);
+                self.evict_endpoint_waiters(ep_id, &mut evicted);
                 if let Some(ep) = &mut self.endpoints[idx] {
                     ep.open = false;
                     ep.clear_mailbox();
@@ -626,6 +617,15 @@ impl EndpointTable {
             ep.waiter_count = ep.waiter_count.saturating_sub(1);
         }
         Some(waiter)
+    }
+
+    /// Update the priority of a parked waiter if `pid` is currently parked.
+    pub(crate) fn set_waiter_priority(&mut self, pid: ProcessId, priority: Priority) {
+        if let Some(idx) = self.find_waiter_idx_by_pid(pid)
+            && let Some(waiter) = &mut self.waiters[idx]
+        {
+            waiter.priority = priority;
+        }
     }
 
     /// Inspect raw endpoint slots for invariant auditing.
@@ -664,9 +664,9 @@ impl EndpointTable {
             return Err(IpcError::EndpointClosed);
         }
 
-        // Full constant-time validation against the live endpoint's ID, epoch,
-        // and required ENDPOINT_SEND / ENDPOINT_RECV right.
-        cspace.validate_slot_authority(authority, slot, ep.id.0, ep.epoch, required_class)?;
+        // Constant-time subject, low-32 epoch, and rights check on the already
+        // MAC-verified grant (eliminates redundant second SHA-256 MAC).
+        CapAuthority::verify_decoded_authority(&decoded, ep.id.0, ep.epoch, required_class)?;
 
         if !ep.is_domain_permitted(caller_domain) {
             return Err(IpcError::CrossDomainDenied);
@@ -675,11 +675,8 @@ impl EndpointTable {
         Ok((ep_idx, ep_id))
     }
 
-    fn select_best_waiter<F>(&self, endpoint: EndpointId, score_fn: F) -> Option<usize>
-    where
-        F: Fn(ProcessId, Epoch) -> u64,
-    {
-        let mut best: Option<(usize, u64, u64)> = None;
+    fn select_best_waiter(&self, endpoint: EndpointId) -> Option<usize> {
+        let mut best: Option<(usize, Priority, u64)> = None;
         for (idx, slot) in self.waiters.iter().enumerate() {
             let Some(waiter) = slot else {
                 continue;
@@ -687,22 +684,20 @@ impl EndpointTable {
             if waiter.endpoint != endpoint {
                 continue;
             }
-            let score = score_fn(waiter.pid, waiter.epoch);
+            let key = (waiter.priority, waiter.enqueue_seq);
             let replace = match best {
                 None => true,
-                Some((_, best_score, best_seq)) => {
-                    score < best_score || (score == best_score && waiter.enqueue_seq < best_seq)
-                }
+                Some((_, best_prio, best_seq)) => key < (best_prio, best_seq),
             };
             if replace {
-                best = Some((idx, score, waiter.enqueue_seq));
+                best = Some((idx, waiter.priority, waiter.enqueue_seq));
             }
         }
         best.map(|(idx, _, _)| idx)
     }
 
-    fn evict_endpoint_waiters_fifo(&mut self, endpoint: EndpointId, out: &mut EvictedWaiters) {
-        while let Some(idx) = self.select_best_waiter(endpoint, |_, _| 0) {
+    fn evict_endpoint_waiters(&mut self, endpoint: EndpointId, out: &mut EvictedWaiters) {
+        while let Some(idx) = self.select_best_waiter(endpoint) {
             if let Some(waiter) = self.waiters[idx].take() {
                 self.active_waiters -= 1;
                 out.push(waiter.pid, waiter.epoch);

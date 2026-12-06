@@ -263,15 +263,16 @@ impl CoreController {
         }))
     }
 
-    /// Step 3 of program start (SENTINEL §5.4, §6.1): verify `(pid, epoch)` matches
-    /// the live node in `Parsing`, independently run [`validate_manifest`], transition
-    /// `Parsing -> Validated`, and emit [`KernelCommand::ConstructAddressSpace`].
-    pub fn on_berth_image_parsed(
-        &mut self,
-        parsed: &ImageParsed,
+    /// Shared pre-validation for `on_berth_image_parsed*` and `begin_reconstruct*`.
+    fn validate_construct_proposal(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+        manifest: &ManifestBuf,
         install_caps: &[Capability],
         ipc_endpoints: &[EndpointId],
-    ) -> Result<KernelCommand, CoreError> {
+        states: (LifecycleState, LifecycleState),
+    ) -> Result<ResourceBudget, CoreError> {
         if install_caps.len() > MAX_INSTALL_CAPS {
             return Err(CoreError::TooManyCapabilities {
                 count: install_caps.len(),
@@ -284,47 +285,88 @@ impl CoreController {
                 max: MAX_INSTALL_ENDPOINTS,
             });
         }
-        if parsed.manifest.pid != parsed.pid || parsed.manifest.epoch != parsed.epoch {
+        if manifest.pid != pid || manifest.epoch != epoch {
             return Err(CoreError::ManifestIdentityMismatch {
-                expected_pid: parsed.pid,
-                expected_epoch: parsed.epoch,
-                got_pid: parsed.manifest.pid,
-                got_epoch: parsed.manifest.epoch,
+                expected_pid: pid,
+                expected_epoch: epoch,
+                got_pid: manifest.pid,
+                got_epoch: manifest.epoch,
             });
         }
 
         let node = *self
             .topology
-            .get_node(parsed.pid)
-            .ok_or(TopologyError::NodeNotFound(parsed.pid))?;
-        if node.epoch != parsed.epoch {
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        if node.epoch != epoch {
             return Err(CoreError::StaleEpoch {
-                pid: parsed.pid,
+                pid,
                 expected: node.epoch,
-                got: parsed.epoch,
+                got: epoch,
             });
         }
-        if node.state != LifecycleState::Parsing {
+        if node.state != states.0 {
             return Err(CoreError::Topology(TopologyError::InvalidTransition {
                 from: node.state,
-                to: LifecycleState::Validated,
+                to: states.1,
             }));
         }
 
-        validate_manifest(&parsed.manifest, &node.budget, &self.policy_bounds)?;
+        validate_manifest(manifest, &node.budget, &self.policy_bounds)?;
+        Ok(node.budget)
+    }
 
-        let cmd = build_construct_cmd(
+    /// Step 3 of program start (SENTINEL §5.4, §6.1), stack-lean in-place variant:
+    /// verify `(pid, epoch)` matches the live node in `Parsing`, independently run
+    /// [`validate_manifest`], populate `out` in place, and transition `Parsing -> Validated`.
+    ///
+    /// On error, neither `self.topology` nor `out` is mutated.
+    pub fn on_berth_image_parsed_into(
+        &mut self,
+        parsed: &ImageParsed,
+        install_caps: &[Capability],
+        ipc_endpoints: &[EndpointId],
+        out: &mut ConstructAddressSpace,
+    ) -> Result<(), CoreError> {
+        let budget = self.validate_construct_proposal(
             parsed.pid,
             parsed.epoch,
-            parsed.manifest,
-            node.budget,
+            &parsed.manifest,
             install_caps,
             ipc_endpoints,
+            (LifecycleState::Parsing, LifecycleState::Validated),
         )?;
-
         self.topology
             .transition_state(parsed.pid, LifecycleState::Validated)?;
-        Ok(KernelCommand::ConstructAddressSpace(cmd))
+        populate_construct_cmd(&parsed.manifest, budget, install_caps, ipc_endpoints, out);
+        Ok(())
+    }
+
+    /// Step 3 of program start (SENTINEL §5.4, §6.1): verify `(pid, epoch)` matches
+    /// the live node in `Parsing`, independently run [`validate_manifest`], transition
+    /// `Parsing -> Validated`, and emit [`KernelCommand::ConstructAddressSpace`].
+    pub fn on_berth_image_parsed(
+        &mut self,
+        parsed: &ImageParsed,
+        install_caps: &[Capability],
+        ipc_endpoints: &[EndpointId],
+    ) -> Result<KernelCommand, CoreError> {
+        let budget = self.validate_construct_proposal(
+            parsed.pid,
+            parsed.epoch,
+            &parsed.manifest,
+            install_caps,
+            ipc_endpoints,
+            (LifecycleState::Parsing, LifecycleState::Validated),
+        )?;
+        self.topology
+            .transition_state(parsed.pid, LifecycleState::Validated)?;
+        Ok(KernelCommand::ConstructAddressSpace(build_construct_cmd(
+            &parsed.manifest,
+            budget,
+            install_caps,
+            ipc_endpoints,
+        )))
     }
 
     /// Handle a Berth [`ParseFailed`] event for a node in `Parsing`: validate epoch,
@@ -369,6 +411,29 @@ impl CoreController {
     }
 
     /// Validate a manifest for a node currently in [`LifecycleState::Restarting`] under
+    /// its fresh epoch and populate `out` in place without mutating `out` on error.
+    pub fn begin_reconstruct_into(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+        manifest: &ManifestBuf,
+        install_caps: &[Capability],
+        ipc_endpoints: &[EndpointId],
+        out: &mut ConstructAddressSpace,
+    ) -> Result<(), CoreError> {
+        let budget = self.validate_construct_proposal(
+            pid,
+            epoch,
+            manifest,
+            install_caps,
+            ipc_endpoints,
+            (LifecycleState::Restarting, LifecycleState::Constructed),
+        )?;
+        populate_construct_cmd(manifest, budget, install_caps, ipc_endpoints, out);
+        Ok(())
+    }
+
+    /// Validate a manifest for a node currently in [`LifecycleState::Restarting`] under
     /// its fresh epoch and emit [`KernelCommand::ConstructAddressSpace`].
     pub fn begin_reconstruct(
         &self,
@@ -378,55 +443,20 @@ impl CoreController {
         install_caps: &[Capability],
         ipc_endpoints: &[EndpointId],
     ) -> Result<KernelCommand, CoreError> {
-        if install_caps.len() > MAX_INSTALL_CAPS {
-            return Err(CoreError::TooManyCapabilities {
-                count: install_caps.len(),
-                max: MAX_INSTALL_CAPS,
-            });
-        }
-        if ipc_endpoints.len() > MAX_INSTALL_ENDPOINTS {
-            return Err(CoreError::TooManyEndpoints {
-                count: ipc_endpoints.len(),
-                max: MAX_INSTALL_ENDPOINTS,
-            });
-        }
-        if manifest.pid != pid || manifest.epoch != epoch {
-            return Err(CoreError::ManifestIdentityMismatch {
-                expected_pid: pid,
-                expected_epoch: epoch,
-                got_pid: manifest.pid,
-                got_epoch: manifest.epoch,
-            });
-        }
-
-        let node = *self
-            .topology
-            .get_node(pid)
-            .ok_or(TopologyError::NodeNotFound(pid))?;
-        if node.epoch != epoch {
-            return Err(CoreError::StaleEpoch {
-                pid,
-                expected: node.epoch,
-                got: epoch,
-            });
-        }
-        if node.state != LifecycleState::Restarting {
-            return Err(CoreError::Topology(TopologyError::InvalidTransition {
-                from: node.state,
-                to: LifecycleState::Constructed,
-            }));
-        }
-
-        validate_manifest(manifest, &node.budget, &self.policy_bounds)?;
-        let cmd = build_construct_cmd(
+        let budget = self.validate_construct_proposal(
             pid,
             epoch,
-            *manifest,
-            node.budget,
+            manifest,
             install_caps,
             ipc_endpoints,
+            (LifecycleState::Restarting, LifecycleState::Constructed),
         )?;
-        Ok(KernelCommand::ConstructAddressSpace(cmd))
+        Ok(KernelCommand::ConstructAddressSpace(build_construct_cmd(
+            manifest,
+            budget,
+            install_caps,
+            ipc_endpoints,
+        )))
     }
 
     /// Step 4 of program start / restart (SENTINEL §5.3, §6.1): record kernel commit
@@ -645,27 +675,33 @@ impl CoreController {
     }
 }
 
-fn build_construct_cmd(
-    pid: ProcessId,
-    epoch: Epoch,
-    manifest: ManifestBuf,
+fn populate_construct_cmd(
+    manifest: &ManifestBuf,
     budget: ResourceBudget,
     install_caps: &[Capability],
     ipc_endpoints: &[EndpointId],
-) -> Result<ConstructAddressSpace, CoreError> {
-    let mut cmd = ConstructAddressSpace::new(pid, epoch, manifest, budget);
-    for &cap in install_caps {
-        cmd.push_cap(cap).map_err(|_| CoreError::TooManyCapabilities {
-            count: install_caps.len(),
-            max: MAX_INSTALL_CAPS,
-        })?;
-    }
-    for &ep in ipc_endpoints {
-        cmd.push_endpoint(ep)
-            .map_err(|_| CoreError::TooManyEndpoints {
-                count: ipc_endpoints.len(),
-                max: MAX_INSTALL_ENDPOINTS,
-            })?;
-    }
-    Ok(cmd)
+    out: &mut ConstructAddressSpace,
+) {
+    out.pid = manifest.pid;
+    out.epoch = manifest.epoch;
+    out.manifest = *manifest;
+    out.budget = budget;
+    out.install_caps[..install_caps.len()].copy_from_slice(install_caps);
+    out.install_cap_count = install_caps.len() as u32;
+    out.ipc_endpoints[..ipc_endpoints.len()].copy_from_slice(ipc_endpoints);
+    out.ipc_endpoint_count = ipc_endpoints.len() as u32;
+}
+
+fn build_construct_cmd(
+    manifest: &ManifestBuf,
+    budget: ResourceBudget,
+    install_caps: &[Capability],
+    ipc_endpoints: &[EndpointId],
+) -> ConstructAddressSpace {
+    let mut cmd = ConstructAddressSpace::new(manifest.pid, manifest.epoch, *manifest, budget);
+    cmd.install_caps[..install_caps.len()].copy_from_slice(install_caps);
+    cmd.install_cap_count = install_caps.len() as u32;
+    cmd.ipc_endpoints[..ipc_endpoints.len()].copy_from_slice(ipc_endpoints);
+    cmd.ipc_endpoint_count = ipc_endpoints.len() as u32;
+    cmd
 }
