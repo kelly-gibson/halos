@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![feature(abi_x86_interrupt)]
 #![feature(custom_test_frameworks)]
 #![test_runner(crate::test_runner)]
 #![reexport_test_harness_main = "test_main"]
@@ -7,6 +8,7 @@
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+pub mod arch;
 pub mod boot;
 mod serial;
 pub mod vga_buffer;
@@ -52,6 +54,13 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 info.total_usable_ram_bytes() / (1024 * 1024),
                 info.rsdp_paddr(),
                 halos_rt::FRAME_SIZE,
+            );
+            let (hw, _phys_alloc) = arch::init(&info, start_info_phys);
+            serial_println!(
+                "x86_64 HW bring-up OK (CR3={:#x}, NXE+WP+SCE+GDT+TSS+IDT active, phys_free={}/{} frames)",
+                hw.boot_cr3_phys,
+                hw.free_phys_frames,
+                hw.total_phys_frames,
             );
         }
         None => {
@@ -416,6 +425,446 @@ fn halos_vfs_svc_in_pvh_guest() {
     assert_eq!(rec.merkle_root(), expected_root);
     assert!(rec.verify_invariants().is_ok());
     serial_println!("[ok] (CRC32C+SHA256+Merkle+WAL)");
+}
+
+#[test_case]
+fn x86_hw_page_mapper_constructor_and_reclamation() {
+    use crate::arch::paging::{USER_PML4_1_BASE, X86PageMapper, X86PageTableRoot, phys_frame_allocator};
+    use halos_abi::privileged::{ManifestBuf, ProgramAbi, Segment, SegmentPerms};
+    use halos_abi::{
+        EndpointId, Epoch, ProcessId, Protection, ResourceBudget, ResumeContext, VirtAddr,
+    };
+    use halos_cap::{CapAuthority, CapSecret};
+    use halos_mem::{
+        ConstructRequest, PageMapper, ProcessMemoryTable, USER_VA_LIMIT,
+        construct_address_space_with_bounds, read_virt_bytes,
+    };
+    use spin::Mutex;
+
+    serial_print!("x86_hw_page_mapper_constructor_and_reclamation... ");
+
+    // Verify #BP IDT vector is live on real hardware first.
+    let bp_before = arch::idt::breakpoint_hits();
+    x86_64::instructions::interrupts::int3();
+    assert_eq!(arch::idt::breakpoint_hits(), bp_before + 1);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator initialized");
+    let free_before = phys_alloc.free_frame_count();
+    assert!(free_before > 1024, "PVH guest must expose ample free RAM frames");
+
+    static HW_MEM_TABLE: Mutex<ProcessMemoryTable<X86PageTableRoot, 4>> =
+        Mutex::new(ProcessMemoryTable::new());
+
+    let mut mapper = X86PageMapper::new(phys_alloc, 0, true);
+    let auth = CapAuthority::new(CapSecret::new([0x77; 32]));
+    let pid = ProcessId(42);
+    let epoch = Epoch(1);
+    let code_va = (USER_PML4_1_BASE + 0x0040_0000) as u64;
+    let synth_base = USER_PML4_1_BASE + 0x1000_0000;
+
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::HalosNative {
+            root_frame_size: 64,
+            initial_state: 0,
+        },
+        code_va,
+    );
+    manifest
+        .push_segment(Segment {
+            virt_addr: code_va,
+            file_size: 16,
+            mem_size: 4096,
+            source_offset: 0,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+
+    let mut image = [0u8; 32];
+    image[0..4].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00]); // mov eax, 42
+    image[4..6].copy_from_slice(&[0x00, 0xC3]); // ... ret
+
+    let budget = ResourceBudget {
+        arena_bytes: 4096,
+        stack_bytes: 0,
+        max_regions: 8,
+    };
+    let req = ConstructRequest {
+        pid,
+        epoch,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_caps: &[],
+        ipc_endpoints: &[EndpointId(9)],
+        allow_systemv_amd64: false,
+    };
+
+    let mut table = HW_MEM_TABLE.lock();
+    let resume = construct_address_space_with_bounds(
+        &req,
+        &mut *table,
+        &mut mapper,
+        phys_alloc,
+        &auth,
+        0,
+        synth_base,
+        USER_VA_LIMIT,
+    )
+    .expect("hardware X86PageMapper atomic constructor must succeed");
+    assert!(matches!(resume, ResumeContext::Stackless { .. }));
+
+    let pm = table.get(pid, epoch).expect("committed in HW table");
+    let (_code_frame, code_prot) = mapper
+        .lookup(&pm.space.root, VirtAddr(code_va as usize))
+        .expect("RX code page mapped in hardware PT");
+    assert_eq!(code_prot, Protection::ReadExecute);
+    assert!(pm.space.root.intermediate_frame_count() >= 3); // PDPT + PD + PT
+
+    // Read StartRecord back via hardware page-table walk and validate via halos-rt!
+    let mut sr_bytes = [0u8; halos_mem::START_RECORD_BYTES];
+    read_virt_bytes(
+        &mapper,
+        &pm.space.root,
+        pm.heap_range.start.0 as u64,
+        &mut sr_bytes,
+    )
+    .unwrap();
+    let sr = halos_mem::decode_start_record_bytes(&sr_bytes).unwrap();
+    let parsed_sr = halos_rt::parse_start_record(&sr).unwrap();
+    assert_eq!(parsed_sr.handles().len(), 2); // 1 HEAP RegionGrant + 1 Endpoint
+
+    // Bulk teardown must reclaim 100% of data frames AND all PML4/PDPT/PD/PT frames!
+    let next_epoch = table
+        .destroy_process(pid, epoch, &mut mapper, phys_alloc)
+        .unwrap();
+    assert_eq!(next_epoch, Epoch(2));
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "hardware X86PageMapper teardown must leak ZERO frames (data + page tables)"
+    );
+    serial_println!("[ok] (4-level PT + W^X + 0 leaked frames)");
+}
+
+#[test_case]
+fn x86_ring3_syscall_and_ud_fault_to_notification() {
+    use crate::arch::idt;
+    use crate::arch::paging::{USER_PML4_1_BASE, X86PageMapper, boot_cr3_phys, phys_frame_allocator};
+    use crate::arch::syscall::{
+        last_cap_pair, latest_trace_record, run_ring3_until_fault, syscall_count,
+    };
+    use halos_abi::{
+        DomainId, EndpointId, ExecModel, FaultKind, FaultNotification, FrameRef, LifecycleState,
+        Protection, RegionId, ResourceBudget, ResumeContext, SyscallStatus, VirtAddr,
+    };
+    use halos_cap::CapSecret;
+    use halos_ipc::{KernelRuntime, ProcessState};
+    use halos_mem::PageMapper;
+    use halos_sentinel_core::{CoreController, CoreFactEvent, CorePolicyBounds};
+    use spin::Mutex;
+
+    serial_print!("x86_ring3_syscall_and_ud_fault_to_notification... ");
+
+    static LIVE_IPC: Mutex<KernelRuntime> =
+        Mutex::new(KernelRuntime::new(CapSecret::new([0x33; 32])));
+    static LIVE_CORE: Mutex<CoreController> =
+        Mutex::new(CoreController::new(CorePolicyBounds::v0_5_default()));
+
+    fn forward_fault_to_runtime(note: FaultNotification) {
+        let mut rt = LIVE_IPC.lock();
+        let _ = rt.report_fault(
+            note.pid,
+            note.epoch,
+            note.fault,
+            note.instruction_pointer,
+            note.timestamp,
+        );
+    }
+
+    let phys_alloc = phys_frame_allocator().unwrap();
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0, true);
+    let mut root = mapper.create_root().unwrap();
+
+    let code_va = USER_PML4_1_BASE + 0x0060_0000;
+    let stack_va = USER_PML4_1_BASE + 0x0061_0000;
+    let code_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    let stack_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    mapper.zero_frame(code_frame).unwrap();
+    mapper.zero_frame(stack_frame).unwrap();
+
+    // Assemble Ring-3 x86_64 code exercising REAL SYSCALL + SYSRETQ + Ring-3 #UD:
+    //   1) Trace(event=0xCAFE, level=2, a0=0x11, a1=0x22, a2=0x33, a3=0x44) -> expect RAX=0xCAFE, RDX=0
+    //   2) CapInvoke(slot=7, sub=9, r10=0x1122334455667788, r8=0x99AABBCCDDEEFF00)
+    //   3) Privileged ConstructAddressSpace(0x101) -> expect RDX=6 (PermissionDenied)
+    //   4) ud2 -> triggers real hardware #UD from CPL=3!
+    #[rustfmt::skip]
+    let stub: &[u8] = &[
+        // --- Syscall 1: OpSelector::Trace (3) ---
+        0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00,             // mov rax, 3
+        0x48, 0xC7, 0xC7, 0xFE, 0xCA, 0x00, 0x00,             // mov rdi, 0xCAFE
+        0x48, 0xC7, 0xC6, 0x02, 0x00, 0x00, 0x00,             // mov rsi, 2 (Info)
+        0x48, 0xC7, 0xC2, 0x11, 0x00, 0x00, 0x00,             // mov rdx, 0x11
+        0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00,             // mov r10, 0x22
+        0x49, 0xC7, 0xC0, 0x33, 0x00, 0x00, 0x00,             // mov r8,  0x33
+        0x49, 0xC7, 0xC1, 0x44, 0x00, 0x00, 0x00,             // mov r9,  0x44
+        0x0F, 0x05,                                           // syscall
+        // Check RAX == 0xCAFE and RDX == 0 (if not, trigger #GP via cli)
+        0x48, 0x3D, 0xFE, 0xCA, 0x00, 0x00,                   // cmp rax, 0xCAFE
+        0x75, 0x33,                                           // jne bad_path
+        0x48, 0x85, 0xD2,                                     // test rdx, rdx
+        0x75, 0x2E,                                           // jnz bad_path
+        // --- Syscall 2: OpSelector::CapInvoke (2) with 128-bit CapPair in (R10, R8) ---
+        0x48, 0xC7, 0xC0, 0x02, 0x00, 0x00, 0x00,             // mov rax, 2
+        0x48, 0xC7, 0xC7, 0x07, 0x00, 0x00, 0x00,             // mov rdi, 7 (slot)
+        0x48, 0xC7, 0xC6, 0x09, 0x00, 0x00, 0x00,             // mov rsi, 9 (sub_sel)
+        0x49, 0xBA, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, // mov r10, 0x1122334455667788
+        0x49, 0xB8, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, // mov r8,  0x99AABBCCDDEEFF00
+        0x0F, 0x05,                                           // syscall
+        // --- Syscall 3: Privileged selector (0x101) denied from Ring 3 ---
+        0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00,             // mov rax, 0x101
+        0x0F, 0x05,                                           // syscall
+        0x48, 0x83, 0xFA, SyscallStatus::PermissionDenied as u8, // cmp rdx, PermissionDenied (6)
+        0x75, 0x02,                                           // jne bad_path
+        // --- Trigger real Ring-3 #UD ---
+        0x0F, 0x0B,                                           // ud2  (offset = stub.len() - 3)
+        // bad_path: cli (#GP in Ring 3 -> distinct FaultKind::CapabilityViolation so test catches failure!)
+        0xFA,                                                 // cli
+    ];
+    let ud2_rip = (code_va + stub.len() - 3) as u64;
+
+    mapper.write_frame(code_frame, 0, stub).unwrap();
+    mapper
+        .map_page(&mut root, VirtAddr(code_va), code_frame, Protection::ReadExecute)
+        .unwrap();
+    mapper
+        .map_page(&mut root, VirtAddr(stack_va), stack_frame, Protection::ReadWrite)
+        .unwrap();
+
+    // Register live process in IPC KernelRuntime + Sentinel-Core so hardware #UD flows end-to-end!
+    let domain = DomainId(2);
+    let ep = EndpointId(20);
+    let budget = ResourceBudget {
+        arena_bytes: 4096,
+        stack_bytes: 0,
+        max_regions: 8,
+    };
+    let (pid, epoch) = {
+        let mut ctrl = LIVE_CORE.lock();
+        ctrl.topology_mut().create_domain(domain, false).unwrap();
+        let (pid, epoch, _) = ctrl.begin_start_program(domain, budget, ep, &[]).unwrap();
+        // Advance node through Validated -> Constructed -> Active -> Running for fault test
+        ctrl.topology_mut()
+            .transition_state(pid, LifecycleState::Parsing)
+            .unwrap();
+        ctrl.topology_mut()
+            .transition_state(pid, LifecycleState::Validated)
+            .unwrap();
+        let _ = ctrl.on_construct_committed(pid, epoch).unwrap();
+        ctrl.on_process_running(pid, epoch).unwrap();
+        (pid, epoch)
+    };
+    {
+        let mut rt = LIVE_IPC.lock();
+        rt.create_endpoint(ep, domain, epoch).unwrap();
+        rt.create_process_shell(pid, epoch, domain, &[]).unwrap();
+        let frame_ref = FrameRef {
+            region: RegionId(1),
+            offset: 0,
+        };
+        rt.commit_constructed(
+            pid,
+            epoch,
+            ExecModel::Stackless { frame: frame_ref },
+            ResumeContext::Stackless { frame: frame_ref },
+            &[],
+            &[ep],
+        )
+        .unwrap();
+        rt.activate_process(pid, epoch, ep).unwrap();
+        let _ = rt.dispatch_next(|_, _| 0).unwrap();
+    }
+
+    let sc_before = syscall_count();
+    idt::set_fault_sink(Some(forward_fault_to_runtime));
+    let fault = unsafe {
+        run_ring3_until_fault(
+            pid,
+            epoch,
+            root.pml4_phys(),
+            boot_cr3_phys(),
+            code_va as u64,
+            (stack_va + 4080) as u64,
+        )
+    }
+    .expect("Ring-3 ud2 must trigger hardware #UD fault");
+    idt::set_fault_sink(None);
+
+    // Verify all 3 real Ring-3 SYSCALLs executed cleanly and returned via SYSRETQ!
+    assert_eq!(syscall_count(), sc_before + 3);
+    let rec = latest_trace_record().expect("TraceRecord emitted by Ring-3 SYSCALL");
+    assert_eq!(rec.event_id, 0xCAFE);
+    assert_eq!(rec.args(), &[0x11, 0x22, 0x33, 0x44]);
+    let cap_pair = last_cap_pair().expect("CapPair marshalled across R10/R8");
+    assert_eq!(cap_pair.lo, 0x1122_3344_5566_7788);
+    assert_eq!(cap_pair.hi, 0x99AA_BBCC_DDEE_FF00);
+
+    // Verify hardware #UD fault metadata & end-to-end delivery into KernelRuntime + Sentinel-Core!
+    assert!(fault.from_ring3, "fault must originate in CPL=3");
+    assert_eq!(fault.notification.fault, FaultKind::IllegalInstruction);
+    assert_eq!(fault.notification.instruction_pointer, ud2_rip);
+    assert!(fault.notification.timestamp > 0);
+
+    let evt = {
+        let mut rt = LIVE_IPC.lock();
+        assert_eq!(rt.processes().get(pid).unwrap().state, ProcessState::Faulted);
+        assert!(rt.verify_invariants().is_ok());
+        rt.pop_kernel_event()
+            .expect("exact-once KernelEvent::Fault queued by IDT bridge")
+    };
+    let fact = LIVE_CORE.lock().on_kernel_event(&evt).unwrap();
+    assert!(matches!(
+        fact,
+        CoreFactEvent::ProcessFaulted {
+            fault: FaultKind::IllegalInstruction,
+            ..
+        }
+    ));
+    assert_eq!(
+        LIVE_CORE.lock().topology().get_node(pid).unwrap().state,
+        LifecycleState::Crashed
+    );
+
+    // Clean up hardware page tables & frames and verify zero leaks.
+    let f1 = mapper.unmap_page(&mut root, VirtAddr(code_va)).unwrap().unwrap();
+    let f2 = mapper.unmap_page(&mut root, VirtAddr(stack_va)).unwrap().unwrap();
+    phys_alloc.free_frame(f1);
+    phys_alloc.free_frame(f2);
+    mapper.destroy_root(root);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x3 + #UD -> FaultNotification -> Crashed)");
+}
+
+#[test_case]
+fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
+    use crate::arch::paging::{USER_PML4_1_BASE, X86PageMapper, boot_cr3_phys, phys_frame_allocator};
+    use crate::arch::syscall::run_ring3_until_fault;
+    use halos_abi::{Epoch, FaultKind, ProcessId, Protection, VirtAddr};
+    use halos_mem::PageMapper;
+    use x86_64::structures::idt::PageFaultErrorCode;
+
+    serial_print!("x86_ring3_guard_page_wx_and_kernel_isolation_page_faults... ");
+
+    let phys_alloc = phys_frame_allocator().unwrap();
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0, true);
+    let mut root = mapper.create_root().unwrap();
+
+    let code_va = USER_PML4_1_BASE + 0x0070_0000;
+    let guard_va = USER_PML4_1_BASE + 0x0070_F000; // intentionally UNMAPPED!
+    let stack_va = USER_PML4_1_BASE + 0x0071_0000;
+
+    let code_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    let stack_frame = phys_alloc.alloc_frame_from(0).unwrap();
+    mapper.zero_frame(code_frame).unwrap();
+    mapper.zero_frame(stack_frame).unwrap();
+    mapper
+        .map_page(&mut root, VirtAddr(code_va), code_frame, Protection::ReadExecute)
+        .unwrap();
+    mapper
+        .map_page(&mut root, VirtAddr(stack_va), stack_frame, Protection::ReadWrite)
+        .unwrap();
+
+    // Helper: write `mov rax, target; mov qword ptr [rax], 0x99` (or read for kernel test) into RX page.
+    // Subtest A: Ring-3 write into unmapped GUARD page -> #PF (!PRESENT | WRITE | USER)
+    let guard_addr = (guard_va + 8) as u64;
+    let mut stub_a = [0u8; 17];
+    stub_a[0..2].copy_from_slice(&[0x48, 0xB8]); // movabs rax, imm64
+    stub_a[2..10].copy_from_slice(&guard_addr.to_le_bytes());
+    stub_a[10..17].copy_from_slice(&[0x48, 0xC7, 0x00, 0x99, 0x00, 0x00, 0x00]); // mov qword [rax], 0x99
+    mapper.write_frame(code_frame, 0, &stub_a).unwrap();
+
+    let fa = unsafe {
+        run_ring3_until_fault(
+            ProcessId(100),
+            Epoch(1),
+            root.pml4_phys(),
+            boot_cr3_phys(),
+            code_va as u64,
+            (stack_va + 4080) as u64,
+        )
+    }
+    .expect("GUARD page access must fire #PF");
+    assert!(fa.from_ring3);
+    assert_eq!(fa.notification.fault, FaultKind::PageFault);
+    assert_eq!(fa.cr2, guard_addr);
+    let err_a = PageFaultErrorCode::from_bits_truncate(fa.error_code);
+    assert!(!err_a.contains(PageFaultErrorCode::PROTECTION_VIOLATION));
+    assert!(err_a.contains(PageFaultErrorCode::CAUSED_BY_WRITE));
+    assert!(err_a.contains(PageFaultErrorCode::USER_MODE));
+
+    // Subtest B: Ring-3 write into its OWN ReadExecute code page -> hardware W^X #PF (PROTECTION | WRITE | USER)
+    let wx_addr = code_va as u64;
+    let mut stub_b = [0u8; 17];
+    stub_b[0..2].copy_from_slice(&[0x48, 0xB8]);
+    stub_b[2..10].copy_from_slice(&wx_addr.to_le_bytes());
+    stub_b[10..17].copy_from_slice(&[0x48, 0xC7, 0x00, 0x55, 0x00, 0x00, 0x00]);
+    mapper.write_frame(code_frame, 0, &stub_b).unwrap();
+
+    let fb = unsafe {
+        run_ring3_until_fault(
+            ProcessId(100),
+            Epoch(2),
+            root.pml4_phys(),
+            boot_cr3_phys(),
+            code_va as u64,
+            (stack_va + 4080) as u64,
+        )
+    }
+    .expect("Writing to ReadExecute page must fire hardware W^X #PF");
+    assert!(fb.from_ring3);
+    assert_eq!(fb.notification.fault, FaultKind::PageFault);
+    assert_eq!(fb.cr2, wx_addr);
+    let err_b = PageFaultErrorCode::from_bits_truncate(fb.error_code);
+    assert!(err_b.contains(PageFaultErrorCode::PROTECTION_VIOLATION));
+    assert!(err_b.contains(PageFaultErrorCode::CAUSED_BY_WRITE));
+    assert!(err_b.contains(PageFaultErrorCode::USER_MODE));
+
+    // Subtest C: Ring-3 read of Ring-0 kernel memory (0x0010_0000 in supervisor-only PML4[0]) -> #PF!
+    let kernel_addr = 0x0010_0000u64;
+    let mut stub_c = [0u8; 13];
+    stub_c[0..2].copy_from_slice(&[0x48, 0xB8]);
+    stub_c[2..10].copy_from_slice(&kernel_addr.to_le_bytes());
+    stub_c[10..13].copy_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+    mapper.write_frame(code_frame, 0, &stub_c).unwrap();
+
+    let fc = unsafe {
+        run_ring3_until_fault(
+            ProcessId(100),
+            Epoch(3),
+            root.pml4_phys(),
+            boot_cr3_phys(),
+            code_va as u64,
+            (stack_va + 4080) as u64,
+        )
+    }
+    .expect("Ring-3 read of Ring-0 kernel memory must fire hardware isolation #PF");
+    assert!(fc.from_ring3);
+    assert_eq!(fc.notification.fault, FaultKind::PageFault);
+    assert_eq!(fc.cr2, kernel_addr);
+    let err_c = PageFaultErrorCode::from_bits_truncate(fc.error_code);
+    assert!(err_c.contains(PageFaultErrorCode::PROTECTION_VIOLATION));
+    assert!(err_c.contains(PageFaultErrorCode::USER_MODE));
+
+    let f1 = mapper.unmap_page(&mut root, VirtAddr(code_va)).unwrap().unwrap();
+    let f2 = mapper.unmap_page(&mut root, VirtAddr(stack_va)).unwrap().unwrap();
+    phys_alloc.free_frame(f1);
+    phys_alloc.free_frame(f2);
+    mapper.destroy_root(root);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (GUARD #PF + W^X #PF + Ring-0 isolation #PF)");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

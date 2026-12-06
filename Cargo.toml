@@ -15,7 +15,11 @@ panic = "abort"
 panic = "abort"
 
 [dependencies]
+halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
 halos-rt = { path = "crates/halos-rt" }
+halos-cap = { path = "crates/halos-cap" }
+halos-mem = { path = "crates/halos-mem" }
+halos-ipc = { path = "crates/halos-ipc" }
 volatile = "0.2.6"
 spin = { version = "0.5.2" }
 x86_64 = { version = "0.15.5", default-features = false, features = ["instructions", "abi_x86_interrupt"] }
@@ -26,10 +30,6 @@ version = "1.0"
 features = ["spin_no_std"]
 
 [dev-dependencies]
-halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
-halos-cap = { path = "crates/halos-cap" }
 halos-berth = { path = "crates/halos-berth" }
-halos-mem = { path = "crates/halos-mem" }
-halos-ipc = { path = "crates/halos-ipc" }
 halos-sentinel-core = { path = "crates/halos-sentinel-core" }
 halos-vfs-svc = { path = "crates/halos-vfs-svc" }
