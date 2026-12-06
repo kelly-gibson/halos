@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = [
+    "halos-abi",
+    "halos-rt",
+    "halos-cap",
+    "halos-berth",
+    "halos-mem",
+    "halos-ipc",
+    "halos-sentinel-core",
+    "halos-vfs-svc",
+]

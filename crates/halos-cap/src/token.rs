@@ -1,0 +1,459 @@
+//! Kernel-private `Capability(u128)` codec, 24-bit keyed SHA-256 MAC, and
+//! capability class bitflags.
+//!
+//! Implements the normative v0.5.0 token layout (`HALOS-MEMORY-SPEC §6`) and
+//! capability classes (`SENTINEL-SPEC §5.1–§5.2`):
+//!
+//! ```text
+//! bits   0..64   region_id / subject_id   (u64)
+//! bits  64..96   epoch_lo32               (Epoch::low32())
+//! bits  96..104  rights                   (Protection as u8, or CapClass::bits())
+//! bits 104..128  integrity MAC            (24-bit keyed SHA-256 truncation)
+//! ```
+//!
+//! Memory capabilities and non-memory authority capabilities use distinct
+//! domain-separation tags inside the keyed SHA-256 MAC so that a token of one
+//! kind can never validate as the other.
+
+use core::fmt;
+
+use halos_abi::{Capability, Epoch, MemoryGrant, Protection, RegionId};
+
+use crate::error::CapError;
+use crate::sha256::Sha256;
+
+/// Bit offset of the 64-bit target identifier (`RegionId` or subject ID).
+pub const TARGET_SHIFT: u32 = 0;
+
+/// Bit offset of the 32-bit low epoch field (`Epoch::low32()`).
+pub const EPOCH_SHIFT: u32 = 64;
+
+/// Bit offset of the 8-bit rights field (`Protection` or `CapClass`).
+pub const RIGHTS_SHIFT: u32 = 96;
+
+/// Bit offset of the 24-bit keyed integrity MAC field.
+pub const MAC_SHIFT: u32 = 104;
+
+/// Mask covering the 24-bit MAC value (`0x00FF_FFFF`).
+pub const MAC_MASK: u32 = 0x00FF_FFFF;
+
+/// Fixed 16-byte domain-separation tag for memory-region capabilities.
+const DOMAIN_TAG_MEMORY: [u8; 16] = *b"HALOS-CAP-MEM-V5";
+
+/// Fixed 16-byte domain-separation tag for non-memory kernel authority capabilities.
+const DOMAIN_TAG_AUTHORITY: [u8; 16] = *b"HALOS-CAP-AUT-V5";
+
+/// Kernel-private 256-bit secret key used to authenticate all minted
+/// [`Capability`] tokens.
+///
+/// `Debug` output is redacted to avoid accidentally leaking key material into
+/// kernel logs or panic payloads.
+#[derive(Clone)]
+pub struct CapSecret([u8; 32]);
+
+impl CapSecret {
+    /// Construct a [`CapSecret`] from 32 bytes of kernel entropy.
+    #[inline]
+    pub const fn new(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Alias for [`CapSecret::new`].
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    #[inline]
+    pub(crate) const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Debug for CapSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CapSecret([REDACTED])")
+    }
+}
+
+/// Hand-rolled `const fn` capability class bitflags for non-memory kernel
+/// authorities (`SENTINEL-SPEC §5.2`).
+///
+/// Occupies all 8 bits of the capability token's `rights` field (`bits 96..104`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct CapClass(u8);
+
+impl CapClass {
+    /// Empty rights set (authorises nothing).
+    pub const NONE: Self = Self(0);
+    /// Start, stop, or restart a process (`CAP_PROC_LIFECYCLE`, SENTINEL §5.2).
+    pub const PROC_LIFECYCLE: Self = Self(1 << 0);
+    /// Establish an IPC path between endpoints (`CAP_IPC_ROUTE`, SENTINEL §5.2).
+    pub const IPC_ROUTE: Self = Self(1 << 1);
+    /// Receive lifecycle and fault events (`CAP_OBSERVE`, SENTINEL §5.2).
+    pub const OBSERVE: Self = Self(1 << 2);
+    /// Create an isolated execution domain (`CAP_SANDBOX`, SENTINEL §5.2).
+    pub const SANDBOX: Self = Self(1 << 3);
+    /// Invoke the kernel constructor primitive (`CAP_CONSTRUCT`, SENTINEL §5.2).
+    pub const CONSTRUCT: Self = Self(1 << 4);
+    /// Send messages to a scoped IPC endpoint.
+    pub const ENDPOINT_SEND: Self = Self(1 << 5);
+    /// Receive messages from a scoped IPC endpoint.
+    pub const ENDPOINT_RECV: Self = Self(1 << 6);
+    /// Read-scoped access to a single program image (e.g., Berth `ParseImage`).
+    pub const IMAGE_READ: Self = Self(1 << 7);
+
+    /// Full Sentinel-Core supervisory class mask (SENTINEL §5.2).
+    pub const SENTINEL_CORE: Self = Self(
+        Self::PROC_LIFECYCLE.0
+            | Self::IPC_ROUTE.0
+            | Self::OBSERVE.0
+            | Self::SANDBOX.0
+            | Self::CONSTRUCT.0,
+    );
+
+    /// All 8 capability class bits set.
+    pub const ALL: Self = Self(0xFF);
+
+    /// Returns the raw underlying `u8` bitmask.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Construct from a raw `u8` bitmask.
+    ///
+    /// All 8 bits correspond to defined [`CapClass`] flags, so every byte is a
+    /// valid bitmask.
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        Some(Self(bits))
+    }
+
+    /// Construct from a raw `u8` bitmask, truncating any unknown bits.
+    #[inline]
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL.0)
+    }
+
+    /// Returns `true` if every flag bit in `other` is set in `self`.
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if `self` is a subset of `grant` (monotonic attenuation check).
+    #[inline]
+    pub const fn is_subset_of(self, grant: Self) -> bool {
+        grant.contains(self)
+    }
+
+    /// Bitwise union of two capability class sets.
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Bitwise intersection of two capability class sets.
+    #[inline]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    /// Bitwise set difference (`self \ other`).
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    /// Returns `true` if no class bits are set.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// Kernel-internal decoded view of a non-memory authority capability
+/// (`SENTINEL-SPEC §5.2`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct AuthorityGrant {
+    /// Target identifier scoped by this authority (e.g., `ProcessId.0`,
+    /// `EndpointId.0`, `DomainId.0`, or image descriptor ID).
+    pub subject: u64,
+    /// Granted [`CapClass`] bitmask.
+    pub class: CapClass,
+    /// Epoch tag (low 32 bits when returned by [`CapAuthority::decode_authority`];
+    /// full live 64-bit `Epoch` when returned by [`CapAuthority::validate_authority`]).
+    pub epoch: Epoch,
+}
+
+/// Kernel capability minting, validation, and attenuation authority.
+///
+/// Holds the kernel-private 256-bit [`CapSecret`] used to compute and verify
+/// the 24-bit keyed SHA-256 MAC on every [`Capability`] token.
+#[derive(Clone, Debug)]
+pub struct CapAuthority {
+    secret: CapSecret,
+}
+
+impl CapAuthority {
+    /// Create a new [`CapAuthority`] backed by the given kernel-private secret.
+    #[inline]
+    pub const fn new(secret: CapSecret) -> Self {
+        Self { secret }
+    }
+
+    // ── Memory Capabilities (HALOS-MEMORY §6) ──────────────────────────────
+
+    /// Mint an authenticated 128-bit memory capability for `(region, epoch, rights)`.
+    pub fn mint_memory(&self, region: RegionId, epoch: Epoch, rights: Protection) -> Capability {
+        let epoch_lo32 = epoch.low32();
+        let rights_byte = rights as u8;
+        let low104 = pack_low104(region.0, epoch_lo32, rights_byte);
+        let mac24 = self.compute_mac24(&DOMAIN_TAG_MEMORY, &low104);
+        pack_token(region.0, epoch_lo32, rights_byte, mac24)
+    }
+
+    /// Verify the MAC and decode a memory capability into a [`MemoryGrant`].
+    ///
+    /// Note that the token carries only `Epoch::low32()`; the returned
+    /// `MemoryGrant.epoch` holds `Epoch(epoch_lo32 as u64)`.
+    ///
+    /// MAC verification runs before rights decoding so forged tokens always
+    /// fail with [`CapError::InvalidMac`].
+    pub fn decode_memory(&self, cap: Capability) -> Result<MemoryGrant, CapError> {
+        let (region_id, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
+        let low104 = pack_low104(region_id, epoch_lo32, rights_byte);
+        let expected_mac = self.compute_mac24(&DOMAIN_TAG_MEMORY, &low104);
+        if !ct_eq_mac24(token_mac, expected_mac) {
+            return Err(CapError::InvalidMac);
+        }
+        let rights = Protection::from_u8(rights_byte).ok_or(CapError::InvalidRights)?;
+        Ok(MemoryGrant {
+            region: RegionId(region_id),
+            rights,
+            epoch: Epoch(epoch_lo32 as u64),
+        })
+    }
+
+    /// Perform O(1) constant-time validation of a memory capability against
+    /// `(expected_region, live_epoch, required)` per `HALOS-MEMORY §6`.
+    ///
+    /// Compares the token's 32-bit epoch field against `live_epoch.low32()` and
+    /// checks `required.is_subset_of(grant.rights)`. On success, returns the
+    /// decoded [`MemoryGrant`] populated with `live_epoch`.
+    pub fn validate_memory(
+        &self,
+        cap: Capability,
+        expected_region: RegionId,
+        live_epoch: Epoch,
+        required: Protection,
+    ) -> Result<MemoryGrant, CapError> {
+        let grant = self.decode_memory(cap)?;
+        if !ct_eq_u64(grant.region.0, expected_region.0) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !required.is_subset_of(grant.rights) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(MemoryGrant {
+            region: grant.region,
+            rights: grant.rights,
+            epoch: live_epoch,
+        })
+    }
+
+    /// Attenuate an existing live memory capability to `new_rights`.
+    ///
+    /// Verifies the token MAC, checks that its 32-bit epoch matches
+    /// `live_epoch`, and strictly enforces `new_rights.is_subset_of(grant.rights)`
+    /// (returning [`CapError::RightsEscalation`] on any attempt to widen or
+    /// switch incompatible rights such as `RX -> RW`).
+    pub fn attenuate_memory(
+        &self,
+        cap: Capability,
+        live_epoch: Epoch,
+        new_rights: Protection,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_memory(cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !new_rights.is_subset_of(grant.rights) {
+            return Err(CapError::RightsEscalation);
+        }
+        Ok(self.mint_memory(grant.region, live_epoch, new_rights))
+    }
+
+    /// Re-mint a verified memory capability under `new_epoch`, preserving its
+    /// exact `RegionId` and `Protection`.
+    ///
+    /// Used during kernel-mediated restart rebinding (`CSpace::rebind_*`).
+    pub fn remint_memory(&self, cap: Capability, new_epoch: Epoch) -> Result<Capability, CapError> {
+        let grant = self.decode_memory(cap)?;
+        Ok(self.mint_memory(grant.region, new_epoch, grant.rights))
+    }
+
+    // ── Authority Capabilities (SENTINEL §5.2) ─────────────────────────────
+
+    /// Mint an authenticated 128-bit non-memory authority capability for
+    /// `(subject, epoch, class)`.
+    ///
+    /// Uses a distinct MAC domain-separation tag from [`Self::mint_memory`] so
+    /// authority tokens can never be replayed as memory tokens or vice versa.
+    pub fn mint_authority(&self, subject: u64, epoch: Epoch, class: CapClass) -> Capability {
+        let epoch_lo32 = epoch.low32();
+        let rights_byte = class.bits();
+        let low104 = pack_low104(subject, epoch_lo32, rights_byte);
+        let mac24 = self.compute_mac24(&DOMAIN_TAG_AUTHORITY, &low104);
+        pack_token(subject, epoch_lo32, rights_byte, mac24)
+    }
+
+    /// Verify the MAC and decode a non-memory authority capability into an
+    /// [`AuthorityGrant`].
+    pub fn decode_authority(&self, cap: Capability) -> Result<AuthorityGrant, CapError> {
+        let (subject, epoch_lo32, rights_byte, token_mac) = unpack_token(cap);
+        let low104 = pack_low104(subject, epoch_lo32, rights_byte);
+        let expected_mac = self.compute_mac24(&DOMAIN_TAG_AUTHORITY, &low104);
+        if !ct_eq_mac24(token_mac, expected_mac) {
+            return Err(CapError::InvalidMac);
+        }
+        let class = CapClass::from_bits(rights_byte).ok_or(CapError::InvalidRights)?;
+        Ok(AuthorityGrant {
+            subject,
+            class,
+            epoch: Epoch(epoch_lo32 as u64),
+        })
+    }
+
+    /// Perform O(1) constant-time validation of a non-memory authority
+    /// capability against `(expected_subject, live_epoch, required)`.
+    pub fn validate_authority(
+        &self,
+        cap: Capability,
+        expected_subject: u64,
+        live_epoch: Epoch,
+        required: CapClass,
+    ) -> Result<AuthorityGrant, CapError> {
+        let grant = self.decode_authority(cap)?;
+        if !ct_eq_u64(grant.subject, expected_subject) {
+            return Err(CapError::TargetMismatch);
+        }
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !required.is_subset_of(grant.class) {
+            return Err(CapError::InsufficientRights);
+        }
+        Ok(AuthorityGrant {
+            subject: grant.subject,
+            class: grant.class,
+            epoch: live_epoch,
+        })
+    }
+
+    /// Attenuate an existing live authority capability to `new_class`.
+    ///
+    /// Verifies the token MAC, checks its 32-bit epoch against `live_epoch`,
+    /// and strictly enforces `new_class.is_subset_of(grant.class)`.
+    pub fn attenuate_authority(
+        &self,
+        cap: Capability,
+        live_epoch: Epoch,
+        new_class: CapClass,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_authority(cap)?;
+        if !ct_eq_u32(grant.epoch.low32(), live_epoch.low32()) {
+            return Err(CapError::StaleEpoch);
+        }
+        if !new_class.is_subset_of(grant.class) {
+            return Err(CapError::RightsEscalation);
+        }
+        Ok(self.mint_authority(grant.subject, live_epoch, new_class))
+    }
+
+    /// Re-mint a verified authority capability under `new_epoch`, preserving
+    /// its exact `subject` and `CapClass`.
+    pub fn remint_authority(
+        &self,
+        cap: Capability,
+        new_epoch: Epoch,
+    ) -> Result<Capability, CapError> {
+        let grant = self.decode_authority(cap)?;
+        Ok(self.mint_authority(grant.subject, new_epoch, grant.class))
+    }
+
+    /// Compute the 24-bit keyed integrity MAC:
+    /// `SHA256(key || domain_tag || low104_bytes)[0..3]`.
+    fn compute_mac24(&self, domain_tag: &[u8; 16], low104: &[u8; 13]) -> u32 {
+        let mut hasher = Sha256::new();
+        hasher.update(self.secret.as_bytes());
+        hasher.update(domain_tag);
+        hasher.update(low104);
+        let digest = hasher.finalize();
+        (digest[0] as u32) | ((digest[1] as u32) << 8) | ((digest[2] as u32) << 16)
+    }
+}
+
+#[inline]
+const fn pack_low104(target: u64, epoch_lo32: u32, rights: u8) -> [u8; 13] {
+    let t = target.to_le_bytes();
+    let e = epoch_lo32.to_le_bytes();
+    [
+        t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], e[0], e[1], e[2], e[3], rights,
+    ]
+}
+
+#[inline]
+const fn pack_token(target: u64, epoch_lo32: u32, rights: u8, mac24: u32) -> Capability {
+    let raw = (target as u128)
+        | ((epoch_lo32 as u128) << EPOCH_SHIFT)
+        | ((rights as u128) << RIGHTS_SHIFT)
+        | (((mac24 & MAC_MASK) as u128) << MAC_SHIFT);
+    Capability(raw)
+}
+
+#[inline]
+const fn unpack_token(cap: Capability) -> (u64, u32, u8, u32) {
+    let raw = cap.0;
+    let target = raw as u64;
+    let epoch_lo32 = (raw >> EPOCH_SHIFT) as u32;
+    let rights = (raw >> RIGHTS_SHIFT) as u8;
+    let mac24 = ((raw >> MAC_SHIFT) as u32) & MAC_MASK;
+    (target, epoch_lo32, rights, mac24)
+}
+
+/// Constant-time equality comparison for 24-bit MAC values.
+#[inline]
+fn ct_eq_mac24(a: u32, b: u32) -> bool {
+    ct_eq_u32(a & MAC_MASK, b & MAC_MASK)
+}
+
+/// Constant-time equality comparison for `u32` values.
+#[inline]
+fn ct_eq_u32(a: u32, b: u32) -> bool {
+    let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
+    let f = diff | (diff >> 16);
+    let f = f | (f >> 8);
+    let f = f | (f >> 4);
+    let f = f | (f >> 2);
+    let f = f | (f >> 1);
+    core::hint::black_box(f & 1) == 0
+}
+
+/// Constant-time equality comparison for `u64` values.
+#[inline]
+fn ct_eq_u64(a: u64, b: u64) -> bool {
+    let diff = core::hint::black_box(a) ^ core::hint::black_box(b);
+    let f = diff | (diff >> 32);
+    let f = f | (f >> 16);
+    let f = f | (f >> 8);
+    let f = f | (f >> 4);
+    let f = f | (f >> 2);
+    let f = f | (f >> 1);
+    core::hint::black_box(f & 1) == 0
+}

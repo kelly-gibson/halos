@@ -1,0 +1,10 @@
+[package]
+name = "halos-mem"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency #![no_std] #![forbid(unsafe_code)] kernel memory subsystem and atomic constructor primitive for HALOS v0.5.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi", features = ["privileged"] }
+halos-rt = { path = "../halos-rt" }
+halos-cap = { path = "../halos-cap" }

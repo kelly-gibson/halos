@@ -1,0 +1,230 @@
+//! Syscall invocation convention, operation selectors, capability register-pair
+//! marshalling, and structured trace records.
+//!
+//! Implements SENTINEL-SPEC v0.5.0 §4.4 and §5.3.1:
+//! - Operation selector in `RAX`
+//! - Arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9` (`R10` substitutes for `RCX`)
+//! - Return value in `RAX`, return status in `RDX`
+//! - `Capability(u128)` marshalled as `(lo, hi)` register pair (`CapPair`)
+
+use crate::types::Capability;
+
+/// Operation selector passed in `RAX` across the `syscall` boundary
+/// (SENTINEL §5.3.1).
+///
+/// Unprivileged selectors occupy `0x0000..0x00FF`; privileged Sentinel-Core
+/// primitive selectors occupy `0x0100..`.
+#[repr(u64)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum OpSelector {
+    // ── Unprivileged application & Rune bound-native operations ──
+    EndpointSend = 0,
+    EndpointRecv = 1,
+    CapInvoke = 2,
+    Trace = 3,
+    Yield = 4,
+
+    // ── Privileged Sentinel-Core primitive operations ──
+    CreateProcess = 0x100,
+    ConstructAddressSpace = 0x101,
+    ActivateProcess = 0x102,
+    SuspendProcess = 0x103,
+    DestroyProcess = 0x104,
+    RebindCapabilities = 0x105,
+}
+
+impl OpSelector {
+    /// Decode a raw `RAX` register value into a known [`OpSelector`].
+    #[inline]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::EndpointSend),
+            1 => Some(Self::EndpointRecv),
+            2 => Some(Self::CapInvoke),
+            3 => Some(Self::Trace),
+            4 => Some(Self::Yield),
+            0x100 => Some(Self::CreateProcess),
+            0x101 => Some(Self::ConstructAddressSpace),
+            0x102 => Some(Self::ActivateProcess),
+            0x103 => Some(Self::SuspendProcess),
+            0x104 => Some(Self::DestroyProcess),
+            0x105 => Some(Self::RebindCapabilities),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this selector belongs to the privileged Sentinel-Core
+    /// primitive surface.
+    #[inline]
+    pub const fn is_privileged(self) -> bool {
+        (self as u64) >= 0x100
+    }
+}
+
+/// Receive mode flag for [`OpSelector::EndpointRecv`] (SENTINEL §5.3.1,
+/// EXEC-MODEL §5.5).
+///
+/// The receive primitive is a single selector parameterized by this mode so
+/// `halos-rt` can expose both blocking (stackful) and `Future`-based
+/// (stackless) receives over one syscall trampoline.
+#[repr(u64)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum RecvMode {
+    NonBlocking = 0,
+    Blocking = 1,
+}
+
+impl RecvMode {
+    /// Decode a raw register flag into a [`RecvMode`].
+    #[inline]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::NonBlocking),
+            1 => Some(Self::Blocking),
+            _ => None,
+        }
+    }
+}
+
+/// Return status code delivered in `RDX` on syscall return (SENTINEL §5.3.1).
+#[repr(u64)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum SyscallStatus {
+    Ok = 0,
+    InvalidSelector = 1,
+    InvalidCapability = 2,
+    StaleEpoch = 3,
+    WouldBlock = 4,
+    InvalidArgument = 5,
+    PermissionDenied = 6,
+    OutOfMemory = 7,
+    NotFound = 8,
+    AlreadyExists = 9,
+    CapacityExceeded = 10,
+}
+
+impl SyscallStatus {
+    /// Decode a raw `RDX` status word into a [`SyscallStatus`].
+    #[inline]
+    pub const fn from_u64(raw: u64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Ok),
+            1 => Some(Self::InvalidSelector),
+            2 => Some(Self::InvalidCapability),
+            3 => Some(Self::StaleEpoch),
+            4 => Some(Self::WouldBlock),
+            5 => Some(Self::InvalidArgument),
+            6 => Some(Self::PermissionDenied),
+            7 => Some(Self::OutOfMemory),
+            8 => Some(Self::NotFound),
+            9 => Some(Self::AlreadyExists),
+            10 => Some(Self::CapacityExceeded),
+            _ => None,
+        }
+    }
+}
+
+/// Two-register marshalling layout for a 128-bit [`Capability`] (SENTINEL §5.3.1).
+///
+/// Marshalled low 64 bits first, then high 64 bits, consuming two consecutive
+/// integer argument registers without spilling to memory.
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct CapPair {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl From<Capability> for CapPair {
+    #[inline]
+    fn from(cap: Capability) -> Self {
+        cap.to_reg_pair()
+    }
+}
+
+impl From<CapPair> for Capability {
+    #[inline]
+    fn from(pair: CapPair) -> Self {
+        Capability::from_reg_pair(pair)
+    }
+}
+
+/// Maximum number of inline `u64` payload arguments in a [`TraceRecord`].
+pub const MAX_TRACE_ARGS: usize = 4;
+
+/// Severity level for structured audit tracing (SENTINEL §4.4).
+#[repr(u32)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub enum TraceLevel {
+    Trace = 0,
+    Debug = 1,
+    #[default]
+    Info = 2,
+    Warn = 3,
+    Error = 4,
+}
+
+impl TraceLevel {
+    /// Convert a raw `u32` discriminant into a [`TraceLevel`].
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Trace),
+            1 => Some(Self::Debug),
+            2 => Some(Self::Info),
+            3 => Some(Self::Warn),
+            4 => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed-layout, zero-authority structured trace record emitted via
+/// [`OpSelector::Trace`] and the Rune bound-native `trace` function
+/// (SENTINEL §4.4).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TraceRecord {
+    pub event_id: u32,
+    pub level: TraceLevel,
+    pub arg_count: u32,
+    pub timestamp: u64,
+    pub args: [u64; MAX_TRACE_ARGS],
+}
+
+impl TraceRecord {
+    /// Build a [`TraceRecord`] with up to [`MAX_TRACE_ARGS`] arguments.
+    ///
+    /// Excess arguments beyond [`MAX_TRACE_ARGS`] are truncated.
+    pub fn new(event_id: u32, level: TraceLevel, timestamp: u64, src_args: &[u64]) -> Self {
+        let mut args = [0u64; MAX_TRACE_ARGS];
+        let count = src_args.len().min(MAX_TRACE_ARGS);
+        args[..count].copy_from_slice(&src_args[..count]);
+        Self {
+            event_id,
+            level,
+            arg_count: count as u32,
+            timestamp,
+            args,
+        }
+    }
+
+    /// Active argument slice, clamped to [`MAX_TRACE_ARGS`].
+    #[inline]
+    pub fn args(&self) -> &[u64] {
+        let n = (self.arg_count as usize).min(MAX_TRACE_ARGS);
+        &self.args[..n]
+    }
+}
+
+impl PartialEq for TraceRecord {
+    fn eq(&self, other: &Self) -> bool {
+        self.event_id == other.event_id
+            && self.level == other.level
+            && self.arg_count == other.arg_count
+            && self.timestamp == other.timestamp
+            && self.args() == other.args()
+    }
+}
+
+impl Eq for TraceRecord {}

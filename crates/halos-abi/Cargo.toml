@@ -1,0 +1,13 @@
+[package]
+name = "halos-abi"
+version = "0.5.0"
+edition = "2024"
+description = "Normative HALOS v0.5.0 ABI types, syscall conventions, and canonical fixed-record wire codec"
+
+[features]
+default = []
+# Gates manifest, Berth, and kernel-command types (SENTINEL §5.6.1) so ordinary
+# unprivileged application builds cannot link the constructor-facing surface.
+privileged = []
+
+[dependencies]

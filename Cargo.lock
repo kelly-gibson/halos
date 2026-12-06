@@ -24,7 +24,14 @@ checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 name = "halos"
 version = "0.5.0-dev"
 dependencies = [
+ "halos-abi",
+ "halos-berth",
+ "halos-cap",
+ "halos-ipc",
+ "halos-mem",
  "halos-rt",
+ "halos-sentinel-core",
+ "halos-vfs-svc",
  "lazy_static",
  "spin",
  "uart_16550",
@@ -33,8 +40,60 @@ dependencies = [
 ]
 
 [[package]]
+name = "halos-abi"
+version = "0.5.0"
+
+[[package]]
+name = "halos-berth"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
+name = "halos-cap"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
+name = "halos-ipc"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+ "halos-cap",
+]
+
+[[package]]
+name = "halos-mem"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+ "halos-cap",
+ "halos-rt",
+]
+
+[[package]]
 name = "halos-rt"
-version = "0.5.0-spike.1"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
+name = "halos-sentinel-core"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
+name = "halos-vfs-svc"
+version = "0.5.0"
+dependencies = [
+ "halos-abi",
+]
 
 [[package]]
 name = "lazy_static"

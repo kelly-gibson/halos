@@ -1,0 +1,671 @@
+//! Sentinel-Core Chokepoint Controller (SENTINEL-SPEC v0.5.0 §5.3–§5.5 & §6).
+//!
+//! Mediates every interaction between Sentinel-Logic, Berth, and the kernel:
+//! - Reserves `(pid, epoch)` process shells and tracks node lifecycles in [`Topology`].
+//! - Validates Berth-produced [`ImageParsed`] manifests via [`validate_manifest`] before
+//!   emitting [`KernelCommand::ConstructAddressSpace`].
+//! - Enforces epoch-based temporal integrity (SENTINEL §7) on all Berth and kernel events.
+//! - Validates Logic [`TopologyRequest`] proposals without mutating topology on rejection.
+//! - Emits **facts only** ([`CoreFactEvent`]) and concrete [`KernelCommand`]s — zero
+//!   supervision policy lives here.
+
+use halos_abi::privileged::{
+    ActivateProcess, BerthCommand, ConstructAddressSpace, CreateProcess, DestroyProcess,
+    ImageParsed, KernelCommand, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf, ParseError,
+    ParseFailed, ParseImage,
+};
+use halos_abi::{
+    Capability, DomainId, EdgeKind, EndpointId, Epoch, FaultKind, GroupId, KernelEvent,
+    LifecycleState, LinkProcesses, MonitorProcess, ProcessId, ProposeRestart, ProposeTeardown,
+    ResourceBudget, TopologyRequest,
+};
+
+use crate::topology::{InvariantViolation, Topology, TopologyError};
+use crate::validator::{CorePolicyBounds, ValidationError, validate_manifest};
+
+/// Structured error returned by [`CoreController`] without mutating topology state.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CoreError {
+    Topology(TopologyError),
+    Validation(ValidationError),
+    /// Event or command carried an epoch that does not match the node's current generation.
+    StaleEpoch {
+        pid: ProcessId,
+        expected: Epoch,
+        got: Epoch,
+    },
+    /// `ImageParsed` envelope `(pid, epoch)` disagreed with inner `manifest.(pid, epoch)`.
+    ManifestIdentityMismatch {
+        expected_pid: ProcessId,
+        expected_epoch: Epoch,
+        got_pid: ProcessId,
+        got_epoch: Epoch,
+    },
+    TooManyCapabilities {
+        count: usize,
+        max: usize,
+    },
+    TooManyEndpoints {
+        count: usize,
+        max: usize,
+    },
+    PidSpaceExhausted,
+}
+
+impl From<TopologyError> for CoreError {
+    #[inline]
+    fn from(err: TopologyError) -> Self {
+        Self::Topology(err)
+    }
+}
+
+impl From<ValidationError> for CoreError {
+    #[inline]
+    fn from(err: ValidationError) -> Self {
+        Self::Validation(err)
+    }
+}
+
+/// Fact-only event emitted by Sentinel-Core to Sentinel-Logic (SENTINEL §4.1, §6.2–§6.3).
+///
+/// Core never interprets faults or assigns recovery policy; it reports immutable facts.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CoreFactEvent {
+    ProcessRunning {
+        pid: ProcessId,
+        epoch: Epoch,
+        domain: DomainId,
+    },
+    ProcessFaulted {
+        pid: ProcessId,
+        epoch: Epoch,
+        domain: DomainId,
+        group: Option<GroupId>,
+        fault: FaultKind,
+        instruction_pointer: u64,
+        timestamp: u64,
+    },
+    ProcessExited {
+        pid: ProcessId,
+        epoch: Epoch,
+        domain: DomainId,
+        group: Option<GroupId>,
+        exit_code: i32,
+    },
+    ParseFailed {
+        pid: ProcessId,
+        epoch: Epoch,
+        domain: DomainId,
+        reason: ParseError,
+    },
+    SentinelFaulted {
+        fault: FaultKind,
+        core_epoch: Epoch,
+    },
+    ProcessesLinked {
+        a: ProcessId,
+        b: ProcessId,
+    },
+    MonitorEstablished {
+        observer: ProcessId,
+        target: ProcessId,
+    },
+    RestartScopeDefined {
+        group: GroupId,
+        domain: DomainId,
+        member_count: u32,
+    },
+}
+
+/// Concrete outcome produced by [`CoreController::handle_topology_request`].
+#[allow(clippy::large_enum_variant)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum CoreAction {
+    /// Pure topology update committed; no kernel lifecycle command required.
+    TopologyUpdated(CoreFactEvent),
+    /// Approved restart: tear down the crashed generation and reserve the fresh-epoch shell.
+    RestartProcess {
+        pid: ProcessId,
+        old_epoch: Epoch,
+        new_epoch: Epoch,
+        destroy_old: KernelCommand,
+        create_new: KernelCommand,
+    },
+    /// Approved teardown: destroy the process and reclaim all regions in bulk.
+    TeardownProcess {
+        pid: ProcessId,
+        epoch: Epoch,
+        destroy: KernelCommand,
+    },
+}
+
+/// Sentinel-Core privileged chokepoint controller.
+#[derive(Clone, Debug)]
+pub struct CoreController {
+    topology: Topology,
+    policy_bounds: CorePolicyBounds,
+    next_pid: u64,
+}
+
+impl Default for CoreController {
+    #[inline]
+    fn default() -> Self {
+        Self::with_default_policy()
+    }
+}
+
+impl CoreController {
+    /// Create a controller with explicit [`CorePolicyBounds`].
+    #[inline]
+    pub const fn new(policy_bounds: CorePolicyBounds) -> Self {
+        Self {
+            topology: Topology::new(),
+            policy_bounds,
+            next_pid: 1,
+        }
+    }
+
+    /// Create a controller with the normative HALOS v0.5.0 [`CorePolicyBounds`].
+    #[inline]
+    pub const fn with_default_policy() -> Self {
+        Self::new(CorePolicyBounds::v0_5_default())
+    }
+
+    /// Immutable reference to the authoritative process topology graph.
+    #[inline]
+    pub const fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
+    /// Mutable reference to the authoritative process topology graph for pure
+    /// domain/group/edge management.
+    #[inline]
+    pub fn topology_mut(&mut self) -> &mut Topology {
+        &mut self.topology
+    }
+
+    /// Active [`CorePolicyBounds`] enforced during manifest validation.
+    #[inline]
+    pub const fn policy_bounds(&self) -> &CorePolicyBounds {
+        &self.policy_bounds
+    }
+
+    /// Run the bidirectional structural & isolation invariant auditor on the topology.
+    #[inline]
+    pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
+        self.topology.verify_invariants()
+    }
+
+    /// Step 1 of program start (SENTINEL §6.1): reserve a fresh `(ProcessId, Epoch)`
+    /// shell, insert the node into `domain` in [`LifecycleState::Loading`], and emit
+    /// [`KernelCommand::CreateProcess`].
+    pub fn begin_start_program(
+        &mut self,
+        domain: DomainId,
+        budget: ResourceBudget,
+        entry_endpoint: EndpointId,
+        initial_caps: &[Capability],
+    ) -> Result<(ProcessId, Epoch, KernelCommand), CoreError> {
+        if initial_caps.len() > MAX_INSTALL_CAPS {
+            return Err(CoreError::TooManyCapabilities {
+                count: initial_caps.len(),
+                max: MAX_INSTALL_CAPS,
+            });
+        }
+        let next_after = self
+            .next_pid
+            .checked_add(1)
+            .ok_or(CoreError::PidSpaceExhausted)?;
+        let pid = ProcessId(self.next_pid);
+        let epoch = Epoch::INITIAL;
+
+        // Validate and insert node first; fails cleanly if domain missing or table full.
+        self.topology
+            .create_node(pid, epoch, domain, budget, entry_endpoint)?;
+        self.next_pid = next_after;
+
+        let mut cmd = CreateProcess::new(pid, epoch);
+        for &cap in initial_caps {
+            cmd.push_cap(cap).map_err(|_| CoreError::TooManyCapabilities {
+                count: initial_caps.len(),
+                max: MAX_INSTALL_CAPS,
+            })?;
+        }
+
+        Ok((pid, epoch, KernelCommand::CreateProcess(cmd)))
+    }
+
+    /// Step 2 of program start (SENTINEL §5.4, §6.1): advance `Loading -> Parsing`
+    /// and emit [`BerthCommand::ParseImage`] for the read-scoped `elf_image` capability.
+    pub fn dispatch_parse_image(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        elf_image: Capability,
+    ) -> Result<BerthCommand, CoreError> {
+        let node = self
+            .topology
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        if node.epoch != epoch {
+            return Err(CoreError::StaleEpoch {
+                pid,
+                expected: node.epoch,
+                got: epoch,
+            });
+        }
+        self.topology
+            .transition_state(pid, LifecycleState::Parsing)?;
+        Ok(BerthCommand::ParseImage(ParseImage {
+            pid,
+            epoch,
+            elf_image,
+        }))
+    }
+
+    /// Step 3 of program start (SENTINEL §5.4, §6.1): verify `(pid, epoch)` matches
+    /// the live node in `Parsing`, independently run [`validate_manifest`], transition
+    /// `Parsing -> Validated`, and emit [`KernelCommand::ConstructAddressSpace`].
+    pub fn on_berth_image_parsed(
+        &mut self,
+        parsed: &ImageParsed,
+        install_caps: &[Capability],
+        ipc_endpoints: &[EndpointId],
+    ) -> Result<KernelCommand, CoreError> {
+        if install_caps.len() > MAX_INSTALL_CAPS {
+            return Err(CoreError::TooManyCapabilities {
+                count: install_caps.len(),
+                max: MAX_INSTALL_CAPS,
+            });
+        }
+        if ipc_endpoints.len() > MAX_INSTALL_ENDPOINTS {
+            return Err(CoreError::TooManyEndpoints {
+                count: ipc_endpoints.len(),
+                max: MAX_INSTALL_ENDPOINTS,
+            });
+        }
+        if parsed.manifest.pid != parsed.pid || parsed.manifest.epoch != parsed.epoch {
+            return Err(CoreError::ManifestIdentityMismatch {
+                expected_pid: parsed.pid,
+                expected_epoch: parsed.epoch,
+                got_pid: parsed.manifest.pid,
+                got_epoch: parsed.manifest.epoch,
+            });
+        }
+
+        let node = *self
+            .topology
+            .get_node(parsed.pid)
+            .ok_or(TopologyError::NodeNotFound(parsed.pid))?;
+        if node.epoch != parsed.epoch {
+            return Err(CoreError::StaleEpoch {
+                pid: parsed.pid,
+                expected: node.epoch,
+                got: parsed.epoch,
+            });
+        }
+        if node.state != LifecycleState::Parsing {
+            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                from: node.state,
+                to: LifecycleState::Validated,
+            }));
+        }
+
+        validate_manifest(&parsed.manifest, &node.budget, &self.policy_bounds)?;
+
+        let cmd = build_construct_cmd(
+            parsed.pid,
+            parsed.epoch,
+            parsed.manifest,
+            node.budget,
+            install_caps,
+            ipc_endpoints,
+        )?;
+
+        self.topology
+            .transition_state(parsed.pid, LifecycleState::Validated)?;
+        Ok(KernelCommand::ConstructAddressSpace(cmd))
+    }
+
+    /// Handle a Berth [`ParseFailed`] event for a node in `Parsing`: validate epoch,
+    /// mark the node `Dead`, and emit `DestroyProcess` to reclaim the reserved shell
+    /// alongside a fact-only [`CoreFactEvent::ParseFailed`].
+    pub fn on_berth_parse_failed(
+        &mut self,
+        failed: &ParseFailed,
+    ) -> Result<(KernelCommand, CoreFactEvent), CoreError> {
+        let node = *self
+            .topology
+            .get_node(failed.pid)
+            .ok_or(TopologyError::NodeNotFound(failed.pid))?;
+        if node.epoch != failed.epoch {
+            return Err(CoreError::StaleEpoch {
+                pid: failed.pid,
+                expected: node.epoch,
+                got: failed.epoch,
+            });
+        }
+        if node.state != LifecycleState::Parsing {
+            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                from: node.state,
+                to: LifecycleState::Dead,
+            }));
+        }
+
+        self.topology
+            .transition_state(failed.pid, LifecycleState::Dead)?;
+
+        let destroy = KernelCommand::DestroyProcess(DestroyProcess {
+            pid: failed.pid,
+            epoch: failed.epoch,
+        });
+        let fact = CoreFactEvent::ParseFailed {
+            pid: failed.pid,
+            epoch: failed.epoch,
+            domain: node.domain,
+            reason: failed.reason,
+        };
+        Ok((destroy, fact))
+    }
+
+    /// Validate a manifest for a node currently in [`LifecycleState::Restarting`] under
+    /// its fresh epoch and emit [`KernelCommand::ConstructAddressSpace`].
+    pub fn begin_reconstruct(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+        manifest: &ManifestBuf,
+        install_caps: &[Capability],
+        ipc_endpoints: &[EndpointId],
+    ) -> Result<KernelCommand, CoreError> {
+        if install_caps.len() > MAX_INSTALL_CAPS {
+            return Err(CoreError::TooManyCapabilities {
+                count: install_caps.len(),
+                max: MAX_INSTALL_CAPS,
+            });
+        }
+        if ipc_endpoints.len() > MAX_INSTALL_ENDPOINTS {
+            return Err(CoreError::TooManyEndpoints {
+                count: ipc_endpoints.len(),
+                max: MAX_INSTALL_ENDPOINTS,
+            });
+        }
+        if manifest.pid != pid || manifest.epoch != epoch {
+            return Err(CoreError::ManifestIdentityMismatch {
+                expected_pid: pid,
+                expected_epoch: epoch,
+                got_pid: manifest.pid,
+                got_epoch: manifest.epoch,
+            });
+        }
+
+        let node = *self
+            .topology
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        if node.epoch != epoch {
+            return Err(CoreError::StaleEpoch {
+                pid,
+                expected: node.epoch,
+                got: epoch,
+            });
+        }
+        if node.state != LifecycleState::Restarting {
+            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                from: node.state,
+                to: LifecycleState::Constructed,
+            }));
+        }
+
+        validate_manifest(manifest, &node.budget, &self.policy_bounds)?;
+        let cmd = build_construct_cmd(
+            pid,
+            epoch,
+            *manifest,
+            node.budget,
+            install_caps,
+            ipc_endpoints,
+        )?;
+        Ok(KernelCommand::ConstructAddressSpace(cmd))
+    }
+
+    /// Step 4 of program start / restart (SENTINEL §5.3, §6.1): record kernel commit
+    /// of `ConstructAddressSpace`, transition `Validated | Restarting -> Constructed -> Active`,
+    /// and emit [`KernelCommand::ActivateProcess`].
+    pub fn on_construct_committed(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<KernelCommand, CoreError> {
+        let node = *self
+            .topology
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        if node.epoch != epoch {
+            return Err(CoreError::StaleEpoch {
+                pid,
+                expected: node.epoch,
+                got: epoch,
+            });
+        }
+        if !matches!(
+            node.state,
+            LifecycleState::Validated | LifecycleState::Restarting
+        ) {
+            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                from: node.state,
+                to: LifecycleState::Constructed,
+            }));
+        }
+
+        self.topology
+            .transition_state(pid, LifecycleState::Constructed)?;
+        self.topology
+            .transition_state(pid, LifecycleState::Active)?;
+
+        Ok(KernelCommand::ActivateProcess(ActivateProcess {
+            pid,
+            epoch,
+            entry_endpoint: node.entry_endpoint,
+        }))
+    }
+
+    /// Record scheduler admission of an `Active` process (`Active -> Running`) and emit
+    /// [`CoreFactEvent::ProcessRunning`].
+    pub fn on_process_running(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<CoreFactEvent, CoreError> {
+        let node = *self
+            .topology
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        if node.epoch != epoch {
+            return Err(CoreError::StaleEpoch {
+                pid,
+                expected: node.epoch,
+                got: epoch,
+            });
+        }
+        self.topology
+            .transition_state(pid, LifecycleState::Running)?;
+        Ok(CoreFactEvent::ProcessRunning {
+            pid,
+            epoch,
+            domain: node.domain,
+        })
+    }
+
+    /// Handle an asynchronous [`KernelEvent`] (SENTINEL §6.2–§6.3, §7).
+    ///
+    /// Enforces epoch-based temporal integrity: stale-epoch `Fault` or `ProcessExited`
+    /// notifications are rejected without mutating topology state.
+    pub fn on_kernel_event(&mut self, event: &KernelEvent) -> Result<CoreFactEvent, CoreError> {
+        match *event {
+            KernelEvent::Fault(fault) => {
+                let node = *self
+                    .topology
+                    .get_node(fault.pid)
+                    .ok_or(TopologyError::NodeNotFound(fault.pid))?;
+                if node.epoch != fault.epoch {
+                    return Err(CoreError::StaleEpoch {
+                        pid: fault.pid,
+                        expected: node.epoch,
+                        got: fault.epoch,
+                    });
+                }
+                self.topology
+                    .transition_state(fault.pid, LifecycleState::Crashed)?;
+                Ok(CoreFactEvent::ProcessFaulted {
+                    pid: fault.pid,
+                    epoch: fault.epoch,
+                    domain: node.domain,
+                    group: node.group,
+                    fault: fault.fault,
+                    instruction_pointer: fault.instruction_pointer,
+                    timestamp: fault.timestamp,
+                })
+            }
+            KernelEvent::ProcessExited(exit) => {
+                let node = *self
+                    .topology
+                    .get_node(exit.pid)
+                    .ok_or(TopologyError::NodeNotFound(exit.pid))?;
+                if node.epoch != exit.epoch {
+                    return Err(CoreError::StaleEpoch {
+                        pid: exit.pid,
+                        expected: node.epoch,
+                        got: exit.epoch,
+                    });
+                }
+                self.topology
+                    .transition_state(exit.pid, LifecycleState::Dead)?;
+                Ok(CoreFactEvent::ProcessExited {
+                    pid: exit.pid,
+                    epoch: exit.epoch,
+                    domain: node.domain,
+                    group: node.group,
+                    exit_code: exit.exit_code,
+                })
+            }
+            KernelEvent::SentinelFault(sf) => Ok(CoreFactEvent::SentinelFaulted {
+                fault: sf.fault,
+                core_epoch: sf.core_epoch,
+            }),
+        }
+    }
+
+    /// Validate and execute a Sentinel-Logic [`TopologyRequest`] proposal (SENTINEL §5.5).
+    ///
+    /// On any invariant or lifecycle rejection, returns `Err(CoreError)` with zero
+    /// topology mutation.
+    pub fn handle_topology_request(
+        &mut self,
+        req: &TopologyRequest,
+    ) -> Result<CoreAction, CoreError> {
+        match req {
+            TopologyRequest::LinkProcesses(LinkProcesses { a, b }) => {
+                self.topology.link_processes(*a, *b)?;
+                Ok(CoreAction::TopologyUpdated(CoreFactEvent::ProcessesLinked {
+                    a: *a,
+                    b: *b,
+                }))
+            }
+            TopologyRequest::MonitorProcess(MonitorProcess { observer, target }) => {
+                self.topology
+                    .create_edge(*observer, *target, EdgeKind::Monitor)?;
+                Ok(CoreAction::TopologyUpdated(
+                    CoreFactEvent::MonitorEstablished {
+                        observer: *observer,
+                        target: *target,
+                    },
+                ))
+            }
+            TopologyRequest::DefineRestartScope(scope) => {
+                let gid = self.topology.define_restart_scope(scope)?;
+                let group = *self
+                    .topology
+                    .get_group(gid)
+                    .ok_or(TopologyError::GroupNotFound(gid))?;
+                Ok(CoreAction::TopologyUpdated(
+                    CoreFactEvent::RestartScopeDefined {
+                        group: gid,
+                        domain: group.domain,
+                        member_count: group.member_count,
+                    },
+                ))
+            }
+            TopologyRequest::ProposeRestart(ProposeRestart {
+                target,
+                reason_hint: _,
+            }) => {
+                let node = *self
+                    .topology
+                    .get_node(*target)
+                    .ok_or(TopologyError::NodeNotFound(*target))?;
+                let old_epoch = node.epoch;
+                let new_epoch = self
+                    .topology
+                    .transition_state(*target, LifecycleState::Restarting)?;
+                Ok(CoreAction::RestartProcess {
+                    pid: *target,
+                    old_epoch,
+                    new_epoch,
+                    destroy_old: KernelCommand::DestroyProcess(DestroyProcess {
+                        pid: *target,
+                        epoch: old_epoch,
+                    }),
+                    create_new: KernelCommand::CreateProcess(CreateProcess::new(
+                        *target, new_epoch,
+                    )),
+                })
+            }
+            TopologyRequest::ProposeTeardown(ProposeTeardown {
+                target,
+                reason_hint: _,
+            }) => {
+                let node = *self
+                    .topology
+                    .get_node(*target)
+                    .ok_or(TopologyError::NodeNotFound(*target))?;
+                let epoch = node.epoch;
+                self.topology
+                    .transition_state(*target, LifecycleState::Dead)?;
+                Ok(CoreAction::TeardownProcess {
+                    pid: *target,
+                    epoch,
+                    destroy: KernelCommand::DestroyProcess(DestroyProcess {
+                        pid: *target,
+                        epoch,
+                    }),
+                })
+            }
+        }
+    }
+}
+
+fn build_construct_cmd(
+    pid: ProcessId,
+    epoch: Epoch,
+    manifest: ManifestBuf,
+    budget: ResourceBudget,
+    install_caps: &[Capability],
+    ipc_endpoints: &[EndpointId],
+) -> Result<ConstructAddressSpace, CoreError> {
+    let mut cmd = ConstructAddressSpace::new(pid, epoch, manifest, budget);
+    for &cap in install_caps {
+        cmd.push_cap(cap).map_err(|_| CoreError::TooManyCapabilities {
+            count: install_caps.len(),
+            max: MAX_INSTALL_CAPS,
+        })?;
+    }
+    for &ep in ipc_endpoints {
+        cmd.push_endpoint(ep)
+            .map_err(|_| CoreError::TooManyEndpoints {
+                count: ipc_endpoints.len(),
+                max: MAX_INSTALL_ENDPOINTS,
+            })?;
+    }
+    Ok(cmd)
+}

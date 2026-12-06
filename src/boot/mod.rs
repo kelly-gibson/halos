@@ -113,7 +113,7 @@ _pvh_start64:
     mov gs, ax
     mov ss, ax
 
-    /* Establish 16-byte-aligned 64 KiB boot stack */
+    /* Establish 16-byte-aligned 512 KiB boot stack */
     lea rsp, [rip + _pvh_stack_top]
     and rsp, -16
     xor rbp, rbp
@@ -153,9 +153,9 @@ _pvh_pd2:
     .skip 4096
 _pvh_pd3:
     .skip 4096
-.balign 16
+.balign 4096
 _pvh_stack_bottom:
-    .skip 65536
+    .skip 524288
 _pvh_stack_top:
 "#
 );

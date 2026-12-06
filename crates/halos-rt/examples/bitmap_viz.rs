@@ -138,7 +138,7 @@ fn main() {
     let ok = all.len() == before && all.len() == FRAME_COUNT && all.iter().all(|&n| (n as usize) < FRAME_COUNT);
 
     // Restore terminal state, report.
-    print!("\x1b[?25h\n");
+    println!("\x1b[?25h");
     println!(
         "invariant check: {} ({} distinct frames, {} duplicates, phantoms {})",
         if ok { "PASS" } else { "FAIL" },

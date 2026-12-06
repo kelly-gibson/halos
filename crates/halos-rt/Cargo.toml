@@ -1,7 +1,18 @@
 [package]
 name = "halos-rt"
-version = "0.5.0-spike.1"
+version = "0.5.0"
 edition = "2024"
+description = "HALOS v0.5.0 no_std memory runtime, StartRecord entry glue, and cooperative stackless reactor"
+
+[features]
+default = []
+# Opt-in unstable `core::alloc::Allocator` implementation on `ArenaAllocator`
+# (HALOS-MEMORY §5). Off by default so the crate builds without nightly
+# `allocator_api`.
+allocator-api = []
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
 
 [lib]
 name = "halos_rt"

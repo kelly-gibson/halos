@@ -1,0 +1,8 @@
+[package]
+name = "halos-berth"
+version = "0.5.0"
+edition = "2024"
+description = "Unprivileged, zero-dependency, no_std ELF64-to-Manifest parser for HALOS v0.5.0 Berth"
+
+[dependencies]
+halos-abi = { path = "../halos-abi", features = ["privileged"] }

@@ -1,0 +1,630 @@
+//! Exhaustive canonical fixed-record wire codec round-trip and malformed-wire
+//! rejection tests (SENTINEL-SPEC v0.5.0 §5.6.1).
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt::Debug;
+
+use halos_abi::{
+    Capability, DefineRestartScopeBuf, FaultKind, FaultNotification, HandleKind, KernelEvent,
+    LifecycleState, LinkProcesses, MAX_SCOPE_MEMBERS, MAX_START_HANDLES, MonitorProcess,
+    PlacementHint, ProcessExit, ProcessId, ProposeRestart, ProposeTeardown, Protection,
+    ResourceBudget, SentinelFaultEvent, StartHandle, StartProgram, StartRecord, TopologyRequest,
+    TraceLevel, TraceRecord, WireCodec, WireError, WireReader, WireWriter, Epoch,
+};
+
+/// Assert round-trip equality, exact-length decode, trailing-byte rejection,
+/// buffer-too-small rejection at every byte offset `0..len`, and truncation
+/// rejection (`UnexpectedEof`) at every byte offset `0..len`.
+fn assert_round_trip_and_truncation<T>(val: &T, scratch: &mut [u8])
+where
+    T: WireCodec + PartialEq + Debug,
+{
+    let len = val.encode_to_slice(scratch).expect("encode must succeed");
+    assert!(len > 0, "encoded record should be non-empty");
+
+    // Exact decode succeeds and equals original.
+    let decoded = T::decode_exact(&scratch[..len]).expect("decode_exact must succeed");
+    assert_eq!(&decoded, val);
+
+    // Trailing byte must be rejected by decode_exact.
+    if len < scratch.len() {
+        scratch[len] = 0xAA;
+        assert_eq!(
+            T::decode_exact(&scratch[..=len]),
+            Err(WireError::TrailingBytes(1))
+        );
+    }
+
+    // Truncation at EVERY byte offset 0..len must yield UnexpectedEof.
+    for cut in 0..len {
+        let mut r = WireReader::new(&scratch[..cut]);
+        assert_eq!(
+            T::decode(&mut r),
+            Err(WireError::UnexpectedEof),
+            "truncation at offset {cut}/{len} must fail with UnexpectedEof"
+        );
+    }
+
+    // Encode into a too-small buffer at EVERY size 0..len must yield BufferTooSmall.
+    let mut small = [0u8; 4096];
+    let limit = len.min(small.len());
+    for cap in 0..limit {
+        let mut w = WireWriter::new(&mut small[..cap]);
+        assert_eq!(
+            val.encode(&mut w),
+            Err(WireError::BufferTooSmall),
+            "encoding into capacity {cap}/{len} must fail with BufferTooSmall"
+        );
+    }
+}
+
+#[test]
+fn golden_little_endian_no_padding_encoding() {
+    let budget = ResourceBudget {
+        arena_bytes: 0x0102_0304_0506_0708,
+        stack_bytes: 0x1112_1314_1516_1718,
+        max_regions: 0x2122_2324,
+    };
+    let mut buf = [0u8; 64];
+    let n = budget.encode_to_slice(&mut buf).unwrap();
+    // 8 + 8 + 4 = 20 bytes, zero padding.
+    assert_eq!(n, 20);
+    assert_eq!(
+        &buf[..n],
+        &[
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // arena_bytes LE
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // stack_bytes LE
+            0x24, 0x23, 0x22, 0x21, // max_regions LE
+        ]
+    );
+}
+
+#[test]
+fn round_trip_kernel_events() {
+    let mut buf = [0u8; 256];
+    for kind in [
+        FaultKind::PageFault,
+        FaultKind::IllegalInstruction,
+        FaultKind::CapabilityViolation,
+        FaultKind::EndpointFault,
+    ] {
+        let ev = KernelEvent::Fault(FaultNotification {
+            pid: ProcessId(7),
+            epoch: Epoch(99),
+            fault: kind,
+            instruction_pointer: 0xFFFF_8000_0040_1234,
+            timestamp: 1_234_567_890,
+        });
+        assert_round_trip_and_truncation(&ev, &mut buf);
+    }
+
+    for exit_code in [-1, 0, 42, i32::MIN, i32::MAX] {
+        let ev = KernelEvent::ProcessExited(ProcessExit {
+            pid: ProcessId(11),
+            epoch: Epoch(3),
+            exit_code,
+        });
+        assert_round_trip_and_truncation(&ev, &mut buf);
+    }
+
+    let sf = KernelEvent::SentinelFault(SentinelFaultEvent {
+        fault: FaultKind::CapabilityViolation,
+        core_epoch: Epoch(5),
+    });
+    assert_round_trip_and_truncation(&sf, &mut buf);
+}
+
+#[test]
+fn round_trip_topology_requests_and_start_program() {
+    let mut buf = [0u8; 512];
+
+    let link = TopologyRequest::LinkProcesses(LinkProcesses {
+        a: ProcessId(1),
+        b: ProcessId(2),
+    });
+    assert_round_trip_and_truncation(&link, &mut buf);
+
+    let mon = TopologyRequest::MonitorProcess(MonitorProcess {
+        observer: ProcessId(10),
+        target: ProcessId(20),
+    });
+    assert_round_trip_and_truncation(&mon, &mut buf);
+
+    let mut scope = DefineRestartScopeBuf::new(0xCAFE_BABE);
+    assert_round_trip_and_truncation(&TopologyRequest::DefineRestartScope(scope), &mut buf);
+    for i in 0..MAX_SCOPE_MEMBERS {
+        scope.push_member(ProcessId(100 + i as u64)).unwrap();
+    }
+    assert_round_trip_and_truncation(&TopologyRequest::DefineRestartScope(scope), &mut buf);
+
+    let restart = TopologyRequest::ProposeRestart(ProposeRestart {
+        target: ProcessId(42),
+        reason_hint: 0xBEEF,
+    });
+    assert_round_trip_and_truncation(&restart, &mut buf);
+
+    let teardown = TopologyRequest::ProposeTeardown(ProposeTeardown {
+        target: ProcessId(43),
+        reason_hint: 0xDEAD,
+    });
+    assert_round_trip_and_truncation(&teardown, &mut buf);
+
+    let budget = ResourceBudget {
+        arena_bytes: 1 << 20,
+        stack_bytes: 64 << 10,
+        max_regions: 16,
+    };
+    assert_round_trip_and_truncation(&budget, &mut buf);
+
+    let sp_none = StartProgram {
+        image: Capability(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00),
+        budget,
+        placement: PlacementHint {
+            preferred_core: None,
+        },
+    };
+    assert_round_trip_and_truncation(&sp_none, &mut buf);
+
+    let sp_some = StartProgram {
+        image: Capability(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899),
+        budget,
+        placement: PlacementHint {
+            preferred_core: Some(3),
+        },
+    };
+    assert_round_trip_and_truncation(&sp_some, &mut buf);
+}
+
+#[test]
+fn round_trip_start_record_and_trace_record() {
+    let mut buf = [0u8; 512];
+
+    let empty = StartRecord::new(0x1000_0000, 0x0010_0000);
+    assert_round_trip_and_truncation(&empty, &mut buf);
+
+    let mut full = StartRecord::new(0x2000_0000, 0x0020_0000);
+    for i in 0..MAX_START_HANDLES {
+        full.push_handle(StartHandle {
+            slot: (i * 2) as u32,
+            kind: if i % 2 == 0 {
+                HandleKind::RegionGrant
+            } else {
+                HandleKind::Endpoint
+            },
+        })
+        .unwrap();
+    }
+    assert_round_trip_and_truncation(&full, &mut buf);
+
+    let tr = TraceRecord::new(99, TraceLevel::Error, 0x1234_5678, &[10, 20, 30]);
+    assert_round_trip_and_truncation(&tr, &mut buf);
+}
+
+#[test]
+fn reject_invalid_enum_discriminants_unprivileged() {
+    let bad = 99u32.to_le_bytes();
+    assert_eq!(
+        KernelEvent::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+    assert_eq!(
+        FaultKind::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+    assert_eq!(
+        TopologyRequest::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+    assert_eq!(
+        HandleKind::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+    assert_eq!(
+        Protection::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+    assert_eq!(
+        LifecycleState::decode_from_slice(&bad),
+        Err(WireError::InvalidDiscriminant(99))
+    );
+}
+
+#[test]
+fn reject_invalid_option_tag_bytes() {
+    for bad_tag in [2u8, 3u8, 0x7F, 0xFF] {
+        let raw = [bad_tag, 0, 0, 0, 0];
+        assert_eq!(
+            PlacementHint::decode_from_slice(&raw),
+            Err(WireError::InvalidOptionTag(bad_tag))
+        );
+    }
+}
+
+#[test]
+fn reject_count_exceeds_max_unprivileged() {
+    // DefineRestartScopeBuf with count = MAX_SCOPE_MEMBERS + 1
+    let mut raw = [0u8; 32];
+    let bad_count = (MAX_SCOPE_MEMBERS as u32) + 1;
+    raw[0..4].copy_from_slice(&2u32.to_le_bytes()); // TopologyRequest::DefineRestartScope
+    raw[4..8].copy_from_slice(&bad_count.to_le_bytes());
+    assert_eq!(
+        TopologyRequest::decode_from_slice(&raw),
+        Err(WireError::CountExceedsMax {
+            count: bad_count,
+            max: MAX_SCOPE_MEMBERS as u32,
+        })
+    );
+
+    // Encode-side guard when public `count` field is corrupted > MAX
+    let mut corrupted = DefineRestartScopeBuf::new(1);
+    corrupted.count = bad_count;
+    let mut out = [0u8; 512];
+    assert_eq!(
+        corrupted.encode_to_slice(&mut out),
+        Err(WireError::CountExceedsMax {
+            count: bad_count,
+            max: MAX_SCOPE_MEMBERS as u32,
+        })
+    );
+
+    // StartRecord with handle_count = MAX_START_HANDLES + 1
+    let mut sr = StartRecord::new(0x1000, 0x4000);
+    let len = sr.encode_to_slice(&mut out).unwrap();
+    let bad_handles = (MAX_START_HANDLES as u16) + 1;
+    out[6..8].copy_from_slice(&bad_handles.to_le_bytes());
+    assert_eq!(
+        StartRecord::decode_from_slice(&out[..len]),
+        Err(WireError::CountExceedsMax {
+            count: u32::from(bad_handles),
+            max: MAX_START_HANDLES as u32,
+        })
+    );
+
+    // Encode-side guard for corrupted StartRecord.handle_count
+    sr.handle_count = bad_handles;
+    assert_eq!(
+        sr.encode_to_slice(&mut out),
+        Err(WireError::CountExceedsMax {
+            count: u32::from(bad_handles),
+            max: MAX_START_HANDLES as u32,
+        })
+    );
+}
+
+#[cfg(feature = "privileged")]
+mod privileged_wire_tests {
+    use super::*;
+    use halos_abi::{
+        EndpointId,
+        privileged::{
+            ActivateProcess, BerthCommand, BerthEvent, ConstructAddressSpace, CreateProcess,
+            DestroyProcess, ImageParsed, KernelCommand, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS,
+            MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, ParseImage,
+            ProgramAbi, RebindCapabilities, Relocation, RelocationKind, RuneMode, Segment,
+            SegmentPerms, StackRequest, SuspendProcess, TlsTemplate,
+        },
+    };
+
+    fn sample_manifest(abi: ProgramAbi, with_tls: bool) -> ManifestBuf {
+        let mut m = ManifestBuf::new(ProcessId(77), Epoch(12), abi, 0x0040_1000);
+        m.push_segment(Segment {
+            virt_addr: 0x0040_0000,
+            file_size: 0x2000,
+            mem_size: 0x2000,
+            source_offset: 0x1000,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+        m.push_segment(Segment {
+            virt_addr: 0x0040_2000,
+            file_size: 0x0800,
+            mem_size: 0x1000,
+            source_offset: 0x3000,
+            perms: SegmentPerms::ReadOnly,
+        })
+        .unwrap();
+        m.push_segment(Segment {
+            virt_addr: 0x0040_3000,
+            file_size: 0x0400,
+            mem_size: 0x2000,
+            source_offset: 0x3800,
+            perms: SegmentPerms::ReadWrite,
+        })
+        .unwrap();
+        m.push_relocation(Relocation {
+            at_virt_addr: 0x0040_3010,
+            kind: RelocationKind::Absolute64,
+            addend: 0x1234,
+        })
+        .unwrap();
+        m.push_relocation(Relocation {
+            at_virt_addr: 0x0040_3020,
+            kind: RelocationKind::Relative64,
+            addend: -4096,
+        })
+        .unwrap();
+        m.stack = StackRequest { size: 65_536 };
+        if with_tls {
+            m.tls = Some(TlsTemplate {
+                source_offset: 0x4000,
+                file_size: 128,
+                mem_size: 256,
+                align: 16,
+            });
+        }
+        m
+    }
+
+    #[test]
+    fn round_trip_manifest_all_abi_arms() {
+        let mut buf = [0u8; 4096];
+        for (abi, with_tls) in [
+            (
+                ProgramAbi::HalosNative {
+                    root_frame_size: 256,
+                    initial_state: 0,
+                },
+                false,
+            ),
+            (
+                ProgramAbi::HalosRune(RuneMode::Stackless {
+                    root_frame_size: 512,
+                    initial_state: 3,
+                }),
+                false,
+            ),
+            (ProgramAbi::HalosRune(RuneMode::Stackful), true),
+            (ProgramAbi::SystemVAmd64, true),
+        ] {
+            let m = sample_manifest(abi, with_tls);
+            assert_round_trip_and_truncation(&m, &mut buf);
+        }
+    }
+
+    #[test]
+    fn round_trip_berth_command_and_events() {
+        let mut buf = [0u8; 4096];
+
+        let cmd = BerthCommand::ParseImage(ParseImage {
+            pid: ProcessId(5),
+            epoch: Epoch(1),
+            elf_image: Capability(0xDEAD_BEEF_CAFE_BABE_0123_4567_89AB_CDEF),
+        });
+        assert_round_trip_and_truncation(&cmd, &mut buf);
+
+        let parsed = BerthEvent::ImageParsed(ImageParsed {
+            pid: ProcessId(5),
+            epoch: Epoch(1),
+            manifest: sample_manifest(
+                ProgramAbi::HalosRune(RuneMode::Stackless {
+                    root_frame_size: 128,
+                    initial_state: 0,
+                }),
+                false,
+            ),
+        });
+        assert_round_trip_and_truncation(&parsed, &mut buf);
+
+        for reason in [
+            ParseError::InvalidElf,
+            ParseError::UnsupportedAbi,
+            ParseError::MalformedSegments,
+            ParseError::ResourceExhaustion,
+            ParseError::UnsupportedDynamicLink,
+            ParseError::ExecutableStackRejected,
+        ] {
+            let failed = BerthEvent::ParseFailed(ParseFailed {
+                pid: ProcessId(5),
+                epoch: Epoch(1),
+                reason,
+            });
+            assert_round_trip_and_truncation(&failed, &mut buf);
+        }
+    }
+
+    #[test]
+    fn round_trip_all_kernel_commands() {
+        let mut buf = [0u8; 4096];
+
+        let mut create = CreateProcess::new(ProcessId(1), Epoch(1));
+        create.push_cap(Capability(0x11)).unwrap();
+        create.push_cap(Capability(0x22)).unwrap();
+        assert_round_trip_and_truncation(&KernelCommand::CreateProcess(create), &mut buf);
+
+        let manifest = sample_manifest(
+            ProgramAbi::HalosNative {
+                root_frame_size: 1024,
+                initial_state: 0,
+            },
+            true,
+        );
+        let budget = ResourceBudget {
+            arena_bytes: 2 << 20,
+            stack_bytes: 0,
+            max_regions: 24,
+        };
+        let mut construct = ConstructAddressSpace::new(ProcessId(1), Epoch(1), manifest, budget);
+        construct.push_cap(Capability(0xAA)).unwrap();
+        construct.push_cap(Capability(0xBB)).unwrap();
+        construct.push_endpoint(EndpointId(7)).unwrap();
+        construct.push_endpoint(EndpointId(8)).unwrap();
+        assert_round_trip_and_truncation(
+            &KernelCommand::ConstructAddressSpace(construct),
+            &mut buf,
+        );
+
+        let activate = ActivateProcess {
+            pid: ProcessId(1),
+            epoch: Epoch(1),
+            entry_endpoint: EndpointId(7),
+        };
+        assert_round_trip_and_truncation(&KernelCommand::ActivateProcess(activate), &mut buf);
+
+        let suspend = SuspendProcess {
+            pid: ProcessId(1),
+            epoch: Epoch(1),
+        };
+        assert_round_trip_and_truncation(&KernelCommand::SuspendProcess(suspend), &mut buf);
+
+        let destroy = DestroyProcess {
+            pid: ProcessId(1),
+            epoch: Epoch(1),
+        };
+        assert_round_trip_and_truncation(&KernelCommand::DestroyProcess(destroy), &mut buf);
+
+        let mut rebind = RebindCapabilities::new(ProcessId(1), Epoch(2));
+        rebind.push_cap(Capability(0xCC)).unwrap();
+        assert_round_trip_and_truncation(&KernelCommand::RebindCapabilities(rebind), &mut buf);
+    }
+
+    #[test]
+    fn reject_invalid_discriminants_privileged() {
+        let bad = 0xDEAD_BEEFu32.to_le_bytes();
+        assert_eq!(
+            ProgramAbi::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            RuneMode::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            SegmentPerms::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            RelocationKind::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            ParseError::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            BerthCommand::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            BerthEvent::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+        assert_eq!(
+            KernelCommand::decode_from_slice(&bad),
+            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
+        );
+
+        // Nested invalid RuneMode inside ProgramAbi::HalosRune (discriminant 1)
+        let mut nested = [0u8; 8];
+        nested[0..4].copy_from_slice(&1u32.to_le_bytes());
+        nested[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(
+            ProgramAbi::decode_from_slice(&nested),
+            Err(WireError::InvalidDiscriminant(7))
+        );
+    }
+
+    #[test]
+    fn reject_invalid_manifest_tls_option_tag() {
+        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
+        let mut buf = [0u8; 256];
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // Last byte of a manifest with tls=None is the 0u8 Option tag.
+        assert_eq!(buf[len - 1], 0);
+        buf[len - 1] = 2;
+        assert_eq!(
+            ManifestBuf::decode_exact(&buf[..len]),
+            Err(WireError::InvalidOptionTag(2))
+        );
+    }
+
+    #[test]
+    fn reject_count_exceeds_max_privileged() {
+        let mut buf = [0u8; 256];
+
+        // 1. ManifestBuf segment_count > MAX_SEGMENTS
+        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // Layout for SystemVAmd64: pid(8) + epoch(8) + abi(4) + entry(8) = offset 28 for segment_count
+        let bad_segs = (MAX_SEGMENTS as u32) + 1;
+        buf[28..32].copy_from_slice(&bad_segs.to_le_bytes());
+        assert_eq!(
+            ManifestBuf::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_segs,
+                max: MAX_SEGMENTS as u32,
+            })
+        );
+
+        // 2. ManifestBuf relocation_count > MAX_RELOCATIONS
+        let len = m.encode_to_slice(&mut buf).unwrap();
+        // With 0 segments, relocation_count is at offset 32.
+        let bad_relocs = (MAX_RELOCATIONS as u32) + 1;
+        buf[32..36].copy_from_slice(&bad_relocs.to_le_bytes());
+        assert_eq!(
+            ManifestBuf::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_relocs,
+                max: MAX_RELOCATIONS as u32,
+            })
+        );
+
+        // 3. CreateProcess initial_cap_count > MAX_INSTALL_CAPS
+        let create = KernelCommand::CreateProcess(CreateProcess::new(ProcessId(1), Epoch(1)));
+        let len = create.encode_to_slice(&mut buf).unwrap();
+        // disc(4) + pid(8) + epoch(8) = offset 20
+        let bad_caps = (MAX_INSTALL_CAPS as u32) + 1;
+        buf[20..24].copy_from_slice(&bad_caps.to_le_bytes());
+        assert_eq!(
+            KernelCommand::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_caps,
+                max: MAX_INSTALL_CAPS as u32,
+            })
+        );
+
+        // 4. ConstructAddressSpace install_cap_count > MAX_INSTALL_CAPS
+        let c = KernelCommand::ConstructAddressSpace(ConstructAddressSpace::new(
+            ProcessId(1),
+            Epoch(1),
+            m,
+            ResourceBudget::default(),
+        ));
+        let len = c.encode_to_slice(&mut buf).unwrap();
+        // Trailing two u32 counts when empty: install_cap_count at len-8..len-4, ipc_endpoint_count at len-4..len
+        buf[len - 8..len - 4].copy_from_slice(&bad_caps.to_le_bytes());
+        assert_eq!(
+            KernelCommand::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_caps,
+                max: MAX_INSTALL_CAPS as u32,
+            })
+        );
+
+        // 5. ConstructAddressSpace ipc_endpoint_count > MAX_INSTALL_ENDPOINTS
+        let len = c.encode_to_slice(&mut buf).unwrap();
+        let bad_eps = (MAX_INSTALL_ENDPOINTS as u32) + 1;
+        buf[len - 4..len].copy_from_slice(&bad_eps.to_le_bytes());
+        assert_eq!(
+            KernelCommand::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_eps,
+                max: MAX_INSTALL_ENDPOINTS as u32,
+            })
+        );
+
+        // 6. RebindCapabilities new_cap_count > MAX_INSTALL_CAPS
+        let rebind =
+            KernelCommand::RebindCapabilities(RebindCapabilities::new(ProcessId(1), Epoch(1)));
+        let len = rebind.encode_to_slice(&mut buf).unwrap();
+        buf[20..24].copy_from_slice(&bad_caps.to_le_bytes());
+        assert_eq!(
+            KernelCommand::decode_from_slice(&buf[..len]),
+            Err(WireError::CountExceedsMax {
+                count: bad_caps,
+                max: MAX_INSTALL_CAPS as u32,
+            })
+        );
+    }
+}

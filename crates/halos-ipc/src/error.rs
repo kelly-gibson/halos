@@ -1,0 +1,144 @@
+//! Structured error and cross-table invariant diagnostics for `halos-ipc`.
+
+use halos_abi::{EndpointId, ProcessId, SyscallStatus};
+use halos_cap::CapError;
+
+/// Errors returned by kernel IPC, endpoint management, process lifecycle, and
+/// scheduler operations.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum IpcError {
+    /// Underlying capability validation or CSpace error.
+    Cap(CapError),
+    /// Referenced endpoint does not exist in the [`crate::EndpointTable`].
+    EndpointNotFound,
+    /// An open endpoint with the same [`EndpointId`] already exists.
+    EndpointAlreadyExists,
+    /// Referenced endpoint has been closed.
+    EndpointClosed,
+    /// [`crate::EndpointTable`] has reached [`crate::MAX_ENDPOINTS`] open endpoints.
+    EndpointTableFull,
+    /// Endpoint copy-only ring mailbox has reached [`crate::ENDPOINT_QUEUE_CAP`].
+    MailboxFull,
+    /// Message payload exceeds [`crate::MAX_MSG_BYTES`].
+    MessageTooLarge,
+    /// Global waiter table has reached [`crate::MAX_WAITERS`].
+    WaitQueueFull,
+    /// Process is already parked on an endpoint wait queue.
+    AlreadyParked,
+    /// Caller's failure domain is not permitted to access the target endpoint
+    /// (`SENTINEL §4.1, §7`).
+    CrossDomainDenied,
+    /// Referenced live process does not exist in the process table.
+    ProcessNotFound,
+    /// A live process with the same [`ProcessId`] already exists.
+    ProcessAlreadyExists,
+    /// Process table has reached [`crate::MAX_PROCESSES`] live processes.
+    ProcessTableFull,
+    /// Scheduler run queue has reached [`crate::MAX_PROCESSES`].
+    RunQueueFull,
+    /// Operation supplied a stale or non-monotonic [`halos_abi::Epoch`].
+    StaleEpoch,
+    /// Process is not in a legal state for the requested lifecycle transition.
+    InvalidStateTransition,
+    /// `ExecModel` and `ResumeContext` arms disagree (mixed state forbidden).
+    ExecModelMismatch,
+    /// Process has already faulted; duplicate fault notification suppressed
+    /// (`SENTINEL §6.3` exact-once guarantee).
+    AlreadyFaulted,
+    /// Sentinel-Core kernel event queue is full.
+    EventQueueFull,
+    /// Fixed-capacity ABI bundle exceeded its compile-time bound.
+    CapacityExceeded,
+}
+
+impl From<CapError> for IpcError {
+    #[inline]
+    fn from(err: CapError) -> Self {
+        Self::Cap(err)
+    }
+}
+
+impl IpcError {
+    /// Map this kernel-internal [`IpcError`] onto the ABI [`SyscallStatus`]
+    /// returned in `RDX` (`SENTINEL §5.3.1`).
+    #[inline]
+    pub const fn to_syscall_status(self) -> SyscallStatus {
+        match self {
+            Self::Cap(err) => err.to_syscall_status(),
+            Self::EndpointNotFound | Self::ProcessNotFound => SyscallStatus::NotFound,
+            Self::EndpointAlreadyExists | Self::ProcessAlreadyExists => {
+                SyscallStatus::AlreadyExists
+            }
+            Self::CrossDomainDenied => SyscallStatus::PermissionDenied,
+            Self::StaleEpoch => SyscallStatus::StaleEpoch,
+            Self::EndpointClosed
+            | Self::MessageTooLarge
+            | Self::AlreadyParked
+            | Self::InvalidStateTransition
+            | Self::ExecModelMismatch
+            | Self::AlreadyFaulted => SyscallStatus::InvalidArgument,
+            Self::EndpointTableFull
+            | Self::MailboxFull
+            | Self::WaitQueueFull
+            | Self::ProcessTableFull
+            | Self::RunQueueFull
+            | Self::EventQueueFull
+            | Self::CapacityExceeded => SyscallStatus::CapacityExceeded,
+        }
+    }
+}
+
+/// Violations detected by [`crate::KernelRuntime::verify_invariants`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum InvariantError {
+    /// Two live process slots share the same [`ProcessId`].
+    DuplicateLivePid(ProcessId),
+    /// Two endpoint slots share the same [`EndpointId`].
+    DuplicateEndpointId(EndpointId),
+    /// Cached live process count diverges from occupied non-destroyed slots.
+    LiveProcessCountDrift,
+    /// Process state does not match its `ExecModel` / `ResumeContext` metadata.
+    InvalidProcessMetadata(ProcessId),
+    /// A destroyed process still holds capabilities in its `CSpace`.
+    DestroyedProcessHasCaps(ProcessId),
+    /// A faulted process is missing its recorded `FaultNotification`.
+    FaultedProcessMissingRecord(ProcessId),
+    /// An active endpoint waiter references a non-existent endpoint.
+    WaiterEndpointNotFound(EndpointId),
+    /// An active endpoint waiter references a closed endpoint.
+    WaiterOnClosedEndpoint(EndpointId),
+    /// An endpoint has queued messages while waiters are simultaneously parked.
+    MailboxNonEmptyWithWaiters(EndpointId),
+    /// An active endpoint waiter references a missing or destroyed process.
+    WaiterProcessMissing(ProcessId),
+    /// An active endpoint waiter's epoch disagrees with the live process epoch.
+    WaiterEpochMismatch(ProcessId),
+    /// An active endpoint waiter's process is not in `ParkedOnEndpoint(ep)`.
+    WaiterStateMismatch(ProcessId),
+    /// The same [`ProcessId`] appears more than once in endpoint wait queues.
+    DuplicateWaiterPid(ProcessId),
+    /// Global active waiter count diverges from occupied waiter slots.
+    WaiterCountDrift,
+    /// Per-endpoint cached waiter count diverges from actual waiter entries.
+    EndpointWaiterCountDrift(EndpointId),
+    /// A `ParkedOnEndpoint` process is missing from its endpoint's wait queue.
+    ParkedProcessMissingFromWaitQueue(ProcessId),
+    /// A run-queue entry references a missing or destroyed process.
+    RunQueueProcessMissing(ProcessId),
+    /// A run-queue entry's epoch disagrees with the live process epoch.
+    RunQueueEpochMismatch(ProcessId),
+    /// A run-queue entry's process is not in `ProcessState::Runnable`.
+    RunQueueStateMismatch(ProcessId),
+    /// The same [`ProcessId`] appears more than once in the run queue.
+    DuplicateRunQueuePid(ProcessId),
+    /// Run-queue length diverges from occupied run-queue slots.
+    RunQueueCountDrift,
+    /// A `Runnable` process is missing from the scheduler run queue.
+    RunnableProcessMissingFromRunQueue(ProcessId),
+    /// A closed endpoint still retains queued messages or waiters.
+    ClosedEndpointHasMessages(EndpointId),
+    /// Kernel event ring buffer internal state is inconsistent.
+    EventQueueCorrupt,
+    /// Audit ring buffer internal state is inconsistent.
+    AuditRingCorrupt,
+}

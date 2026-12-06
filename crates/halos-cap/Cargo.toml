@@ -1,0 +1,8 @@
+[package]
+name = "halos-cap"
+version = "0.5.0"
+edition = "2024"
+description = "Kernel-private capability codec, 24-bit keyed MAC, fixed-capacity CSpace, and zero-alloc delegation revocation tree for HALOS v0.5.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }

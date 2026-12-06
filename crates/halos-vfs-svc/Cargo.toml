@@ -1,0 +1,8 @@
+[package]
+name = "halos-vfs-svc"
+version = "0.5.0"
+edition = "2024"
+description = "HALOS v0.5.0 unprivileged user-space capability-scoped CoW Merkle storage service"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }

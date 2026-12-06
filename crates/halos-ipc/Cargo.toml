@@ -1,0 +1,9 @@
+[package]
+name = "halos-ipc"
+version = "0.5.0"
+edition = "2024"
+description = "Zero-dependency no_std kernel copy-only IPC, ProcessTable, stackless poll-driver, scheduler wait-queue, and audit ring for HALOS v0.5.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi", features = ["privileged"] }
+halos-cap = { path = "../halos-cap" }
