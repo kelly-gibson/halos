@@ -280,6 +280,34 @@ impl CSpace {
         rebound
     }
 
+    /// Re-mint every valid authority capability targeting `(subject, class)`
+    /// in-place under `new_epoch`, preserving each entry's [`CapSlot`] without
+    /// touching unrelated capability classes sharing the same numeric `subject`.
+    ///
+    /// Returns the number of slots rebound.
+    pub fn rebind_authority_class_epoch(
+        &mut self,
+        authority: &CapAuthority,
+        subject: u64,
+        class: CapClass,
+        new_epoch: Epoch,
+    ) -> usize {
+        let mut rebound = 0usize;
+        for entry in self.slots.iter_mut().flatten() {
+            if entry.kind != CSpaceKind::Authority {
+                continue;
+            }
+            if let Ok(grant) = authority.decode_authority(entry.cap)
+                && grant.subject == subject
+                && grant.class == class
+            {
+                entry.cap = authority.mint_authority(grant.subject, new_epoch, grant.class);
+                rebound += 1;
+            }
+        }
+        rebound
+    }
+
     /// Atomically re-mint ALL held capabilities in this [`CSpace`] in-place
     /// under `new_epoch` for a process restart (`SENTINEL §5.2–§5.3`
     /// `RebindCapabilities`).

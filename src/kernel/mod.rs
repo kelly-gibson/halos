@@ -1,9 +1,15 @@
 //! Core kernel process coordination subsystems.
 
 pub mod core_recovery;
+pub mod init;
+pub mod ipc_bridge;
 pub mod pcb;
 
 pub use core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, RecoveredCore, recover_sentinel_core,
+};
+pub use ipc_bridge::{
+    BulkError, BulkSendMeta, BulkTransferPool, LiveKernelSession, MAX_BULK_BYTES, MAX_BULK_FRAMES,
+    MAX_BULK_SLOTS, MAX_INLINE_USER_BYTES, SyscallSessionOps, encode_process_snapshot_record,
 };
 pub use pcb::{KernelCoordinator, KernelError};

@@ -12,7 +12,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, Ordering};
-use halos_abi::{Epoch, FRAME_SIZE, ProcessId, RegionId};
+use halos_abi::{Epoch, FRAME_SIZE, FaultKind, FaultNotification, ProcessId, RegionId};
 use halos_ipc::KernelRuntime;
 use halos_mem::SchedulerStack;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
@@ -21,6 +21,7 @@ use crate::arch::apic;
 use crate::arch::gdt::{self, KERNEL_CS_RAW, KERNEL_SS_RAW, USER_CS_RAW, USER_SS_RAW};
 use crate::arch::idt::{self, ArmedExecContext, HardwareFaultRecord};
 use crate::arch::paging::{self, GuardedKernelStack};
+use crate::arch::syscall::{SyscallCalleeSaved, SyscallFrame};
 use crate::kernel::KernelCoordinator;
 use crate::serial::IrqSpinLock;
 
@@ -95,18 +96,33 @@ impl SavedRegs {
     }
 
     /// Enforce Ring-3 segment selectors, strip privileged/debug `RFLAGS` bits
-    /// (`IOPL | NT | VM | RF | TF`), ensure `USER_PREEMPT_RFLAGS`, and assert
-    /// canonical lower-half `RIP` and `RSP` before any `IRETQ` to Ring 3.
+    /// (`IOPL | NT | VM | RF | TF`), ensure `USER_PREEMPT_RFLAGS`, and return
+    /// `true` iff both `RIP` and `RSP` lie in canonical lower-half user space
+    /// (`< 0x0000_8000_0000_0000`).
     #[inline]
-    pub fn sanitize_for_ring3(&mut self) {
+    #[must_use]
+    pub fn sanitize_for_ring3(&mut self) -> bool {
         self.cs = USER_CS_RAW as u64;
         self.ss = USER_SS_RAW as u64;
         self.rflags =
             (self.rflags & !(0x3000 | 0x4000 | 0x20000 | 0x10000 | 0x0100)) | USER_PREEMPT_RFLAGS;
-        assert!(
-            self.rip < (1u64 << 47) && self.rsp < (1u64 << 47),
-            "non-canonical Ring-3 RIP/RSP"
-        );
+        (self.rip >> 47) == 0 && (self.rsp >> 47) == 0
+    }
+}
+
+#[inline]
+fn non_canonical_fault(pid: ProcessId, epoch: Epoch, rip: u64) -> HardwareFaultRecord {
+    HardwareFaultRecord {
+        notification: FaultNotification {
+            pid,
+            epoch,
+            fault: FaultKind::CapabilityViolation,
+            instruction_pointer: rip,
+            timestamp: idt::read_tsc(),
+        },
+        cr2: 0,
+        error_code: 0,
+        from_ring3: true,
     }
 }
 
@@ -147,7 +163,7 @@ impl Default for FxSaveArea {
 }
 
 // Compile-time layout proofs locking Rust structs to `_halos_timer_irq_entry` and
-// `_halos_preempt_session_enter` assembly offsets.
+// `_halos_ring3_enter` assembly offsets.
 const _: () = {
     assert!(size_of::<SavedRegs>() == 20 * 8);
     assert!(offset_of!(SavedRegs, r15) == 0);
@@ -292,12 +308,199 @@ struct ActivePreemptSession {
     history_ptr: *mut ProcessId,
     history_cap: usize,
     history_len: usize,
+    synthetic_fault: Option<HardwareFaultRecord>,
 }
 
 // SAFETY: Accessed strictly on BSP under IrqSpinLock with interrupts masked.
 unsafe impl Send for ActivePreemptSession {}
 
 static ACTIVE_SESSION: IrqSpinLock<Option<ActivePreemptSession>> = IrqSpinLock::new(None);
+
+/// Exit reason returned by [`run_live_slice`] after one Ring-3 execution slice.
+#[derive(Copy, Clone, Debug)]
+pub enum LiveSliceExit {
+    /// Process invoked `Yield`, parked on blocking `EndpointRecv`, or hit watched completion trace.
+    SyscallReschedule,
+    /// Hardware LAPIC timer vector `0x20` preempted the running Ring-3 process.
+    Preempted,
+    /// Hardware Ring-3 exception (`#PF`, `#UD`, `#GP`, etc.) stopped the process immediately.
+    Faulted(HardwareFaultRecord),
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum LiveSliceExitKind {
+    None,
+    SyscallReschedule,
+    Preempted,
+}
+
+struct ActiveLiveSlice {
+    pid: ProcessId,
+    epoch: Epoch,
+    cr3_phys: u64,
+    kernel_cr3: u64,
+    timer_initial_count: u32,
+    regs_ptr: *mut SavedRegs,
+    fpu_ptr: *mut FxSaveArea,
+    exit_rip: u64,
+    exit_rsp: u64,
+    exit_reason: LiveSliceExitKind,
+}
+
+// SAFETY: Accessed strictly on BSP under IrqSpinLock with interrupts masked.
+unsafe impl Send for ActiveLiveSlice {}
+
+static ACTIVE_LIVE_SLICE: IrqSpinLock<Option<ActiveLiveSlice>> = IrqSpinLock::new(None);
+
+/// Called by `arch::syscall::halos_syscall_dispatch` when a live syscall requests
+/// cooperative rescheduling. Saves full Ring-3 GPR + FPU context into the active
+/// [`ActiveLiveSlice`], stops the LAPIC timer, disarms IDT fault recovery, restores
+/// `kernel_cr3`, and returns `Some((exit_rip, exit_rsp))` to exit cleanly to Ring 0.
+pub(crate) fn live_slice_try_syscall_exit(
+    frame: &SyscallFrame,
+    saved: &SyscallCalleeSaved,
+) -> Option<(u64, u64)> {
+    let mut guard = ACTIVE_LIVE_SLICE.lock();
+    let slice = guard.as_mut()?;
+
+    let mut regs = SavedRegs {
+        r15: saved.r15,
+        r14: saved.r14,
+        r13: saved.r13,
+        r12: saved.r12,
+        r11: frame.user_rflags,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rbp: saved.rbp,
+        rdi: 0,
+        rsi: 0,
+        rdx: frame.ret_status,
+        rcx: frame.user_rip,
+        rbx: saved.rbx,
+        rax: frame.ret_val,
+        rip: frame.user_rip,
+        cs: USER_CS_RAW as u64,
+        rflags: frame.user_rflags,
+        rsp: saved.user_rsp,
+        ss: USER_SS_RAW as u64,
+    };
+    // Mask CS/SS/RFLAGS and preserve raw user RIP/RSP without panicking;
+    // any non-canonical RIP/RSP is cleanly faulted on the next slice entry.
+    let _ = regs.sanitize_for_ring3();
+
+    unsafe {
+        *slice.regs_ptr = regs;
+        fxsave(&mut *slice.fpu_ptr);
+    }
+
+    apic::stop_timer();
+    idt::disarm_exec_context();
+    unsafe {
+        paging::write_cr3_phys(slice.kernel_cr3);
+    }
+
+    slice.exit_reason = LiveSliceExitKind::SyscallReschedule;
+    Some((slice.exit_rip, slice.exit_rsp))
+}
+
+/// Execute one live Ring-3 time slice for `(pid, epoch)` in `cr3_phys`, returning
+/// when the process cooperatively reschedules (`Yield` / blocking `EndpointRecv` /
+/// watched completion trace), is preempted by the hardware LAPIC timer, or faults.
+///
+/// # Safety
+/// - `cr3_phys` must be a valid PML4 physical address sharing higher-half kernel mappings.
+/// - `TSS.RSP0` must point to a valid mapped kernel stack (e.g., `GuardedKernelStack`).
+/// - Local interrupts must be disabled (`IF = 0`) on entry.
+pub unsafe fn run_live_slice(
+    pid: ProcessId,
+    epoch: Epoch,
+    cr3_phys: u64,
+    regs: &mut SavedRegs,
+    fpu: &mut FxSaveArea,
+    timer_initial_count: u32,
+) -> LiveSliceExit {
+    let kernel_cr3 = paging::boot_cr3_phys();
+    if !regs.sanitize_for_ring3() {
+        return LiveSliceExit::Faulted(non_canonical_fault(pid, epoch, regs.rip));
+    }
+
+    {
+        let mut guard = ACTIVE_LIVE_SLICE.lock();
+        assert!(guard.is_none(), "nested live Ring-3 slice unsupported");
+        *guard = Some(ActiveLiveSlice {
+            pid,
+            epoch,
+            cr3_phys,
+            kernel_cr3,
+            timer_initial_count,
+            regs_ptr: regs as *mut SavedRegs,
+            fpu_ptr: fpu as *mut FxSaveArea,
+            exit_rip: 0,
+            exit_rsp: 0,
+            exit_reason: LiveSliceExitKind::None,
+        });
+    }
+
+    unsafe {
+        _halos_ring3_enter(halos_live_slice_arm_and_launch);
+    }
+
+    // Unconditionally stop timer, disarm fault bridge, and ensure kernel CR3 is active.
+    apic::stop_timer();
+    idt::disarm_exec_context();
+    unsafe {
+        if paging::active_cr3_phys() != kernel_cr3 {
+            paging::write_cr3_phys(kernel_cr3);
+        }
+    }
+
+    let finished = ACTIVE_LIVE_SLICE
+        .lock()
+        .take()
+        .expect("active live slice missing at exit");
+
+    if let Some(fault) = idt::take_last_fault() {
+        return LiveSliceExit::Faulted(fault);
+    }
+
+    match finished.exit_reason {
+        LiveSliceExitKind::SyscallReschedule => LiveSliceExit::SyscallReschedule,
+        LiveSliceExitKind::Preempted => LiveSliceExit::Preempted,
+        LiveSliceExitKind::None => LiveSliceExit::Preempted,
+    }
+}
+
+extern "C" fn halos_live_slice_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *const SavedRegs {
+    let mut guard = ACTIVE_LIVE_SLICE.lock();
+    let slice = guard
+        .as_mut()
+        .expect("halos_live_slice_arm_and_launch without active live slice");
+    slice.exit_rip = exit_rip;
+    slice.exit_rsp = exit_rsp;
+
+    idt::arm_exec_context(ArmedExecContext {
+        pid: slice.pid,
+        epoch: slice.epoch,
+        recover_rip: exit_rip,
+        recover_rsp: exit_rsp,
+        kernel_cr3: slice.kernel_cr3,
+    });
+
+    let user_cr3 = slice.cr3_phys;
+    let timer_count = slice.timer_initial_count;
+    let regs_ptr: *const SavedRegs = slice.regs_ptr;
+
+    unsafe {
+        fxrstor(&mut *slice.fpu_ptr);
+        paging::write_cr3_phys(user_cr3);
+    }
+
+    if timer_count > 0 {
+        apic::arm_timer_periodic(timer_count);
+    }
+    regs_ptr
+}
 
 fn find_slot(slots: &[PreemptSlot], pid: ProcessId, epoch: Epoch) -> Option<usize> {
     slots
@@ -368,6 +571,24 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
     let first_idx = find_slot(slots, first_pid, first_epoch)
         .expect("dispatched process must have a matching PreemptSlot");
 
+    if !slots[first_idx].regs.sanitize_for_ring3() {
+        let f = non_canonical_fault(first_pid, first_epoch, slots[first_idx].regs.rip);
+        slots[first_idx].faulted = true;
+        let _ = coord.report_fault(
+            f.notification.pid,
+            f.notification.epoch,
+            f.notification.fault,
+            f.notification.instruction_pointer,
+            f.notification.timestamp,
+        );
+        return PreemptSummary {
+            total_ticks: 0,
+            history_len: 0,
+            fault: Some(f),
+            scheduler_stack: sched_desc,
+        };
+    }
+
     let kernel_cr3 = paging::boot_cr3_phys();
 
     // Preserve caller RFLAGS.IF and mask interrupts across session setup and TSS.RSP0 swap.
@@ -391,6 +612,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
             history_ptr: history_out.as_mut_ptr(),
             history_cap: history_out.len(),
             history_len: 0,
+            synthetic_fault: None,
         });
     }
 
@@ -398,7 +620,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
     let prev_rsp0 = unsafe { gdt::set_rsp0(sched_stack.top_va) };
 
     unsafe {
-        _halos_preempt_session_enter();
+        _halos_ring3_enter(halos_preempt_arm_and_launch);
     }
 
     // Unconditionally stop timer, disarm fault context, and restore TSS.RSP0 + kernel CR3.
@@ -415,7 +637,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
         .lock()
         .take()
         .expect("active preemptive session missing at exit");
-    let fault = idt::take_last_fault();
+    let fault = idt::take_last_fault().or(finished.synthetic_fault);
     if let Some(f) = fault {
         slots[finished.current_slot].faulted = true;
         let _ = coord.report_fault(
@@ -439,10 +661,9 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
     }
 }
 
-/// Called by `_halos_preempt_session_enter` with IRQs masked to arm the fault bridge,
+/// Called by `_halos_ring3_enter` with IRQs masked to arm the fault bridge,
 /// sanitize & restore the initial process's FPU state + CR3, arm the LAPIC periodic timer,
 /// and return `&slots[first_idx].regs` so assembly can `IRETQ` into Ring 3.
-#[unsafe(no_mangle)]
 extern "C" fn halos_preempt_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *const SavedRegs {
     let mut active = ACTIVE_SESSION.lock();
     let sess = active
@@ -453,7 +674,10 @@ extern "C" fn halos_preempt_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *con
 
     let slots = unsafe { core::slice::from_raw_parts_mut(sess.slots_ptr, sess.slots_len) };
     let first = &mut slots[sess.current_slot];
-    first.regs.sanitize_for_ring3();
+    if !first.regs.sanitize_for_ring3() {
+        sess.synthetic_fault = Some(non_canonical_fault(first.pid, first.epoch, first.regs.rip));
+        return core::ptr::null();
+    }
 
     idt::arm_exec_context(ArmedExecContext {
         pid: first.pid,
@@ -484,6 +708,30 @@ extern "C" fn halos_preempt_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *con
 /// when `max_ticks` is reached).
 #[unsafe(no_mangle)]
 extern "C" fn halos_timer_irq_dispatch(regs: &mut SavedRegs) {
+    // 0. Check single-slice live multi-process dispatcher first.
+    {
+        let mut live = ACTIVE_LIVE_SLICE.lock();
+        if let Some(slice) = live.as_mut() {
+            unsafe {
+                *slice.regs_ptr = *regs;
+                fxsave(&mut *slice.fpu_ptr);
+            }
+            slice.exit_reason = LiveSliceExitKind::Preempted;
+            apic::stop_timer();
+            apic::eoi();
+            idt::disarm_exec_context();
+            unsafe {
+                paging::write_cr3_phys(slice.kernel_cr3);
+            }
+            regs.rip = slice.exit_rip;
+            regs.cs = KERNEL_CS_RAW as u64;
+            regs.rflags = 0x0002;
+            regs.rsp = slice.exit_rsp;
+            regs.ss = KERNEL_SS_RAW as u64;
+            return;
+        }
+    }
+
     let mut active = ACTIVE_SESSION.lock();
     let Some(sess) = active.as_mut() else {
         apic::eoi();
@@ -525,43 +773,49 @@ extern "C" fn halos_timer_irq_dispatch(regs: &mut SavedRegs) {
 
     if let Some(next_idx) = next_idx_opt {
         let next = &mut slots[next_idx];
-        next.regs.sanitize_for_ring3();
-        let next_cr3 = next.cr3_phys;
-        let next_pid = next.pid;
-        let next_epoch = next.epoch;
+        if !next.regs.sanitize_for_ring3() {
+            sess.current_slot = next_idx;
+            sess.synthetic_fault = Some(non_canonical_fault(next.pid, next.epoch, next.regs.rip));
+        } else {
+            let next_cr3 = next.cr3_phys;
+            let next_pid = next.pid;
+            let next_epoch = next.epoch;
 
-        if next_idx != cur_idx {
-            unsafe {
-                paging::write_cr3_phys(next_cr3);
+            if next_idx != cur_idx {
+                unsafe {
+                    paging::write_cr3_phys(next_cr3);
+                }
             }
+            idt::update_armed_identity(next_pid, next_epoch);
+            unsafe {
+                fxrstor(&mut next.fpu);
+            }
+            *regs = next.regs;
+            sess.current_slot = next_idx;
+            apic::eoi();
+            return;
         }
-        idt::update_armed_identity(next_pid, next_epoch);
-        unsafe {
-            fxrstor(&mut next.fpu);
-        }
-        *regs = next.regs;
-        sess.current_slot = next_idx;
-        apic::eoi();
-    } else {
-        // Clean Ring-0 session exit: stop LAPIC timer, EOI, disarm fault bridge, restore kernel CR3.
-        apic::stop_timer();
-        apic::eoi();
-        idt::disarm_exec_context();
-        unsafe {
-            paging::write_cr3_phys(sess.kernel_cr3);
-        }
-        regs.rip = sess.exit_rip;
-        regs.cs = KERNEL_CS_RAW as u64;
-        regs.rflags = 0x0002; // IF = 0 on Ring-0 return
-        regs.rsp = sess.exit_rsp;
-        regs.ss = KERNEL_SS_RAW as u64;
     }
+
+    // Clean Ring-0 session exit (tick budget reached, queue empty, or non-canonical Ring-3 fault):
+    // stop LAPIC timer, EOI, disarm fault bridge, restore kernel CR3.
+    apic::stop_timer();
+    apic::eoi();
+    idt::disarm_exec_context();
+    unsafe {
+        paging::write_cr3_phys(sess.kernel_cr3);
+    }
+    regs.rip = sess.exit_rip;
+    regs.cs = KERNEL_CS_RAW as u64;
+    regs.rflags = 0x0002; // IF = 0 on Ring-0 return
+    regs.rsp = sess.exit_rsp;
+    regs.ss = KERNEL_SS_RAW as u64;
 }
 
 unsafe extern "C" {
     fn _halos_timer_irq_entry();
     fn _halos_spurious_irq_entry();
-    fn _halos_preempt_session_enter();
+    fn _halos_ring3_enter(arm_fn: extern "C" fn(u64, u64) -> *const SavedRegs);
 }
 
 global_asm!(
@@ -624,15 +878,14 @@ _halos_spurious_irq_entry:
     iretq
 
 /*
- * _halos_preempt_session_enter():
- * Saves callee-saved registers, records (.Lpreempt_session_exit, rsp), arms the
- * preemptive session + LAPIC timer, loads the initial Ring-3 SavedRegs, and
- * enters Ring 3 via IRETQ (enabling IF=1). Both timer completion and Ring-3 fault
- * redirect IRETQ cleanly to .Lpreempt_session_exit with IF=0.
+ * _halos_ring3_enter(rdi = arm_fn: extern "C" fn(exit_rip: u64, exit_rsp: u64) -> *const SavedRegs):
+ * Saves callee-saved registers, invokes arm_fn(.Lring3_exit, rsp), and if non-null
+ * enters Ring 3 via IRETQ (enabling IF=1). SyscallReschedule, LAPIC timer preemption,
+ * and IDT hardware faults all converge cleanly onto .Lring3_exit with IF=0.
  */
-.global _halos_preempt_session_enter
+.global _halos_ring3_enter
 .balign 16
-_halos_preempt_session_enter:
+_halos_ring3_enter:
     push rbx
     push rbp
     push r12
@@ -640,18 +893,22 @@ _halos_preempt_session_enter:
     push r14
     push r15
 
-    lea rdi, [rip + .Lpreempt_session_exit]
+    mov r12, rdi                    /* preserve arm_fn across arg setup */
+    lea rdi, [rip + .Lring3_exit]
     mov rsi, rsp
-    sub rsp, 8              /* 6 pushes + return addr = 7 qwords -> align RSP to 16B */
-    call halos_preempt_arm_and_launch
+    sub rsp, 8                      /* 6 pushes + return addr = 7 qwords -> align RSP to 16B */
+    call r12
     add rsp, 8
 
-    /* rax = *const SavedRegs of first dispatched Ring-3 process */
-    push qword ptr [rax + 152]  /* ss */
-    push qword ptr [rax + 144]  /* rsp */
-    push qword ptr [rax + 136]  /* rflags (0x202 -> IF=1) */
-    push qword ptr [rax + 128]  /* cs */
-    push qword ptr [rax + 120]  /* rip */
+    test rax, rax
+    jz .Lring3_exit
+
+    /* rax = *const SavedRegs of dispatched Ring-3 process */
+    push qword ptr [rax + 152]      /* ss */
+    push qword ptr [rax + 144]      /* rsp */
+    push qword ptr [rax + 136]      /* rflags (0x202 -> IF=1) */
+    push qword ptr [rax + 128]      /* cs */
+    push qword ptr [rax + 120]      /* rip */
     mov r15, [rax +   0]
     mov r14, [rax +   8]
     mov r13, [rax +  16]
@@ -669,7 +926,7 @@ _halos_preempt_session_enter:
     mov rax, [rax + 112]
     iretq
 
-.Lpreempt_session_exit:
+.Lring3_exit:
     pop r15
     pop r14
     pop r13

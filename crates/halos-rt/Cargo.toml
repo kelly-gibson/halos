@@ -13,6 +13,9 @@ kernel-frame-alloc = []
 # (HALOS-MEMORY §5). Off by default so the crate builds without nightly
 # `allocator_api`.
 allocator-api = []
+# Opt-in x86_64 Ring-3 raw `syscall` inline-assembly wrappers and
+# `SyscallEndpointPoller`. Off by default to keep host + Miri + kernel clean.
+user-syscall = []
 
 [dependencies]
 halos-abi = { path = "../halos-abi" }

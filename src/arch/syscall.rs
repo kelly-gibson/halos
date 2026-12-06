@@ -9,8 +9,8 @@
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use halos_abi::{
-    CapPair, Capability, Epoch, OpSelector, ProcessId, RecvMode, SyscallStatus, TraceLevel,
-    TraceRecord,
+    CapPair, Capability, Epoch, FaultKind, FaultNotification, OpSelector, ProcessId, RecvMode,
+    SyscallStatus, TraceLevel, TraceRecord,
 };
 use halos_cap::CapClass;
 use halos_ipc::{AuditRing, ProcessSnapshot};
@@ -20,7 +20,21 @@ use x86_64::registers::rflags::RFlags;
 use crate::arch::gdt::Selectors;
 use crate::arch::idt::{self, ArmedExecContext, HardwareFaultRecord};
 use crate::kernel::KernelCoordinator;
+use crate::kernel::ipc_bridge::SyscallSessionOps;
 use crate::serial::IrqSpinLock;
+
+/// Callee-saved GPRs and user `RSP` pushed immediately above [`SyscallFrame`] by `_halos_syscall_entry`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct SyscallCalleeSaved {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub user_rsp: u64,
+}
 
 /// Register frame saved by `_halos_syscall_entry` on the kernel syscall stack.
 #[repr(C)]
@@ -109,29 +123,109 @@ pub fn dispatch_query_process_table<const MAX_PROCS: usize>(
     }
 }
 
+struct LiveSessionPtr(*mut (dyn SyscallSessionOps + 'static));
+
+// SAFETY: Accessed strictly on BSP under `IrqSpinLock` with interrupts masked.
+unsafe impl Send for LiveSessionPtr {}
+
+static ACTIVE_LIVE_SESSION: IrqSpinLock<Option<LiveSessionPtr>> = IrqSpinLock::new(None);
+
+/// RAII guard detaching the active [`SyscallSessionOps`] bridge on drop.
+pub struct LiveSessionGuard {
+    _private: (),
+}
+
+impl Drop for LiveSessionGuard {
+    fn drop(&mut self) {
+        *ACTIVE_LIVE_SESSION.lock() = None;
+    }
+}
+
+/// Attach a live [`SyscallSessionOps`] implementation to `halos_syscall_dispatch`
+/// for the lifetime of the returned [`LiveSessionGuard`].
+///
+/// # Safety
+/// The caller must drop the returned [`LiveSessionGuard`] before `session` is
+/// moved or dropped, and must not concurrently mutate `session` while Ring-3
+/// syscalls can fire.
+pub unsafe fn attach_live_session(session: &mut dyn SyscallSessionOps) -> LiveSessionGuard {
+    let raw: *mut dyn SyscallSessionOps = session;
+    // SAFETY: Lifetime erased strictly for the scope guarded by `LiveSessionGuard`.
+    let erased: *mut (dyn SyscallSessionOps + 'static) = unsafe { core::mem::transmute(raw) };
+    let mut guard = ACTIVE_LIVE_SESSION.lock();
+    assert!(guard.is_none(), "nested LiveKernelSession attach unsupported");
+    *guard = Some(LiveSessionPtr(erased));
+    LiveSessionGuard { _private: () }
+}
+
+/// Record a `TraceRecord` into the global kernel trace ring.
+#[inline]
+pub fn record_trace(rec: TraceRecord) {
+    KERNEL_TRACE_RING.lock().push(rec);
+}
+
+/// Construct and push a [`TraceRecord`] from an `OpSelector::Trace` syscall frame,
+/// returning the emitted `event_id`.
+#[inline]
+pub fn emit_trace_from_frame(frame: &SyscallFrame) -> u32 {
+    let event_id = frame.arg0 as u32;
+    let level = TraceLevel::from_u32(frame.arg1 as u32).unwrap_or(TraceLevel::Info);
+    let ts = idt::read_tsc();
+    let rec = TraceRecord::new(
+        event_id,
+        level,
+        ts,
+        &[frame.arg2, frame.arg3, frame.arg4, frame.arg5],
+    );
+    record_trace(rec);
+    event_id
+}
+
+/// Increment and return the global `OpSelector::Yield` counter.
+#[inline]
+pub fn record_yield() -> u64 {
+    YIELD_COUNT.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 /// Rust syscall dispatcher invoked by `_halos_syscall_entry` (`SENTINEL-SPEC §5.3.1`).
+///
+/// Returns `0` for normal `SYSRETQ` return to Ring 3, or `1` when cooperative
+/// rescheduling exits directly to the live multi-process Ring-0 scheduler loop
+/// (with `frame.ret_val = exit_rip` and `frame.ret_status = exit_rsp`).
 #[unsafe(no_mangle)]
-pub extern "C" fn halos_syscall_dispatch(frame: &mut SyscallFrame) {
+pub extern "C" fn halos_syscall_dispatch(
+    frame: &mut SyscallFrame,
+    saved: &SyscallCalleeSaved,
+) -> u64 {
     SYSCALL_COUNT.fetch_add(1, Ordering::AcqRel);
+
+    {
+        let mut active = ACTIVE_LIVE_SESSION.lock();
+        if let Some(ptr) = active.as_mut() {
+            // SAFETY: Guarded by `LiveSessionGuard` and `IrqSpinLock` (IF=0 on SYSCALL).
+            let session = unsafe { &mut *ptr.0 };
+            let reschedule = session.dispatch_syscall(frame);
+            if reschedule
+                && let Some((exit_rip, exit_rsp)) =
+                    crate::arch::context::live_slice_try_syscall_exit(frame, saved)
+            {
+                frame.ret_val = exit_rip;
+                frame.ret_status = exit_rsp;
+                return 1;
+            }
+            return 0;
+        }
+    }
 
     let Some(selector) = OpSelector::from_u64(frame.selector) else {
         frame.ret_val = 0;
         frame.ret_status = SyscallStatus::InvalidSelector as u64;
-        return;
+        return 0;
     };
 
     match selector {
         OpSelector::Trace => {
-            let event_id = frame.arg0 as u32;
-            let level = TraceLevel::from_u32(frame.arg1 as u32).unwrap_or(TraceLevel::Info);
-            let ts = idt::read_tsc();
-            let rec = TraceRecord::new(
-                event_id,
-                level,
-                ts,
-                &[frame.arg2, frame.arg3, frame.arg4, frame.arg5],
-            );
-            KERNEL_TRACE_RING.lock().push(rec);
+            let event_id = emit_trace_from_frame(frame);
             frame.ret_val = event_id as u64;
             frame.ret_status = SyscallStatus::Ok as u64;
         }
@@ -186,6 +280,7 @@ pub extern "C" fn halos_syscall_dispatch(frame: &mut SyscallFrame) {
             frame.ret_status = SyscallStatus::InvalidSelector as u64;
         }
     }
+    0
 }
 
 /// Arm the IDT fault bridge, switch `CR3` to `user_cr3`, drop to Ring 3 via `IRETQ`
@@ -205,10 +300,20 @@ pub unsafe fn run_ring3_until_fault(
     user_rip: u64,
     user_rsp: u64,
 ) -> Option<HardwareFaultRecord> {
-    assert!(
-        user_rip < (1u64 << 47) && user_rsp < (1u64 << 47),
-        "non-canonical Ring-3 RIP/RSP"
-    );
+    if (user_rip >> 47) != 0 || (user_rsp >> 47) != 0 {
+        return Some(HardwareFaultRecord {
+            notification: FaultNotification {
+                pid,
+                epoch,
+                fault: FaultKind::CapabilityViolation,
+                instruction_pointer: user_rip,
+                timestamp: idt::read_tsc(),
+            },
+            cr2: 0,
+            error_code: 0,
+            from_ring3: true,
+        });
+    }
     unsafe {
         _halos_enter_ring3_catch_fault(
             pid.0,
@@ -288,7 +393,10 @@ _halos_syscall_entry:
     mov qword ptr [rsp + 80], 0 /* ret_status */
 
     mov rdi, rsp
+    lea rsi, [rsp + 104]
     call halos_syscall_dispatch
+    test rax, rax
+    jnz .Lsyscall_reschedule_exit
 
     /* Load SENTINEL §5.3.1 return pair (RAX = ret_val, RDX = ret_status) and restore RCX/R11 */
     mov rax, [rsp + 72]
@@ -335,6 +443,13 @@ _halos_syscall_entry:
     xor r10d, r10d
     swapgs
     iretq
+
+.Lsyscall_reschedule_exit:
+    /* Cooperative reschedule exit into Ring-0 live scheduler loop (IF=0, CR3=kernel_cr3). */
+    mov rcx, [rsp + 72]     /* exit_rip */
+    mov rsp, [rsp + 80]     /* exit_rsp */
+    swapgs                  /* restore GS_BASE = 0, KERNEL_GS_BASE = &BSP_PER_CPU */
+    jmp rcx
 
 /*
  * _halos_enter_ring3_catch_fault(

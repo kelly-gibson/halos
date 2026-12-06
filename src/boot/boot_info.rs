@@ -4,7 +4,11 @@
 //! UEFI and Multiboot2 loaders drop in without modifying architecture or memory
 //! subsystems.
 
+use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
 use crate::boot::pvh_info::{HVM_MEMMAP_TYPE_RAM, PvhBootInfo};
+
+/// Maximum length scanned for a PVH NUL-terminated command-line string.
+pub const MAX_BOOT_CMDLINE_LEN: usize = 4096;
 
 /// Maximum usable RAM regions tracked in [`BootInfo`].
 pub const MAX_BOOT_MEMORY_REGIONS: usize = 32;
@@ -24,6 +28,8 @@ pub struct MemoryRegion {
 pub struct BootModule {
     pub phys_start: u64,
     pub len: u64,
+    /// `(phys_start, byte_len)` of the module's optional NUL-terminated cmdline string.
+    pub cmdline_phys_range: (u64, u64),
 }
 
 /// Platform-neutral boot summary constructed from PVH (or future UEFI/Multiboot2).
@@ -40,6 +46,8 @@ pub struct BootInfo {
     pub memmap_phys_range: (u64, u64),
     /// `(phys_start, byte_len)` of the loader's raw module-list table to keep reserved.
     pub modlist_phys_range: (u64, u64),
+    /// `(phys_start, byte_len)` of the loader's kernel command-line string to keep reserved.
+    pub cmdline_phys_range: (u64, u64),
 }
 
 impl BootInfo {
@@ -75,9 +83,15 @@ impl BootInfo {
         let mut modules = [BootModule::default(); MAX_BOOT_MODULES];
         let mut module_count = 0usize;
         for m in raw_modules {
+            let mod_cmd_len = PvhBootInfo::phys_cstr_byte_len(m.cmdline_paddr, MAX_BOOT_CMDLINE_LEN);
             modules[module_count] = BootModule {
                 phys_start: m.paddr,
                 len: m.size,
+                cmdline_phys_range: if mod_cmd_len == 0 {
+                    (0, 0)
+                } else {
+                    (m.cmdline_paddr, mod_cmd_len)
+                },
             };
             module_count += 1;
         }
@@ -97,6 +111,14 @@ impl BootInfo {
             )
         };
 
+        let cmd_paddr = pvh.cmdline_paddr();
+        let cmd_len = PvhBootInfo::phys_cstr_byte_len(cmd_paddr, MAX_BOOT_CMDLINE_LEN);
+        let cmdline_phys_range = if cmd_len == 0 {
+            (0, 0)
+        } else {
+            (cmd_paddr, cmd_len)
+        };
+
         Self {
             usable_regions,
             usable_region_count,
@@ -107,6 +129,7 @@ impl BootInfo {
             source_info_phys: start_info_phys,
             memmap_phys_range,
             modlist_phys_range,
+            cmdline_phys_range,
         }
     }
 
@@ -120,5 +143,23 @@ impl BootInfo {
     #[inline]
     pub fn modules(&self) -> &[BootModule] {
         &self.modules[..self.module_count]
+    }
+
+    /// Kernel command-line bytes (excluding trailing NUL) if provided by the loader.
+    pub fn cmdline_bytes(&self) -> Option<&'static [u8]> {
+        let (paddr, len) = self.cmdline_phys_range;
+        if paddr == 0 || len == 0 {
+            return None;
+        }
+        let end = paddr.checked_add(len)?;
+        if end > DIRECT_MAP_LIMIT {
+            return None;
+        }
+        let ptr = phys_to_virt(paddr) as usize as *const u8;
+        let raw = unsafe { core::slice::from_raw_parts(ptr, len as usize) };
+        Some(match raw.last() {
+            Some(&0) => &raw[..raw.len() - 1],
+            _ => raw,
+        })
     }
 }

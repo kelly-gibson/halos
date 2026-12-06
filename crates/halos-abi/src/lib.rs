@@ -17,6 +17,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bundle;
 pub mod event;
 pub mod memory;
 #[cfg(feature = "manifest")]
@@ -25,6 +26,7 @@ pub mod syscall;
 pub mod types;
 pub mod wire;
 
+pub use bundle::*;
 pub use event::*;
 pub use memory::*;
 pub use syscall::*;

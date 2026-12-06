@@ -22,7 +22,11 @@ pub mod arena;
 pub mod entry;
 #[cfg(feature = "kernel-frame-alloc")]
 pub mod frame;
+pub mod note;
 pub mod reactor;
+pub mod rt_start;
+#[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
+pub mod syscall;
 
 /// Compatibility re-export of shared ABI identifiers from [`halos_abi`].
 pub mod abi {
@@ -46,7 +50,22 @@ pub use crate::arena::{ProcessArena, align_up};
 pub use crate::entry::{StartRecordError, ValidatedStartRecord, parse_start_record};
 #[cfg(feature = "kernel-frame-alloc")]
 pub use crate::frame::FrameAllocator;
+pub use crate::note::{
+    HalosAbiNote, NOTE_ABI_TAG_NATIVE, NOTE_ABI_TAG_RUNE_STACKFUL, NOTE_ABI_TAG_RUNE_STACKLESS,
+    NOTE_ABI_TAG_SYSV_AMD64,
+};
 pub use crate::reactor::{
     EndpointPoller, EndpointRecvFuture, Reactor, ReactorError, RecvOutcome, TaskId, endpoint_recv,
     endpoint_recv_blocking,
+};
+pub use crate::rt_start::{
+    AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
+    AT_PAGESZ, SingleThreadStatic, StackfulStartInfo, decode_auxv_handle, encode_auxv_handle,
+    find_handle_nth, parse_stackful_auxv,
+};
+#[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
+pub use crate::syscall::{
+    SyscallEndpointPoller, syscall_cap_invoke, syscall_cap_invoke5, syscall_privileged,
+    syscall_query_process_table, syscall_raw, syscall_recv, syscall_send, syscall_trace,
+    syscall_yield,
 };

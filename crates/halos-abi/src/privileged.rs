@@ -8,7 +8,8 @@
 //! and EXEC-MODEL-SPEC v0.5.0 §2.
 
 use crate::memory::Protection;
-use crate::types::{Capability, CapacityError, Epoch, MAX_REGIONS, ProcessId};
+use crate::types::{CapSlot, Capability, CapacityError, Epoch, MAX_REGIONS, ProcessId};
+use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 /// Maximum number of loadable segments in a [`ManifestBuf`].
 ///
@@ -315,6 +316,31 @@ impl ManifestBuf {
         self.relocation_count += 1;
         Ok(())
     }
+
+    /// Zero-stack-copy decoder reading a wire-encoded [`ManifestBuf`] directly
+    /// into `self` from `r`.
+    pub fn decode_into(&mut self, r: &mut WireReader<'_>) -> Result<(), WireError> {
+        self.pid = ProcessId::decode(r)?;
+        self.epoch = Epoch::decode(r)?;
+        self.abi = ProgramAbi::decode(r)?;
+        self.entry_point = r.read_u64()?;
+        self.segment_count = r.read_bounded_array(&mut self.segments)?;
+        self.relocation_count = r.read_bounded_array(&mut self.relocations)?;
+        self.stack = StackRequest::decode(r)?;
+        self.tls = r.read_option()?;
+        Ok(())
+    }
+
+    /// Zero-stack-copy exact decoder reading a wire-encoded [`ManifestBuf`]
+    /// directly into `self`, rejecting any trailing bytes.
+    pub fn decode_exact_into(&mut self, bytes: &[u8]) -> Result<(), WireError> {
+        let mut r = WireReader::new(bytes);
+        self.decode_into(&mut r)?;
+        if !r.is_empty() {
+            return Err(WireError::TrailingBytes(r.remaining()));
+        }
+        Ok(())
+    }
 }
 
 impl PartialEq for ManifestBuf {
@@ -396,6 +422,29 @@ pub struct ParseFailed {
     pub reason: ParseError,
 }
 
+/// Compact 28-byte wire request from Sentinel-Core to Ring-3 Berth to parse an
+/// immutable boot module referenced by `img_cap_slot`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct BerthParseReq {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub img_cap_slot: CapSlot,
+    pub reply_ep_slot: u32,
+    pub flags: u32,
+}
+
+/// Fixed little-endian byte size of one wire-encoded [`BerthParseReq`].
+pub const BERTH_PARSE_REQ_WIRE_SIZE: usize = 28;
+
+/// Zero-stack decoded outcome returned by [`BerthEvent::decode_into`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum DecodedBerthEvent {
+    /// Parsed manifest was decoded directly into the caller's `ManifestBuf`.
+    ImageParsed { pid: ProcessId, epoch: Epoch },
+    /// Berth reported a structured parse failure.
+    ParseFailed(ParseFailed),
+}
+
 /// Event emitted from Berth back to Sentinel-Core (SENTINEL §5.4).
 ///
 /// Inline fixed-capacity [`ManifestBuf`] is mandated by the zero-pointer
@@ -405,6 +454,50 @@ pub struct ParseFailed {
 pub enum BerthEvent {
     ImageParsed(ImageParsed),
     ParseFailed(ParseFailed),
+}
+
+impl BerthEvent {
+    /// Zero-stack wire encoder for [`BerthEvent::ParseFailed`] (avoids placing a
+    /// 7.5 KiB `BerthEvent` enum on a Ring-3 stack).
+    pub fn encode_parse_failed(
+        w: &mut WireWriter<'_>,
+        ev: &ParseFailed,
+    ) -> Result<(), WireError> {
+        w.write_u32(1)?;
+        ev.encode(w)
+    }
+
+    /// Zero-stack decoder for a wire-encoded [`BerthEvent`], writing any
+    /// `ImageParsed` manifest directly into `manifest_out`.
+    pub fn decode_into(
+        r: &mut WireReader<'_>,
+        manifest_out: &mut ManifestBuf,
+    ) -> Result<DecodedBerthEvent, WireError> {
+        match r.read_u32()? {
+            0 => {
+                let pid = ProcessId::decode(r)?;
+                let epoch = Epoch::decode(r)?;
+                manifest_out.decode_into(r)?;
+                Ok(DecodedBerthEvent::ImageParsed { pid, epoch })
+            }
+            1 => Ok(DecodedBerthEvent::ParseFailed(ParseFailed::decode(r)?)),
+            other => Err(WireError::InvalidDiscriminant(other)),
+        }
+    }
+
+    /// Zero-stack exact decoder for a wire-encoded [`BerthEvent`], rejecting
+    /// any trailing bytes.
+    pub fn decode_exact_into(
+        bytes: &[u8],
+        manifest_out: &mut ManifestBuf,
+    ) -> Result<DecodedBerthEvent, WireError> {
+        let mut r = WireReader::new(bytes);
+        let res = Self::decode_into(&mut r, manifest_out)?;
+        if !r.is_empty() {
+            return Err(WireError::TrailingBytes(r.remaining()));
+        }
+        Ok(res)
+    }
 }
 
 // ── Sentinel-Core → Kernel Primitive Commands (SENTINEL §5.3, §5.6.1) ──

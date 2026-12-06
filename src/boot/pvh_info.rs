@@ -110,6 +110,28 @@ impl PvhBootInfo {
         self.info.modlist_paddr
     }
 
+    pub fn cmdline_paddr(&self) -> u64 {
+        self.info.cmdline_paddr
+    }
+
+    /// Measure a NUL-terminated C string at `paddr` through the physical direct-map,
+    /// returning the byte length INCLUDING the NUL terminator (capped at `max_len`),
+    /// or `0` if `paddr` is zero or outside `DIRECT_MAP_LIMIT`.
+    pub fn phys_cstr_byte_len(paddr: u64, max_len: usize) -> u64 {
+        if paddr == 0 || paddr >= DIRECT_MAP_LIMIT || max_len == 0 {
+            return 0;
+        }
+        let limit = (DIRECT_MAP_LIMIT - paddr).min(max_len as u64) as usize;
+        let base = phys_to_virt(paddr) as usize as *const u8;
+        for i in 0..limit {
+            let b = unsafe { *base.add(i) };
+            if b == 0 {
+                return (i + 1) as u64;
+            }
+        }
+        limit as u64
+    }
+
     pub fn memmap(&self) -> &'static [HvmMemmapTableEntry] {
         if self.info.version < 1 || self.info.memmap_paddr == 0 || self.info.memmap_entries == 0 {
             return &[];

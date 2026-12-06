@@ -22,8 +22,8 @@ use crate::scheduler::Priority;
 /// System upper bound on concurrently registered IPC endpoints.
 pub const MAX_ENDPOINTS: usize = 32;
 
-/// Maximum copy-only inline payload bytes per [`IpcMessage`].
-pub const MAX_MSG_BYTES: usize = 256;
+/// Maximum copy-only inline payload bytes per [`IpcMessage`] (Tier-A fast IPC).
+pub const MAX_MSG_BYTES: usize = 512;
 
 /// Per-endpoint power-of-two ring mailbox capacity.
 pub const ENDPOINT_QUEUE_CAP: usize = 8;

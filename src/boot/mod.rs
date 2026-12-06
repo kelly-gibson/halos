@@ -14,6 +14,7 @@
 //!   higher-half `_boot_stack_top`, passes `RDI = start_info_phys`, and calls `pvh_rust_entry`.
 
 pub mod boot_info;
+pub mod modules;
 pub mod pvh_info;
 
 use core::arch::global_asm;

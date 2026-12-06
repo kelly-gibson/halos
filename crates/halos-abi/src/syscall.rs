@@ -7,7 +7,7 @@
 //! - Return value in `RAX`, return status in `RDX`
 //! - `Capability(u128)` marshalled as `(lo, hi)` register pair (`CapPair`)
 
-use crate::types::Capability;
+use crate::types::{Capability, DomainId, Epoch, ProcessId};
 
 /// Operation selector passed in `RAX` across the `syscall` boundary
 /// (SENTINEL §5.3.1).
@@ -62,6 +62,47 @@ impl OpSelector {
     pub const fn is_privileged(self) -> bool {
         (self as u64) >= 0x100
     }
+}
+
+/// Fixed little-endian byte size of one [`ProcessSnapshotRecord`] written by
+/// `OpSelector::QueryProcessTable` (`pid, epoch, domain, state_u32, prio_u32, entry_ep_u64`).
+pub const PROCESS_SNAPSHOT_WIRE_SIZE: usize = 40;
+
+/// Canonical 40-byte little-endian wire record returned by
+/// `OpSelector::QueryProcessTable` (`SENTINEL §6.3`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ProcessSnapshotRecord {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub domain: DomainId,
+    pub state: u32,
+    pub priority: u32,
+    pub entry_endpoint: u64,
+}
+
+/// Sub-selector constants for [`OpSelector::CapInvoke`] (`RSI` register).
+pub mod cap_invoke {
+    /// Return byte length of the boot module authorized by `CapClass::IMAGE_READ`.
+    pub const IMAGE_READ_LEN: u64 = 1;
+    /// Copy a slice of an immutable boot module (`rdx = offset, r10 = dst_ptr, r8 = len`).
+    pub const IMAGE_READ_SLICE: u64 = 2;
+    /// Pop and wire-encode the next `KernelEvent` (`CapClass::OBSERVE`; `rdx = dst_ptr, r10 = cap`).
+    pub const POP_KERNEL_EVENT: u64 = 3;
+    /// Create a domain-scoped or bridged IPC endpoint (`CapClass::SENTINEL_CORE`;
+    /// `rdx = ep_id, r10 = domain_id, r8 = peer_domain_or_zero`).
+    pub const CREATE_ENDPOINT: u64 = 4;
+    /// Mint a `CapClass::IMAGE_READ` cap into a target process's CSpace (`CapClass::SENTINEL_CORE`;
+    /// `rdx = target_pid, r10 = target_epoch, r8 = module_id`).
+    pub const MINT_IMAGE_CAP: u64 = 5;
+    /// Mint an endpoint Send/Recv cap into a target process's CSpace (`CapClass::SENTINEL_CORE`;
+    /// `rdx = target_pid, r10 = ep_id, r8 = perms_bits (1=Send, 2=Recv, 3=Both), r9 = target_epoch`).
+    pub const MINT_ENDPOINT_CAP: u64 = 6;
+    /// Close an IPC endpoint and reclaim any unread Tier-B bulk frames (`CapClass::SENTINEL_CORE`;
+    /// `rdx = ep_id`).
+    pub const CLOSE_ENDPOINT: u64 = 7;
+    /// Look up a BLAKE3-verified boot module ID by exact UTF-8 name (`CapClass::OBSERVE`;
+    /// `rdx = name_ptr, r10 = name_len`).
+    pub const FIND_BOOT_MODULE: u64 = 8;
 }
 
 /// Receive mode flag for [`OpSelector::EndpointRecv`] (SENTINEL §5.3.1,

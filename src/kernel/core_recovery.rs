@@ -315,12 +315,13 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
     *ctx.manifest_scratch = *measured.manifest;
     ctx.manifest_scratch.epoch = next_epoch;
 
-    // 9. Recreate Core shell, construct address space, and activate (rolling back on late failure).
+    // 9. Recreate Core shell (core_cap installed once via ConstructRequest.install_caps),
+    //    construct address space, and activate (rolling back on late failure).
     coord.create_process_shell(
         measured.core_pid,
         next_epoch,
         measured.core_domain,
-        &[core_cap],
+        &[],
     )?;
 
     let req = ConstructRequest {
@@ -329,7 +330,7 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         manifest: ctx.manifest_scratch,
         budget: measured.budget,
         image_bytes: measured.image_bytes,
-        install_caps: &[],
+        install_caps: &[core_cap],
         ipc_endpoints: &[measured.core_entry_ep],
         allow_systemv_amd64: false,
         load_bias: 0,

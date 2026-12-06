@@ -586,6 +586,14 @@ impl KernelEventQueue {
         Ok(())
     }
 
+    #[inline]
+    fn peek(&self) -> Option<&KernelEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        self.buf[self.head].as_ref()
+    }
+
     fn pop(&mut self) -> Option<KernelEvent> {
         if self.len == 0 {
             return None;
@@ -615,6 +623,10 @@ impl KernelEventQueue {
 
 /// Integrated fixed-capacity kernel IPC, process table, stackless proactive
 /// poll driver, O(1) bitmap run queue, audit ring, and Sentinel-Core event queue.
+///
+/// Always `const`-constructed in `static` kernel `.bss` storage per the
+/// zero-alloc `#![no_std]` discipline (`SENTINEL §5.6`).
+#[allow(clippy::large_unopt_stack_frames)]
 #[derive(Clone, Debug)]
 pub struct KernelRuntime {
     authority: CapAuthority,
@@ -635,6 +647,9 @@ impl KernelRuntime {
     }
 
     /// Construct a fresh [`KernelRuntime`] from an existing [`CapAuthority`].
+    ///
+    /// Intended for `const` / `static` initialization in kernel `.bss`.
+    #[allow(clippy::large_unopt_stack_frames)]
     #[inline]
     pub const fn from_authority(authority: CapAuthority) -> Self {
         Self {
@@ -682,6 +697,13 @@ impl KernelRuntime {
     #[inline]
     pub const fn audit_mut(&mut self) -> &mut AuditRing<TraceRecord, KERNEL_AUDIT_CAP> {
         &mut self.audit
+    }
+
+    /// Non-destructively peek at the oldest pending [`KernelEvent`] destined
+    /// for Sentinel-Core.
+    #[inline]
+    pub fn peek_kernel_event(&self) -> Option<&KernelEvent> {
+        self.events.peek()
     }
 
     /// Pop the oldest pending [`KernelEvent`] destined for Sentinel-Core.

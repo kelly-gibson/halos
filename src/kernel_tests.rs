@@ -8,15 +8,17 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use halos_abi::privileged::{
     ImageParsed, KernelCommand, ManifestBuf, ProgramAbi, Segment, SegmentPerms,
 };
+use halos_abi::syscall::cap_invoke;
 use halos_abi::wire::{WireCodec, WireReader, WireWriter};
 use halos_abi::{
-    CapSlot, DomainId, EndpointId, Epoch, ExecModel, FRAME_SIZE, FaultKind, FaultNotification,
-    FrameRef, HALOS_ELF_OSABI, HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI, KernelEvent, LifecycleState,
-    ProcessId, Protection, RecvMode, RegionId, ResourceBudget, ResumeContext, SyscallStatus,
-    VirtAddr,
+    BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
+    BundleEntry, BundleHeader, BundleKind, CapSlot, DomainId, EndpointId, Epoch, ExecModel,
+    FRAME_SIZE, FaultKind, FaultNotification, FrameRef, HALOS_ELF_OSABI, HALOS_NOTE_NAME,
+    HALOS_NOTE_TYPE_ABI, KernelEvent, LifecycleState, ProcessId, Protection, RecvMode, RegionId,
+    ResourceBudget, ResumeContext, SyscallStatus, VirtAddr, encode_name, write_entry, write_header,
 };
 use halos_berth::{HALOS_NOTE_ABI_TAG_NATIVE, parse_elf64};
-use halos_cap::{CSpace, CapAuthority, CapClass, CapError, CapSecret};
+use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapClass, CapError, CapSecret};
 use halos_ipc::{KernelRuntime, Priority, ProcessSnapshot, ProcessState, RecvOutcome};
 use halos_mem::{
     ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper, ProcessMemoryTable,
@@ -33,7 +35,9 @@ use x86_64::registers::control::Cr3;
 use x86_64::structures::idt::PageFaultErrorCode;
 use x86_64::structures::paging::PageTableFlags;
 
-use crate::arch::context::{PreemptSlot, run_preemptive_round_robin};
+use crate::arch::context::{
+    FxSaveArea, LiveSliceExit, PreemptSlot, SavedRegs, run_live_slice, run_preemptive_round_robin,
+};
 use crate::arch::entropy::{EntropySource, boot_cap_secret, try_seed_cap_secret};
 use crate::arch::idt::{self, HardwareFaultRecord};
 use crate::arch::paging::{
@@ -43,15 +47,16 @@ use crate::arch::paging::{
     lookup_kernel_pte, phys_frame_allocator, pml4_entry_flags,
 };
 use crate::arch::syscall::{
-    dispatch_query_process_table, last_cap_pair, latest_trace_record, run_ring3_until_fault,
-    syscall_count,
+    attach_live_session, dispatch_query_process_table, last_cap_pair, latest_trace_record,
+    run_ring3_until_fault, syscall_count,
 };
 use crate::arch::uaccess::{UaccessError, copy_from_user_in_cr3, copy_to_user_in_cr3};
 use crate::boot::boot_info::BootInfo;
+use crate::boot::modules::{BootModuleError, BootModuleRegistry, verify_bundle_blake3};
 use crate::boot::pvh_info::HVM_MEMMAP_TYPE_RAM;
 use crate::kernel::{
-    CoreRecoveryContext, CoreRecoveryError, KernelCoordinator, MeasuredCoreImage,
-    recover_sentinel_core,
+    BulkTransferPool, CoreRecoveryContext, CoreRecoveryError, KernelCoordinator,
+    LiveKernelSession, MeasuredCoreImage, recover_sentinel_core,
 };
 use crate::{PVH_START_INFO_PHYS, pvh_boot_info, serial_print, serial_println};
 
@@ -688,10 +693,56 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     assert_eq!(de_fault.notification.fault, FaultKind::IllegalInstruction);
     assert_eq!(de_fault.notification.instruction_pointer, CODE_VA + 9);
 
+    // Subtest: Ring-3 non-canonical RSP (`mov rsp, -1; mov rax, 4 (Yield); syscall`)
+    // MUST NOT panic Ring 0 and MUST isolate cleanly on re-entry as `CapabilityViolation` (`[MF-1]`).
+    #[rustfmt::skip]
+    let nc_stub: [u8; 18] = [
+        0x48, 0xC7, 0xC4, 0xFF, 0xFF, 0xFF, 0xFF, // [0..7]   mov rsp, -1 (0xFFFF_FFFF_FFFF_FFFF)
+        0x48, 0xC7, 0xC0, 0x04, 0x00, 0x00, 0x00, // [7..14]  mov rax, 4 (OpSelector::Yield)
+        0x0F, 0x05,                               // [14..16] syscall
+        0x0F, 0x0B,                               // [16..18] ud2 (must never execute!)
+    ];
+    mapper.write_frame(code_frame, 0, &nc_stub).unwrap();
+    {
+        static NC_COORD: Mutex<KernelCoordinator<2>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+        static NC_BULK: Mutex<BulkTransferPool> = Mutex::new(BulkTransferPool::new());
+        let mut nc_coord = NC_COORD.lock();
+        let mut nc_bulk = NC_BULK.lock();
+        let mut nc_regs = SavedRegs::new_user(CODE_VA, STACK_TOP);
+        let mut nc_fpu = FxSaveArea::new_clean();
+        let mut session = LiveKernelSession::new(
+            &mut nc_coord,
+            &mut mapper,
+            phys_alloc,
+            None,
+            &mut nc_bulk,
+        );
+        session.set_current(ProcessId(98), Epoch(1));
+        let guard = unsafe { attach_live_session(&mut session) };
+        let exit1 = unsafe {
+            run_live_slice(ProcessId(98), Epoch(1), root.pml4_phys(), &mut nc_regs, &mut nc_fpu, 0)
+        };
+        assert!(matches!(exit1, LiveSliceExit::SyscallReschedule));
+        assert_eq!(nc_regs.rsp, u64::MAX);
+        assert_eq!(nc_regs.rip, CODE_VA + 16);
+        let exit2 = unsafe {
+            run_live_slice(ProcessId(98), Epoch(1), root.pml4_phys(), &mut nc_regs, &mut nc_fpu, 0)
+        };
+        drop(guard);
+        match exit2 {
+            LiveSliceExit::Faulted(f) => {
+                assert!(f.from_ring3);
+                assert_eq!(f.notification.fault, FaultKind::CapabilityViolation);
+                assert_eq!(f.notification.instruction_pointer, CODE_VA + 16);
+            }
+            other => panic!("expected CapabilityViolation for non-canonical RSP, got {:?}", other),
+        }
+    }
+
     unmap_and_free(&mut mapper, &mut root, phys_alloc, &[code_va, stack_va]);
     mapper.destroy_root(root);
     assert_eq!(phys_alloc.free_frame_count(), free_before);
-    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x4 + #UD -> Crashed + #DE -> IllegalInstruction)");
+    serial_println!("[ok] (CPL=3 SYSCALL/SYSRETQ x4 + #UD -> Crashed + #DE -> IllegalInstruction + non-canonical RSP -> CapabilityViolation)");
 }
 
 #[test_case]
@@ -1154,10 +1205,12 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
     assert!(snaps[..2].iter().any(|s| s.pid == core_pid && s.epoch == Epoch(2) && s.state == ProcessState::Runnable));
     assert!(snaps[..2].iter().any(|s| s.pid == worker_pid && s.epoch == Epoch(1) && s.state == ProcessState::Runnable));
 
-    // 5. Dispatch recovered Core (epoch 2) and assert `park_on_recv` on rotated endpoint slot returns WouldBlock!
+    // 5. Dispatch recovered Core (epoch 2), verify single core_cap slot (`cspace.len() == 3`:
+    //    HEAP=0, core_ep=1, core_cap=2), and assert `park_on_recv` on rotated endpoint returns WouldBlock!
     let (rec_pid, rec_epoch, _, _) = coord.dispatch_next().expect("recovered Core dispatched");
     assert_eq!((rec_pid, rec_epoch), (core_pid, Epoch(2)));
-    assert_eq!(coord.runtime_mut().park_on_recv(core_pid, Epoch(2), CapSlot(2), RecvMode::NonBlocking), Ok(RecvOutcome::WouldBlock));
+    assert_eq!(coord.runtime().cspace(core_pid, Epoch(2)).unwrap().len(), 3);
+    assert_eq!(coord.runtime_mut().park_on_recv(core_pid, Epoch(2), CapSlot(1), RecvMode::NonBlocking), Ok(RecvOutcome::WouldBlock));
     assert!(coord.verify_invariants().is_ok());
 
     assert_eq!(coord.destroy_process(core_pid, Epoch(2), &mut mapper, phys_alloc).unwrap(), Epoch(3));
@@ -1221,4 +1274,320 @@ fn x86_m1_zero_leak_1000_cycle_stress() {
     assert!(coord.verify_invariants().is_ok());
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!("[ok] (1000 cycles x [#UD/#PF] = 0 leaked frames, {} M cycles TSC)", elapsed_tsc / 1_000_000);
+}
+
+struct SyscallExpect {
+    sel: u64,
+    args: [u64; 5],
+    expect_rax: u64,
+    expect_rdx: u64,
+}
+
+struct R3Asm {
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl R3Asm {
+    const fn new() -> Self {
+        Self { buf: [0u8; 1024], len: 0 }
+    }
+
+    fn emit(&mut self, bytes: &[u8]) {
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    fn mov_imm64(&mut self, rex: u8, op: u8, val: u64) {
+        self.emit(&[rex, op]);
+        self.emit(&val.to_le_bytes());
+    }
+
+    /// Emit `SYSCALL` with `(rax, rdi, rsi, rdx, r10, r8)` and trap via `cli` (`#GP`)
+    /// if `(RAX, RDX) != (expect_rax, expect_rdx)`.
+    fn emit_syscall_expect(&mut self, call: SyscallExpect) {
+        self.mov_imm64(0x48, 0xB8, call.sel);      // movabs rax, sel
+        self.mov_imm64(0x48, 0xBF, call.args[0]);  // movabs rdi, arg0
+        self.mov_imm64(0x48, 0xBE, call.args[1]);  // movabs rsi, arg1
+        self.mov_imm64(0x48, 0xBA, call.args[2]);  // movabs rdx, arg2
+        self.mov_imm64(0x49, 0xBA, call.args[3]);  // movabs r10, arg3
+        self.mov_imm64(0x49, 0xB8, call.args[4]);  // movabs r8,  arg4
+        self.emit(&[0x0F, 0x05]);                  // syscall
+        self.mov_imm64(0x48, 0xBB, call.expect_rax); // movabs rbx, expect_rax
+        self.emit(&[0x48, 0x39, 0xD8]);              // cmp rax, rbx
+        self.emit(&[0x74, 0x01, 0xFA]);              // je +1; cli (#GP mismatch)
+        self.mov_imm64(0x48, 0xBB, call.expect_rdx); // movabs rbx, expect_rdx
+        self.emit(&[0x48, 0x39, 0xDA]);              // cmp rdx, rbx
+        self.emit(&[0x74, 0x01, 0xFA]);              // je +1; cli (#GP mismatch)
+    }
+
+    fn emit_ud2(&mut self) {
+        self.emit(&[0x0F, 0x0B]);
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+#[test_case]
+fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
+    serial_print!("x86_m2_tier_b_bulk_ipc_and_bundle_verify... ");
+
+    // ── Part 1: HALOS_BUNDLE BLAKE3 parse + tamper rejection in Ring 0 ──
+    static mut TEST_BUNDLE_BUF: [u8; 512] = [0u8; 512];
+    let elf_payload = b"\x7fELF-halos-m2-mock-sentinel-core-image";
+    let man_payload = b"halos-m2-preparsed-manifest-wire-bytes";
+    let data_start = BUNDLE_HEADER_SIZE + 2 * BUNDLE_ENTRY_SIZE;
+    let off1 = data_start as u64;
+    let off2 = off1 + elf_payload.len() as u64;
+    let total_len = (off2 + man_payload.len() as u64) as usize;
+
+    let bundle_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(TEST_BUNDLE_BUF);
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 2,
+            total_size: total_len as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let e1 = BundleEntry {
+            name: encode_name("sentinel-core").unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: off1,
+            len: elf_payload.len() as u64,
+            entry_blake3: halos_hash::hash(elf_payload),
+        };
+        let e2 = BundleEntry {
+            name: encode_name("sentinel-core.manifest").unwrap(),
+            kind: BundleKind::BootManifest,
+            offset: off2,
+            len: man_payload.len() as u64,
+            entry_blake3: halos_hash::hash(man_payload),
+        };
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE..BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE], &e1).unwrap();
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE..data_start], &e2).unwrap();
+        buf[off1 as usize..off1 as usize + elf_payload.len()].copy_from_slice(elf_payload);
+        buf[off2 as usize..off2 as usize + man_payload.len()].copy_from_slice(man_payload);
+
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..total_len]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        &buf[..total_len]
+    };
+
+    let registry = BootModuleRegistry::load_from_bundle_slice(bundle_slice)
+        .expect("verified HALOS_BUNDLE must load cleanly in Ring 0");
+    assert_eq!(registry.len(), 2);
+    let mod1 = registry.find_by_name("sentinel-core").expect("find sentinel-core");
+    assert_eq!(mod1.kind, BundleKind::ElfImage);
+    assert_eq!(mod1.bytes, elf_payload);
+    assert_eq!(registry.read_slice(mod1.module_id, 5, 8), Some(&elf_payload[5..13]));
+    assert!(registry.read_slice(mod1.module_id, (elf_payload.len() + 1) as u64, 4).is_none());
+    let mod2 = registry.find_by_name("sentinel-core.manifest").expect("find manifest");
+    assert_eq!(mod2.kind, BundleKind::BootManifest);
+    assert_eq!(mod2.bytes, man_payload);
+
+    // Tamper 1 bit in payload -> whole-bundle BLAKE3 rejects immediately!
+    let mut tbuf = [0u8; 512];
+    tbuf[..total_len].copy_from_slice(bundle_slice);
+    tbuf[off1 as usize] ^= 0x01;
+    let tampered_view = halos_abi::BundleView::parse(&tbuf[..total_len]).unwrap();
+    assert_eq!(
+        verify_bundle_blake3(&tampered_view).unwrap_err(),
+        BootModuleError::BundleDigestMismatch
+    );
+    // Re-sign whole-bundle BLAKE3 WITHOUT updating entry_blake3 -> per-entry BLAKE3 rejects!
+    let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+    h.update(&tbuf[0..24]);
+    h.update(&tbuf[BUNDLE_HEADER_SIZE..total_len]);
+    tbuf[24..56].copy_from_slice(&h.finalize());
+    let tampered_entry_view = halos_abi::BundleView::parse(&tbuf[..total_len]).unwrap();
+    assert_eq!(
+        verify_bundle_blake3(&tampered_entry_view).unwrap_err(),
+        BootModuleError::EntryDigestMismatch(0)
+    );
+
+    // ── Part 2: Tier-A (300 B > 256 B) + Tier-B (8,192 B) across 2 isolated Ring-3 CR3s ──
+    static M2_COORD: Mutex<KernelCoordinator<4>> = Mutex::new(KernelCoordinator::new(CapSecret::new([0; 32])));
+    static M2_STAGING: Mutex<[StagedFrame; 32]> = Mutex::new([StagedFrame::EMPTY; 32]);
+    static M2_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static M2_BULK: Mutex<BulkTransferPool> = Mutex::new(BulkTransferPool::new());
+    static M2_TX_BULK: Mutex<[u8; 8192]> = Mutex::new([0u8; 8192]);
+    static M2_RX_BULK: Mutex<[u8; 8192]> = Mutex::new([0u8; 8192]);
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut coord = M2_COORD.lock();
+    coord.reseed_secret(boot_cap_secret().unwrap()).unwrap();
+    let (mut staging, mut manifest) = (M2_STAGING.lock(), M2_MANIFEST.lock());
+    let mut bulk = M2_BULK.lock();
+
+    let (domain, ep1, ep2) = (DomainId(70), EndpointId(700), EndpointId(701));
+    let (sender_pid, receiver_pid, epoch1) = (ProcessId(701), ProcessId(702), Epoch(1));
+    const BULK_VA: u64 = 0x0042_0000;
+    const BULK_VA_PAGE2: u64 = 0x0042_1000;
+    const INLINE_VA: u64 = 0x0042_2000;
+    const UNMAPPED_VA: u64 = 0x0050_0000;
+    let rw_pages = [STACK_VA, BULK_VA, BULK_VA_PAGE2, INLINE_VA];
+
+    // Sender Ring-3 code:
+    //   1. Tier-A 300B send on ep1 (slot 1, tag 0x1111)
+    //   2. Tier-B 8192B send on ep1 (slot 1, tag 0x2222)
+    //   3. Tier-A 64B send on ep1 (slot 1, tag 0x3333)
+    //   4. Tier-B 8192B send from UNMAPPED_VA -> uaccess #PF -> InvalidArgument (5) + 0 leaks
+    //   5. Tier-B 8192B unread send on ep2 (slot 2, tag 0x4444) -> reclaimed on close_endpoint!
+    //   6. ud2
+    let mut sender_asm = R3Asm::new();
+    sender_asm.emit_syscall_expect(SyscallExpect { sel: 0, args: [1, 0x1111, INLINE_VA, 300, 0], expect_rax: 300, expect_rdx: 0 });
+    sender_asm.emit_syscall_expect(SyscallExpect { sel: 0, args: [1, 0x2222, BULK_VA, 8192, 0], expect_rax: 8192, expect_rdx: 0 });
+    sender_asm.emit_syscall_expect(SyscallExpect { sel: 0, args: [1, 0x3333, INLINE_VA, 64, 0], expect_rax: 64, expect_rdx: 0 });
+    sender_asm.emit_syscall_expect(SyscallExpect { sel: 0, args: [1, 0xDEAD, UNMAPPED_VA, 8192, 0], expect_rax: 0, expect_rdx: SyscallStatus::InvalidArgument as u64 });
+    sender_asm.emit_syscall_expect(SyscallExpect { sel: 0, args: [2, 0x4444, BULK_VA, 8192, 0], expect_rax: 8192, expect_rdx: 0 });
+    sender_asm.emit_ud2();
+
+    // Receiver Ring-3 code:
+    //   1. Recv FIFO #1 (Tier-A 300B, tag 0x1111) into INLINE_VA
+    //   2. Recv FIFO #2 (Tier-B 8192B, tag 0x2222) into BULK_VA
+    //   3. Recv FIFO #3 (Tier-A 64B, tag 0x3333) into INLINE_VA + 512
+    //   4. Recv empty (NonBlocking) -> WouldBlock (4)
+    //   5. CapInvoke(slot 2 = IMAGE_READ, IMAGE_READ_LEN) -> elf_payload.len()
+    //   6. CapInvoke(slot 2 = IMAGE_READ, IMAGE_READ_SLICE, 0, INLINE_VA + 1024, elf_payload.len())
+    //   7. ud2
+    let mut recv_asm = R3Asm::new();
+    recv_asm.emit_syscall_expect(SyscallExpect { sel: 1, args: [1, 0, INLINE_VA, 512, 0], expect_rax: (0x1111u64 << 32) | 300, expect_rdx: 0 });
+    recv_asm.emit_syscall_expect(SyscallExpect { sel: 1, args: [1, 0, BULK_VA, 8192, 0], expect_rax: (0x2222u64 << 32) | 8192, expect_rdx: 0 });
+    recv_asm.emit_syscall_expect(SyscallExpect { sel: 1, args: [1, 0, INLINE_VA + 512, 512, 0], expect_rax: (0x3333u64 << 32) | 64, expect_rdx: 0 });
+    recv_asm.emit_syscall_expect(SyscallExpect { sel: 1, args: [1, 0, INLINE_VA, 512, 0], expect_rax: 0, expect_rdx: SyscallStatus::WouldBlock as u64 });
+    recv_asm.emit_syscall_expect(SyscallExpect { sel: 2, args: [2, cap_invoke::IMAGE_READ_LEN, 0, 0, 0], expect_rax: elf_payload.len() as u64, expect_rdx: 0 });
+    recv_asm.emit_syscall_expect(SyscallExpect {
+        sel: 2,
+        args: [2, cap_invoke::IMAGE_READ_SLICE, 0, INLINE_VA + 1024, elf_payload.len() as u64],
+        expect_rax: elf_payload.len() as u64,
+        expect_rdx: 0,
+    });
+    recv_asm.emit_ud2();
+
+    coord.create_endpoint(ep1, domain, epoch1).unwrap();
+    coord.create_endpoint(ep2, domain, epoch1).unwrap();
+
+    let sender_cr3 = spawn_coord_worker(
+        &mut coord, &mut mapper, phys_alloc, &mut manifest, &mut *staging,
+        &WorkerSpec { pid: sender_pid, epoch: epoch1, domain, ep: ep1, priority: Priority::DEFAULT, image: sender_asm.as_slice(), rw_pages: &rw_pages, create_ep: false },
+    );
+    let receiver_cr3 = spawn_coord_worker(
+        &mut coord, &mut mapper, phys_alloc, &mut manifest, &mut *staging,
+        &WorkerSpec { pid: receiver_pid, epoch: epoch1, domain, ep: ep1, priority: Priority::DEFAULT, image: recv_asm.as_slice(), rw_pages: &rw_pages, create_ep: false },
+    );
+    assert_ne!(sender_cr3, receiver_cr3, "Sender and Receiver MUST have isolated hardware CR3s");
+
+    // Mint ep2 ENDPOINT_SEND into Sender slot 2 and IMAGE_READ(mod1) into Receiver slot 2.
+    {
+        let (auth, cspace) = coord.runtime_mut().authority_and_cspace_mut(sender_pid, epoch1).unwrap();
+        let cap = auth.mint_authority(ep2.0, epoch1, CapClass::ENDPOINT_SEND);
+        assert_eq!(cspace.insert(CSpaceEntry::authority(cap)).unwrap(), CapSlot(2));
+    }
+    {
+        let (auth, cspace) = coord.runtime_mut().authority_and_cspace_mut(receiver_pid, epoch1).unwrap();
+        let cap = auth.mint_authority(mod1.module_id, epoch1, CapClass::IMAGE_READ);
+        assert_eq!(cspace.insert(CSpaceEntry::authority(cap)).unwrap(), CapSlot(2));
+    }
+
+    // Verify Sender & Receiver BULK_VA frames are physically disjoint (zero shared memory!).
+    let s_frame = mapper.lookup(&coord.memory().get(sender_pid, epoch1).unwrap().space.root, VirtAddr(BULK_VA as usize)).unwrap().0;
+    let r_frame = mapper.lookup(&coord.memory().get(receiver_pid, epoch1).unwrap().space.root, VirtAddr(BULK_VA as usize)).unwrap().0;
+    assert_ne!(s_frame, r_frame, "zero shared memory: physical frames must be disjoint");
+
+    // Populate Sender's Tier-A (300 B) and Tier-B (8,192 B) payloads inside sender_cr3.
+    let mut tx_inline = [0u8; 300];
+    for (i, b) in tx_inline.iter_mut().enumerate() {
+        *b = ((i * 37 + 11) & 0xFF) as u8;
+    }
+    let mut tx_bulk = M2_TX_BULK.lock();
+    for (i, b) in tx_bulk.iter_mut().enumerate() {
+        *b = (((i * 131 + 17) ^ (i >> 8)) & 0xFF) as u8;
+    }
+    unsafe {
+        copy_to_user_in_cr3(sender_cr3, INLINE_VA, &tx_inline).unwrap();
+        copy_to_user_in_cr3(sender_cr3, BULK_VA, &*tx_bulk).unwrap();
+    }
+
+    // Dispatch Sender, attach LiveKernelSession, and execute real Ring-3 SYSCALLs!
+    assert_eq!(coord.dispatch_next().unwrap().0, sender_pid);
+    {
+        let mut session = LiveKernelSession::new(
+            &mut coord, &mut mapper, phys_alloc, Some(&registry), &mut bulk,
+        );
+        session.set_current(sender_pid, epoch1);
+        let guard = unsafe { attach_live_session(&mut session) };
+        let s_fault = run_r3_fault(sender_pid, epoch1, sender_cr3, "Sender Ring-3 must end in ud2");
+        assert_eq!(s_fault.notification.fault, FaultKind::IllegalInstruction, "Sender must pass all syscall assertions and hit ud2");
+        drop(guard);
+    }
+    // Two unread Tier-B messages in flight (ep1 + ep2 -> 4 frames held; #PF send leaked 0!).
+    assert_eq!(bulk.active_count(), 2);
+    assert_eq!(bulk.held_frame_count(), 4);
+
+    // Yield Sender and dispatch Receiver -> execute real Ring-3 recv + IMAGE_READ SYSCALLs!
+    coord.yield_running(sender_pid, epoch1).unwrap();
+    assert_eq!(coord.dispatch_next().unwrap().0, receiver_pid);
+    {
+        let mut session = LiveKernelSession::new(
+            &mut coord, &mut mapper, phys_alloc, Some(&registry), &mut bulk,
+        );
+        session.set_current(receiver_pid, epoch1);
+        let guard = unsafe { attach_live_session(&mut session) };
+        let r_fault = run_r3_fault(receiver_pid, epoch1, receiver_cr3, "Receiver Ring-3 must end in ud2");
+        assert_eq!(r_fault.notification.fault, FaultKind::IllegalInstruction, "Receiver must pass all FIFO + IMAGE_READ assertions and hit ud2");
+        drop(guard);
+
+        // ep1 bulk message was consumed and freed (only ep2's unread bulk message remains!).
+        assert_eq!(session.close_endpoint_reclaim(ep2).unwrap().len(), 0);
+    }
+    assert_eq!(bulk.active_count(), 0);
+    assert_eq!(bulk.held_frame_count(), 0);
+
+    // Byte-for-byte verification inside Receiver's isolated CR3!
+    let mut rx_inline = [0u8; 300];
+    let mut rx_inline2 = [0u8; 64];
+    let mut rx_img = [0u8; 64];
+    let mut rx_bulk = M2_RX_BULK.lock();
+    unsafe {
+        copy_from_user_in_cr3(receiver_cr3, INLINE_VA, &mut rx_inline).unwrap();
+        copy_from_user_in_cr3(receiver_cr3, INLINE_VA + 512, &mut rx_inline2).unwrap();
+        copy_from_user_in_cr3(receiver_cr3, INLINE_VA + 1024, &mut rx_img[..elf_payload.len()]).unwrap();
+        copy_from_user_in_cr3(receiver_cr3, BULK_VA, &mut *rx_bulk).unwrap();
+    }
+    assert_eq!(rx_inline, tx_inline, "Tier-A 300 B payload must match byte-for-byte");
+    assert_eq!(rx_inline2, tx_inline[..64], "Tier-A 64 B FIFO #3 payload must match");
+    assert_eq!(&*rx_bulk, &*tx_bulk, "Tier-B 8,192 B payload must match byte-for-byte across isolated CR3s");
+    assert_eq!(&rx_img[..elf_payload.len()], elf_payload, "CAP_IMAGE_READ slice must match verified bundle entry");
+
+    // Teardown sender/receiver (`Epoch(1)`) while keeping `ep1` (`Epoch(1)`), then prove a
+    // restarted `Epoch(2)` worker wired to `ep1` (`Epoch(1)`) succeeds on IPC without `StaleEpoch` (`[MF-4]`)!
+    assert_eq!(coord.destroy_process(sender_pid, epoch1, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+    assert_eq!(coord.destroy_process(receiver_pid, epoch1, &mut mapper, phys_alloc).unwrap(), Epoch(2));
+
+    let _restarted_cr3 = spawn_coord_worker(
+        &mut coord, &mut mapper, phys_alloc, &mut manifest, &mut *staging,
+        &WorkerSpec { pid: receiver_pid, epoch: Epoch(2), domain, ep: ep1, priority: Priority::DEFAULT, image: &[0x0F, 0x0B], rw_pages: &[STACK_VA], create_ep: false },
+    );
+    let (r_pid, r_ep, _, _) = coord.dispatch_next().unwrap();
+    assert_eq!((r_pid, r_ep), (receiver_pid, Epoch(2)));
+    assert_eq!(
+        coord.runtime_mut().park_on_recv(receiver_pid, Epoch(2), CapSlot(1), RecvMode::NonBlocking),
+        Ok(RecvOutcome::WouldBlock),
+        "Epoch(2) worker wired to existing Epoch(1) endpoint must inherit ep.epoch without StaleEpoch"
+    );
+    assert_eq!(coord.destroy_process(receiver_pid, Epoch(2), &mut mapper, phys_alloc).unwrap(), Epoch(3));
+
+    let _ = coord.close_endpoint(ep1).unwrap();
+    assert!(coord.verify_invariants().is_ok());
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (HALOS_BUNDLE BLAKE3 + tamper fail-closed + Tier-A 300B + Tier-B 8192B + #PF rollback + close reclaim + IMAGE_READ + ep.epoch stamp = 0 leaks)");
 }

@@ -28,7 +28,7 @@ static CONST_RUNTIME: KernelRuntime = KernelRuntime::new(TEST_SECRET);
 #[test]
 fn no_std_constants_and_const_constructors_match_spec() {
     assert_eq!(MAX_ENDPOINTS, 32);
-    assert_eq!(MAX_MSG_BYTES, 256);
+    assert_eq!(MAX_MSG_BYTES, 512);
     assert_eq!(ENDPOINT_QUEUE_CAP, 8);
     assert_eq!(MAX_WAITERS, 64);
     assert_eq!(MAX_PROCESSES, 64);

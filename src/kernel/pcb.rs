@@ -10,7 +10,7 @@ use halos_abi::{
     Capability, DomainId, EndpointId, Epoch, FaultKind, FaultNotification, KernelEvent, ProcessId,
     ResumeContext,
 };
-use halos_cap::CapSecret;
+use halos_cap::{CapClass, CapSecret};
 use halos_ipc::{
     EvictedWaiters, InvariantError, IpcError, KernelRuntime, MAX_PROCESSES, Priority,
     ProcessSnapshot, ProcessState,
@@ -76,6 +76,13 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         &self.memory
     }
 
+    /// Mutably borrow the underlying hardware [`ProcessMemoryTable`] for
+    /// kernel-managed transient mappings (e.g., stackless poll stacks).
+    #[inline]
+    pub(crate) fn memory_mut(&mut self) -> &mut ProcessMemoryTable<X86PageTableRoot, MAX_PROCS> {
+        &mut self.memory
+    }
+
     /// Borrow the underlying [`KernelRuntime`].
     #[inline]
     pub const fn runtime(&self) -> &KernelRuntime {
@@ -118,6 +125,13 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
     #[inline]
     pub fn close_endpoint(&mut self, id: EndpointId) -> Result<EvictedWaiters, KernelError> {
         Ok(self.runtime.close_endpoint(id)?)
+    }
+
+    /// Non-destructively peek at the oldest pending [`KernelEvent`] destined
+    /// for Sentinel-Core.
+    #[inline]
+    pub fn peek_kernel_event(&self) -> Option<&KernelEvent> {
+        self.runtime.peek_kernel_event()
     }
 
     /// Pop the oldest pending [`KernelEvent`] destined for Sentinel-Core.
@@ -179,6 +193,25 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
         if req.ipc_endpoints.len() > MAX_INSTALL_ENDPOINTS {
             return Err(KernelError::Ipc(IpcError::CapacityExceeded));
         }
+        let proc_domain = entry.domain;
+
+        // Validate every wired endpoint exists, is open, and permits `proc_domain`,
+        // capturing each endpoint's authoritative live `ep.epoch` BEFORE allocating frames.
+        let mut ep_epochs = [Epoch::INITIAL; MAX_INSTALL_ENDPOINTS];
+        for (i, &ep_id) in req.ipc_endpoints.iter().enumerate() {
+            let ep = self
+                .runtime
+                .endpoints()
+                .get(ep_id)
+                .ok_or(KernelError::Ipc(IpcError::EndpointNotFound))?;
+            if !ep.open {
+                return Err(KernelError::Ipc(IpcError::EndpointClosed));
+            }
+            if !ep.is_domain_permitted(proc_domain) {
+                return Err(KernelError::Ipc(IpcError::CrossDomainDenied));
+            }
+            ep_epochs[i] = ep.epoch;
+        }
 
         let (authority, cspace) = self.runtime.authority_and_cspace_mut(req.pid, req.epoch)?;
         let resume = construct_address_space_with_staging(
@@ -190,6 +223,16 @@ impl<const MAX_PROCS: usize> KernelCoordinator<MAX_PROCS> {
             staging,
             cspace,
         )?;
+
+        // Stamp every wired IPC endpoint capability in `cspace` with its exact live
+        // `ep.epoch` (preserving slot indices written into StartRecord/auxv without
+        // disturbing non-endpoint authority caps sharing a numeric subject ID).
+        let ep_class = CapClass::ENDPOINT_SEND.union(CapClass::ENDPOINT_RECV);
+        for (&ep_id, &ep_epoch) in req.ipc_endpoints.iter().zip(ep_epochs.iter()) {
+            if ep_epoch != req.epoch {
+                cspace.rebind_authority_class_epoch(authority, ep_id.0, ep_class, ep_epoch);
+            }
+        }
 
         let exec = self
             .memory

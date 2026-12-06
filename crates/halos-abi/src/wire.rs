@@ -15,7 +15,7 @@ use crate::event::{
     ProposeTeardown, ResourceBudget, SentinelFaultEvent, StartProgram, TopologyRequest,
 };
 use crate::memory::{HandleKind, Protection, RegionAttrs, StartHandle, StartRecord};
-use crate::syscall::{MAX_TRACE_ARGS, TraceLevel, TraceRecord};
+use crate::syscall::{MAX_TRACE_ARGS, ProcessSnapshotRecord, TraceLevel, TraceRecord};
 use crate::types::{
     CapSlot, Capability, DomainId, EndpointId, Epoch, GroupId, MAX_START_HANDLES, PhysFrame,
     ProcessId, RegionId,
@@ -23,9 +23,9 @@ use crate::types::{
 
 #[cfg(feature = "manifest")]
 use crate::privileged::{
-    BerthCommand, BerthEvent, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError,
-    ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind, RuneMode, Segment,
-    SegmentPerms, StackRequest, TlsTemplate,
+    BerthCommand, BerthEvent, BerthParseReq, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS,
+    ManifestBuf, ParseError, ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind,
+    RuneMode, Segment, SegmentPerms, StackRequest, TlsTemplate,
 };
 #[cfg(feature = "kernel-cmd")]
 use crate::privileged::{
@@ -474,6 +474,28 @@ impl WireCodec for StartRecord {
 
 // ── Syscall / Trace types ──
 
+impl WireCodec for ProcessSnapshotRecord {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        self.pid.encode(w)?;
+        self.epoch.encode(w)?;
+        self.domain.encode(w)?;
+        w.write_u32(self.state)?;
+        w.write_u32(self.priority)?;
+        w.write_u64(self.entry_endpoint)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            pid: ProcessId::decode(r)?,
+            epoch: Epoch::decode(r)?,
+            domain: DomainId::decode(r)?,
+            state: r.read_u32()?,
+            priority: r.read_u32()?,
+            entry_endpoint: r.read_u64()?,
+        })
+    }
+}
+
 impl_u32_enum_codec!(TraceLevel);
 
 impl WireCodec for TraceRecord {
@@ -886,27 +908,28 @@ mod manifest_codecs {
         }
 
         fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-            let pid = ProcessId::decode(r)?;
-            let epoch = Epoch::decode(r)?;
-            let abi = ProgramAbi::decode(r)?;
-            let entry_point = r.read_u64()?;
-            let mut segments = [Segment::EMPTY; MAX_SEGMENTS];
-            let segment_count = r.read_bounded_array(&mut segments)?;
-            let mut relocations = [Relocation::EMPTY; MAX_RELOCATIONS];
-            let relocation_count = r.read_bounded_array(&mut relocations)?;
-            let stack = StackRequest::decode(r)?;
-            let tls = r.read_option()?;
+            let mut out = Self::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+            out.decode_into(r)?;
+            Ok(out)
+        }
+    }
+
+    impl WireCodec for BerthParseReq {
+        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+            self.pid.encode(w)?;
+            self.epoch.encode(w)?;
+            self.img_cap_slot.encode(w)?;
+            w.write_u32(self.reply_ep_slot)?;
+            w.write_u32(self.flags)
+        }
+
+        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
             Ok(Self {
-                pid,
-                epoch,
-                abi,
-                entry_point,
-                segments,
-                segment_count,
-                relocations,
-                relocation_count,
-                stack,
-                tls,
+                pid: ProcessId::decode(r)?,
+                epoch: Epoch::decode(r)?,
+                img_cap_slot: CapSlot::decode(r)?,
+                reply_ep_slot: r.read_u32()?,
+                flags: r.read_u32()?,
             })
         }
     }

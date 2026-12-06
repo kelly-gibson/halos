@@ -75,7 +75,7 @@ pub fn lookup_fixup(fault_rip: u64) -> Option<u64> {
 /// Strictly validate `[user_va, user_va + len)` against canonical user bounds
 /// `[USER_VA_MIN, halos_abi::USER_VA_LIMIT)` with overflow checking.
 #[inline]
-fn validate_user_range(user_va: u64, len: usize) -> Result<(), UaccessError> {
+pub fn validate_user_range(user_va: u64, len: usize) -> Result<(), UaccessError> {
     let len_u64 = len as u64;
     let end = user_va
         .checked_add(len_u64)

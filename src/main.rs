@@ -30,14 +30,20 @@ pub fn pvh_boot_info() -> Option<PvhBootInfo> {
     unsafe { PvhBootInfo::from_phys_addr(phys).ok() }
 }
 
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    serial::serial_panic_write(format_args!("[PANIC] {}\n", info));
+/// Unconditionally terminate boot on fatal error: signal QEMU failure,
+/// mask interrupts, and halt forever (never falls through to `Success`).
+fn fail_boot() -> ! {
     exit_qemu(QemuExitCode::Failed);
     x86_64::instructions::interrupts::disable();
     loop {
         x86_64::instructions::hlt();
     }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    serial::serial_panic_write(format_args!("[PANIC] {}\n", info));
+    fail_boot()
 }
 
 /// 64-bit Rust entry point reached from `_pvh_start32 -> _pvh_start64` (Xen HVM/PVH Direct Boot ABI).
@@ -58,7 +64,7 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 boot_info.rsdp_paddr,
                 halos_rt::FRAME_SIZE,
             );
-            let (hw, _phys_alloc) = arch::init(&boot_info);
+            let (hw, phys_alloc) = arch::init(&boot_info);
             serial_println!(
                 "x86_64 HW bring-up OK (higher-half CR3={:#x}, PML4[0] dropped, 4K W^X+guard active, NXE+WP+SCE+FPU+GDT+TSS+IDT, LAPIC id={} @ {:#x}, entropy={:?}, phys_free={}/{} frames)",
                 hw.boot_cr3_phys,
@@ -68,13 +74,36 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 hw.free_phys_frames,
                 hw.total_phys_frames,
             );
+            match boot::modules::init_boot_modules(&boot_info) {
+                Ok(mods) => {
+                    if !mods.is_empty() {
+                        serial_println!(
+                            "BootModuleRegistry OK ({} BLAKE3-verified entries)",
+                            mods.len(),
+                        );
+                        #[cfg(not(test))]
+                        if let Err(msg) = kernel::init::run_init_system(phys_alloc) {
+                            serial_println!("ERROR: kernel Init system failed: {}", msg);
+                            fail_boot();
+                        }
+                    }
+                }
+                Err(err) => {
+                    serial_println!(
+                        "ERROR: PVH boot module bundle verification failed: {:?}",
+                        err
+                    );
+                    fail_boot();
+                }
+            }
+            let _ = phys_alloc;
         }
         None => {
             serial_println!(
                 "ERROR: invalid or missing PVH hvm_start_info at {:#x}",
                 start_info_phys
             );
-            exit_qemu(QemuExitCode::Failed);
+            fail_boot();
         }
     }
 

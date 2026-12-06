@@ -106,8 +106,8 @@ fn make_waker(bank: u8, slot: usize) -> Waker {
 /// EXEC-MODEL §5.5).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum RecvOutcome {
-    /// A message of `bytes` length was written into the caller's buffer.
-    Received(usize),
+    /// A message with IPC `tag` and `len` payload bytes was written into the caller's buffer.
+    Received { tag: u32, len: usize },
     /// No message was ready (`SyscallStatus::WouldBlock`); returned only for
     /// [`RecvMode::NonBlocking`].
     WouldBlock,
@@ -139,14 +139,16 @@ pub trait EndpointPoller {
 
 /// Blocking receive helper for stackful programs over the shared
 /// [`EndpointPoller`] trampoline (EXEC-MODEL §5.5).
+///
+/// On success returns `Ok((tag, bytes_copied))`.
 #[inline]
 pub fn endpoint_recv_blocking<P: EndpointPoller + ?Sized>(
     poller: &P,
     slot: CapSlot,
     buf: &mut [u8],
-) -> Result<usize, SyscallStatus> {
+) -> Result<(u32, usize), SyscallStatus> {
     match poller.endpoint_recv(slot, RecvMode::Blocking, buf) {
-        RecvOutcome::Received(n) => Ok(n),
+        RecvOutcome::Received { tag, len } => Ok((tag, len)),
         RecvOutcome::WouldBlock => Err(SyscallStatus::WouldBlock),
         RecvOutcome::Error(status) => Err(status),
     }
@@ -184,7 +186,7 @@ impl<'p, 'b, P: EndpointPoller + ?Sized> EndpointRecvFuture<'p, 'b, P> {
 }
 
 impl<P: EndpointPoller + ?Sized> Future for EndpointRecvFuture<'_, '_, P> {
-    type Output = Result<usize, SyscallStatus>;
+    type Output = Result<(u32, usize), SyscallStatus>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -197,9 +199,9 @@ impl<P: EndpointPoller + ?Sized> Future for EndpointRecvFuture<'_, '_, P> {
             .poller
             .endpoint_recv(this.slot, RecvMode::NonBlocking, this.buf)
         {
-            RecvOutcome::Received(n) => {
+            RecvOutcome::Received { tag, len } => {
                 this.completed = true;
-                Poll::Ready(Ok(n))
+                Poll::Ready(Ok((tag, len)))
             }
             RecvOutcome::WouldBlock => {
                 this.poller.register_waker(this.slot, cx.waker());
@@ -414,11 +416,13 @@ mod tests {
     use std::collections::VecDeque;
     use std::vec::Vec;
 
+    type MockMsgQueue = RefCell<VecDeque<(u32, Vec<u8>)>>;
+
     /// Deterministic in-memory mock implementing [`EndpointPoller`] over fixed
     /// CSpace slots with per-slot message queues, stored wakers, and optional
     /// injected error status.
     struct MockEndpointHub<const SLOTS: usize> {
-        queues: [RefCell<VecDeque<Vec<u8>>>; SLOTS],
+        queues: [MockMsgQueue; SLOTS],
         wakers: [RefCell<Option<Waker>>; SLOTS],
         injected_err: [Cell<Option<SyscallStatus>>; SLOTS],
         nonblocking_polls: [Cell<usize>; SLOTS],
@@ -437,8 +441,14 @@ mod tests {
         }
 
         fn deliver(&self, slot: CapSlot, payload: &[u8]) {
+            self.deliver_tagged(slot, 0, payload);
+        }
+
+        fn deliver_tagged(&self, slot: CapSlot, tag: u32, payload: &[u8]) {
             let idx = slot.0 as usize;
-            self.queues[idx].borrow_mut().push_back(payload.to_vec());
+            self.queues[idx]
+                .borrow_mut()
+                .push_back((tag, payload.to_vec()));
             if let Some(waker) = self.wakers[idx].borrow_mut().take() {
                 waker.wake();
             }
@@ -477,10 +487,10 @@ mod tests {
                 return RecvOutcome::Error(err);
             }
 
-            if let Some(msg) = self.queues[idx].borrow_mut().pop_front() {
+            if let Some((tag, msg)) = self.queues[idx].borrow_mut().pop_front() {
                 let n = msg.len().min(buf.len());
                 buf[..n].copy_from_slice(&msg[..n]);
-                RecvOutcome::Received(n)
+                RecvOutcome::Received { tag, len: n }
             } else {
                 RecvOutcome::WouldBlock
             }
@@ -503,11 +513,13 @@ mod tests {
             stage.set(1);
 
             let mut buf = [0u8; 16];
-            let n1 = endpoint_recv(&hub, ep, &mut buf).await.expect("first msg");
+            let (t1, n1) = endpoint_recv(&hub, ep, &mut buf).await.expect("first msg");
+            assert_eq!(t1, 0x101);
             let v1 = u32::from_le_bytes(buf[..n1].try_into().unwrap());
             stage.set(2);
 
-            let n2 = endpoint_recv(&hub, ep, &mut buf).await.expect("second msg");
+            let (t2, n2) = endpoint_recv(&hub, ep, &mut buf).await.expect("second msg");
+            assert_eq!(t2, 0x202);
             let v2 = u32::from_le_bytes(buf[..n2].try_into().unwrap());
             sum.set(v1 + v2);
             stage.set(3);
@@ -527,14 +539,14 @@ mod tests {
         assert_eq!(reactor.run_until_stalled(), 0);
 
         // Deliver first message -> wakes task -> consumes msg 1 -> parks on msg 2.
-        hub.deliver(ep, &17u32.to_le_bytes());
+        hub.deliver_tagged(ep, 0x101, &17u32.to_le_bytes());
         assert_eq!(reactor.run_until_stalled(), 1);
         assert_eq!(stage.get(), 2);
         assert_eq!(hub.nonblocking_poll_count(ep), 3); // 1 ready + 1 WouldBlock on 2nd recv
         assert_eq!(reactor.active_tasks(), 1);
 
         // Deliver second message -> wakes task -> completes state machine.
-        hub.deliver(ep, &25u32.to_le_bytes());
+        hub.deliver_tagged(ep, 0x202, &25u32.to_le_bytes());
         assert_eq!(reactor.run_until_stalled(), 1);
         assert_eq!(stage.get(), 3);
         assert_eq!(sum.get(), 42);
@@ -551,7 +563,7 @@ mod tests {
 
         let task_a = pin!(async {
             let mut buf = [0u8; 8];
-            let n = EndpointRecvFuture::new(&hub, ep_a, &mut buf)
+            let (_tag, n) = EndpointRecvFuture::new(&hub, ep_a, &mut buf)
                 .await
                 .unwrap();
             assert_eq!(&buf[..n], b"alpha");
@@ -559,7 +571,7 @@ mod tests {
         });
         let task_b = pin!(async {
             let mut buf = [0u8; 8];
-            let n = EndpointRecvFuture::new(&hub, ep_b, &mut buf)
+            let (_tag, n) = EndpointRecvFuture::new(&hub, ep_b, &mut buf)
                 .await
                 .unwrap();
             assert_eq!(&buf[..n], b"beta");
@@ -614,9 +626,10 @@ mod tests {
         assert!(reactor.is_idle());
 
         // Blocking helper for stackful callers uses RecvMode::Blocking.
-        hub.deliver(ep, b"sync");
+        hub.deliver_tagged(ep, 0x55, b"sync");
         let mut buf = [0u8; 8];
-        let n = endpoint_recv_blocking(&hub, ep, &mut buf).expect("blocking recv");
+        let (tag, n) = endpoint_recv_blocking(&hub, ep, &mut buf).expect("blocking recv");
+        assert_eq!(tag, 0x55);
         assert_eq!(&buf[..n], b"sync");
         assert_eq!(hub.blocking_poll_count(ep), 1);
     }

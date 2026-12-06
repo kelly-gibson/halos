@@ -330,8 +330,11 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
         seal_phys_range(mm_start, mm_len);
         let (modlist_start, modlist_len) = boot.modlist_phys_range;
         seal_phys_range(modlist_start, modlist_len);
+        let (cmd_start, cmd_len) = boot.cmdline_phys_range;
+        seal_phys_range(cmd_start, cmd_len);
         for m in boot.modules() {
             seal_phys_range(m.phys_start, m.len);
+            seal_phys_range(m.cmdline_phys_range.0, m.cmdline_phys_range.1);
         }
 
         // Belt-and-suspenders: explicitly seal the kernel physical range.

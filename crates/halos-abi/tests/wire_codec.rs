@@ -661,3 +661,104 @@ mod kernel_cmd_wire_tests {
         );
     }
 }
+
+#[cfg(feature = "manifest")]
+mod zero_stack_and_snapshot_codecs {
+    use super::*;
+    use halos_abi::privileged::{
+        BERTH_PARSE_REQ_WIRE_SIZE, BerthEvent, BerthParseReq, DecodedBerthEvent, ImageParsed,
+        ManifestBuf, ParseError, ParseFailed, ProgramAbi, Segment, SegmentPerms,
+    };
+    use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord};
+    use halos_abi::{CapSlot, DomainId};
+
+    #[test]
+    fn process_snapshot_record_and_berth_parse_req_round_trip() {
+        let mut buf = [0u8; 64];
+        let snap = ProcessSnapshotRecord {
+            pid: ProcessId(3),
+            epoch: Epoch(2),
+            domain: DomainId(3),
+            state: 2,
+            priority: 32,
+            entry_endpoint: 30,
+        };
+        let n = snap.encode_to_slice(&mut buf).unwrap();
+        assert_eq!(n, PROCESS_SNAPSHOT_WIRE_SIZE);
+        assert_round_trip_and_truncation(&snap, &mut buf);
+
+        let req = BerthParseReq {
+            pid: ProcessId(9),
+            epoch: Epoch(1),
+            img_cap_slot: CapSlot(4),
+            reply_ep_slot: 0,
+            flags: 1,
+        };
+        let m = req.encode_to_slice(&mut buf).unwrap();
+        assert_eq!(m, BERTH_PARSE_REQ_WIRE_SIZE);
+        assert_round_trip_and_truncation(&req, &mut buf);
+    }
+
+    #[test]
+    fn manifest_and_berth_event_decode_into_zero_stack() {
+        let mut manifest = ManifestBuf::new(
+            ProcessId(7),
+            Epoch(2),
+            ProgramAbi::HalosNative {
+                root_frame_size: 64,
+                initial_state: 0,
+            },
+            0x40_1000,
+        );
+        manifest
+            .push_segment(Segment {
+                virt_addr: 0x40_1000,
+                file_size: 128,
+                mem_size: 128,
+                source_offset: 0,
+                perms: SegmentPerms::ReadExecute,
+            })
+            .unwrap();
+
+        let mut wire = [0u8; 512];
+        let mlen = manifest.encode_to_slice(&mut wire).unwrap();
+        let mut decoded_m =
+            ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+        decoded_m.decode_exact_into(&wire[..mlen]).unwrap();
+        assert_eq!(decoded_m, manifest);
+        assert_eq!(
+            decoded_m.decode_exact_into(&wire[..mlen + 1]),
+            Err(WireError::TrailingBytes(1))
+        );
+
+        let ev_ok = BerthEvent::ImageParsed(ImageParsed {
+            pid: ProcessId(7),
+            epoch: Epoch(2),
+            manifest,
+        });
+        let elen = ev_ok.encode_to_slice(&mut wire).unwrap();
+        let mut out_m =
+            ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+        assert_eq!(
+            BerthEvent::decode_exact_into(&wire[..elen], &mut out_m).unwrap(),
+            DecodedBerthEvent::ImageParsed {
+                pid: ProcessId(7),
+                epoch: Epoch(2),
+            }
+        );
+        assert_eq!(out_m, manifest);
+
+        let failed = ParseFailed {
+            pid: ProcessId(99),
+            epoch: Epoch(1),
+            reason: ParseError::ResourceExhaustion,
+        };
+        let mut w = WireWriter::new(&mut wire);
+        BerthEvent::encode_parse_failed(&mut w, &failed).unwrap();
+        let flen = w.pos();
+        assert_eq!(
+            BerthEvent::decode_exact_into(&wire[..flen], &mut out_m).unwrap(),
+            DecodedBerthEvent::ParseFailed(failed)
+        );
+    }
+}

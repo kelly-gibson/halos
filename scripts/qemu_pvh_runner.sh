@@ -16,9 +16,15 @@ if [ "${HALOS_NO_KVM:-0}" != "1" ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; then
   CPU="host"
 fi
 
+EXTRA_ARGS=()
+if [ -n "${HALOS_INITRD:-}" ]; then
+  EXTRA_ARGS+=(-initrd "$HALOS_INITRD")
+fi
+
 set +e
 timeout "${TIMEOUT_S}" qemu-system-x86_64 \
   -kernel "$KERNEL_ELF" \
+  "${EXTRA_ARGS[@]}" \
   -machine "q35,accel=${ACCEL}" \
   -cpu "${CPU}" \
   -m "${MEM_MB}M" \
