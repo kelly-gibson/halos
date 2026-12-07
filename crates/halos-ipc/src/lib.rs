@@ -1,23 +1,27 @@
-//! HALOS v0.5.0 Kernel IPC, `ProcessTable`, Stackless Proactive Poll Driver,
-//! Scheduler Wait-Queue, and Overwriting Audit Ring (`halos-ipc`).
+//! HALOS v0.6.0 Kernel IPC, Live `DomainTable`, Generational `EndpointTable`
+//! & `ProcessTable`, `LeaseUntilReply` Auto-Revocation, O(1) `BitmapRunQueue`
+//! Scheduler, and Overwriting Audit Ring (`halos-ipc`).
 //!
-//! Zero-dependency (beyond `halos-abi` and `halos-cap`), `#![no_std]`,
-//! `#![forbid(unsafe_code)]`, zero-allocation kernel runtime crate implementing:
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero external crates,
+//! zero-allocation, and zero dependency on `halos-rt` (`SENTINEL-SPEC-v0_6_0.md`,
+//! `HALOS-MEMORY-SPEC-v0_6_0.md`, `ARCH-QA-LOG QA-003, QA-004, QA-006, QA-007`):
 //!
-//! - **Bounded Overwriting `AuditRing<T, CAP>`** (`audit`, `SENTINEL §4.4, §8`):
+//! - **Bounded Overwriting `AuditRing<T, CAP>`** (`audit`):
 //!   `const fn` power-of-two ring with hardened `u64` counters and
 //!   oldest-to-newest draining.
-//! - **Bounded Copy-Only IPC `EndpointTable`** (`endpoint`, `SENTINEL §5.3.1, §5.6`):
-//!   capability-validated, domain-scoped, copy-only message passing with single
-//!   blocking/non-blocking `recv`, deterministic `(Priority, enqueue_seq)`
-//!   waiter selection, and leak-free endpoint/domain teardown.
-//! - **Kernel `ProcessTable`, O(1) `BitmapRunQueue`, & Stackless Poll Driver**
-//!   (`scheduler`, `EXEC-MODEL §4.2–§4.4`, `SENTINEL §5.3, §6.2–§6.3`):
-//!   shell-first process lifecycle, 64-level O(1) bitmap queue scheduling with
-//!   strict per-level FIFO round-robin, unconditional proactive state-0 poll on
-//!   stackless activation, immediate fault isolation with exact-once
-//!   `KernelEvent::Fault`, in-place `CSpace` rebinding, read-only process table
-//!   snapshots, and bidirectional cross-table invariant auditing.
+//! - **Bounded Copy-Only IPC `EndpointTable`** (`endpoint`):
+//!   MAC-free generational [`halos_cap::EndpointHandle`] validation, live
+//!   [`halos_cap::DomainTable`] checks, canonical 40-byte [`halos_abi::RecvMeta`],
+//!   queued [`halos_cap::InFlightCapTransfer`] with two-phase ceiling enforcement
+//!   and HoL-DoS prevention (`QA-007`), deterministic `(Priority, enqueue_seq)`
+//!   waiter selection, and leak-free [`halos_cap::CapReclaimer`] teardown.
+//! - **Kernel `ProcessTable`, O(1) `BitmapRunQueue`, & `KernelRuntime`** (`scheduler`):
+//!   shell-first process lifecycle, atomic `SlotMutation` capability rebinding
+//!   preserving `CapSlot(0)` `HEAP`, automatic `LeaseUntilReply` revocation on
+//!   reply/fault/exit/destroy, `DomainTable::revoke_subtree` cascading teardown,
+//!   unconditional stackless proactive state-0 poll + `QuiescentAwait` (`PollPark`),
+//!   exact-once `KernelEvent` delivery, 40-byte `ProcessSnapshotRecord` snapshots,
+//!   and bidirectional cross-table invariant auditing.
 
 #![no_std]
 #![forbid(unsafe_code)]

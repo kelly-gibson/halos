@@ -1,38 +1,44 @@
-//! Minimal Ring-0 HTrace observability engine (`HTRACE-SPEC v0.5.0`).
+//! Minimal Ring-0 HTrace observability engine (`HTRACE-SPEC-v0_6_0.md §4.2`, `QA-009`).
 //!
 //! # Invariants
 //! - **Zero dynamic allocation:** Static `.bss` `[PerCpuTraceRing<64>; MAX_CPUS]`
-//!   and fixed-capacity per-consumer cursor table (`leaked_frames == 0`).
+//!   and fixed-capacity `TraceSessionTable` (`leaked_frames == 0`).
 //! - **Strict hardware W^X preserved:** Zero runtime `.text` patching; static
 //!   probe sites check [`HTRACE_ENABLED_MASK`] with `Ordering::Relaxed` (default
 //!   `0` at boot -> single predicted not-taken branch).
-//! - **Zero Ring-0 bytecode execution:** Ring 0 only records 64-byte binary
-//!   [`ProbeEvent`] records and performs scope-confined drains into Ring 3.
-//! - **Non-destructive multi-consumer reads:** Each `(pid, epoch, cap_slot)`
-//!   consumer registers its per-CPU monotonic read cursors at capability grant
-//!   time (seeded to [`snapshot_write_seqs`]) and fails closed on missing cursor
-//!   entries, guaranteeing that destroyed/rebound/reused PIDs can never observe
-//!   pre-grant or revoked-window ring events.
+//! - **Capability-Owned Sessions:** Every `KernelCap::TraceSession` linearly owns
+//!   an unforgeable [`TraceSessionHandle`] minted by `TraceSessionTable`'s private
+//!   [`TableMinter<TraceSessionTag>`]. Revocation, rebind, or teardown invokes
+//!   [`destroy_session`] synchronously via `CapReclaimer::reclaim_trace_session`,
+//!   recomputing [`HTRACE_ENABLED_MASK`] so disabled sessions stop probe emission.
+//! - **40-Byte `TraceSessionStatus` (`QA-009`):** `TRACE_SESSION_CONFIGURE`
+//!   writes the canonical 40-byte snapshot to user memory BEFORE mutating the
+//!   active provider mask, ensuring zero side effects on bad user pointers.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use halos_abi::{CapSlot, Epoch, ProcessId, SyscallStatus, TraceScope};
-use halos_ipc::MAX_PROCESSES;
+use halos_abi::{NonZeroEpoch, SyscallStatus, TraceScope};
+use halos_cap::{CapError, TableMinter, TraceSessionHandle, TraceSessionTag};
 use halos_trace::{
-    DrainStats, PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider, TraceStatus,
+    DrainStats, PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider,
+    TraceSessionStatus,
 };
 
 use crate::arch::acpi::MAX_CPUS;
-use crate::arch::{idt, smp, uaccess};
+use crate::arch::uaccess::{self, ValidatedCallerRange};
+use crate::arch::{self, idt, smp};
 use crate::serial::IrqSpinLock;
 
 /// Fixed per-CPU seqlock ring capacity (power of two; 64 × 64 B = 4 KiB payload/CPU).
 pub const HTRACE_RING_SLOTS: usize = 64;
 
+/// Maximum concurrently open capability-owned HTrace sessions.
+pub const MAX_TRACE_SESSIONS: usize = 32;
+
 /// Maximum events staged per Ring-0 -> Ring-3 copy chunk (4 KiB static scratch).
 const DRAIN_CHUNK_EVENTS: usize = 64;
 
-/// Hard upper bound on events drained in a single `TRACE_DRAIN` syscall
+/// Hard upper bound on events drained in a single `TRACE_SESSION_DRAIN` syscall
 /// (`MAX_CPUS * HTRACE_RING_SLOTS`), preventing concurrent producers from
 /// keeping Ring 0 spinning indefinitely.
 const MAX_DRAIN_EVENTS_PER_CALL: usize = MAX_CPUS * HTRACE_RING_SLOTS;
@@ -42,36 +48,63 @@ static HTRACE_RINGS: [PerCpuTraceRing<HTRACE_RING_SLOTS>; MAX_CPUS] =
     [const { PerCpuTraceRing::new() }; MAX_CPUS];
 
 /// Global atomic provider enable bitmask (`0` at boot = all providers disabled).
+/// Equals the bitwise OR of all active sessions' `provider_mask`s (or test overrides).
 static HTRACE_ENABLED_MASK: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Copy, Clone, Debug)]
-struct ConsumerCursor {
-    pid: ProcessId,
-    epoch: Epoch,
-    cap_slot: CapSlot,
+struct TraceSessionEntry {
+    handle: TraceSessionHandle,
+    scope: TraceScope,
+    provider_mask: u32,
     cursors: [u64; MAX_CPUS],
+    base_emitted: u64,
+    total_missed: u64,
 }
 
-/// Fixed-capacity per-consumer cursor table (touched only on grant/rebind/drain/teardown).
-static CONSUMER_CURSORS: IrqSpinLock<[Option<ConsumerCursor>; MAX_PROCESSES]> =
-    IrqSpinLock::new([None; MAX_PROCESSES]);
+struct TraceSessionTable {
+    slots: [Option<TraceSessionEntry>; MAX_TRACE_SESSIONS],
+    minter: TableMinter<TraceSessionTag>,
+    next_epoch: u64,
+}
 
-/// Single 4 KiB static kernel scratch buffer for zero-stack-bloat `TRACE_DRAIN`
-/// wire marshalling (eliminates dual event+wire buffers and nested locks).
+impl TraceSessionTable {
+    const fn new() -> Self {
+        Self {
+            slots: [None; MAX_TRACE_SESSIONS],
+            minter: TableMinter::new(),
+            next_epoch: 1,
+        }
+    }
+
+    fn recompute_enabled_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        for entry in self.slots.iter().flatten() {
+            mask |= entry.provider_mask;
+        }
+        HTRACE_ENABLED_MASK.store(mask, Ordering::Release);
+        mask
+    }
+}
+
+static TRACE_SESSIONS: IrqSpinLock<TraceSessionTable> = IrqSpinLock::new(TraceSessionTable::new());
+
+/// Single 4 KiB static kernel scratch buffer for zero-stack-bloat `TRACE_SESSION_DRAIN`
+/// wire marshalling.
 static DRAIN_WIRE_SCRATCH: IrqSpinLock<[u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE]> =
     IrqSpinLock::new([0u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE]);
 
-/// Parameters for a Ring-3 `cap_invoke::TRACE_DRAIN` copy-out request.
+/// Parameters for a Ring-3 `cap_invoke::TRACE_SESSION_DRAIN` copy-out request.
+///
+/// Both `dst_range` and optional `out_missed_range` MUST be validated non-MMIO,
+/// non-Guard [`ValidatedCallerRange`] witnesses constructed against the caller's
+/// `ProcessMemory.regions`.
 #[derive(Copy, Clone, Debug)]
 pub struct TraceDrainRequest {
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub cap_slot: CapSlot,
+    pub session: TraceSessionHandle,
     pub scope: TraceScope,
-    pub dst_ptr: u64,
-    pub dst_cap_bytes: usize,
+    pub dst_range: ValidatedCallerRange,
     pub max_events: usize,
-    pub out_missed_ptr: u64,
+    pub out_missed_range: Option<ValidatedCallerRange>,
 }
 
 /// Fast-path relaxed check for whether any provider in `provider` is enabled.
@@ -86,7 +119,7 @@ pub fn enabled_mask() -> ProbeProvider {
     ProbeProvider::from_bits_truncate(HTRACE_ENABLED_MASK.load(Ordering::Acquire))
 }
 
-/// Atomically replace the global [`ProbeProvider`] bitmask and return the active mask.
+/// Atomically replace the global [`ProbeProvider`] bitmask (for tests/teardown reset).
 #[inline]
 pub fn set_enabled_mask(mask: ProbeProvider) -> ProbeProvider {
     HTRACE_ENABLED_MASK.store(mask.bits(), Ordering::Release);
@@ -105,8 +138,19 @@ fn cpu_is_active(cpu: usize) -> bool {
     cpu == 0 || smp::is_cpu_online(cpu)
 }
 
-/// Snapshot current per-CPU `write_seq` watermarks across all online cores
-/// (handles sparse SMP AP bring-up cleanly).
+/// Sum of per-CPU `write_seq` counters across all active CPUs.
+fn total_ring_emitted() -> u64 {
+    let bound = discovered_cpu_bound();
+    let mut total = 0u64;
+    for (c, ring) in HTRACE_RINGS.iter().enumerate().take(bound) {
+        if cpu_is_active(c) {
+            total = total.saturating_add(ring.write_seq());
+        }
+    }
+    total
+}
+
+/// Snapshot current per-CPU `write_seq` watermarks across all online cores.
 pub fn snapshot_write_seqs() -> [u64; MAX_CPUS] {
     let mut seqs = [0u64; MAX_CPUS];
     let bound = discovered_cpu_bound();
@@ -118,43 +162,115 @@ pub fn snapshot_write_seqs() -> [u64; MAX_CPUS] {
     seqs
 }
 
-/// Build the 24-byte [`TraceStatus`] snapshot returned by `cap_invoke::TRACE_CONFIGURE`.
-pub fn status() -> TraceStatus {
-    let bound = discovered_cpu_bound();
-    let mut total_emitted = 0u64;
-    for (c, ring) in HTRACE_RINGS.iter().enumerate().take(bound) {
-        if cpu_is_active(c) {
-            total_emitted = total_emitted.saturating_add(ring.write_seq());
-        }
+/// Create a fresh capability-owned HTrace session seeded to [`snapshot_write_seqs`],
+/// returning its unforgeable [`TraceSessionHandle`].
+pub fn create_session(scope: TraceScope) -> Result<TraceSessionHandle, CapError> {
+    let seeded = snapshot_write_seqs();
+    let base_emitted = total_ring_emitted();
+    let mut table = TRACE_SESSIONS.lock();
+    let Some(idx) = table.slots.iter().position(|s| s.is_none()) else {
+        return Err(CapError::CSpaceFull);
+    };
+    let Some(epoch) = NonZeroEpoch::new(table.next_epoch) else {
+        return Err(CapError::InvalidGrantSpec);
+    };
+    table.next_epoch = table.next_epoch.saturating_add(1);
+    let handle = table.minter.mint(idx as u16, epoch);
+    table.slots[idx] = Some(TraceSessionEntry {
+        handle,
+        scope,
+        provider_mask: 0,
+        cursors: seeded,
+        base_emitted,
+        total_missed: 0,
+    });
+    Ok(handle)
+}
+
+/// Destroy an owned HTrace session (invoked synchronously from
+/// `CapReclaimer::reclaim_trace_session`), freeing its slot and recomputing
+/// [`HTRACE_ENABLED_MASK`] from all remaining live sessions.
+pub fn destroy_session(handle: TraceSessionHandle) {
+    let idx = handle.slot_index();
+    let mut table = TRACE_SESSIONS.lock();
+    if idx < MAX_TRACE_SESSIONS
+        && matches!(table.slots[idx], Some(entry) if entry.handle == handle)
+    {
+        table.slots[idx] = None;
+        let _ = table.recompute_enabled_mask();
     }
-    TraceStatus {
-        active_mask: enabled_mask().bits(),
-        online_cpus: smp::online_cpu_count().clamp(1, MAX_CPUS) as u32,
-        total_emitted,
-        ring_capacity_per_cpu: HTRACE_RING_SLOTS as u64,
+}
+
+/// Number of currently open capability-owned HTrace sessions (diagnostic/test helper).
+pub fn active_session_count() -> usize {
+    TRACE_SESSIONS
+        .lock()
+        .slots
+        .iter()
+        .filter(|s| s.is_some())
+        .count()
+}
+
+/// Build a canonical 40-byte [`TraceSessionStatus`] preview for `handle`,
+/// optionally projecting `preview_mask` without mutating state (`QA-009`).
+pub fn preview_session_status(
+    handle: TraceSessionHandle,
+    preview_mask: Option<ProbeProvider>,
+) -> Result<TraceSessionStatus, SyscallStatus> {
+    let idx = handle.slot_index();
+    let total_now = total_ring_emitted();
+    let online_cpus = smp::online_cpu_count().clamp(1, MAX_CPUS) as u32;
+    let table = TRACE_SESSIONS.lock();
+    let Some(entry) = table.slots.get(idx).and_then(|s| s.as_ref()) else {
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    if entry.handle != handle {
+        return Err(SyscallStatus::StaleEpoch);
     }
+    let mask = preview_mask.map_or(entry.provider_mask, |m| m.bits());
+    Ok(TraceSessionStatus {
+        session_provider_mask: mask,
+        online_cpus,
+        session_epoch: entry.handle.epoch().get(),
+        ring_slots_per_cpu: HTRACE_RING_SLOTS as u64,
+        total_emitted_session: total_now.saturating_sub(entry.base_emitted),
+        total_missed_session: entry.total_missed,
+    })
+}
+
+/// Commit `new_mask` to `handle` and recompute the global [`HTRACE_ENABLED_MASK`].
+pub fn commit_session_mask(
+    handle: TraceSessionHandle,
+    new_mask: ProbeProvider,
+) -> Result<u32, SyscallStatus> {
+    let idx = handle.slot_index();
+    let mut table = TRACE_SESSIONS.lock();
+    let Some(entry) = table.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    if entry.handle != handle {
+        return Err(SyscallStatus::StaleEpoch);
+    }
+    entry.provider_mask = new_mask.bits();
+    let _ = table.recompute_enabled_mask();
+    Ok(new_mask.bits())
 }
 
 /// Emit one 64-byte [`ProbeEvent`] into the local CPU's lock-free seqlock ring.
 ///
 /// Fast-path returns immediately via a single relaxed atomic load when the
-/// event's provider bit is disabled. When enabled, stamps the local core ID
-/// (`halos_rt::frame::core_id() % MAX_CPUS`) and `RDTSC` (if zero) and masks
-/// local IRQs around the wait-free `PerCpuTraceRing::push` so nested maskable
-/// IRQ probes on the same CPU can never interleave or deadlock.
+/// event's provider bit is disabled.
 ///
 /// # Non-Reentrancy Precondition
 /// Must **NOT** be called from non-maskable or fatal exception handlers (`NMI`,
-/// `#DF`, `#MC`), because `without_interrupts` only masks `RFLAGS.IF` and
-/// cannot prevent an NMI/`#DF`/`#MC` from preempting an in-progress
-/// single-producer [`PerCpuTraceRing::push`] on the same core.
+/// `#DF`, `#MC`).
 #[inline]
 pub fn emit_probe(mut event: ProbeEvent) {
     let prov_bits = event.provider as u32;
     if (HTRACE_ENABLED_MASK.load(Ordering::Relaxed) & prov_bits) == 0 {
         return;
     }
-    let cpu = halos_rt::frame::core_id() % MAX_CPUS;
+    let cpu = arch::core_id() % MAX_CPUS;
     event.cpu_id = cpu as u16;
     if event.timestamp_tsc == 0 {
         event.timestamp_tsc = idt::read_tsc();
@@ -166,11 +282,6 @@ pub fn emit_probe(mut event: ProbeEvent) {
 
 /// Non-destructively drain scope-filtered [`ProbeEvent`] records across all
 /// online CPUs using caller-owned monotonic `cursors`.
-///
-/// For `TraceScope::System`, reports the exact sum of overwritten ring slots.
-/// For non-`System` scopes (`TraceScope::Process` / `TraceScope::Domain`),
-/// reports `overwritten_missed = 0` so foreign-process event rates can never
-/// leak through a passive ring-wrap oracle.
 pub fn drain_with_cursors(
     cursors: &mut [u64; MAX_CPUS],
     scope: TraceScope,
@@ -235,248 +346,49 @@ fn drain_wire_with_cursors(
     total
 }
 
-/// Register a new consumer cursor for `(pid, epoch, cap_slot)` seeded to the
-/// current per-CPU `write_seq` watermarks at capability grant time.
-///
-/// Fails with [`SyscallStatus::CapacityExceeded`] when `CONSUMER_CURSORS` has
-/// no free slot (callers MUST roll back the `CSpace` insertion so every live
-/// `CSpaceKind::Trace` capability has an authoritative registered cursor).
-pub fn register_consumer_cursor(
-    pid: ProcessId,
-    epoch: Epoch,
-    cap_slot: CapSlot,
-) -> Result<(), SyscallStatus> {
-    let seeded = snapshot_write_seqs();
-    let mut table = CONSUMER_CURSORS.lock();
-    let mut free_idx = None;
-    for (idx, slot) in table.iter_mut().enumerate() {
-        match slot {
-            Some(c) if c.pid == pid && c.epoch == epoch && c.cap_slot == cap_slot => {
-                c.cursors = seeded;
-                return Ok(());
-            }
-            None if free_idx.is_none() => {
-                free_idx = Some(idx);
-            }
-            _ => {}
-        }
-    }
-    let Some(idx) = free_idx else {
-        return Err(SyscallStatus::CapacityExceeded);
+fn snapshot_session_cursors(
+    handle: TraceSessionHandle,
+    expected_scope: TraceScope,
+) -> Result<[u64; MAX_CPUS], SyscallStatus> {
+    let idx = handle.slot_index();
+    let table = TRACE_SESSIONS.lock();
+    let Some(entry) = table.slots.get(idx).and_then(|s| s.as_ref()) else {
+        return Err(SyscallStatus::InvalidCapability);
     };
-    table[idx] = Some(ConsumerCursor {
-        pid,
-        epoch,
-        cap_slot,
-        cursors: seeded,
-    });
-    Ok(())
+    if entry.handle != handle {
+        return Err(SyscallStatus::StaleEpoch);
+    }
+    if entry.scope != expected_scope {
+        return Err(SyscallStatus::PermissionDenied);
+    }
+    Ok(entry.cursors)
 }
 
-/// Check whether `CONSUMER_CURSORS` can accommodate `needed_slots` total cursor
-/// entries for `pid` (counting both `pid`'s existing entries and free slots).
-pub fn has_cursor_capacity_for(pid: ProcessId, needed_slots: usize) -> bool {
-    if needed_slots == 0 {
-        return true;
-    }
-    let table = CONSUMER_CURSORS.lock();
-    let mut available = 0usize;
-    for slot in table.iter() {
-        match slot {
-            None => available += 1,
-            Some(c) if c.pid == pid => available += 1,
-            _ => {}
-        }
-    }
-    available >= needed_slots
-}
-
-/// Atomically reconcile `pid`'s registered consumer cursors after
-/// `CreateProcess` or `RebindCapabilities`.
-///
-/// Each `(cap_slot, preserve)` entry specifies a live `CSpaceKind::Trace` slot
-/// under `new_epoch`:
-/// - `preserve == true`: carries over the existing cursor for `(pid, cap_slot)`
-///   if present (re-keyed to `new_epoch`), or seeds to [`snapshot_write_seqs`]
-///   if none existed.
-/// - `preserve == false`: seeds a fresh cursor to [`snapshot_write_seqs`].
-///
-/// Any prior cursor entries for `pid` not listed in `slots` are purged. If
-/// `slots.len()` exceeds available capacity, fails atomically with
-/// [`SyscallStatus::CapacityExceeded`] without mutating `CONSUMER_CURSORS`.
-pub fn reconcile_process_cursors(
-    pid: ProcessId,
-    new_epoch: Epoch,
-    slots: &[(CapSlot, bool)],
-) -> Result<(), SyscallStatus> {
-    let seeded = snapshot_write_seqs();
-    let mut table = CONSUMER_CURSORS.lock();
-
-    let mut available = 0usize;
-    for slot in table.iter() {
-        match slot {
-            None => available += 1,
-            Some(c) if c.pid == pid => available += 1,
-            _ => {}
-        }
-    }
-    if slots.len() > available {
-        return Err(SyscallStatus::CapacityExceeded);
-    }
-
-    let mut staged = [None; MAX_PROCESSES];
-    for (out_idx, &(cap_slot, preserve)) in slots.iter().enumerate() {
-        let cursors = if preserve {
-            table
-                .iter()
-                .flatten()
-                .find(|c| c.pid == pid && c.cap_slot == cap_slot)
-                .map_or(seeded, |c| c.cursors)
-        } else {
-            seeded
-        };
-        staged[out_idx] = Some(ConsumerCursor {
-            pid,
-            epoch: new_epoch,
-            cap_slot,
-            cursors,
-        });
-    }
-
-    for entry in table.iter_mut() {
-        if matches!(entry, Some(c) if c.pid == pid) {
-            *entry = None;
-        }
-    }
-
-    let mut next_free = 0usize;
-    for new_entry in staged.iter().take(slots.len()) {
-        while next_free < table.len() && table[next_free].is_some() {
-            next_free += 1;
-        }
-        if next_free < table.len() {
-            table[next_free] = *new_entry;
-            next_free += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Ensure every `CSpaceKind::Trace` slot in `slots` has a registered cursor for
-/// `(pid, epoch)`, preserving existing cursors and seeding newly installed ones
-/// to [`snapshot_write_seqs`].
-pub fn ensure_process_trace_cursors(
-    pid: ProcessId,
-    epoch: Epoch,
-    slots: &[CapSlot],
-) -> Result<(), SyscallStatus> {
-    if slots.is_empty() {
-        return Ok(());
-    }
-    let seeded = snapshot_write_seqs();
-    let mut table = CONSUMER_CURSORS.lock();
-
-    let mut missing = 0usize;
-    for &cap_slot in slots {
-        let exists = table
-            .iter()
-            .flatten()
-            .any(|c| c.pid == pid && c.epoch == epoch && c.cap_slot == cap_slot);
-        if !exists {
-            missing += 1;
-        }
-    }
-    if missing == 0 {
-        return Ok(());
-    }
-    let free_count = table.iter().filter(|s| s.is_none()).count();
-    if missing > free_count {
-        return Err(SyscallStatus::CapacityExceeded);
-    }
-
-    for &cap_slot in slots {
-        let exists = table
-            .iter()
-            .flatten()
-            .any(|c| c.pid == pid && c.epoch == epoch && c.cap_slot == cap_slot);
-        if !exists
-            && let Some(slot) = table.iter_mut().find(|s| s.is_none())
-        {
-            *slot = Some(ConsumerCursor {
-                pid,
-                epoch,
-                cap_slot,
-                cursors: seeded,
-            });
-        }
-    }
-    Ok(())
-}
-
-/// Clear all consumer cursors associated with `pid` (called on process
-/// destruction so reused PIDs never inherit cursors or consume table slots).
-pub fn reset_process_cursors(pid: ProcessId) {
-    let mut table = CONSUMER_CURSORS.lock();
-    for slot in table.iter_mut() {
-        if matches!(slot, Some(c) if c.pid == pid) {
-            *slot = None;
-        }
-    }
-}
-
-/// Count of currently active registered consumer cursors (diagnostic/test helper).
-pub fn registered_cursor_count() -> usize {
-    CONSUMER_CURSORS
-        .lock()
-        .iter()
-        .filter(|s| s.is_some())
-        .count()
-}
-
-fn snapshot_consumer_cursors(
-    pid: ProcessId,
-    epoch: Epoch,
-    cap_slot: CapSlot,
-) -> Option<[u64; MAX_CPUS]> {
-    let table = CONSUMER_CURSORS.lock();
-    for entry in table.iter().flatten() {
-        if entry.pid == pid && entry.epoch == epoch && entry.cap_slot == cap_slot {
-            return Some(entry.cursors);
-        }
-    }
-    None
-}
-
-fn commit_consumer_cursors(
-    pid: ProcessId,
-    epoch: Epoch,
-    cap_slot: CapSlot,
+fn commit_session_cursors(
+    handle: TraceSessionHandle,
     cursors: [u64; MAX_CPUS],
+    missed_delta: u64,
 ) -> Result<(), SyscallStatus> {
-    let mut table = CONSUMER_CURSORS.lock();
-    for entry in table.iter_mut().flatten() {
-        if entry.pid == pid && entry.epoch == epoch && entry.cap_slot == cap_slot {
-            entry.cursors = cursors;
-            return Ok(());
-        }
+    let idx = handle.slot_index();
+    let mut table = TRACE_SESSIONS.lock();
+    let Some(entry) = table.slots.get_mut(idx).and_then(|s| s.as_mut()) else {
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    if entry.handle != handle {
+        return Err(SyscallStatus::StaleEpoch);
     }
-    Err(SyscallStatus::InvalidCapability)
+    entry.cursors = cursors;
+    entry.total_missed = entry.total_missed.saturating_add(missed_delta);
+    Ok(())
 }
 
 /// Drain scope-confined [`ProbeEvent`] wire records into Ring 3 for
-/// `cap_invoke::TRACE_DRAIN`, strictly filtering every candidate event inside
-/// Ring 0 BEFORE copying via [`uaccess::copy_to_user`].
+/// `cap_invoke::TRACE_SESSION_DRAIN`, strictly filtering every candidate event
+/// inside Ring 0 BEFORE copying via [`uaccess::copy_to_user`].
 ///
-/// - **Fail-closed:** Returns [`SyscallStatus::InvalidCapability`] if no
-///   registered cursor exists for `(pid, epoch, cap_slot)`.
-/// - **Atomic cursor rollback:** Never advances the stored cursor on any error
-///   (including faulting `dst_ptr` or `out_missed_ptr`).
-/// - **Bounded drain:** Clamps `limit` to `MAX_CPUS * HTRACE_RING_SLOTS` after
-///   validating the caller's user range.
-///
-/// Returns `Ok((events_written, missed_count))` on success.
+/// Never advances the session's stored cursors on any `uaccess` error.
 pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus> {
-    let cap_events = req.dst_cap_bytes / PROBE_EVENT_WIRE_SIZE;
+    let cap_events = req.dst_range.len() / PROBE_EVENT_WIRE_SIZE;
     if cap_events == 0 {
         return Err(SyscallStatus::CapacityExceeded);
     }
@@ -485,19 +397,14 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
     } else {
         req.max_events.min(cap_events)
     };
-    let max_copy_bytes = requested_limit
-        .checked_mul(PROBE_EVENT_WIRE_SIZE)
-        .ok_or(SyscallStatus::InvalidArgument)?;
-    uaccess::validate_user_range(req.dst_ptr, max_copy_bytes)
-        .map_err(|_| SyscallStatus::InvalidArgument)?;
-    if req.out_missed_ptr != 0 {
-        uaccess::validate_user_range(req.out_missed_ptr, 8)
-            .map_err(|_| SyscallStatus::InvalidArgument)?;
+    if let Some(missed_range) = req.out_missed_range
+        && missed_range.len() < 8
+    {
+        return Err(SyscallStatus::InvalidArgument);
     }
 
     let limit = requested_limit.min(MAX_DRAIN_EVENTS_PER_CALL);
-    let mut working_cursors = snapshot_consumer_cursors(req.pid, req.epoch, req.cap_slot)
-        .ok_or(SyscallStatus::InvalidCapability)?;
+    let mut working_cursors = snapshot_session_cursors(req.session, req.scope)?;
     let mut total_written = 0usize;
     let mut total_missed = 0u64;
 
@@ -509,9 +416,12 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
         let st = drain_wire_with_cursors(&mut chunk_cursors, req.scope, want, &mut *wire);
         if st.read > 0 {
             let byte_len = st.read * PROBE_EVENT_WIRE_SIZE;
-            let dst = req.dst_ptr + (total_written * PROBE_EVENT_WIRE_SIZE) as u64;
-            if uaccess::copy_to_user(dst, &wire[..byte_len]).is_err() {
-                // Rollback atomicity: NEVER commit cursors on any copy_to_user error.
+            let chunk_off = total_written * PROBE_EVENT_WIRE_SIZE;
+            let dst_sub = req
+                .dst_range
+                .subrange(chunk_off, byte_len)
+                .map_err(|_| SyscallStatus::InvalidArgument)?;
+            if uaccess::copy_to_user(dst_sub, &wire[..byte_len]).is_err() {
                 return Err(SyscallStatus::InvalidArgument);
             }
         }
@@ -526,14 +436,13 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
         }
     }
 
-    if req.out_missed_ptr != 0
-        && uaccess::copy_to_user(req.out_missed_ptr, &total_missed.to_le_bytes()).is_err()
+    if let Some(missed_range) = req.out_missed_range
+        && uaccess::copy_to_user(missed_range, &total_missed.to_le_bytes()).is_err()
     {
-        // Rollback atomicity: NEVER commit cursors if writing out_missed fails.
         return Err(SyscallStatus::InvalidArgument);
     }
 
-    commit_consumer_cursors(req.pid, req.epoch, req.cap_slot, working_cursors)?;
+    commit_session_cursors(req.session, working_cursors, total_missed)?;
     let written_u32 = u32::try_from(total_written).unwrap_or(u32::MAX);
     Ok((written_u32, total_missed))
 }

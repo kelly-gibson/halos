@@ -1,19 +1,25 @@
 //! Hardware-agnostic [`PageMapper`] trait and zero-alloc `#![no_std]`
-//! [`SoftwarePageMapper`] implementation.
+//! [`SoftwarePageMapper`] implementation (`HALOS-MEMORY-SPEC-v0_6_0.md §4.3, §6.2`).
 //!
-//! Keeping page-table manipulation and physical-frame byte access behind
-//! [`PageMapper`] allows `halos-mem` to enforce `#![forbid(unsafe_code)]` while
-//! executing identically in host unit tests, bare-metal QEMU PVH smoke tests
-//! (using [`SoftwarePageMapper`]), and real x86-64 MMU kernels (which supply a
-//! thin architecture implementation).
+//! Under HALOS v0.6.0's **Zero-Writable-Instant W^X (`NO-TEXT-RELOC-EVER`)**:
+//! - Physical frames are populated (file bytes + BSS zeroes + `ReadWrite`/`RelRo`
+//!   relocations) via [`PageMapper::write_frame`] (`PHYS_MAP_BASE`) **before**
+//!   any user PTE is installed.
+//! - Each user page is mapped **once** via [`PageMapper::map_page`] with its
+//!   final [`Protection`] (`ReadExecute`, `ReadOnly`, or `ReadWrite`).
+//! - `Protection::None` (unmapped `GUARD` reservations) is rejected by
+//!   `map_page` so guard pages remain strictly `NOT PRESENT`.
+//! - `reseal_page` is permanently deleted.
 
-use halos_abi::{FRAME_SIZE, PhysFrame, Protection, VirtAddr};
+use halos_abi::{FRAME_SIZE, Protection, VirtAddr};
+use halos_kmem::PhysFrameId;
 
 use crate::error::MemError;
 use crate::space::USER_VA_LIMIT;
 
-/// Hardware-agnostic interface for page-table root lifecycle, virtual-to-physical
-/// page mappings, W^X resealing, and physical frame byte access.
+/// Hardware-agnostic interface for page-table root lifecycle, single-shot W^X
+/// virtual-to-physical page mappings, and `PHYS_MAP_BASE` physical-frame byte
+/// access.
 pub trait PageMapper {
     /// Opaque handle representing one address space's top-level page table.
     type Root;
@@ -24,62 +30,70 @@ pub trait PageMapper {
     /// Reclaim a top-level page table root after all mapped pages have been unmapped.
     fn destroy_root(&mut self, root: Self::Root);
 
-    /// Map one `FRAME_SIZE`-aligned virtual page `virt` to physical `frame` with
-    /// structural W^X protection `prot`.
+    /// Map one `FRAME_SIZE`-aligned virtual page `virt` to physical `frame`
+    /// with its final structural W^X protection `prot` (`ReadOnly`, `ReadWrite`,
+    /// or `ReadExecute`; `Protection::None` is rejected fail-closed).
     fn map_page(
         &mut self,
         root: &mut Self::Root,
         virt: VirtAddr,
-        frame: PhysFrame,
-        prot: Protection,
-    ) -> Result<(), MemError>;
-
-    /// Change the W^X protection on an already-mapped virtual page `virt`
-    /// (used to reseal transiently writable segments to `ReadExecute` or `ReadOnly`).
-    fn reseal_page(
-        &mut self,
-        root: &mut Self::Root,
-        virt: VirtAddr,
+        frame: PhysFrameId,
         prot: Protection,
     ) -> Result<(), MemError>;
 
     /// Unmap the virtual page at `virt`, returning its previously mapped
-    /// [`PhysFrame`] if present, or `Ok(None)` if `virt` was not mapped.
+    /// [`PhysFrameId`] coordinate if present, or `Ok(None)` if `virt` was not mapped.
     fn unmap_page(
         &mut self,
         root: &mut Self::Root,
         virt: VirtAddr,
-    ) -> Result<Option<PhysFrame>, MemError>;
+    ) -> Result<Option<PhysFrameId>, MemError>;
 
-    /// Look up the `(PhysFrame, Protection)` mapped at page-aligned virtual
+    /// Look up the `(PhysFrameId, Protection)` mapped at page-aligned virtual
     /// address `virt`, if any.
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrame, Protection)>;
+    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)>;
 
-    /// Copy `data` into physical `frame` starting at byte `offset` (`offset + data.len() <= FRAME_SIZE`).
+    /// Copy `data` into physical `frame` through `PHYS_MAP_BASE` starting at
+    /// byte `offset` (`offset + data.len() <= FRAME_SIZE`).
     fn write_frame(
         &mut self,
-        frame: PhysFrame,
+        frame: PhysFrameId,
         offset: usize,
         data: &[u8],
     ) -> Result<(), MemError>;
 
-    /// Zero all `FRAME_SIZE` bytes of physical `frame`.
-    fn zero_frame(&mut self, frame: PhysFrame) -> Result<(), MemError>;
+    /// Zero all `FRAME_SIZE` bytes of physical `frame` through `PHYS_MAP_BASE`.
+    fn zero_frame(&mut self, frame: PhysFrameId) -> Result<(), MemError>;
 
-    /// Read `out.len()` bytes from physical `frame` starting at byte `offset`.
+    /// Read `out.len()` bytes from physical `frame` through `PHYS_MAP_BASE`
+    /// starting at byte `offset`.
     fn read_frame(
         &self,
-        frame: PhysFrame,
+        frame: PhysFrameId,
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), MemError>;
+
+    /// Total physical page-table frames (root + intermediate levels) currently
+    /// owned by `root` (0 for software mappers that do not consume physical RAM frames).
+    #[inline]
+    fn root_frame_count(&self, _root: &Self::Root) -> u32 {
+        0
+    }
+
+    /// Number of new intermediate page-table frames that mapping `virt` into
+    /// `root` would allocate (0 for software mappers or when leaf PT already exists).
+    #[inline]
+    fn pt_frames_for_page(&self, _root: &Self::Root, _virt: VirtAddr) -> u32 {
+        0
+    }
 }
 
 /// One virtual-to-physical mapping entry inside [`SoftwareRoot`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct SoftwareMapping {
     pub virt: VirtAddr,
-    pub frame: PhysFrame,
+    pub frame: PhysFrameId,
     pub prot: Protection,
 }
 
@@ -118,7 +132,7 @@ impl<const MAX_MAPPINGS: usize> SoftwareRoot<MAX_MAPPINGS> {
         self.count == 0
     }
 
-    /// Iterate over all currently mapped `(VirtAddr, PhysFrame, Protection)` entries.
+    /// Iterate over all currently mapped `(VirtAddr, PhysFrameId, Protection)` entries.
     pub fn iter(&self) -> impl Iterator<Item = SoftwareMapping> + '_ {
         self.entries.iter().filter_map(|e| *e)
     }
@@ -126,11 +140,6 @@ impl<const MAX_MAPPINGS: usize> SoftwareRoot<MAX_MAPPINGS> {
 
 /// Production-quality, zero-allocation, `#![no_std]`, `#![forbid(unsafe_code)]`
 /// software page mapper and physical frame store.
-///
-/// Tracks `MAX_FRAMES` physical 4 KiB frames (`[[u8; FRAME_SIZE]; MAX_FRAMES]`)
-/// and up to `MAX_MAPPINGS` virtual-to-physical mappings per [`SoftwareRoot`],
-/// enforcing alignment, duplicate-mapping rejection, structural W^X, and root
-/// lifecycle accounting for both host tests and bare-metal QEMU PVH kernels.
 #[derive(Debug)]
 pub struct SoftwarePageMapper<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> {
     frames: [[u8; FRAME_SIZE]; MAX_FRAMES],
@@ -152,8 +161,6 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize>
     SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS>
 {
     /// Create a zero-initialized [`SoftwarePageMapper`].
-    ///
-    /// `const fn` so it can be placed directly in a bare-metal kernel `static`.
     pub const fn new() -> Self {
         Self {
             frames: [[0u8; FRAME_SIZE]; MAX_FRAMES],
@@ -193,13 +200,13 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize>
 
     /// Direct read-only view of a physical frame's backing bytes, if in range.
     #[inline]
-    pub fn frame_bytes(&self, frame: PhysFrame) -> Option<&[u8; FRAME_SIZE]> {
+    pub fn frame_bytes(&self, frame: PhysFrameId) -> Option<&[u8; FRAME_SIZE]> {
         let idx = usize::try_from(frame.0).ok()?;
         self.frames.get(idx)
     }
 
     #[inline]
-    fn frame_index(frame: PhysFrame) -> Result<usize, MemError> {
+    fn frame_index(frame: PhysFrameId) -> Result<usize, MemError> {
         let idx = usize::try_from(frame.0).map_err(|_| MemError::InvalidFrame(frame))?;
         if idx < MAX_FRAMES {
             Ok(idx)
@@ -231,9 +238,12 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         &mut self,
         root: &mut Self::Root,
         virt: VirtAddr,
-        frame: PhysFrame,
+        frame: PhysFrameId,
         prot: Protection,
     ) -> Result<(), MemError> {
+        if prot == Protection::None {
+            return Err(MemError::InvalidProtection);
+        }
         if !virt.is_page_aligned() {
             return Err(MemError::UnalignedAddress(virt));
         }
@@ -260,29 +270,11 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         Ok(())
     }
 
-    fn reseal_page(
-        &mut self,
-        root: &mut Self::Root,
-        virt: VirtAddr,
-        prot: Protection,
-    ) -> Result<(), MemError> {
-        if !virt.is_page_aligned() {
-            return Err(MemError::UnalignedAddress(virt));
-        }
-        for entry in root.entries.iter_mut().flatten() {
-            if entry.virt == virt {
-                entry.prot = prot;
-                return Ok(());
-            }
-        }
-        Err(MemError::UnmappedAddress(virt))
-    }
-
     fn unmap_page(
         &mut self,
         root: &mut Self::Root,
         virt: VirtAddr,
-    ) -> Result<Option<PhysFrame>, MemError> {
+    ) -> Result<Option<PhysFrameId>, MemError> {
         if !virt.is_page_aligned() {
             return Err(MemError::UnalignedAddress(virt));
         }
@@ -299,7 +291,7 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         Ok(None)
     }
 
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrame, Protection)> {
+    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
         if !virt.is_page_aligned() {
             return None;
         }
@@ -313,7 +305,7 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
 
     fn write_frame(
         &mut self,
-        frame: PhysFrame,
+        frame: PhysFrameId,
         offset: usize,
         data: &[u8],
     ) -> Result<(), MemError> {
@@ -328,7 +320,7 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         Ok(())
     }
 
-    fn zero_frame(&mut self, frame: PhysFrame) -> Result<(), MemError> {
+    fn zero_frame(&mut self, frame: PhysFrameId) -> Result<(), MemError> {
         let idx = Self::frame_index(frame)?;
         self.frames[idx].fill(0);
         Ok(())
@@ -336,7 +328,7 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
 
     fn read_frame(
         &self,
-        frame: PhysFrame,
+        frame: PhysFrameId,
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), MemError> {
@@ -368,12 +360,7 @@ pub(crate) const fn page_ceil_u64(addr: u64) -> Option<u64> {
     }
 }
 
-/// Two-phase, page-boundary-aware checked write into a mapped address space.
-///
-/// **Phase 1** validates that every virtual page spanned by `[va, va + data.len())`
-/// is mapped with a writable [`Protection`] BEFORE a single byte is written.
-/// **Phase 2** splits `data` across page boundaries and copies each chunk into
-/// the backing physical frames via [`PageMapper::write_frame`].
+/// Two-phase, page-boundary-aware checked write into a mapped writable region.
 pub fn write_virt_bytes<M: PageMapper>(
     mapper: &mut M,
     root: &M::Root,
@@ -427,9 +414,6 @@ pub fn write_virt_bytes<M: PageMapper>(
 }
 
 /// Page-boundary-aware checked read from a mapped address space.
-///
-/// Validates that every virtual page spanned by `[va, va + out.len())` is
-/// mapped before copying bytes out into `out`.
 pub fn read_virt_bytes<M: PageMapper>(
     mapper: &M,
     root: &M::Root,

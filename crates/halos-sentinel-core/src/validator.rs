@@ -1,15 +1,19 @@
-//! Independent Core Manifest Validator (SENTINEL-SPEC v0.5.0 §5.4 & §6.1,
-//! HALOS-MEMORY-SPEC v0.5.0 §4.6, §4.8, §7).
+//! Independent Core Manifest Validator (`SENTINEL-SPEC-v0_6_0.md §5.4`,
+//! `HALOS-MEMORY-SPEC-v0_6_0.md §4.4, §6.1`, `ARCH-QA-LOG QA-005`).
 //!
 //! Validates a fixed-shape, zero-pointer [`ManifestBuf`] emitted by Berth against
-//! structural bounds, user-space canonical virtual-address constraints, page-aligned
-//! non-overlap, ABI-specific frame/stack/TLS rules, and [`CorePolicyBounds`].
+//! structural bounds, `USER_SPACE_VA_LIMIT` (`PML4[0..255]`), page-aligned
+//! non-overlap, `NO-TEXT-RELOC-EVER` (`TextRelocationForbidden`),
+//! `TlsForbiddenInStackless`, `SegmentPerms::RelRo`, ABI-specific frame/stack/TLS
+//! rules, and [`CorePolicyBounds`].
 //!
 //! Performs zero binary/ELF parsing and zero MMU page-table manipulation.
 
 use core::mem::size_of;
 
-use halos_abi::privileged::{MAX_SEGMENTS, ManifestBuf, ProgramAbi, RuneMode, SegmentPerms};
+use halos_abi::privileged::{
+    MAX_SEGMENTS, ManifestBuf, ProgramAbi, RelocationKind, RuneMode, SegmentPerms,
+};
 use halos_abi::{FRAME_SIZE, FrameHeader, MAX_REGIONS, ResourceBudget, StartRecord};
 
 /// Architectural page size as `u64` (4 KiB).
@@ -18,9 +22,13 @@ const PAGE_SIZE: u64 = FRAME_SIZE as u64;
 /// Lowest legal user-space virtual address (null page `[0, FRAME_SIZE)` is forbidden).
 pub const USER_VA_MIN: u64 = PAGE_SIZE;
 
-/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
-/// addresses (`0x0000_7FFF_FFFF_F000`, structural CVE-2012-0217 `SYSRETQ` guard).
-pub const USER_VA_MAX: u64 = halos_abi::USER_VA_LIMIT;
+/// Exclusive upper bound of per-process persistent user-space virtual addresses
+/// (`0x0000_7F80_0000_0000`, `PML4[0..255]`; reserves `PML4[255]` for Option B
+/// `CorePollStack` and leaves the top canonical page unmapped as CVE-2012-0217 guard).
+pub const USER_SPACE_VA_LIMIT: u64 = halos_abi::USER_VA_LIMIT;
+
+/// Alias for [`USER_SPACE_VA_LIMIT`].
+pub const USER_VA_MAX: u64 = USER_SPACE_VA_LIMIT;
 
 /// Default policy ceiling on per-process synthesized `HEAP`/arena size (16 MiB).
 pub const DEFAULT_MAX_ARENA_BYTES: u64 = 16 * 1024 * 1024;
@@ -28,11 +36,7 @@ pub const DEFAULT_MAX_ARENA_BYTES: u64 = 16 * 1024 * 1024;
 /// Default policy ceiling on per-process stack size for stackful arms (1 MiB).
 pub const DEFAULT_MAX_STACK_BYTES: u64 = 1024 * 1024;
 
-/// Sentinel-Core host bounds governing manifest acceptance (SENTINEL §5.4, §6.1).
-///
-/// Under HALOS v0.5.0, Core hosts `HalosNative`, `HalosRune(Stackless)`, and
-/// `HalosRune(Stackful)` by default, while `SystemVAmd64` is constructible-but-dormant
-/// unless `allow_systemv_amd64` is explicitly set to `true`.
+/// Sentinel-Core host bounds governing manifest acceptance (`SENTINEL-SPEC §5.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CorePolicyBounds {
     /// Maximum permitted `ResourceBudget.arena_bytes`.
@@ -40,26 +44,32 @@ pub struct CorePolicyBounds {
     /// Maximum permitted process stack size for stackful arms.
     pub max_stack_bytes: u64,
     /// Whether the far-forward `ProgramAbi::SystemVAmd64` arm is permitted.
-    /// Defaults to `false` per v0.5.0.
+    /// Defaults to `false`.
     pub allow_systemv_amd64: bool,
 }
 
 impl CorePolicyBounds {
-    /// Normative HALOS v0.5.0 default bounds (`allow_systemv_amd64: false`).
+    /// Normative HALOS v0.6.0 default bounds (`allow_systemv_amd64: false`).
     #[inline]
-    pub const fn v0_5_default() -> Self {
+    pub const fn v0_6_default() -> Self {
         Self {
             max_arena_bytes: DEFAULT_MAX_ARENA_BYTES,
             max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
             allow_systemv_amd64: false,
         }
     }
+
+    /// Backwards-compatible alias for [`Self::v0_6_default`].
+    #[inline]
+    pub const fn v0_5_default() -> Self {
+        Self::v0_6_default()
+    }
 }
 
 impl Default for CorePolicyBounds {
     #[inline]
     fn default() -> Self {
-        Self::v0_5_default()
+        Self::v0_6_default()
     }
 }
 
@@ -76,6 +86,8 @@ pub enum ValidationError {
     RelocationCountOverflow,
     /// Manifest declares zero loadable segments.
     EmptyManifestSegments,
+    /// `manifest.load_bias` is not aligned to [`FRAME_SIZE`].
+    UnalignedLoadBias { load_bias: u64 },
     /// `segments.len() + synthesized_regions` exceeds `min(MAX_REGIONS, budget.max_regions)`.
     RegionLimitExceeded { required: usize, limit: usize },
     /// Segment has `mem_size == 0`.
@@ -84,11 +96,11 @@ pub enum ValidationError {
     FileSizeExceedsMemSize { index: usize },
     /// Segment `source_offset + file_size` overflows `u64`.
     SourceRangeOverflow { index: usize },
-    /// Segment `virt_addr + mem_size` or page-ceiling alignment overflows `u64`.
+    /// Segment `virt_addr + load_bias + mem_size` or page-ceiling alignment overflows `u64`.
     SegmentAddressOverflow { index: usize },
     /// Segment maps into the forbidden null page `[0, FRAME_SIZE)`.
     NullPageMapping { index: usize },
-    /// Segment maps at or above `0x0000_8000_0000_0000` (kernel/non-canonical VA space).
+    /// Segment maps at or above [`USER_SPACE_VA_LIMIT`] (`0x0000_7F80_0000_0000`).
     KernelSpaceMapping { index: usize },
     /// Two segments overlap after page-aligning their virtual address ranges.
     OverlappingSegments { first: usize, second: usize },
@@ -106,6 +118,8 @@ pub enum ValidationError {
     },
     /// Stackless `root_frame_size + size_of::<StartRecord>()` exceeds `budget.arena_bytes`.
     RootFrameExceedsArena { required: u64, arena_bytes: u64 },
+    /// `PT_TLS` template present on a stackless image (`SENTINEL-SPEC §5.4`, `QA-005`).
+    TlsForbiddenInStackless,
     /// Stackful image requested zero stack bytes.
     ZeroStackSize,
     /// Stackful image requested more stack bytes than allowed by `budget` or `bounds`.
@@ -120,17 +134,17 @@ pub enum ValidationError {
     TlsRangeOverflow,
     /// TLS alignment is neither `0` nor a power of two.
     InvalidTlsAlignment { align: u64 },
-    /// Relocation target `[at_virt_addr, at_virt_addr + 8)` overflows or falls outside
-    /// every mapped segment.
-    RelocationOutOfBounds { index: usize },
+    /// Relocation target `[at_virt_addr, at_virt_addr + 8)` does not lie wholly
+    /// within a single `SegmentPerms::ReadWrite` or `SegmentPerms::RelRo` segment
+    /// (`NO-TEXT-RELOC-EVER`, `SENTINEL-SPEC §5.4`).
+    TextRelocationForbidden { index: usize },
+    /// `manifest.entry_point + manifest.load_bias` overflows `u64`.
+    EntryPointOverflow,
+    /// Relocation `base + addend` overflows or underflows `u64` (1:1 parity with Ring-0 `constructor.rs`).
+    RelocationOverflow { index: usize },
 }
 
-/// Number of constructor-synthesized regions required for the given ABI and TLS presence
-/// (HALOS-MEMORY §4.8 & §7).
-///
-/// - Stackless arms (`HalosNative`, `HalosRune(Stackless)`): 1 (`HEAP` / arena).
-/// - Stackful arms (`HalosRune(Stackful)`, `SystemVAmd64`): 3 (`HEAP`, `STACK`, `GUARD`)
-///   plus 1 if a `TLS` template is present.
+/// Number of constructor-synthesized regions required for the given ABI and TLS presence.
 #[inline]
 pub const fn synthesized_region_count(abi: ProgramAbi, has_tls: bool) -> usize {
     abi.synthesized_region_count(has_tls)
@@ -153,7 +167,7 @@ const fn page_ceil(addr: u64) -> Option<u64> {
 }
 
 /// Independently validate a Berth-emitted [`ManifestBuf`] against `budget` and `bounds`
-/// before Sentinel-Core authorizes `ConstructAddressSpace` (SENTINEL §5.4 & §6.1).
+/// before Sentinel-Core authorizes `ConstructAddressSpace` (`SENTINEL-SPEC §5.4`).
 pub fn validate_manifest(
     manifest: &ManifestBuf,
     budget: &ResourceBudget,
@@ -170,6 +184,11 @@ pub fn validate_manifest(
         return Err(ValidationError::ArenaBudgetOutOfBounds {
             requested: budget.arena_bytes,
             max: bounds.max_arena_bytes,
+        });
+    }
+    if !manifest.load_bias.is_multiple_of(PAGE_SIZE) {
+        return Err(ValidationError::UnalignedLoadBias {
+            load_bias: manifest.load_bias,
         });
     }
 
@@ -192,7 +211,12 @@ pub fn validate_manifest(
         ));
     }
 
-    // 4. Region-table capacity check (mapped segments + constructor-synthesized regions).
+    // 4. Reject PT_TLS on stackless images fail-closed (`SENTINEL-SPEC §5.4`, `QA-005`).
+    if manifest.abi.is_stackless() && manifest.tls.is_some() {
+        return Err(ValidationError::TlsForbiddenInStackless);
+    }
+
+    // 5. Region-table capacity check (mapped segments + constructor-synthesized regions).
     let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
     let region_limit = MAX_REGIONS.min(budget.max_regions as usize);
     let required_regions = segments.len().saturating_add(synthesized);
@@ -203,7 +227,7 @@ pub fn validate_manifest(
         });
     }
 
-    // 5. Per-segment validation + page-aligned overlap detection (overflow-proof).
+    // 6. Per-segment validation + page-aligned overlap detection (overflow-proof).
     let mut page_ranges = [(0u64, 0u64); MAX_SEGMENTS];
     for (idx, seg) in segments.iter().enumerate() {
         if seg.mem_size == 0 {
@@ -216,13 +240,20 @@ pub fn validate_manifest(
             return Err(ValidationError::SourceRangeOverflow { index: idx });
         }
 
-        let seg_end = seg
+        let eff_start = seg
             .virt_addr
+            .checked_add(manifest.load_bias)
+            .ok_or(ValidationError::SegmentAddressOverflow { index: idx })?;
+        let eff_end = eff_start
             .checked_add(seg.mem_size)
             .ok_or(ValidationError::SegmentAddressOverflow { index: idx })?;
-        let page_start = page_floor(seg.virt_addr);
+        // Also ensure unbiased `seg.virt_addr + seg.mem_size` does not overflow.
+        if seg.virt_addr.checked_add(seg.mem_size).is_none() {
+            return Err(ValidationError::SegmentAddressOverflow { index: idx });
+        }
+        let page_start = page_floor(eff_start);
         let page_end =
-            page_ceil(seg_end).ok_or(ValidationError::SegmentAddressOverflow { index: idx })?;
+            page_ceil(eff_end).ok_or(ValidationError::SegmentAddressOverflow { index: idx })?;
 
         if page_start < USER_VA_MIN {
             return Err(ValidationError::NullPageMapping { index: idx });
@@ -242,17 +273,23 @@ pub fn validate_manifest(
         page_ranges[idx] = (page_start, page_end);
     }
 
-    // 6. Entry point must be non-zero and lie within a ReadExecute segment's file_size range.
+    // 7. Entry point must be non-zero, not overflow with `load_bias`, and lie
+    //    within a ReadExecute segment's initialized `file_size` range (1:1 parity with Ring 0).
     if manifest.entry_point == 0 {
         return Err(ValidationError::ZeroEntryPoint);
     }
+    let biased_entry = manifest
+        .entry_point
+        .checked_add(manifest.load_bias)
+        .ok_or(ValidationError::EntryPointOverflow)?;
     let entry_valid = segments.iter().any(|seg| {
         if seg.perms != SegmentPerms::ReadExecute || seg.file_size == 0 {
             return false;
         }
-        // Safe: file_size <= mem_size and virt_addr + mem_size was already checked.
-        let file_end = seg.virt_addr + seg.file_size;
-        manifest.entry_point >= seg.virt_addr && manifest.entry_point < file_end
+        let Some(seg_va) = seg.virt_addr.checked_add(manifest.load_bias) else {
+            return false;
+        };
+        biased_entry >= seg_va && (biased_entry - seg_va) < seg.file_size
     });
     if !entry_valid {
         return Err(ValidationError::EntryPointNotInExecutableFileRange {
@@ -260,7 +297,7 @@ pub fn validate_manifest(
         });
     }
 
-    // 7. ABI-specific validation rules.
+    // 8. ABI-specific validation rules.
     match manifest.abi {
         ProgramAbi::HalosNative {
             root_frame_size, ..
@@ -318,18 +355,37 @@ pub fn validate_manifest(
         }
     }
 
-    // 8. Every relocation target [at_virt_addr, at_virt_addr + 8) must lie inside a mapped segment.
+    // 9. Normative `NO-TEXT-RELOC-EVER` (`SENTINEL-SPEC §5.4`):
+    //    Every relocation's full biased 8-byte span `[biased_at, biased_at + 8)`
+    //    MUST lie wholly within a SINGLE `ReadWrite` or `RelRo` segment, AND
+    //    its wide `i128` `base + addend` value must fit in `u64` (1:1 parity with Ring 0).
     for (idx, reloc) in relocations.iter().enumerate() {
-        let reloc_end = reloc
+        let biased_at = reloc
             .at_virt_addr
+            .checked_add(manifest.load_bias)
+            .ok_or(ValidationError::TextRelocationForbidden { index: idx })?;
+        let reloc_end = biased_at
             .checked_add(8)
-            .ok_or(ValidationError::RelocationOutOfBounds { index: idx })?;
-        let in_mapped_segment = segments.iter().any(|seg| {
-            let seg_end = seg.virt_addr + seg.mem_size;
-            reloc.at_virt_addr >= seg.virt_addr && reloc_end <= seg_end
+            .ok_or(ValidationError::TextRelocationForbidden { index: idx })?;
+        let in_relocatable_segment = segments.iter().any(|seg| {
+            let Some(seg_va) = seg.virt_addr.checked_add(manifest.load_bias) else {
+                return false;
+            };
+            let Some(seg_end) = seg_va.checked_add(seg.mem_size) else {
+                return false;
+            };
+            seg.perms.permits_relocation() && biased_at >= seg_va && reloc_end <= seg_end
         });
-        if !in_mapped_segment {
-            return Err(ValidationError::RelocationOutOfBounds { index: idx });
+        if !in_relocatable_segment {
+            return Err(ValidationError::TextRelocationForbidden { index: idx });
+        }
+        let base: u64 = match reloc.kind {
+            RelocationKind::Absolute64 => 0,
+            RelocationKind::Relative64 => manifest.load_bias,
+        };
+        let wide = i128::from(base) + i128::from(reloc.addend);
+        if u64::try_from(wide).is_err() {
+            return Err(ValidationError::RelocationOverflow { index: idx });
         }
     }
 

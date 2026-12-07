@@ -193,7 +193,7 @@ fn fuzz_vfs_wal_recovery_3000_cases() {
 
         // 2. Fuzz `recover_domain` against a fresh `DomainVolume` and verify all invariants
         //    unconditionally on EVERY single iteration (whether Ok or semantic Err)!
-        let mut vol = DomainVolume::<64, 32, 16, 4>::new(WAL_REGION, Epoch(1));
+        let mut vol = DomainVolume::<64, 32, 16, 4>::new(WAL_REGION, Epoch::INITIAL);
         if let Ok(report) = recover_domain(&mut vol, &mutated) {
             assert!(
                 report.valid_bytes <= mutated.len(),

@@ -18,12 +18,13 @@ use core::sync::atomic::{Ordering, fence};
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
     BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
-    BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, DMA_ALLOC_INFO_WIRE_SIZE, DmaAllocInfo,
-    HandleKind, RecvMode, TraceLevel, VIRTIO_PCI_INFO_WIRE_SIZE, VirtioPciInfo, WireCodec,
+    BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm,
+    HandleKind, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, RecvMode, TraceLevel, TraceRecord,
+    WireCodec,
 };
 use halos_rt::{
-    SingleThreadStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_recv,
-    syscall_send, syscall_trace, syscall_yield,
+    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_cap_invoke5,
+    syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
 
 halos_rt::halos_note_stackful!();
@@ -36,6 +37,7 @@ const DEVICE_IO_CAP_SLOT: CapSlot = CapSlot(3);
 // Structured trace IDs for VirtIO-blk driver telemetry.
 const TRACE_VBLK_READY: u32 = 0x7001;
 const TRACE_VBLK_IO_ERR: u32 = 0x70EE;
+#[cfg(feature = "fault-injection")]
 const TRACE_VBLK_FAULT_TRIGGER: u32 = 0x70FF;
 
 // VirtIO 1.2 status bits (§2.1).
@@ -92,8 +94,8 @@ const REQ_STATUS_OFF: usize = 0x040;
 
 const IPC_MSG_MAX: usize = BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE;
 
-static REQ_BUF: SingleThreadStatic<[u8; IPC_MSG_MAX]> = SingleThreadStatic::new([0u8; IPC_MSG_MAX]);
-static RESP_BUF: SingleThreadStatic<[u8; IPC_MSG_MAX]> = SingleThreadStatic::new([0u8; IPC_MSG_MAX]);
+static REQ_BUF: ClaimOnceStatic<[u8; IPC_MSG_MAX]> = ClaimOnceStatic::new([0u8; IPC_MSG_MAX]);
+static RESP_BUF: ClaimOnceStatic<[u8; IPC_MSG_MAX]> = ClaimOnceStatic::new([0u8; IPC_MSG_MAX]);
 
 #[repr(C)]
 struct VirtqDesc {
@@ -167,20 +169,21 @@ unsafe fn mmio_write_u32(base: usize, off: usize, val: u32) {
     unsafe { ptr::write_volatile((base + off) as *mut u32, val) }
 }
 
-fn alloc_dma_page(io_slot: CapSlot) -> DmaAllocInfo {
-    let mut wire = [0u8; DMA_ALLOC_INFO_WIRE_SIZE];
-    if syscall_cap_invoke(
+fn alloc_dma_page(io_slot: CapSlot) -> DmaGrantInfo {
+    let mut wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+    if syscall_cap_invoke5(
         io_slot,
         cap_invoke::IO_ALLOC_DMA,
+        1,
+        DmaPerm::Bidirectional as u64,
         wire.as_mut_ptr() as usize as u64,
         wire.len() as u64,
-        1,
     )
     .is_err()
     {
         unsafe { asm!("ud2", options(noreturn)) }
     }
-    match DmaAllocInfo::decode_exact(&wire) {
+    match DmaGrantInfo::decode_exact(&wire) {
         Ok(info) => info,
         Err(_) => unsafe { asm!("ud2", options(noreturn)) },
     }
@@ -191,9 +194,9 @@ struct VirtioBlkDevice {
     doorbell_va: usize,
     vq_va: usize,
     req_va: usize,
-    req_phys: u64,
+    req_iova: u64,
     data_va: usize,
-    data_phys: u64,
+    data_iova: u64,
     avail_idx: u16,
     capacity_blocks: u64,
     has_flush: bool,
@@ -201,19 +204,26 @@ struct VirtioBlkDevice {
 
 impl VirtioBlkDevice {
     fn init(io_slot: CapSlot) -> Self {
-        let mut pci_wire = [0u8; VIRTIO_PCI_INFO_WIRE_SIZE];
-        if syscall_cap_invoke(
-            io_slot,
-            cap_invoke::IO_MAP_MMIO,
-            pci_wire.as_mut_ptr() as usize as u64,
-            pci_wire.len() as u64,
-            0,
-        )
-        .is_err()
-        {
+        let mut pci_wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
+        let mut mapped = false;
+        for bar_idx in 0u64..6 {
+            if syscall_cap_invoke(
+                io_slot,
+                cap_invoke::IO_MAP_MMIO,
+                bar_idx,
+                pci_wire.as_mut_ptr() as usize as u64,
+                pci_wire.len() as u64,
+            )
+            .is_ok()
+            {
+                mapped = true;
+                break;
+            }
+        }
+        if !mapped {
             unsafe { asm!("ud2", options(noreturn)) }
         }
-        let pci = match VirtioPciInfo::decode_exact(&pci_wire) {
+        let pci = match PciBarMapInfo::decode_exact(&pci_wire) {
             Ok(p) => p,
             Err(_) => unsafe { asm!("ud2", options(noreturn)) },
         };
@@ -310,16 +320,16 @@ impl VirtioBlkDevice {
             }
             let doorbell_va = (pci.mmio_base_va + notify_rel) as usize;
 
-            let desc_phys = vq_dma.phys_addr + VQ_DESC_OFF as u64;
-            let avail_phys = vq_dma.phys_addr + VQ_AVAIL_OFF as u64;
-            let used_phys = vq_dma.phys_addr + VQ_USED_OFF as u64;
+            let desc_iova = vq_dma.iova.0 + VQ_DESC_OFF as u64;
+            let avail_iova = vq_dma.iova.0 + VQ_AVAIL_OFF as u64;
+            let used_iova = vq_dma.iova.0 + VQ_USED_OFF as u64;
 
-            mmio_write_u32(common, COMMON_QUEUE_DESC_LO, desc_phys as u32);
-            mmio_write_u32(common, COMMON_QUEUE_DESC_HI, (desc_phys >> 32) as u32);
-            mmio_write_u32(common, COMMON_QUEUE_DRIVER_LO, avail_phys as u32);
-            mmio_write_u32(common, COMMON_QUEUE_DRIVER_HI, (avail_phys >> 32) as u32);
-            mmio_write_u32(common, COMMON_QUEUE_DEVICE_LO, used_phys as u32);
-            mmio_write_u32(common, COMMON_QUEUE_DEVICE_HI, (used_phys >> 32) as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DESC_LO, desc_iova as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DESC_HI, (desc_iova >> 32) as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DRIVER_LO, avail_iova as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DRIVER_HI, (avail_iova >> 32) as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DEVICE_LO, used_iova as u32);
+            mmio_write_u32(common, COMMON_QUEUE_DEVICE_HI, (used_iova >> 32) as u32);
 
             let avail_ptr = (vq_dma.user_va as usize + VQ_AVAIL_OFF) as *mut VirtqAvail;
             ptr::write_volatile(&raw mut (*avail_ptr).flags, VRING_AVAIL_F_NO_INTERRUPT);
@@ -358,25 +368,26 @@ impl VirtioBlkDevice {
             };
             let capacity_blocks = capacity_sectors / 8;
 
-            let _ = syscall_trace(
+            let _ = syscall_trace(&TraceRecord::new(
                 TRACE_VBLK_READY,
                 TraceLevel::Info,
+                0,
                 &[
                     capacity_blocks,
                     ((pci.vendor_id as u64) << 16) | (pci.device_id as u64),
-                    vq_dma.phys_addr,
-                    data_dma.phys_addr,
+                    vq_dma.iova.0,
+                    data_dma.iova.0,
                 ],
-            );
+            ));
 
             Self {
                 common_va: common,
                 doorbell_va,
                 vq_va: vq_dma.user_va as usize,
                 req_va: req_dma.user_va as usize,
-                req_phys: req_dma.phys_addr,
+                req_iova: req_dma.iova.0,
                 data_va: data_dma.user_va as usize,
-                data_phys: data_dma.phys_addr,
+                data_iova: data_dma.iova.0,
                 avail_idx: 0,
                 capacity_blocks,
                 has_flush,
@@ -404,7 +415,7 @@ impl VirtioBlkDevice {
             ptr::write_volatile(
                 descs.add(0),
                 VirtqDesc {
-                    addr: self.req_phys + REQ_HDR_OFF as u64,
+                    addr: self.req_iova + REQ_HDR_OFF as u64,
                     len: 16,
                     flags: VRING_DESC_F_NEXT,
                     next: 1,
@@ -421,7 +432,7 @@ impl VirtioBlkDevice {
                 ptr::write_volatile(
                     descs.add(1),
                     VirtqDesc {
-                        addr: self.data_phys,
+                        addr: self.data_iova,
                         len: BLK_BLOCK_SIZE as u32,
                         flags: data_flags,
                         next: 2,
@@ -431,7 +442,7 @@ impl VirtioBlkDevice {
                 ptr::write_volatile(
                     descs.add(2),
                     VirtqDesc {
-                        addr: self.req_phys + REQ_STATUS_OFF as u64,
+                        addr: self.req_iova + REQ_STATUS_OFF as u64,
                         len: 1,
                         flags: VRING_DESC_F_WRITE,
                         next: 0,
@@ -442,7 +453,7 @@ impl VirtioBlkDevice {
                 ptr::write_volatile(
                     descs.add(1),
                     VirtqDesc {
-                        addr: self.req_phys + REQ_STATUS_OFF as u64,
+                        addr: self.req_iova + REQ_STATUS_OFF as u64,
                         len: 1,
                         flags: VRING_DESC_F_WRITE,
                         next: 0,
@@ -525,7 +536,7 @@ fn send_header_only(reply_ep: CapSlot, status: u32, capacity_blocks: u64) {
         capacity_blocks,
     };
     if resp.encode_to_slice(&mut hdr_buf).is_ok() {
-        let _ = syscall_send(reply_ep, BLK_RESP_TAG, &hdr_buf);
+        let _ = syscall_send(reply_ep, BLK_RESP_TAG, &hdr_buf, None, 0);
     }
 }
 
@@ -543,14 +554,16 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
 
     let mut dev = VirtioBlkDevice::init(DEVICE_IO_CAP_SLOT);
 
-    let req_buf = unsafe { REQ_BUF.get_mut() };
-    let resp_buf = unsafe { RESP_BUF.get_mut() };
+    let req_buf = REQ_BUF.claim_or_abort().into_mut();
+    let resp_buf = RESP_BUF.claim_or_abort().into_mut();
 
     loop {
-        let Ok((tag, len)) = syscall_recv(req_ep, RecvMode::Blocking, req_buf) else {
+        let Ok(meta) = syscall_recv(req_ep, RecvMode::Blocking, req_buf) else {
             let _ = syscall_yield();
             continue;
         };
+        let tag = meta.tag;
+        let len = meta.len as usize;
         if tag != BLK_REQ_TAG || len < BLK_REQ_HEADER_WIRE_SIZE {
             send_header_only(reply_ep, 1, dev.capacity_blocks);
             continue;
@@ -585,14 +598,17 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
                             reply_ep,
                             BLK_RESP_TAG,
                             &resp_buf[..BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE],
+                            None,
+                            0,
                         );
                     }
                 } else {
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_VBLK_IO_ERR,
                         TraceLevel::Error,
+                        0,
                         &[1, req.block_idx, dev.capacity_blocks, 0],
-                    );
+                    ));
                     send_header_only(reply_ep, 3, dev.capacity_blocks);
                 }
             }
@@ -608,11 +624,12 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
                 if ok {
                     send_header_only(reply_ep, 0, dev.capacity_blocks);
                 } else {
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_VBLK_IO_ERR,
                         TraceLevel::Error,
+                        0,
                         &[2, req.block_idx, dev.capacity_blocks, 0],
-                    );
+                    ));
                     send_header_only(reply_ep, 5, dev.capacity_blocks);
                 }
             }
@@ -620,12 +637,14 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
                 let ok = dev.flush();
                 send_header_only(reply_ep, if ok { 0 } else { 6 }, dev.capacity_blocks);
             }
+            #[cfg(feature = "fault-injection")]
             BlkOp::FaultTrigger => {
-                let _ = syscall_trace(
+                let _ = syscall_trace(&TraceRecord::new(
                     TRACE_VBLK_FAULT_TRIGGER,
                     TraceLevel::Warn,
+                    0,
                     &[req.block_idx, dev.capacity_blocks, 0, 0],
-                );
+                ));
                 // M4 Exit Gate #2: Deliberate Ring-3 driver `#UD` crash.
                 unsafe { asm!("ud2", options(noreturn)) }
             }

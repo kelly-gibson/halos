@@ -1,0 +1,10 @@
+[package]
+name = "halos-kmem"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-dependency Ring-0 physical frame allocator, dynamic FrameMeta table, linear OwnedPhysFrame, OnceInit, and ClaimOnceStatic for HALOS v0.6.0"
+
+[dependencies]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

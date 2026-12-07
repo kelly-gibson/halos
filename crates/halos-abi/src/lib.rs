@@ -1,24 +1,21 @@
-//! HALOS v0.5.0 Application Binary Interface (`halos-abi`).
+//! HALOS v0.6.0 Pure Slot-Capability Application Binary Interface (`halos-abi`).
 //!
 //! Zero-dependency, `#![no_std]`, `#![forbid(unsafe_code)]` crate defining the
-//! shared ABI types, memory-subsystem contracts, syscall register conventions,
-//! lifecycle/fault/topology messages, and canonical fixed-record wire codec
-//! specified by:
-//!
-//! - `SENTINEL-SPEC v0.5.0` (§4.1, §4.4, §5.1–§5.6.1, §6.3)
-//! - `HALOS-MEMORY-SPEC v0.5.0` (§4.1–§4.8, §6, §7)
-//! - `EXEC-MODEL-SPEC v0.5.0` (§2, §4.2–§4.3, §6)
-//!
-//! Constructor-facing manifest and Berth types are gated behind `manifest`;
-//! kernel lifecycle/constructor commands are gated behind `kernel-cmd`
-//! (with `privileged` enabling both, SENTINEL §5.6.1) so unprivileged
-//! applications and Berth cannot link surfaces beyond their authority.
+//! shared ABI types, `NonZero*` identity newtypes, pure slot-capability
+//! descriptors (`DomainPolicy`, `SlotMutation`, `CapGrantSpec`, `CapTransfer`),
+//! memory-subsystem contracts (`Protection::None`, `RegionBacking`, `StartRecord`
+//! v2), unified syscall/IPC conventions (`OpSelector`, hex `cap_invoke`,
+//! `SyscallStatus`, `ProcessState`, 40-byte `RecvMeta`), hardware I/O records
+//! (`PciBdf`, `IoVa`, `DmaGrantInfo`, `IoQueue*`), and canonical fixed-record
+//! wire codec (`WireCodec`, `WireError::ZeroSentinelForbidden`).
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod bundle;
+pub mod cap;
 pub mod event;
+pub mod io;
 pub mod logic;
 pub mod memory;
 #[cfg(feature = "manifest")]
@@ -30,7 +27,9 @@ pub mod types;
 pub mod wire;
 
 pub use bundle::*;
+pub use cap::*;
 pub use event::*;
+pub use io::*;
 pub use logic::*;
 pub use memory::*;
 pub use storage::*;

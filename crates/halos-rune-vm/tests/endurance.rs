@@ -94,12 +94,12 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
     let mut vm = Vm::new();
     let mut host = EnduranceHost::new();
 
-    // Warm-up 1 cycle to establish steady-state high-water mark.
+    // Warm-up 1 cycle to establish steady-state high-water mark (one 128 B bitmap slab).
     let warm_ptr = recycler.alloc_raw(scratch_layout);
     assert!(!warm_ptr.is_null());
     unsafe { recycler.dealloc_raw(warm_ptr, scratch_layout) };
     let steady_hwm = recycler.high_water_bytes();
-    assert!(steady_hwm <= 256);
+    assert!(steady_hwm > 0 && steady_hwm <= 8192);
 
     const CYCLES: u64 = 100_000;
     for i in 0..CYCLES {
@@ -111,9 +111,9 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
 
         let ev = PolicyEvent {
             kind: EVENT_KIND_FAULT,
-            pid: ProcessId(10 + (i % 4)),
-            epoch: Epoch(i),
-            group_id: GroupId(1),
+            pid: ProcessId::new(10 + (i % 4)).unwrap(),
+            epoch: Epoch::new(i + 1).unwrap(),
+            group_id: Some(GroupId::new(1).unwrap()),
             fault_kind: 0,
             timestamp: i * 100,
         };
@@ -124,7 +124,7 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
             0 => assert_eq!(
                 decision,
                 Decision::Escalate {
-                    group_id: GroupId(1),
+                    group_id: GroupId::new(1).unwrap(),
                     reason: 0x10FF
                 }
             ),

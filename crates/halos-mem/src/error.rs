@@ -1,8 +1,9 @@
-//! Structured error types for the HALOS v0.5.0 kernel memory subsystem and
-//! atomic constructor primitive.
+//! Structured error types for the HALOS v0.6.0 kernel memory subsystem and
+//! zero-writable-instant W^X atomic constructor primitive.
 
-use halos_abi::{Epoch, PhysFrame, ProcessId, RegionId, SyscallStatus, VirtAddr};
+use halos_abi::{Epoch, ProcessId, RegionId, SyscallStatus, VirtAddr};
 use halos_cap::CapError;
+use halos_kmem::PhysFrameId;
 
 /// Errors returned by [`crate::PageMapper`], [`crate::AddressSpace`],
 /// [`crate::ProcessMemory`], [`crate::ProcessMemoryTable`], and
@@ -13,14 +14,14 @@ pub enum MemError {
     OutOfFrames,
     /// Virtual address space monotonic cursor could not satisfy a reservation.
     VirtualSpaceExhausted,
-    /// Constructor staging table exceeded `MAX_STAGED_FRAMES`.
-    StagingCapacityExceeded,
     /// Page-mapper backing table reached its fixed mapping capacity.
     MapperCapacityExceeded,
-    /// Page-mapper received an invalid or out-of-range physical frame number.
-    InvalidFrame(PhysFrame),
+    /// Page-mapper received an invalid or out-of-range physical frame coordinate.
+    InvalidFrame(PhysFrameId),
     /// Frame read/write `(offset, len)` exceeded `FRAME_SIZE`.
     FrameOffsetOutOfBounds,
+    /// Attempted to map a page with `Protection::None` (guard pages must stay unmapped).
+    InvalidProtection,
     /// Expected a `FRAME_SIZE`-aligned virtual address.
     UnalignedAddress(VirtAddr),
     /// Attempted to map a virtual page that is already mapped.
@@ -31,7 +32,7 @@ pub enum MemError {
     WriteToNonWritablePage(VirtAddr),
     /// Arithmetic overflow computing a virtual address, byte length, or page ceiling.
     AddressOverflow,
-    /// Virtual address lies outside canonical user-space bounds (`[USER_VA_MIN, USER_VA_LIMIT)`).
+    /// Virtual address lies outside canonical user-space bounds (`[USER_VA_MIN, USER_SPACE_VA_LIMIT)`).
     InvalidVirtualAddress(u64),
     /// Manifest `(pid, epoch)` does not match the `ConstructRequest` identity.
     ManifestIdentityMismatch,
@@ -55,11 +56,13 @@ pub enum MemError {
     InvalidEntryPoint(u64),
     /// Manifest targets a dormant or unsupported `ProgramAbi` (e.g. `SystemVAmd64` when disabled).
     UnsupportedAbi,
+    /// `PT_TLS` template present on a stackless image (`SENTINEL-SPEC §5.4`, `HALOS-MEMORY §6.1`).
+    TlsForbiddenInStackless,
     /// Stackless `root_frame_size` is smaller than `size_of::<FrameHeader>()` or invalid for capture/rehydration.
     InvalidRootFrame,
     /// Caller-supplied output buffer for stackless `Frame` capture is smaller than `FrameHeader.size`.
     FrameBufferTooSmall,
-    /// Synthesized `HEAP` arena is too small for `StartRecord` + root `Frame` + positive heap tail.
+    /// Synthesized `HEAP` arena is too small for `StartRecord` v2 + root `Frame` + positive heap tail.
     ArenaTooSmall,
     /// Stackful `stack.size` is zero, exceeds `budget.stack_bytes`, or cannot fit initial stack image.
     InvalidStackSize,
@@ -67,13 +70,13 @@ pub enum MemError {
     InvalidTls,
     /// Relocation arithmetic overflowed or underflowed `u64`.
     RelocationOverflow { index: usize },
-    /// Relocation target `[at_virt_addr, at_virt_addr + 8)` is invalid or straddles unmapped memory.
-    RelocationTargetInvalid { index: usize },
-    /// Post-reseal W^X verification detected an unsealed or writable executable page.
-    WxSealViolation(VirtAddr),
+    /// Relocation target `[at_virt_addr, at_virt_addr + 8)` does not lie wholly
+    /// within a single `SegmentPerms::ReadWrite` or `SegmentPerms::RelRo` segment
+    /// (`NO-TEXT-RELOC-EVER`, `SENTINEL-SPEC §5.4`, `HALOS-MEMORY §6.1`).
+    TextRelocationForbidden { index: usize },
     /// Initial handle count exceeded `MAX_START_HANDLES`.
     TooManyHandles,
-    /// Capability decoding, validation, or CSpace binding failed.
+    /// Capability validation or CSpace binding failed.
     Cap(CapError),
     /// Referenced `RegionId` does not exist in the process's region table.
     RegionNotFound(RegionId),
@@ -110,8 +113,7 @@ impl MemError {
     pub const fn to_syscall_status(self) -> SyscallStatus {
         match self {
             Self::OutOfFrames | Self::VirtualSpaceExhausted => SyscallStatus::OutOfMemory,
-            Self::StagingCapacityExceeded
-            | Self::MapperCapacityExceeded
+            Self::MapperCapacityExceeded
             | Self::SegmentCountOverflow
             | Self::RelocationCountOverflow
             | Self::RegionLimitExceeded
@@ -123,12 +125,13 @@ impl MemError {
             Self::ProcessAlreadyExists(_) | Self::AlreadyMapped(_) => SyscallStatus::AlreadyExists,
             Self::ProcessNotFound(_) | Self::RegionNotFound(_) => SyscallStatus::NotFound,
             Self::EpochMismatch { .. } | Self::StaleEpoch { .. } => SyscallStatus::StaleEpoch,
-            Self::GuardRegionAccess(_) | Self::WriteToNonWritablePage(_) | Self::WxSealViolation(_) => {
-                SyscallStatus::PermissionDenied
-            }
+            Self::GuardRegionAccess(_)
+            | Self::WriteToNonWritablePage(_)
+            | Self::TextRelocationForbidden { .. } => SyscallStatus::PermissionDenied,
             Self::Cap(cap_err) => cap_err.to_syscall_status(),
             Self::InvalidFrame(_)
             | Self::FrameOffsetOutOfBounds
+            | Self::InvalidProtection
             | Self::UnalignedAddress(_)
             | Self::UnmappedAddress(_)
             | Self::AddressOverflow
@@ -141,12 +144,12 @@ impl MemError {
             | Self::OverlappingSegments { .. }
             | Self::InvalidEntryPoint(_)
             | Self::UnsupportedAbi
+            | Self::TlsForbiddenInStackless
             | Self::InvalidRootFrame
             | Self::ArenaTooSmall
             | Self::InvalidStackSize
             | Self::InvalidTls
             | Self::RelocationOverflow { .. }
-            | Self::RelocationTargetInvalid { .. }
             | Self::InvalidAddressSpaceBounds => SyscallStatus::InvalidArgument,
         }
     }

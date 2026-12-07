@@ -1,6 +1,9 @@
-//! End-to-end Stackless & Stackful construction, cross-page relocation,
-//! OOM-sweep rollback atomicity torture, and stale-epoch rejection tests
-//! for `halos-mem`.
+//! End-to-end v0.6.0 Zero-Writable-Instant W^X Stackless & Stackful
+//! construction, `RelRo` relocation, cross-page `load_bias` relocation,
+//! adversarial `NO-TEXT-RELOC-EVER` & `BERTH_ZERO_PRIVILEGE` rejection,
+//! over-64-frame `OwnedFrameChain` unbounded staging + OOM rollback torture,
+//! `RegionBacking::TopologyState` frame preservation, and stackless
+//! continuation rehydration tests for `halos-mem` (ZERO `halos-rt`!).
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -13,57 +16,236 @@ use halos_abi::privileged::{
 };
 use halos_abi::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
-    AT_PAGESZ, CapSlot, Capability, EndpointId, Epoch, ExecModel, FRAME_SIZE, FrameHeader,
-    HandleKind, MAX_REGIONS, ProcessId, Protection, RegionId, ResourceBudget, ResumeContext,
-    StartHandle, VirtAddr,
+    AT_PAGESZ, CAP_SLOT_HEAP, CapClass, CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId,
+    EpRights, Epoch, FRAME_SIZE, FrameHeader, HandleKind, IoClass, MAX_REGIONS,
+    MountRights, PageRange, PciBdf, ProcessId, Protection, RegionBacking, RegionId, ResourceBudget,
+    ResumeContext, START_RECORD_VERSION, SlotMutation, SlotOp, StartHandle, SyscallStatus,
+    TraceClass, TraceScope, VirtAddr, VolumeId,
 };
-use halos_cap::{CSpace, CSpaceEntry, CapAuthority, CapClass, CapError, CapSecret};
+use halos_cap::{
+    AuthorityScope, CSpace, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, DomainTable,
+    EndpointTag, KernelCap, OwnedVfsMount, TableMinter, TraceSessionHandle, VfsMountHandle,
+};
+use halos_kmem::{FrameAllocator, FrameMeta, FrameState, PhysFrameId};
 use halos_mem::{
     ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
-    ProcessMemoryTable, SoftwareMapping, SoftwarePageMapper, SoftwareRoot, StagedFrame,
-    USER_VA_LIMIT, construct_address_space, construct_address_space_with_rehydration,
-    construct_address_space_with_staging, decode_auxv_handle, encode_frame_header_bytes,
+    ProcessMemoryTable, Region, SoftwarePageMapper, USER_SPACE_VA_LIMIT, construct_address_space,
+    construct_address_space_with_rehydration, decode_auxv_handle, encode_frame_header_bytes,
     read_frame_header, read_start_record, read_virt_bytes, write_virt_bytes,
 };
-use halos_rt::{FrameAllocator, parse_start_record};
 
-const TEST_SECRET: CapSecret = CapSecret::new([
-    0x13, 0x37, 0x42, 0x99, 0xAB, 0xCD, 0xEF, 0x01, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80,
-    0xF1, 0xE2, 0xD3, 0xC4, 0xB5, 0xA6, 0x97, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00,
-]);
+struct TestReclaimer;
 
-/// Helper to reset a single-word static bitmap cleanly before constructing a
-/// fresh `FrameAllocator` of `frame_count <= 64`.
-fn make_allocator(
-    bitmap: &'static [AtomicU64; 1],
-    hints: &'static [AtomicUsize; 1],
-    frame_count: usize,
-) -> FrameAllocator {
-    bitmap[0].store(0, Ordering::Relaxed);
-    hints[0].store(0, Ordering::Relaxed);
-    if frame_count == 0 {
-        FrameAllocator::new(&[], 0, hints)
-    } else {
-        FrameAllocator::new(bitmap, frame_count, hints)
+impl CapReclaimer for TestReclaimer {
+    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
+    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+    fn reclaim_trace_session(
+        &mut self,
+        _handle: TraceSessionHandle,
+        _scope: TraceScope,
+        _owner_domain: DomainId,
+        _ring_pages_per_cpu: u16,
+        _exclude_owner_domain: bool,
+        _rights: TraceClass,
+    ) {
+    }
+    fn reclaim_vfs_mount(
+        &mut self,
+        _handle: VfsMountHandle,
+        _volume_id: VolumeId,
+        _volume_epoch: Epoch,
+        _rights: MountRights,
+    ) {
+    }
+    fn reclaim_shutdown(&mut self) {}
+    fn clone_vfs_mount(
+        &mut self,
+        _handle: VfsMountHandle,
+        _volume_id: VolumeId,
+        _volume_epoch: Epoch,
+        _new_rights: MountRights,
+    ) -> Result<OwnedVfsMount, CapError> {
+        Err(CapError::InvalidGrantSpec)
     }
 }
 
-fn build_stackless_fixture(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> (ManifestBuf, [u8; 512]) {
+/// Recording wrapper around `SoftwarePageMapper` proving **Zero-Writable-Instant W^X**:
+/// tracks whether ANY `map_page` call ever installed `Protection::ReadWrite` on a
+/// monitored `.text`, `.rodata`, or `RelRo` VA range.
+struct WxAuditMapper<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> {
+    inner: SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS>,
+    map_calls: usize,
+    saw_rw_on_non_rw_va: bool,
+    forbidden_rw_vas: [usize; 8],
+    forbidden_rw_count: usize,
+}
+
+impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> WxAuditMapper<MAX_FRAMES, MAX_MAPPINGS> {
+    const fn new() -> Self {
+        Self {
+            inner: SoftwarePageMapper::new(),
+            map_calls: 0,
+            saw_rw_on_non_rw_va: false,
+            forbidden_rw_vas: [0; 8],
+            forbidden_rw_count: 0,
+        }
+    }
+
+    fn forbid_writable_at(&mut self, va: usize) {
+        self.forbidden_rw_vas[self.forbidden_rw_count] = va;
+        self.forbidden_rw_count += 1;
+    }
+}
+
+impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
+    for WxAuditMapper<MAX_FRAMES, MAX_MAPPINGS>
+{
+    type Root = <SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS> as PageMapper>::Root;
+
+    fn create_root(&mut self) -> Result<Self::Root, MemError> {
+        self.inner.create_root()
+    }
+
+    fn destroy_root(&mut self, root: Self::Root) {
+        self.inner.destroy_root(root);
+    }
+
+    fn map_page(
+        &mut self,
+        root: &mut Self::Root,
+        virt: VirtAddr,
+        frame: PhysFrameId,
+        prot: Protection,
+    ) -> Result<(), MemError> {
+        self.map_calls += 1;
+        if prot.permits_write()
+            && self.forbidden_rw_vas[..self.forbidden_rw_count].contains(&virt.as_usize())
+        {
+            self.saw_rw_on_non_rw_va = true;
+        }
+        self.inner.map_page(root, virt, frame, prot)
+    }
+
+    fn unmap_page(
+        &mut self,
+        root: &mut Self::Root,
+        virt: VirtAddr,
+    ) -> Result<Option<PhysFrameId>, MemError> {
+        self.inner.unmap_page(root, virt)
+    }
+
+    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+        self.inner.lookup(root, virt)
+    }
+
+    fn write_frame(
+        &mut self,
+        frame: PhysFrameId,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), MemError> {
+        self.inner.write_frame(frame, offset, data)
+    }
+
+    fn zero_frame(&mut self, frame: PhysFrameId) -> Result<(), MemError> {
+        self.inner.zero_frame(frame)
+    }
+
+    fn read_frame(
+        &self,
+        frame: PhysFrameId,
+        offset: usize,
+        out: &mut [u8],
+    ) -> Result<(), MemError> {
+        self.inner.read_frame(frame, offset, out)
+    }
+}
+
+fn pid(v: u64) -> ProcessId {
+    ProcessId::new(v).unwrap()
+}
+
+fn dom(v: u64) -> DomainId {
+    DomainId::new(v).unwrap()
+}
+
+fn ep(v: u64) -> EndpointId {
+    EndpointId::new(v).unwrap()
+}
+
+fn epoch(v: u64) -> Epoch {
+    Epoch::new(v).unwrap()
+}
+
+fn reset_meta_slice(meta: &[FrameMeta]) {
+    for m in meta {
+        m.next_frame.store(halos_kmem::FRAME_LIST_END, Ordering::Relaxed);
+        m.owner_tag.store(0, Ordering::Relaxed);
+        m.flags.store(0, Ordering::Relaxed);
+        m.state.store(FrameState::Free as u8, Ordering::Relaxed);
+    }
+}
+
+fn make_allocator<const WORDS: usize>(
+    bitmap: &'static [AtomicU64; WORDS],
+    meta: &'static [FrameMeta],
+    hints: &'static [AtomicUsize; 1],
+    frame_count: usize,
+) -> FrameAllocator {
+    for w in bitmap {
+        w.store(0, Ordering::Relaxed);
+    }
+    hints[0].store(0, Ordering::Relaxed);
+    reset_meta_slice(&meta[..frame_count]);
+    let used_words = frame_count.div_ceil(64);
+    FrameAllocator::new(&bitmap[..used_words], &meta[..frame_count], frame_count, hints)
+}
+
+fn resolve_test_grant(
+    spec: &CapGrantSpec,
+    grant_domain: DomainHandle,
+    ep_minter: &TableMinter<EndpointTag>,
+) -> Result<CSpaceSlotEntry, CapError> {
+    match *spec {
+        CapGrantSpec::MintEndpoint { endpoint, rights } => {
+            let handle = ep_minter.mint(endpoint.get() as u16, Epoch::INITIAL);
+            Ok(CSpaceSlotEntry::new(
+                grant_domain,
+                KernelCap::Endpoint { ep: handle, rights },
+            ))
+        }
+        CapGrantSpec::MintSupervisor { rights, .. } => Ok(CSpaceSlotEntry::new(
+            grant_domain,
+            KernelCap::Authority {
+                scope: AuthorityScope::System,
+                rights,
+            },
+        )),
+        _ => Err(CapError::InvalidGrantSpec),
+    }
+}
+
+fn build_relro_stackless_fixture(
+    p: ProcessId,
+    e: Epoch,
+    abi: ProgramAbi,
+) -> (ManifestBuf, [u8; 512]) {
     let mut image = [0u8; 512];
-    // Segment 0 (.text RX): offset 0..64
     for (i, b) in image[0..64].iter_mut().enumerate() {
         *b = 0x90u8.wrapping_add(i as u8);
     }
-    // Segment 1 (.rodata RO): offset 64..128
     for (i, b) in image[64..128].iter_mut().enumerate() {
         *b = 0xA0u8.wrapping_add(i as u8);
     }
-    // Segment 2 (.data + BSS RW): offset 128..192 (64 bytes init, 5000 bytes mem_size -> 2 pages + BSS!)
     for (i, b) in image[128..192].iter_mut().enumerate() {
+        *b = 0xC0u8.wrapping_add(i as u8);
+    }
+    for (i, b) in image[192..256].iter_mut().enumerate() {
         *b = 0xB0u8.wrapping_add(i as u8);
     }
 
-    let mut manifest = ManifestBuf::new(pid, epoch, abi, 0x0040_1010);
+    let mut manifest = ManifestBuf::new(p, e, abi, 0x0040_1010);
+    // Seg 0: .text (ReadExecute)
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -73,6 +255,7 @@ fn build_stackless_fixture(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> (Ma
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
+    // Seg 1: .rodata (ReadOnly)
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_2000,
@@ -82,271 +265,281 @@ fn build_stackless_fixture(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> (Ma
             perms: SegmentPerms::ReadOnly,
         })
         .unwrap();
+    // Seg 2: .data.rel.ro (RelRo — 2 pages to also test cross-page RelRo relocation!)
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_3000,
             file_size: 64,
-            mem_size: 5000, // 2 pages: [64..5000) is zero-filled BSS!
+            mem_size: 0x1100,
             source_offset: 128,
+            perms: SegmentPerms::RelRo,
+        })
+        .unwrap();
+    // Seg 3: .data + BSS (ReadWrite — 2 pages)
+    manifest
+        .push_segment(Segment {
+            virt_addr: 0x0040_5000,
+            file_size: 64,
+            mem_size: 5000,
+            source_offset: 192,
             perms: SegmentPerms::ReadWrite,
+        })
+        .unwrap();
+
+    // Relocations in RelRo (single-page + cross-page straddling 0x40_3FFC..0x40_4004!) and RW:
+    manifest
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_3010,
+            kind: RelocationKind::Absolute64,
+            addend: 0x1122_3344_5566_7788,
+        })
+        .unwrap();
+    manifest
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_3FFC,
+            kind: RelocationKind::Relative64,
+            addend: 0x0040_1010,
+        })
+        .unwrap();
+    manifest
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_5008,
+            kind: RelocationKind::Relative64,
+            addend: 0x2000,
         })
         .unwrap();
 
     (manifest, image)
 }
 
-fn verify_stackless_end_to_end(
-    bitmap: &'static [AtomicU64; 1],
-    hints: &'static [AtomicUsize; 1],
-    abi: ProgramAbi,
-    expected_state: u32,
-    expected_frame_size: u32,
-) {
-    let alloc = make_allocator(bitmap, hints, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
+#[test]
+fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
+    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 
-    let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    // Poison every physical frame with 0xDE to prove clean zeroing & no stale disclosure!
-    mapper.fill_all_frames(0xDE);
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 32);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let mut reclaimer = TestReclaimer;
+
+    let mut mapper = WxAuditMapper::<32, 32>::new();
+    mapper.inner.fill_all_frames(0xDE);
+    // Assert .text, .rodata, and BOTH RelRo pages are NEVER mapped writable at any instant!
+    mapper.forbid_writable_at(0x0040_1000);
+    mapper.forbid_writable_at(0x0040_2000);
+    mapper.forbid_writable_at(0x0040_3000);
+    mapper.forbid_writable_at(0x0040_4000);
 
     let mut table = ProcessMemoryTable::<_, 4>::new();
-    let pid = ProcessId(10);
-    let epoch = Epoch(3);
-    let (manifest, image) = build_stackless_fixture(pid, epoch, abi);
-
-    // Extra ReadOnly memory capability for segment 1 (.rodata, RegionId(1)).
-    let rodata_cap = auth.mint_memory(RegionId(1), epoch, Protection::ReadOnly);
+    let p = pid(10);
+    // Exercise 64-bit Epoch beyond 2^32 (no 32-bit truncation!).
+    let e = epoch((1u64 << 32) + 5);
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size: 128,
+        initial_state: 3,
+    };
+    let (manifest, image) = build_relro_stackless_fixture(p, e, abi);
 
     let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
         stack_bytes: 0,
         max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
     };
-
+    let mutations = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(7),
+                rights: EpRights::SendRecv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                target_domain: dom(1),
+                rights: CapClass::OBSERVE,
+            }),
+        },
+    ];
     let req = ConstructRequest {
-        pid,
-        epoch,
+        pid: p,
+        epoch: e,
+        target_domain: root_dom,
+        grant_domain: root_dom,
         manifest: &manifest,
         budget,
         image_bytes: &image,
-        install_caps: &[rodata_cap],
-        ipc_endpoints: &[EndpointId(77), EndpointId(88)],
+        install_mutations: &mutations,
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
+        rehydrated_from_epoch: None,
     };
 
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
     let mut cspace = CSpace::new();
-    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-        .expect("stackless construction succeeds");
 
-    // Expected physical frames: 1 (.text) + 1 (.rodata) + 2 (.data+BSS) + 2 (HEAP) = 6 frames.
-    assert_eq!(alloc.free_frame_count(), 32 - 6);
-    assert_eq!(table.live_count(), 1);
-    assert_eq!(mapper.active_roots(), 1);
-
-    let proc_mem = table.get(pid, epoch).expect("committed process visible");
-    assert_eq!(proc_mem.region_count(), 4);
-    assert!(proc_mem.stack_region().is_none());
-    assert!(proc_mem.guard_region().is_none());
-
-    // 1. Verify W^X reseal: .text is strictly ReadExecute, .rodata is ReadOnly, .data & HEAP are ReadWrite.
-    let (_, text_prot) = mapper
-        .lookup(&proc_mem.space.root, VirtAddr(0x0040_1000))
-        .unwrap();
-    assert_eq!(text_prot, Protection::ReadExecute);
-    assert!(!text_prot.permits_write() && text_prot.permits_exec());
-
-    let (_, ro_prot) = mapper
-        .lookup(&proc_mem.space.root, VirtAddr(0x0040_2000))
-        .unwrap();
-    assert_eq!(ro_prot, Protection::ReadOnly);
-    assert!(!ro_prot.permits_write() && !ro_prot.permits_exec());
-
-    let (_, data_prot0) = mapper
-        .lookup(&proc_mem.space.root, VirtAddr(0x0040_3000))
-        .unwrap();
-    let (_, data_prot1) = mapper
-        .lookup(&proc_mem.space.root, VirtAddr(0x0040_4000))
-        .unwrap();
-    assert_eq!(data_prot0, Protection::ReadWrite);
-    assert_eq!(data_prot1, Protection::ReadWrite);
-
-    // 2. Verify copied bytes + BSS zero-fill (no 0xDE poison surviving!).
-    let mut data_init = [0u8; 64];
-    read_virt_bytes(&mapper, &proc_mem.space.root, 0x0040_3000, &mut data_init).unwrap();
-    assert_eq!(&data_init, &image[128..192]);
-
-    let mut bss_sample = [0xFFu8; 128];
-    read_virt_bytes(&mapper, &proc_mem.space.root, 0x0040_3040, &mut bss_sample).unwrap();
-    assert!(bss_sample.iter().all(|&b| b == 0), "BSS page 0 must be zeroed");
-    read_virt_bytes(&mapper, &proc_mem.space.root, 0x0040_4000, &mut bss_sample).unwrap();
-    assert!(bss_sample.iter().all(|&b| b == 0), "BSS page 1 must be zeroed");
-
-    // 3. Verify StartRecord is readable and valid via `halos_rt::parse_start_record`!
-    let heap_reg = proc_mem.heap_region().expect("HEAP region exists");
-    let start_rec = read_start_record(&mapper, &proc_mem.space.root, heap_reg.pages.start)
-        .expect("read StartRecord");
-    let validated = parse_start_record(&start_rec).expect("halos_rt validates StartRecord");
-    assert_eq!(validated.heap_start(), VirtAddr(proc_mem.heap_bump_start));
-    assert_eq!(
-        validated.heap_len(),
-        heap_reg.pages.end().as_usize() - proc_mem.heap_bump_start
-    );
-    assert!(validated.heap_start().as_usize() > heap_reg.pages.start.as_usize());
-    assert_eq!(validated.handles().len(), 4);
-    assert_eq!(
-        validated.handles()[0],
-        StartHandle {
-            slot: 0,
-            kind: HandleKind::RegionGrant
-        }
-    );
-    assert_eq!(
-        validated.handles()[1],
-        StartHandle {
-            slot: 1,
-            kind: HandleKind::Endpoint
-        }
-    );
-    assert_eq!(
-        validated.handles()[2],
-        StartHandle {
-            slot: 2,
-            kind: HandleKind::Endpoint
-        }
-    );
-    assert_eq!(
-        validated.handles()[3],
-        StartHandle {
-            slot: 3,
-            kind: HandleKind::RegionGrant
-        }
-    );
-    assert_eq!(validated.first_endpoint(), Some(CapSlot(1)));
-
-    // 4. Verify ExecModel, ResumeContext, and root FrameHeader + zeroed body.
-    let frame_ref = match (proc_mem.exec, resume) {
-        (ExecModel::Stackless { frame: f1 }, ResumeContext::Stackless { frame: f2 }) => {
-            assert_eq!(f1, f2);
-            f1
-        }
-        other => panic!("expected Stackless exec/resume, got {other:?}"),
-    };
-    assert_eq!(frame_ref.region, heap_reg.id);
-
-    let frame_va = VirtAddr(heap_reg.pages.start.as_usize() + frame_ref.offset);
-    let hdr = read_frame_header(&mapper, &proc_mem.space.root, frame_va).expect("read FrameHeader");
-    assert_eq!(hdr.state, expected_state);
-    assert_eq!(hdr.size, expected_frame_size);
-    assert_eq!(hdr.poll_entry, 0x0040_1010);
-
-    // Frame body bytes after header must be zeroed (no 0xDE poison).
-    let body_len = (expected_frame_size as usize) - core::mem::size_of::<halos_abi::FrameHeader>();
-    let mut body = [0xFFu8; 128];
-    read_virt_bytes(
-        &mapper,
-        &proc_mem.space.root,
-        (frame_va.as_usize() + core::mem::size_of::<halos_abi::FrameHeader>()) as u64,
-        &mut body[..body_len],
+    let resume = construct_address_space(
+        &req,
+        &mut table,
+        &mut services,
+        &mut cspace,
+        None,
+        |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
-    .unwrap();
-    assert!(body[..body_len].iter().all(|&b| b == 0));
+    .expect("stackless RelRo construction succeeds");
 
-    // 5. Verify O(1) capability validation in CSpace.
-    let heap_grant = proc_mem
-        .validate_memory_cap(&cspace, &auth, CapSlot(0), heap_reg.id, Protection::ReadWrite)
-        .expect("slot 0 grants RW on HEAP");
-    assert_eq!(heap_grant.epoch, epoch);
-    assert_eq!(
-        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(0), heap_reg.id, Protection::ReadExecute),
-        Err(MemError::Cap(CapError::InsufficientRights))
-    );
-    let ro_grant = proc_mem
-        .validate_memory_cap(&cspace, &auth, CapSlot(3), RegionId(1), Protection::ReadOnly)
-        .expect("slot 3 grants RO on rodata");
-    assert_eq!(ro_grant.region, RegionId(1));
-    assert_eq!(
-        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(3), RegionId(1), Protection::ReadWrite),
-        Err(MemError::Cap(CapError::InsufficientRights))
+    // Zero-Writable-Instant W^X proof!
+    assert!(
+        !services.mapper.saw_rw_on_non_rw_va,
+        "text/.rodata/RelRo was mapped writable at some instant!"
     );
 
-    // Validate wired endpoint slots via CSpace directly.
-    cspace
-        .validate_slot_authority(&auth, CapSlot(1), 77, epoch, CapClass::ENDPOINT_RECV)
-        .expect("endpoint 77 bound in slot 1");
-    cspace
-        .validate_slot_authority(&auth, CapSlot(2), 88, epoch, CapClass::ENDPOINT_SEND)
-        .expect("endpoint 88 bound in slot 2");
+    // 1 (.text) + 1 (.rodata) + 2 (RelRo) + 2 (.data+BSS) + 2 (HEAP) = 8 frames.
+    assert_eq!(alloc.free_frame_count(), 32 - 8);
+    assert_eq!(services.mapper.map_calls, 8, "each page mapped exactly once");
 
-    // 6. Bulk teardown restores 100% physical frames and bumps epoch!
-    let next_epoch = table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
-        .expect("bulk teardown succeeds");
-    assert_eq!(next_epoch, Epoch(4));
+    let pm = table.get(p, e).unwrap();
+    assert_eq!(pm.region_count(), 5);
+
+    // Final PTE protections strictly match W^X (RelRo -> ReadOnly!).
+    assert_eq!(
+        services
+            .mapper
+            .lookup(&pm.space.root, VirtAddr(0x0040_1000))
+            .unwrap()
+            .1,
+        Protection::ReadExecute
+    );
+    assert_eq!(
+        services
+            .mapper
+            .lookup(&pm.space.root, VirtAddr(0x0040_2000))
+            .unwrap()
+            .1,
+        Protection::ReadOnly
+    );
+    assert_eq!(
+        services
+            .mapper
+            .lookup(&pm.space.root, VirtAddr(0x0040_3000))
+            .unwrap()
+            .1,
+        Protection::ReadOnly
+    );
+    assert_eq!(
+        services
+            .mapper
+            .lookup(&pm.space.root, VirtAddr(0x0040_4000))
+            .unwrap()
+            .1,
+        Protection::ReadOnly
+    );
+
+    // Relocations applied cleanly into RelRo (single-page + cross-page!) AND RW.
+    let mut r_abs = [0u8; 8];
+    read_virt_bytes(services.mapper, &pm.space.root, 0x0040_3010, &mut r_abs).unwrap();
+    assert_eq!(u64::from_le_bytes(r_abs), 0x1122_3344_5566_7788);
+
+    let mut r_cross = [0u8; 8];
+    read_virt_bytes(services.mapper, &pm.space.root, 0x0040_3FFC, &mut r_cross).unwrap();
+    assert_eq!(u64::from_le_bytes(r_cross), 0x0040_1010);
+
+    let mut r_rw = [0u8; 8];
+    read_virt_bytes(services.mapper, &pm.space.root, 0x0040_5008, &mut r_rw).unwrap();
+    assert_eq!(u64::from_le_bytes(r_rw), 0x2000);
+
+    // Verify BSS zeroing (no 0xDE poison!).
+    let mut bss_tail = [0xFFu8; 64];
+    read_virt_bytes(services.mapper, &pm.space.root, 0x0040_6000, &mut bss_tail).unwrap();
+    assert!(bss_tail.iter().all(|&b| b == 0));
+
+    // Verify StartRecord v2 handles (slot 0 RegionGrant, slot 1 Endpoint, slot 2 Authority).
+    let heap_reg = pm.heap_region().unwrap();
+    let sr = read_start_record(services.mapper, &pm.space.root, heap_reg.pages.start).unwrap();
+    assert_eq!(sr.version, START_RECORD_VERSION);
+    assert_eq!(sr.rehydrated_from_epoch, 0);
+    assert_eq!(
+        sr.handles(),
+        &[
+            StartHandle {
+                slot: 0,
+                kind: HandleKind::RegionGrant
+            },
+            StartHandle {
+                slot: 1,
+                kind: HandleKind::Endpoint
+            },
+            StartHandle {
+                slot: 2,
+                kind: HandleKind::Authority
+            },
+        ]
+    );
+
+    // Verify O(1) MAC-free memory cap validation on CapSlot(0) HEAP.
+    let grant = pm
+        .validate_memory_cap(&cspace, services.domains, CAP_SLOT_HEAP, heap_reg.id, Protection::ReadWrite)
+        .expect("HEAP cap valid");
+    assert_eq!(grant.epoch, e);
+    assert!(matches!(resume, ResumeContext::Stackless { .. }));
+
+    // Destroy reclaims all 8 frames cleanly!
+    let next_e = table
+        .destroy_process(p, e, services.mapper, &alloc, services.domains)
+        .expect("destroy succeeds");
+    assert_eq!(next_e, e.checked_next().unwrap());
     assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(services.mapper.inner.active_roots(), 0);
+    assert_eq!(services.mapper.inner.leaked_mappings_on_destroy(), 0);
+    cspace.drain_all(services.reclaimer);
 }
 
 #[test]
-fn end_to_end_stackless_halos_native() {
+fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    verify_stackless_end_to_end(
-        &BITMAP,
-        &HINTS,
-        ProgramAbi::HalosNative {
-            root_frame_size: 96,
-            initial_state: 0,
-        },
-        0,
-        96,
-    );
-}
 
-#[test]
-fn end_to_end_stackless_halos_rune() {
-    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
-    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    verify_stackless_end_to_end(
-        &BITMAP,
-        &HINTS,
-        ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size: 112,
-            initial_state: 42,
-        }),
-        42,
-        112,
-    );
-}
-
-fn verify_stackful_end_to_end(
-    bitmap: &'static [AtomicU64; 1],
-    hints: &'static [AtomicUsize; 1],
-    abi: ProgramAbi,
-    allow_sysv: bool,
-) {
-    let alloc = make_allocator(bitmap, hints, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
-
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 32);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    mapper.fill_all_frames(0xCC);
+    mapper.fill_all_frames(0xAB);
+
     let mut table = ProcessMemoryTable::<_, 4>::new();
+    let p = pid(20);
+    let e = Epoch::INITIAL;
 
     let mut image = [0u8; 256];
-    // Code segment bytes [0..64]
     image[0..64].fill(0xC3);
-    // TLS init bytes [128..140] (12 bytes)
-    let tls_init = *b"HALOS-TLS-V5";
-    image[128..140].copy_from_slice(&tls_init);
+    image[64..80].copy_from_slice(b"HALOS-TLS-INIT!!");
 
-    let pid = ProcessId(20);
-    let epoch = Epoch(1);
-    let mut manifest = ManifestBuf::new(pid, epoch, abi, 0x0040_1000);
+    let mut manifest = ManifestBuf::new(p, e, ProgramAbi::HalosRune(RuneMode::Stackful), 0x0040_1000);
+    manifest.stack = StackRequest {
+        size: (2 * FRAME_SIZE) as u64,
+    };
+    manifest.tls = Some(TlsTemplate {
+        source_offset: 64,
+        file_size: 16,
+        mem_size: 64,
+        align: 16,
+    });
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -356,138 +549,91 @@ fn verify_stackful_end_to_end(
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
-    manifest.stack = StackRequest {
-        size: (2 * FRAME_SIZE) as u64,
-    };
-    manifest.tls = Some(TlsTemplate {
-        source_offset: 128,
-        file_size: 12,
-        mem_size: 64,
-        align: 16,
-    });
 
     let budget = ResourceBudget {
         arena_bytes: FRAME_SIZE as u64,
         stack_bytes: (4 * FRAME_SIZE) as u64,
         max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
     };
-
+    let mutations = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: ep(12),
+            rights: EpRights::Recv,
+        }),
+    }];
     let req = ConstructRequest {
-        pid,
-        epoch,
+        pid: p,
+        epoch: e,
+        target_domain: root_dom,
+        grant_domain: root_dom,
         manifest: &manifest,
         budget,
         image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(901)],
-        allow_systemv_amd64: allow_sysv,
-        load_bias: 0,
+        install_mutations: &mutations,
+        allow_systemv_amd64: false,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
+        rehydrated_from_epoch: None,
     };
 
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
     let mut cspace = CSpace::new();
-    let resume = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-        .expect("stackful construction succeeds");
 
-    // Expected physical frames: 1 (.text) + 0 (GUARD!) + 2 (STACK) + 1 (TLS) + 1 (HEAP) = 5 frames!
+    let resume = construct_address_space(
+        &req,
+        &mut table,
+        &mut services,
+        &mut cspace,
+        None,
+        |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
+    )
+    .expect("stackful construction succeeds");
+
+    // 1 (.text) + 0 (GUARD!) + 2 (STACK) + 1 (TLS) + 1 (HEAP) = 5 frames.
     assert_eq!(alloc.free_frame_count(), 32 - 5);
 
-    let proc_mem = table.get(pid, epoch).unwrap();
-    // Regions: .text, GUARD, STACK, TLS, HEAP = 5 regions.
-    assert_eq!(proc_mem.region_count(), 5);
+    let pm = table.get_mut(p, e).unwrap();
+    // GUARD region MUST have Protection::None + RegionBacking::Guard and zero PTE!
+    let guard = pm.guard_region().expect("GUARD region exists");
+    assert_eq!(guard.prot, Protection::None);
+    assert_eq!(guard.backing, RegionBacking::Guard);
+    assert_eq!(guard.owned_frame_count(), 0);
+    assert_eq!(services.mapper.lookup(&pm.space.root, guard.pages.start), None);
 
-    // 1. Verify GUARD page is strictly UNMAPPED immediately below STACK!
-    let guard = proc_mem.guard_region().expect("GUARD region exists");
-    let stack = proc_mem.stack_region().expect("STACK region exists");
-    assert_eq!(guard.pages.len, FRAME_SIZE);
-    assert_eq!(guard.pages.end(), stack.pages.start);
+    // Validating memory cap on GUARD fails with GuardRegionAccess!
     assert_eq!(
-        mapper.lookup(&proc_mem.space.root, guard.pages.start),
-        None,
-        "GUARD page must have zero physical frame mapped"
-    );
-    assert_eq!(
-        proc_mem.validate_memory_cap(&cspace, &auth, CapSlot(0), guard.id, Protection::ReadOnly),
+        pm.validate_memory_cap(&cspace, services.domains, CAP_SLOT_HEAP, guard.id, Protection::ReadOnly),
         Err(MemError::GuardRegionAccess(guard.id))
     );
 
-    // STACK pages must all be ReadWrite.
-    for p in 0..stack.pages.page_count() {
-        let va = VirtAddr(stack.pages.start.as_usize() + p * FRAME_SIZE);
-        let (_, prot) = mapper.lookup(&proc_mem.space.root, va).unwrap();
-        assert_eq!(prot, Protection::ReadWrite);
-    }
+    // TLS initialized bytes verified.
+    let tls = pm.tls_region().expect("TLS region exists");
+    let mut tls_out = [0u8; 32];
+    read_virt_bytes(services.mapper, &pm.space.root, tls.pages.start.as_usize() as u64, &mut tls_out).unwrap();
+    assert_eq!(&tls_out[..16], b"HALOS-TLS-INIT!!");
+    assert!(tls_out[16..].iter().all(|&b| b == 0));
 
-    // 2. Verify TLS init bytes + zero-filled BSS remainder (no 0xCC poison).
-    let tls = proc_mem.tls_region().expect("TLS region exists");
-    let mut tls_buf = [0xFFu8; 64];
-    read_virt_bytes(
-        &mapper,
-        &proc_mem.space.root,
-        tls.pages.start.as_usize() as u64,
-        &mut tls_buf,
-    )
-    .unwrap();
-    assert_eq!(&tls_buf[..12], &tls_init);
-    assert!(tls_buf[12..64].iter().all(|&b| b == 0));
-
-    // 3. Verify ResumeContext, 16-byte stack alignment, and System V initial process image + auxv!
-    let (stack_id, entry_ip, entry_sp) = match (proc_mem.exec, resume) {
-        (
-            ExecModel::Stackful { stack: s1 },
-            ResumeContext::Stackful {
-                stack: s2,
-                entry_ip,
-                entry_sp,
-            },
-        ) => {
-            assert_eq!(s1, s2);
-            (s1, entry_ip, entry_sp)
-        }
-        other => panic!("expected Stackful exec/resume, got {other:?}"),
+    // Verify System V auxv carries AT_HALOS_HANDLE_BASE with Slot 0 & Slot 1.
+    let ResumeContext::Stackful { entry_sp, .. } = resume else {
+        panic!("expected Stackful resume");
     };
-    assert_eq!(stack_id, stack.id);
-    assert_eq!(entry_ip, 0x0040_1000);
-    assert_eq!(entry_sp % 16, 0, "System V entry_sp must be 16-byte aligned");
-    assert!(entry_sp >= stack.pages.start.as_usize() && entry_sp < stack.pages.end().as_usize());
-
-    // Decode u64 words starting at entry_sp.
-    let mut raw_words = [0u8; 17 * 8];
-    read_virt_bytes(&mapper, &proc_mem.space.root, entry_sp as u64, &mut raw_words).unwrap();
-    let word = |idx: usize| -> u64 {
-        let off = idx * 8;
-        u64::from_le_bytes([
-            raw_words[off],
-            raw_words[off + 1],
-            raw_words[off + 2],
-            raw_words[off + 3],
-            raw_words[off + 4],
-            raw_words[off + 5],
-            raw_words[off + 6],
-            raw_words[off + 7],
-        ])
-    };
-
-    let heap = proc_mem.heap_region().expect("HEAP region exists");
-    assert_eq!(word(0), 0, "argc == 0");
-    assert_eq!(word(1), 0, "argv[0] == NULL");
-    assert_eq!(word(2), 0, "envp[0] == NULL");
-
-    // auxv pairs:
+    assert_eq!(entry_sp % 16, 0);
+    let mut stack_words = [0u8; 16 * 8];
+    read_virt_bytes(services.mapper, &pm.space.root, entry_sp as u64, &mut stack_words).unwrap();
+    let word = |i: usize| u64::from_le_bytes(stack_words[i * 8..(i + 1) * 8].try_into().unwrap());
     assert_eq!(word(3), AT_PAGESZ);
-    assert_eq!(word(4), FRAME_SIZE as u64);
-
     assert_eq!(word(5), AT_HALOS_HEAP_START);
-    assert_eq!(word(6), heap.pages.start.as_usize() as u64);
-
     assert_eq!(word(7), AT_HALOS_HEAP_LEN);
-    assert_eq!(word(8), heap.pages.len as u64);
-
     assert_eq!(word(9), AT_HALOS_HANDLE_COUNT);
-    assert_eq!(word(10), 2); // slot 0 (HEAP RegionGrant) + slot 1 (EndpointId(901))
-
+    assert_eq!(word(10), 2);
     assert_eq!(word(11), AT_HALOS_HANDLE_BASE);
     assert_eq!(
         decode_auxv_handle(word(12)),
@@ -496,7 +642,6 @@ fn verify_stackful_end_to_end(
             kind: HandleKind::RegionGrant
         })
     );
-
     assert_eq!(word(13), AT_HALOS_HANDLE_BASE + 1);
     assert_eq!(
         decode_auxv_handle(word(14)),
@@ -505,827 +650,629 @@ fn verify_stackful_end_to_end(
             kind: HandleKind::Endpoint
         })
     );
-
     assert_eq!(word(15), AT_NULL);
-    assert_eq!(word(16), 0);
 
-    // 4. Bulk teardown restores 100% physical frames.
-    let next_epoch = table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
-        .expect("teardown succeeds");
-    assert_eq!(next_epoch, Epoch(2));
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+    // Attach a kernel-preserved `TopologyState` region backed by a permanent KernelStatic frame.
+    // On `destroy_process`, its PTE MUST unmap WITHOUT freeing the KernelStatic frame!
+    let topo_frame = alloc.alloc_frame(FrameState::KernelStatic).unwrap();
+    let topo_fid = topo_frame.leak_static();
+    let topo_va = VirtAddr(0x7000_0000);
+    let topo_range = PageRange::new(topo_va, FRAME_SIZE).unwrap();
+    services
+        .mapper
+        .map_page(&mut pm.space.root, topo_va, topo_fid, Protection::ReadWrite)
+        .unwrap();
+    pm.attach_region(Region::new_topology_state(
+        RegionId(0),
+        e,
+        topo_range,
+        Protection::ReadWrite,
+    ))
+    .unwrap();
+
+    // Free count is now 32 - 6 (5 process frames + 1 permanent KernelStatic frame).
+    assert_eq!(alloc.free_frame_count(), 32 - 6);
+
+    table
+        .destroy_process(p, e, services.mapper, &alloc, services.domains)
+        .expect("destroy unmaps TopologyState without freeing KernelStatic frame");
+
+    // 5 process frames reclaimed; 1 KernelStatic frame preserved untouched!
+    assert_eq!(alloc.free_frame_count(), 32 - 1);
+    assert_eq!(
+        alloc.frame_meta(topo_fid).unwrap().state(),
+        Some(FrameState::KernelStatic)
+    );
+    assert_eq!(services.mapper.leaked_mappings_on_destroy(), 0);
+    cspace.drain_all(services.reclaimer);
 }
 
 #[test]
-fn end_to_end_stackful_halos_rune_with_tls() {
+fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    verify_stackful_end_to_end(&BITMAP, &HINTS, ProgramAbi::HalosRune(RuneMode::Stackful), false);
-}
 
-#[test]
-fn end_to_end_stackful_systemv_amd64_with_tls() {
-    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
-    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    verify_stackful_end_to_end(&BITMAP, &HINTS, ProgramAbi::SystemVAmd64, true);
-}
-
-#[test]
-fn cross_page_8byte_relocation_with_negative_addend_and_overflow_rejection() {
-    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
-    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let alloc = make_allocator(&BITMAP, &HINTS, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 32);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let berth_dom = domains
+        .create_child(root_dom, dom(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
     let mut table = ProcessMemoryTable::<_, 4>::new();
+    let mut cspace = CSpace::new();
 
+    let p = pid(30);
+    let e = Epoch::INITIAL;
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size: 128,
+        initial_state: 0,
+    };
+    let (base_manifest, image) = build_relro_stackless_fixture(p, e, abi);
+    let budget = ResourceBudget {
+        arena_bytes: (2 * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
+    };
+
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
+
+    // 1. Absolute64 targeting .text -> TextRelocationForbidden (0 frames allocated)
+    let mut m1 = base_manifest;
+    m1.push_relocation(Relocation {
+        at_virt_addr: 0x0040_1000,
+        kind: RelocationKind::Absolute64,
+        addend: 0,
+    })
+    .unwrap();
+    let req1 = ConstructRequest {
+        pid: p,
+        epoch: e,
+        target_domain: berth_dom,
+        grant_domain: root_dom,
+        manifest: &m1,
+        budget,
+        image_bytes: &image,
+        install_mutations: &[],
+        allow_systemv_amd64: false,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    assert_eq!(
+        construct_address_space(&req1, &mut table, &mut services, &mut cspace, None, |spec, _| {
+            resolve_test_grant(spec, root_dom, &ep_minter)
+        }),
+        Err(MemError::TextRelocationForbidden { index: 3 })
+    );
+
+    // 2. Relative64 targeting .rodata -> TextRelocationForbidden
+    let mut m2 = base_manifest;
+    m2.push_relocation(Relocation {
+        at_virt_addr: 0x0040_2008,
+        kind: RelocationKind::Relative64,
+        addend: 0,
+    })
+    .unwrap();
+    let req2 = ConstructRequest {
+        manifest: &m2,
+        ..req1
+    };
+    assert_eq!(
+        construct_address_space(&req2, &mut table, &mut services, &mut cspace, None, |spec, _| {
+            resolve_test_grant(spec, root_dom, &ep_minter)
+        }),
+        Err(MemError::TextRelocationForbidden { index: 3 })
+    );
+
+    // 3. Straddling RelRo segment end `[0x0040_40FC, 0x0040_4104)` -> TextRelocationForbidden
+    let mut m3 = base_manifest;
+    m3.push_relocation(Relocation {
+        at_virt_addr: 0x0040_40FC,
+        kind: RelocationKind::Absolute64,
+        addend: 0,
+    })
+    .unwrap();
+    let req3 = ConstructRequest {
+        manifest: &m3,
+        ..req1
+    };
+    assert_eq!(
+        construct_address_space(&req3, &mut table, &mut services, &mut cspace, None, |spec, _| {
+            resolve_test_grant(spec, root_dom, &ep_minter)
+        }),
+        Err(MemError::TextRelocationForbidden { index: 3 })
+    );
+
+    // 4. Byzantine attempt to install CONSTRUCT authority into BERTH_ZERO_PRIVILEGE domain!
+    //    All 8 staged frames MUST roll back cleanly with 0 leaks!
+    let byzantine_mutations = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+            target_domain: dom(1),
+            rights: CapClass::CONSTRUCT,
+        }),
+    }];
+    let req_byz = ConstructRequest {
+        manifest: &base_manifest,
+        install_mutations: &byzantine_mutations,
+        ..req1
+    };
+    let err = construct_address_space(
+        &req_byz,
+        &mut table,
+        &mut services,
+        &mut cspace,
+        None,
+        |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
+    )
+    .unwrap_err();
+    assert_eq!(err, MemError::Cap(CapError::DomainCeilingExceeded));
+    assert_eq!(err.to_syscall_status(), SyscallStatus::PermissionDenied);
+    assert_eq!(alloc.free_frame_count(), 32, "0 leaked frames on Byzantine rollback");
+    assert_eq!(services.mapper.active_roots(), 0);
+    assert_eq!(services.mapper.leaked_mappings_on_destroy(), 0);
+    assert!(cspace.is_empty());
+}
+
+#[test]
+fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
+    // 128-frame physical pool (2 bitmap words > 64 frames!)
+    static BITMAP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static META: [FrameMeta; 128] = [const { FrameMeta::free() }; 128];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let mut reclaimer = TestReclaimer;
+    let mut mapper = SoftwarePageMapper::<128, 128>::new();
+    let mut table = ProcessMemoryTable::<_, 2>::new();
+    let mut cspace = CSpace::new();
+
+    let p = pid(40);
+    let e = Epoch::INITIAL;
     let image = [0x90u8; 64];
-    let pid = ProcessId(30);
-    let epoch = Epoch(1);
-
     let mut manifest = ManifestBuf::new(
-        pid,
-        epoch,
+        p,
+        e,
         ProgramAbi::HalosNative {
-            root_frame_size: 64,
+            root_frame_size: 128,
             initial_state: 0,
         },
-        0x1000,
+        0x0040_1000,
     );
-    // Code segment at 0x1000..0x2000 (RX)
     manifest
         .push_segment(Segment {
-            virt_addr: 0x1000,
+            virt_addr: 0x0040_1000,
             file_size: 64,
             mem_size: 64,
             source_offset: 0,
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
-    // Data segment spanning TWO pages: 0x2000..0x4000 (RW) so 0x2FFC straddles 0x2000 | 0x3000!
+    // Large 72-page BSS segment (>64 frames!) + 8-page HEAP = 81 total frames!
     manifest
         .push_segment(Segment {
-            virt_addr: 0x2000,
+            virt_addr: 0x0050_0000,
             file_size: 0,
-            mem_size: (2 * FRAME_SIZE) as u64,
+            mem_size: (72 * FRAME_SIZE) as u64,
             source_offset: 0,
             perms: SegmentPerms::ReadWrite,
         })
         .unwrap();
 
-    // 1. ET_EXEC (`load_bias == 0`): Relative64 computes `B + A = 0 + addend` across page boundary `0x2FFC`.
-    manifest
-        .push_relocation(Relocation {
-            at_virt_addr: 0x2FFC,
-            kind: RelocationKind::Relative64,
-            addend: 0x0040_2D00,
-        })
-        .unwrap();
-    // Absolute64 at 0x3010 with positive 64-bit addend:
-    manifest
-        .push_relocation(Relocation {
-            at_virt_addr: 0x3010,
-            kind: RelocationKind::Absolute64,
-            addend: 0x0123_4567_89AB_CDEF,
-        })
-        .unwrap();
-
     let budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
+        arena_bytes: (8 * FRAME_SIZE) as u64,
         stack_bytes: 0,
         max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
     };
-
     let req = ConstructRequest {
-        pid,
-        epoch,
+        pid: p,
+        epoch: e,
+        target_domain: root_dom,
+        grant_domain: root_dom,
         manifest: &manifest,
         budget,
         image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
+        install_mutations: &[],
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
+        rehydrated_from_epoch: None,
     };
 
-    let mut cspace = CSpace::new();
-    construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-        .expect("load_bias == 0 cross-page relocation succeeds");
-
-    let proc_mem = table.get(pid, epoch).unwrap();
-    let mut got_rel = [0u8; 8];
-    read_virt_bytes(&mapper, &proc_mem.space.root, 0x2FFC, &mut got_rel).unwrap();
-    assert_eq!(u64::from_le_bytes(got_rel), 0x0040_2D00);
-
-    let mut got_abs = [0u8; 8];
-    read_virt_bytes(&mapper, &proc_mem.space.root, 0x3010, &mut got_abs).unwrap();
-    assert_eq!(u64::from_le_bytes(got_abs), 0x0123_4567_89AB_CDEF);
-
-    table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
-        .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // 2. PIE/ASLR (`load_bias != 0`): segment mapping, entry point, AND cross-page B+A relocation
-    //    must ALL be shifted by `load_bias`!
-    let load_bias = 0x0000_0001_0000_0000u64;
-    let mut pie_manifest = manifest;
-    pie_manifest.epoch = Epoch(2);
-    pie_manifest.relocations[0] = Relocation {
-        at_virt_addr: 0x2FFC, // straddles biased 0x2000 | 0x3000
-        kind: RelocationKind::Relative64,
-        addend: -0x2FC,
+    // 1. OOM at 75 frames (< 81 needed): stages >64 frames via OwnedFrameChain and rolls back 100%!
+    let alloc_oom = make_allocator(&BITMAP, &META, &HINTS, 75);
+    let mut services_oom = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc_oom,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
     };
-    pie_manifest.relocations[1] = Relocation {
-        at_virt_addr: 0x3008,
-        kind: RelocationKind::Relative64,
-        addend: 0x1234,
-    };
-    let pie_req = ConstructRequest {
-        pid,
-        epoch: Epoch(2),
-        manifest: &pie_manifest,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let mut pie_cspace = CSpace::new();
-    let pie_resume =
-        construct_address_space(&pie_req, &mut table, &mut mapper, &alloc, &auth, &mut pie_cspace)
-            .expect("non-zero load_bias cross-page relocation succeeds");
-    {
-        let pm = table.get(pid, Epoch(2)).unwrap();
-        // Unbiased addresses must NOT be mapped; biased addresses MUST be mapped.
-        assert!(mapper.lookup(&pm.space.root, VirtAddr(0x1000)).is_none());
-        let (_, text_prot) = mapper
-            .lookup(&pm.space.root, VirtAddr((load_bias + 0x1000) as usize))
-            .expect("biased .text page mapped");
-        assert_eq!(text_prot, Protection::ReadExecute);
-
-        // Root FrameHeader poll_entry must carry `manifest.entry_point + load_bias`.
-        let ResumeContext::Stackless { frame } = pie_resume else {
-            panic!("expected stackless resume");
-        };
-        let heap = pm.heap_region().unwrap();
-        let hdr = read_frame_header(
-            &mapper,
-            &pm.space.root,
-            VirtAddr(heap.pages.start.as_usize() + frame.offset),
-        )
-        .unwrap();
-        assert_eq!(hdr.poll_entry, (load_bias + 0x1000) as usize);
-
-        let mut neg_bytes = [0u8; 8];
-        read_virt_bytes(&mapper, &pm.space.root, load_bias + 0x2FFC, &mut neg_bytes).unwrap();
-        assert_eq!(
-            u64::from_le_bytes(neg_bytes),
-            load_bias - 0x2FC,
-            "R_X86_64_RELATIVE must compute B + A at biased VA"
-        );
-        let mut pos_bytes = [0u8; 8];
-        read_virt_bytes(&mapper, &pm.space.root, load_bias + 0x3008, &mut pos_bytes).unwrap();
-        assert_eq!(u64::from_le_bytes(pos_bytes), load_bias + 0x1234);
-    }
-    table
-        .destroy_process(pid, Epoch(2), &mut mapper, &alloc)
-        .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // 3. Underflowing negative addend (`B + A < 0`) triggers RelocationOverflow + full rollback!
-    let mut bad_manifest = manifest;
-    bad_manifest.epoch = Epoch(3);
-    bad_manifest.relocations[0] = Relocation {
-        at_virt_addr: 0x2FFC,
-        kind: RelocationKind::Relative64,
-        addend: -0x5000, // 0x4000 - 0x5000 < 0 -> i128 -> u64::try_from fails!
-    };
-    let bad_req = ConstructRequest {
-        pid,
-        epoch: Epoch(3),
-        manifest: &bad_manifest,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0x4000,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let mut bad_cspace = CSpace::new();
-    assert_eq!(
-        construct_address_space(&bad_req, &mut table, &mut mapper, &alloc, &auth, &mut bad_cspace),
-        Err(MemError::RelocationOverflow { index: 0 })
-    );
-    assert_eq!(alloc.free_frame_count(), 32, "zero leaked frames on reloc overflow");
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-
-    // 4. Relocation straddling TWO adjacent segments (`[0x1FFC, 0x2004)`) MUST be rejected
-    //    pre-allocation without claiming any frame or page-table root!
-    let mut straddle_manifest = ManifestBuf::new(
-        pid,
-        Epoch(3),
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
-        0x1000,
-    );
-    straddle_manifest
-        .push_segment(Segment {
-            virt_addr: 0x1000,
-            file_size: 64,
-            mem_size: FRAME_SIZE as u64, // [0x1000, 0x2000)
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    straddle_manifest
-        .push_segment(Segment {
-            virt_addr: 0x2000,
-            file_size: 0,
-            mem_size: FRAME_SIZE as u64, // [0x2000, 0x3000)
-            source_offset: 0,
-            perms: SegmentPerms::ReadWrite,
-        })
-        .unwrap();
-    straddle_manifest
-        .push_relocation(Relocation {
-            at_virt_addr: 0x1FFC, // straddles seg 0 | seg 1!
-            kind: RelocationKind::Absolute64,
-            addend: 0x1234,
-        })
-        .unwrap();
-    let straddle_req = ConstructRequest {
-        pid,
-        epoch: Epoch(3),
-        manifest: &straddle_manifest,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0x10000,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let prev_destroyed = mapper.destroyed_roots();
     assert_eq!(
         construct_address_space(
-            &straddle_req,
+            &req,
             &mut table,
-            &mut mapper,
-            &alloc,
-            &auth,
-            &mut bad_cspace,
+            &mut services_oom,
+            &mut cspace,
+            None,
+            |_, _| Err(CapError::InvalidGrantSpec)
         ),
-        Err(MemError::RelocationTargetInvalid { index: 0 })
+        Err(MemError::OutOfFrames)
     );
-    assert_eq!(
-        mapper.destroyed_roots(),
-        prev_destroyed,
-        "straddling relocation must fail in validate_request BEFORE creating a page-table root"
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
+    assert_eq!(alloc_oom.free_frame_count(), 75, "0 leaks after >64 frame OOM rollback");
+    assert_eq!(services_oom.mapper.active_roots(), 0);
+    assert_eq!(services_oom.mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(table.live_count(), 0);
+    assert!(cspace.is_empty());
+
+    // 2. Exact 81 frames: succeeds and destroys cleanly with 0 leaks!
+    let alloc_ok = make_allocator(&BITMAP, &META, &HINTS, 81);
+    let mut services_ok = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc_ok,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
+    construct_address_space(
+        &req,
+        &mut table,
+        &mut services_ok,
+        &mut cspace,
+        None,
+        |_, _| Err(CapError::InvalidGrantSpec),
+    )
+    .expect("81-frame construction succeeds without fixed staging cap");
+    assert_eq!(alloc_ok.free_frame_count(), 0);
+
+    table
+        .destroy_process(p, e, services_ok.mapper, &alloc_ok, services_ok.domains)
+        .unwrap();
+    assert_eq!(alloc_ok.free_frame_count(), 81);
+    assert_eq!(services_ok.mapper.leaked_mappings_on_destroy(), 0);
+    cspace.drain_all(services_ok.reclaimer);
 }
 
 #[test]
-fn rollback_atomicity_torture_oom_sweep_every_frame_count() {
+fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let auth = CapAuthority::new(TEST_SECRET);
+
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 32);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
     let mut table = ProcessMemoryTable::<_, 4>::new();
 
-    // 1. Stackless workload requiring 6 frames (1 .text + 1 .rodata + 2 .data + 2 HEAP).
-    let (sl_manifest, sl_image) = build_stackless_fixture(
-        ProcessId(40),
-        Epoch(1),
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
-    );
-    let sl_budget = ResourceBudget {
+    let p = pid(50);
+    let e1 = Epoch::INITIAL;
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size: 128,
+        initial_state: 0,
+    };
+    let (mut manifest1, image) = build_relro_stackless_fixture(p, e1, abi);
+    manifest1.load_bias = 0x0001_0000;
+
+    let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
         stack_bytes: 0,
         max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
     };
-    let sl_needed = 6usize;
-
-    for avail in 0..sl_needed {
-        let alloc = make_allocator(&BITMAP, &HINTS, avail);
-        let req = ConstructRequest {
-            pid: ProcessId(40),
-            epoch: Epoch(1),
-            manifest: &sl_manifest,
-            budget: sl_budget,
-            image_bytes: &sl_image,
-            install_caps: &[],
-            ipc_endpoints: &[EndpointId(1)],
-            allow_systemv_amd64: false,
-            load_bias: 0,
-            synth_va_base: DEFAULT_SYNTH_VA_BASE,
-            synth_va_limit: USER_VA_LIMIT,
-            core: 0,
-        };
-        let mut cspace = CSpace::new();
-        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace);
-        assert_eq!(res, Err(MemError::OutOfFrames), "avail={avail} must OOM");
-        assert_eq!(
-            alloc.free_frame_count(),
-            avail,
-            "ZERO leaked frames on stackless OOM at avail={avail}"
-        );
-        assert_eq!(table.live_count(), 0, "ZERO table mutation on OOM");
-        assert_eq!(mapper.active_roots(), 0, "ZERO leaked roots on OOM");
-        assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-    }
-
-    // Exact boundary: avail == sl_needed must succeed!
-    {
-        let alloc = make_allocator(&BITMAP, &HINTS, sl_needed);
-        let req = ConstructRequest {
-            pid: ProcessId(40),
-            epoch: Epoch(1),
-            manifest: &sl_manifest,
-            budget: sl_budget,
-            image_bytes: &sl_image,
-            install_caps: &[],
-            ipc_endpoints: &[EndpointId(1)],
-            allow_systemv_amd64: false,
-            load_bias: 0,
-            synth_va_base: DEFAULT_SYNTH_VA_BASE,
-            synth_va_limit: USER_VA_LIMIT,
-            core: 0,
-        };
-        let mut cspace = CSpace::new();
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-            .expect("exact frame count must succeed");
-        assert_eq!(alloc.free_frame_count(), 0);
-        table
-            .destroy_process(ProcessId(40), Epoch(1), &mut mapper, &alloc)
-            .unwrap();
-        assert_eq!(alloc.free_frame_count(), sl_needed);
-    }
-
-    // 2. Stackful + TLS workload requiring 5 frames (1 .text + 0 GUARD + 2 STACK + 1 TLS + 1 HEAP).
-    let mut sf_image = [0u8; 256];
-    sf_image[0..32].fill(0x90);
-    sf_image[64..80].fill(0x55);
-    let mut sf_manifest = ManifestBuf::new(
-        ProcessId(41),
-        Epoch(1),
-        ProgramAbi::HalosRune(RuneMode::Stackful),
-        0x0040_1000,
-    );
-    sf_manifest
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 32,
-            mem_size: 32,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    sf_manifest.stack = StackRequest {
-        size: (2 * FRAME_SIZE) as u64,
-    };
-    sf_manifest.tls = Some(TlsTemplate {
-        source_offset: 64,
-        file_size: 16,
-        mem_size: 64,
-        align: 16,
-    });
-    let sf_budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
-        stack_bytes: (2 * FRAME_SIZE) as u64,
-        max_regions: MAX_REGIONS as u32,
-    };
-    let sf_needed = 5usize;
-
-    for avail in 0..sf_needed {
-        let alloc = make_allocator(&BITMAP, &HINTS, avail);
-        let req = ConstructRequest {
-            pid: ProcessId(41),
-            epoch: Epoch(1),
-            manifest: &sf_manifest,
-            budget: sf_budget,
-            image_bytes: &sf_image,
-            install_caps: &[],
-            ipc_endpoints: &[],
-            allow_systemv_amd64: false,
-            load_bias: 0,
-            synth_va_base: DEFAULT_SYNTH_VA_BASE,
-            synth_va_limit: USER_VA_LIMIT,
-            core: 0,
-        };
-        let mut cspace = CSpace::new();
-        let res = construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace);
-        assert_eq!(res, Err(MemError::OutOfFrames), "stackful avail={avail} must OOM");
-        assert_eq!(
-            alloc.free_frame_count(),
-            avail,
-            "ZERO leaked frames on stackful OOM at avail={avail}"
-        );
-        assert_eq!(table.live_count(), 0);
-        assert_eq!(mapper.active_roots(), 0);
-        assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-    }
-
-    // Exact boundary for stackful:
-    {
-        let alloc = make_allocator(&BITMAP, &HINTS, sf_needed);
-        let req = ConstructRequest {
-            pid: ProcessId(41),
-            epoch: Epoch(1),
-            manifest: &sf_manifest,
-            budget: sf_budget,
-            image_bytes: &sf_image,
-            install_caps: &[],
-            ipc_endpoints: &[],
-            allow_systemv_amd64: false,
-            load_bias: 0,
-            synth_va_base: DEFAULT_SYNTH_VA_BASE,
-            synth_va_limit: USER_VA_LIMIT,
-            core: 0,
-        };
-        let mut cspace = CSpace::new();
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-            .expect("exact stackful frame count must succeed");
-        assert_eq!(alloc.free_frame_count(), 0);
-        table
-            .destroy_process(ProcessId(41), Epoch(1), &mut mapper, &alloc)
-            .unwrap();
-        assert_eq!(alloc.free_frame_count(), sf_needed);
-    }
-}
-
-#[test]
-fn rollback_on_straddling_unmapped_relocation_va_exhaustion_and_cap_bind_failure() {
-    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
-    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let alloc = make_allocator(&BITMAP, &HINTS, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
-    let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
-
-    let image = [0x90u8; 64];
-    let budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
-        stack_bytes: (2 * FRAME_SIZE) as u64,
-        max_regions: MAX_REGIONS as u32,
-    };
-
-    // 1. Invalid relocation straddling onto an unmapped page (0x2FFC where only 0x2000..0x3000 is mapped!).
-    let mut m_reloc = ManifestBuf::new(
-        ProcessId(50),
-        Epoch(1),
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
-        0x1000,
-    );
-    m_reloc
-        .push_segment(Segment {
-            virt_addr: 0x1000,
-            file_size: 32,
-            mem_size: 32,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    m_reloc
-        .push_segment(Segment {
-            virt_addr: 0x2000,
-            file_size: 0,
-            mem_size: FRAME_SIZE as u64, // 0x2000..0x3000 ONLY! 0x3000 is unmapped!
-            source_offset: 0,
-            perms: SegmentPerms::ReadWrite,
-        })
-        .unwrap();
-    m_reloc
-        .push_relocation(Relocation {
-            at_virt_addr: 0x2FFC, // straddles 0x2FFC..0x3004 -> unmapped 0x3000!
-            kind: RelocationKind::Absolute64,
-            addend: 0x1234,
-        })
-        .unwrap();
-
-    let req_reloc = ConstructRequest {
-        pid: ProcessId(50),
-        epoch: Epoch(1),
-        manifest: &m_reloc,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let mut cspace = CSpace::new();
-    assert_eq!(
-        construct_address_space(&req_reloc, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
-        Err(MemError::RelocationTargetInvalid { index: 0 })
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-
-    // 2. VA exhaustion mid-step-5 (after segments + GUARD + STACK claimed frames, HEAP fails VA reservation!).
-    let mut m_va = ManifestBuf::new(
-        ProcessId(51),
-        Epoch(1),
-        ProgramAbi::HalosRune(RuneMode::Stackful),
-        0x1000,
-    );
-    m_va.push_segment(Segment {
-        virt_addr: 0x1000,
-        file_size: 32,
-        mem_size: 32,
-        source_offset: 0,
-        perms: SegmentPerms::ReadExecute,
-    })
-    .unwrap();
-    m_va.stack = StackRequest {
-        size: FRAME_SIZE as u64,
-    };
-
-    let req_va = ConstructRequest {
-        pid: ProcessId(51),
-        epoch: Epoch(1),
-        manifest: &m_va,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        // Synth window of 2 pages fits GUARD (1) + STACK (1), then HEAP (1) exhausts VA!
-        synth_va_base: 0x4000_0000,
-        synth_va_limit: 0x4000_2000,
-        core: 0,
-    };
-    assert_eq!(
-        construct_address_space(&req_va, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
-        Err(MemError::VirtualSpaceExhausted)
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-
-    // 3. Cap-bind failure in step 7 (forged MAC in install_caps) rolls back ALL staged frames!
-    let (m_cap, sl_img) = build_stackless_fixture(
-        ProcessId(52),
-        Epoch(1),
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
-    );
-    let forged_cap = Capability(0xDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0);
-    let req_forged = ConstructRequest {
-        pid: ProcessId(52),
-        epoch: Epoch(1),
-        manifest: &m_cap,
-        budget,
-        image_bytes: &sl_img,
-        install_caps: &[forged_cap],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    assert_eq!(
-        construct_address_space(&req_forged, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
-        Err(MemError::Cap(CapError::InvalidMac))
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-
-    // 4. Stale-epoch capability in install_caps rejected with full rollback!
-    let stale_cap = auth.mint_memory(RegionId(0), Epoch(0), Protection::ReadExecute);
-    let req_stale = ConstructRequest {
-        pid: ProcessId(52),
-        epoch: Epoch(1),
-        manifest: &m_cap,
-        budget,
-        image_bytes: &sl_img,
-        install_caps: &[stale_cap],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    assert_eq!(
-        construct_address_space(&req_stale, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
-        Err(MemError::Cap(CapError::StaleEpoch))
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(table.live_count(), 0);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-}
-
-#[test]
-fn stale_epoch_capability_rejected_immediately_after_teardown_and_restart() {
-    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
-    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let alloc = make_allocator(&BITMAP, &HINTS, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
-    let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
-
-    let pid = ProcessId(99);
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size: 64,
-        initial_state: 0,
-    };
-    let budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
-        stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
-    };
-
-    // Generation 1: construct PID 99 at Epoch(1).
-    let (m1, img1) = build_stackless_fixture(pid, Epoch(1), abi);
     let req1 = ConstructRequest {
-        pid,
-        epoch: Epoch(1),
-        manifest: &m1,
+        pid: p,
+        epoch: e1,
+        target_domain: root_dom,
+        grant_domain: root_dom,
+        manifest: &manifest1,
         budget,
-        image_bytes: &img1,
-        install_caps: &[],
-        ipc_endpoints: &[],
+        image_bytes: &image,
+        install_mutations: &[],
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
+        rehydrated_from_epoch: None,
+    };
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
     };
     let mut cspace1 = CSpace::new();
-    construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, &mut cspace1).unwrap();
 
-    let (old_heap_id, old_heap_token) = {
-        let pm = table.get(pid, Epoch(1)).unwrap();
-        let heap_id = pm.heap_region().unwrap().id;
-        let cap = cspace1.get(CapSlot(0)).unwrap().cap;
-        pm.validate_memory_cap(&cspace1, &auth, CapSlot(0), heap_id, Protection::ReadWrite)
-            .expect("gen-1 cap valid in gen-1");
-        pm.validate_memory_token(&auth, cap, heap_id, Protection::ReadWrite)
-            .expect("gen-1 token valid in gen-1");
-        (heap_id, cap)
+    let ResumeContext::Stackless { frame: f1 } = construct_address_space(
+        &req1,
+        &mut table,
+        &mut services,
+        &mut cspace1,
+        None,
+        |_, _| Err(CapError::InvalidGrantSpec),
+    )
+    .unwrap() else {
+        panic!("expected Stackless");
     };
 
-    // Bulk teardown bumps PID 99 to Epoch(2).
-    let next_epoch = table
-        .destroy_process(pid, Epoch(1), &mut mapper, &alloc)
+    // Check cross-page Relative64 relocation inside biased RelRo: B + A = 0x10000 + 0x401010!
+    let pm1 = table.get(p, e1).unwrap();
+    let mut cross_val = [0u8; 8];
+    read_virt_bytes(
+        services.mapper,
+        &pm1.space.root,
+        0x0040_3FFC + 0x0001_0000,
+        &mut cross_val,
+    )
+    .unwrap();
+    assert_eq!(u64::from_le_bytes(cross_val), 0x0041_1010);
+
+    // Mutate state & payload inside frame, capture, destroy e1, and rehydrate into e2 at shifted load_bias!
+    let frame_va1 = (pm1.heap_range.start.as_usize() + f1.offset) as u64;
+    let updated_hdr = FrameHeader {
+        state: 9,
+        size: 128,
+        poll_entry: 0x0041_1010,
+    };
+    write_virt_bytes(
+        services.mapper,
+        &pm1.space.root,
+        frame_va1,
+        &encode_frame_header_bytes(&updated_hdr),
+    )
+    .unwrap();
+    write_virt_bytes(
+        services.mapper,
+        &pm1.space.root,
+        frame_va1 + 16,
+        b"CONTINUATION-OK!",
+    )
+    .unwrap();
+
+    let mut captured = [0u8; 128];
+    let n = pm1.capture_frame(services.mapper, &mut captured).unwrap();
+    assert_eq!(n, 128);
+
+    let e2 = table
+        .destroy_process(p, e1, services.mapper, &alloc, services.domains)
         .unwrap();
-    assert_eq!(next_epoch, Epoch(2));
-    assert_eq!(alloc.free_frame_count(), 32);
+    cspace1.drain_all(services.reclaimer);
 
-    // Attempting to replay construction under retired Epoch(1) is rejected!
-    let mut replay_cs = CSpace::new();
-    assert_eq!(
-        construct_address_space(&req1, &mut table, &mut mapper, &alloc, &auth, &mut replay_cs),
-        Err(MemError::StaleEpoch {
-            expected_min: Epoch(2),
-            found: Epoch(1)
-        })
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // Generation 2: restart PID 99 under Epoch(2).
-    let (m2, img2) = build_stackless_fixture(pid, Epoch(2), abi);
+    let (mut manifest2, _) = build_relro_stackless_fixture(p, e2, abi);
+    manifest2.load_bias = 0x0002_0000;
     let req2 = ConstructRequest {
-        pid,
-        epoch: Epoch(2),
-        manifest: &m2,
-        budget,
-        image_bytes: &img2,
-        install_caps: &[],
-        ipc_endpoints: &[],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
+        pid: p,
+        epoch: e2,
+        manifest: &manifest2,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE + 0x0100_0000,
+        rehydrated_from_epoch: Some(e1),
+        ..req1
     };
     let mut cspace2 = CSpace::new();
-    construct_address_space(&req2, &mut table, &mut mapper, &alloc, &auth, &mut cspace2).unwrap();
-
-    let pm2 = table.get(pid, Epoch(2)).unwrap();
-    assert!(table.get(pid, Epoch(1)).is_none());
-    assert_eq!(pm2.heap_region().unwrap().id, old_heap_id);
-
-    // Stale Epoch(1) token targeting the exact same RegionId is IMMEDIATELY rejected!
-    assert_eq!(
-        pm2.validate_memory_token(&auth, old_heap_token, old_heap_id, Protection::ReadOnly),
-        Err(MemError::Cap(CapError::StaleEpoch))
-    );
-
-    // Fresh Epoch(2) CSpace slot validates in O(1).
-    let fresh_grant = pm2
-        .validate_memory_cap(&cspace2, &auth, CapSlot(0), old_heap_id, Protection::ReadWrite)
-        .expect("fresh epoch-2 capability validates");
-    assert_eq!(fresh_grant.epoch, Epoch(2));
-
-    // abort_commit rolls back WITHOUT bumping next_epoch so Epoch(2) can be re-constructed!
-    table
-        .abort_commit(pid, Epoch(2), &mut mapper, &alloc)
-        .expect("abort_commit reclaims frames without advancing epoch");
-    assert_eq!(table.next_epoch(pid), Some(Epoch(2)));
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
-
-    let mut cspace2_retry = CSpace::new();
-    construct_address_space(
+    let ResumeContext::Stackless { frame: f2 } = construct_address_space_with_rehydration(
         &req2,
+        Some(&captured),
         &mut table,
-        &mut mapper,
-        &alloc,
-        &auth,
-        &mut cspace2_retry,
+        &mut services,
+        &mut cspace2,
+        None,
+        |_, _| Err(CapError::InvalidGrantSpec),
     )
-    .expect("re-construct at same Epoch(2) succeeds after abort_commit");
+    .expect("rehydration succeeds") else {
+        panic!("expected Stackless");
+    };
 
-    // Final teardown restores 100% frames and bumps to Epoch(3).
-    let next_epoch_3 = table
-        .destroy_process(pid, Epoch(2), &mut mapper, &alloc)
+    let pm2 = table.get(p, e2).unwrap();
+    let sr2 = read_start_record(services.mapper, &pm2.space.root, pm2.heap_range.start).unwrap();
+    assert_eq!(sr2.rehydrated_from_epoch, e1.get());
+
+    let frame_va2 = VirtAddr(pm2.heap_range.start.as_usize() + f2.offset);
+    let hdr2 = read_frame_header(services.mapper, &pm2.space.root, frame_va2).unwrap();
+    assert_eq!(hdr2.state, 9);
+    assert_eq!(hdr2.size, 128);
+    assert_eq!(hdr2.poll_entry, 0x0042_1010);
+
+    let mut payload2 = [0u8; 16];
+    read_virt_bytes(
+        services.mapper,
+        &pm2.space.root,
+        (frame_va2.as_usize() + 16) as u64,
+        &mut payload2,
+    )
+    .unwrap();
+    assert_eq!(&payload2, b"CONTINUATION-OK!");
+
+    table
+        .destroy_process(p, e2, services.mapper, &alloc, services.domains)
         .unwrap();
-    assert_eq!(next_epoch_3, Epoch(3));
     assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+    cspace2.drain_all(services.reclaimer);
 }
 
-/// Lightweight `#![no_std]` `PageMapper` supporting > 1,024 mappings without
-/// allocating 4+ MiB of frame byte arrays on the stack; keeps backing storage
-/// for the first `TRACKED_BYTES` physical frames so `StartRecord` / `FrameHeader`
-/// bytes are verified verbatim.
-struct SparseLargeRoot<const MAX_MAPPINGS: usize> {
-    entries: [Option<SoftwareMapping>; MAX_MAPPINGS],
-    count: usize,
-}
+#[test]
+fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
+    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 
-struct SparseLargeMapper<const MAX_MAPPINGS: usize> {
-    backing: [[u8; FRAME_SIZE]; 4],
-    active_roots: usize,
-    leaked_mappings_on_destroy: usize,
-}
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 32);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let mut reclaimer = TestReclaimer;
+    let mut mapper = SoftwarePageMapper::<32, 64>::new();
+    let mut table = ProcessMemoryTable::<_, 4>::new();
 
-impl<const MAX_MAPPINGS: usize> SparseLargeMapper<MAX_MAPPINGS> {
-    const fn new() -> Self {
-        Self {
-            backing: [[0u8; FRAME_SIZE]; 4],
-            active_roots: 0,
-            leaked_mappings_on_destroy: 0,
+    let p = pid(61);
+    let e = Epoch::INITIAL;
+    let abi = ProgramAbi::HalosNative {
+        root_frame_size: 128,
+        initial_state: 0,
+    };
+    let (manifest, image) = build_relro_stackless_fixture(p, e, abi);
+    // 4 manifest segments + 1 HEAP = 5 regions; set max_regions = 6 so only 1 extra slot fits!
+    let budget = ResourceBudget {
+        arena_bytes: (2 * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: 6,
+        poll_quota_tsc: 0,
+    };
+    let req = ConstructRequest {
+        pid: p,
+        epoch: e,
+        target_domain: root_dom,
+        grant_domain: root_dom,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_mutations: &[],
+        allow_systemv_amd64: false,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
+    let mut cspace = CSpace::new();
+    construct_address_space(&req, &mut table, &mut services, &mut cspace, None, |_, _| {
+        Err(CapError::InvalidGrantSpec)
+    })
+    .unwrap();
+
+    let pm = table.get_mut(p, e).unwrap();
+    assert_eq!(pm.max_regions(), 6);
+    assert_eq!(pm.region_count(), 5);
+    let free_after_construct = alloc.free_frame_count();
+    let bdf = halos_abi::PciBdf::new(0, 0, 4, 0).unwrap();
+
+    // Run 40 (> MAX_REGIONS = 32) sequential attach + detach DMA cycles reusing slot 5!
+    for cycle in 0..40usize {
+        let range = pm.reserve_non_overlapping(FRAME_SIZE).expect("VA available");
+        let f = alloc.alloc_frame_from(0, FrameState::DmaPinned).unwrap();
+        let fid = f.id();
+        let mut chain = halos_kmem::OwnedFrameChain::empty(FrameState::DmaPinned);
+        alloc.link_frame_chain(&mut chain, f, p.get() as u32);
+        services
+            .mapper
+            .map_page(&mut pm.space.root, range.start, fid, Protection::ReadWrite)
+            .unwrap();
+        let reg = Region::new_dma_pinned(
+            RegionId(0),
+            e,
+            range,
+            bdf,
+            halos_abi::IoVa(fid.byte_addr()),
+            halos_abi::DmaPerm::Bidirectional,
+            chain,
+        );
+        let rid = pm
+            .attach_region(reg)
+            .expect("vacant slot reuse must succeed across > MAX_REGIONS cycles");
+        assert_eq!(pm.region_count(), 6);
+        assert_eq!(pm.space.mapped_count(), 6);
+
+        // Second attach while at max_regions == 6 MUST fail with RegionLimitExceeded
+        // AND return the Region with its OwnedFrameChain intact (zero leaks)!
+        if cycle == 0 {
+            let extra_range = pm.reserve_non_overlapping(FRAME_SIZE).unwrap();
+            let f2 = alloc.alloc_frame_from(0, FrameState::DmaPinned).unwrap();
+            let mut chain2 = halos_kmem::OwnedFrameChain::empty(FrameState::DmaPinned);
+            alloc.link_frame_chain(&mut chain2, f2, p.get() as u32);
+            let extra_reg = Region::new_dma_pinned(
+                RegionId(0),
+                e,
+                extra_range,
+                bdf,
+                halos_abi::IoVa(0x2000),
+                halos_abi::DmaPerm::Bidirectional,
+                chain2,
+            );
+            let (err, mut returned_reg) = pm.attach_region(extra_reg).unwrap_err();
+            assert_eq!(err, MemError::RegionLimitExceeded);
+            let mut returned_chain = returned_reg.take_frames().expect("chain returned intact");
+            alloc.transition_frame_chain_state(
+                &mut returned_chain,
+                FrameState::DmaPinned,
+                FrameState::UserRam,
+            );
+            alloc.free_frame_chain(returned_chain, FrameState::UserRam);
         }
+
+        // Detach removes BOTH regions[rid] and space.mapped_ranges entry.
+        let mut detached = pm.detach_region(rid).expect("detach returns region");
+        assert_eq!(pm.region_count(), 5);
+        assert_eq!(pm.space.mapped_count(), 5);
+        assert!(pm.find_region(rid).is_none());
+        let _ = services.mapper.unmap_page(&mut pm.space.root, detached.pages.start);
+        let mut c = detached.take_frames().expect("detached chain present");
+        alloc.transition_frame_chain_state(&mut c, FrameState::DmaPinned, FrameState::UserRam);
+        alloc.free_frame_chain(c, FrameState::UserRam);
+        assert_eq!(alloc.free_frame_count(), free_after_construct);
     }
+
+    table
+        .destroy_process(p, e, services.mapper, &alloc, services.domains)
+        .unwrap();
+    assert_eq!(alloc.free_frame_count(), 32);
+    assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 0);
+    cspace.drain_all(services.reclaimer);
 }
 
-impl<const MAX_MAPPINGS: usize> PageMapper for SparseLargeMapper<MAX_MAPPINGS> {
-    type Root = SparseLargeRoot<MAX_MAPPINGS>;
+/// Lightweight `#![no_std]` mapper for large-frame budget tests (`> 512` frames)
+/// without putting a multi-MiB frame byte backing array on the test thread stack.
+struct BudgetTestRoot {
+    mapped: usize,
+    first_heap_va: Option<VirtAddr>,
+    first_heap_frame: Option<PhysFrameId>,
+    text_va: Option<VirtAddr>,
+}
+
+struct BudgetTestMapper {
+    active_roots: usize,
+    leaked_mappings: usize,
+    pt_per_root: u32,
+}
+
+impl PageMapper for BudgetTestMapper {
+    type Root = BudgetTestRoot;
 
     fn create_root(&mut self) -> Result<Self::Root, MemError> {
         self.active_roots += 1;
-        Ok(SparseLargeRoot {
-            entries: [None; MAX_MAPPINGS],
-            count: 0,
+        Ok(BudgetTestRoot {
+            mapped: 0,
+            first_heap_va: None,
+            first_heap_frame: None,
+            text_va: None,
         })
     }
 
     fn destroy_root(&mut self, root: Self::Root) {
-        self.leaked_mappings_on_destroy += root.count;
+        self.leaked_mappings += root.mapped;
         self.active_roots = self.active_roots.saturating_sub(1);
     }
 
@@ -1333,132 +1280,113 @@ impl<const MAX_MAPPINGS: usize> PageMapper for SparseLargeMapper<MAX_MAPPINGS> {
         &mut self,
         root: &mut Self::Root,
         virt: VirtAddr,
-        frame: halos_abi::PhysFrame,
+        frame: PhysFrameId,
         prot: Protection,
     ) -> Result<(), MemError> {
-        if !virt.is_page_aligned() {
-            return Err(MemError::UnalignedAddress(virt));
+        if prot == Protection::None {
+            return Err(MemError::InvalidProtection);
         }
-        let mut free_slot = None;
-        for (i, slot) in root.entries.iter().enumerate() {
-            match slot {
-                Some(e) if e.virt == virt => return Err(MemError::AlreadyMapped(virt)),
-                Some(_) => {}
-                None if free_slot.is_none() => free_slot = Some(i),
-                None => {}
-            }
+        if prot == Protection::ReadExecute && root.text_va.is_none() {
+            root.text_va = Some(virt);
+        } else if prot == Protection::ReadWrite && root.first_heap_va.is_none() {
+            root.first_heap_va = Some(virt);
+            root.first_heap_frame = Some(frame);
         }
-        let idx = free_slot.ok_or(MemError::MapperCapacityExceeded)?;
-        root.entries[idx] = Some(SoftwareMapping { virt, frame, prot });
-        root.count += 1;
+        root.mapped += 1;
         Ok(())
-    }
-
-    fn reseal_page(
-        &mut self,
-        root: &mut Self::Root,
-        virt: VirtAddr,
-        prot: Protection,
-    ) -> Result<(), MemError> {
-        for e in root.entries.iter_mut().flatten() {
-            if e.virt == virt {
-                e.prot = prot;
-                return Ok(());
-            }
-        }
-        Err(MemError::UnmappedAddress(virt))
     }
 
     fn unmap_page(
         &mut self,
         root: &mut Self::Root,
-        virt: VirtAddr,
-    ) -> Result<Option<halos_abi::PhysFrame>, MemError> {
-        for slot in root.entries.iter_mut() {
-            if let Some(e) = slot
-                && e.virt == virt
-            {
-                let frame = e.frame;
-                *slot = None;
-                root.count -= 1;
-                return Ok(Some(frame));
-            }
+        _virt: VirtAddr,
+    ) -> Result<Option<PhysFrameId>, MemError> {
+        if root.mapped > 0 {
+            root.mapped -= 1;
         }
         Ok(None)
     }
 
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(halos_abi::PhysFrame, Protection)> {
-        root.entries
-            .iter()
-            .flatten()
-            .find(|e| e.virt == virt)
-            .map(|e| (e.frame, e.prot))
+    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+        if root.first_heap_va == Some(virt) {
+            return Some((root.first_heap_frame?, Protection::ReadWrite));
+        }
+        if root.text_va == Some(virt) {
+            return Some((PhysFrameId(0), Protection::ReadExecute));
+        }
+        Some((PhysFrameId(0), Protection::ReadWrite))
     }
 
     fn write_frame(
         &mut self,
-        frame: halos_abi::PhysFrame,
+        _frame: PhysFrameId,
         offset: usize,
         data: &[u8],
     ) -> Result<(), MemError> {
-        if let Some(buf) = self.backing.get_mut(frame.0 as usize) {
-            buf[offset..offset + data.len()].copy_from_slice(data);
+        if offset.checked_add(data.len()).is_none_or(|e| e > FRAME_SIZE) {
+            return Err(MemError::FrameOffsetOutOfBounds);
         }
         Ok(())
     }
 
-    fn zero_frame(&mut self, frame: halos_abi::PhysFrame) -> Result<(), MemError> {
-        if let Some(buf) = self.backing.get_mut(frame.0 as usize) {
-            buf.fill(0);
-        }
+    fn zero_frame(&mut self, _frame: PhysFrameId) -> Result<(), MemError> {
         Ok(())
     }
 
     fn read_frame(
         &self,
-        frame: halos_abi::PhysFrame,
+        _frame: PhysFrameId,
         offset: usize,
         out: &mut [u8],
     ) -> Result<(), MemError> {
-        if let Some(buf) = self.backing.get(frame.0 as usize) {
-            out.copy_from_slice(&buf[offset..offset + out.len()]);
-        } else {
-            out.fill(0);
+        if offset.checked_add(out.len()).is_none_or(|e| e > FRAME_SIZE) {
+            return Err(MemError::FrameOffsetOutOfBounds);
         }
+        out.fill(0);
         Ok(())
+    }
+
+    fn root_frame_count(&self, _root: &Self::Root) -> u32 {
+        self.pt_per_root
     }
 }
 
 #[test]
-fn large_arena_over_4mib_with_caller_staging_constructs_and_tears_down_cleanly() {
-    const LARGE_HEAP_FRAMES: usize = 1028; // 4 MiB + 16 KiB (> 4 MiB, > 1,024 frames!)
-    const TOTAL_NEEDED: usize = 1 + LARGE_HEAP_FRAMES; // 1 .text + 1028 HEAP = 1,029 frames
-    const BITMAP_WORDS: usize = TOTAL_NEEDED.div_ceil(64);
-    static BITMAP: [AtomicU64; BITMAP_WORDS] = [const { AtomicU64::new(0) }; BITMAP_WORDS];
+fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
+    // BERTH_ZERO_PRIVILEGE has max_memory_frames == 512.
+    // Requesting a 512-frame arena + 1 .text frame + 1 root PT frame = 514 frames > 512
+    // MUST fail closed with CapError::MemoryBudgetExceeded (SyscallStatus::OutOfMemory)
+    // and 0 leaked frames!
+    static BITMAP: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+    static META: [FrameMeta; 600] = [const { FrameMeta::free() }; 600];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
 
-    let reset_alloc = |count: usize| -> FrameAllocator {
-        for w in &BITMAP {
-            w.store(0, Ordering::Relaxed);
-        }
-        HINTS[0].store(0, Ordering::Relaxed);
-        let words = count.div_ceil(64);
-        FrameAllocator::new(&BITMAP[..words], count, &HINTS)
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 600);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let berth_dom = domains
+        .create_child(root_dom, dom(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+    assert_eq!(domains.policy_of(berth_dom).unwrap().max_memory_frames, 512);
+
+    let mut reclaimer = TestReclaimer;
+    let mut mapper = BudgetTestMapper {
+        active_roots: 0,
+        leaked_mappings: 0,
+        pt_per_root: 1,
     };
+    let mut table = ProcessMemoryTable::<_, 4>::new();
+    let mut cspace = CSpace::new();
 
-    let auth = CapAuthority::new(TEST_SECRET);
-    let mut mapper = SparseLargeMapper::<1100>::new();
-    let mut table = ProcessMemoryTable::<_, 2>::new();
-    let mut staging_buf = [StagedFrame::EMPTY; 1100];
-
-    let image = [0x90u8; 64];
-    let pid = ProcessId(70);
-    let epoch = Epoch(1);
+    let p = pid(62);
+    let e = Epoch::INITIAL;
     let mut manifest = ManifestBuf::new(
-        pid,
-        epoch,
+        p,
+        e,
         ProgramAbi::HalosNative {
-            root_frame_size: 64,
+            root_frame_size: 128,
             initial_state: 0,
         },
         0x0040_1000,
@@ -1466,500 +1394,219 @@ fn large_arena_over_4mib_with_caller_staging_constructs_and_tears_down_cleanly()
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
+            file_size: 16,
+            mem_size: FRAME_SIZE as u64,
             source_offset: 0,
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
+    let image = [0x90u8; 64];
 
-    let budget = ResourceBudget {
-        arena_bytes: (LARGE_HEAP_FRAMES * FRAME_SIZE) as u64,
+    // 511 frames arena + 1 frame .text + 1 root PT frame = 513 frames > 512 ceiling!
+    let over_budget = ResourceBudget {
+        arena_bytes: (511 * FRAME_SIZE) as u64,
         stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
+        max_regions: 16,
+        poll_quota_tsc: 0,
     };
-    let req = ConstructRequest {
-        pid,
-        epoch,
+    let req_over = ConstructRequest {
+        pid: p,
+        epoch: e,
+        target_domain: berth_dom,
+        grant_domain: root_dom,
         manifest: &manifest,
-        budget,
+        budget: over_budget,
         image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(5)],
+        install_mutations: &[],
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
+        rehydrated_from_epoch: None,
     };
-
-    // 0. Empty `&mut []` staging slice fails in O(1) pre-allocation with StagingCapacityExceeded!
-    let alloc = reset_alloc(TOTAL_NEEDED);
-    let mut cspace = CSpace::new();
-    assert_eq!(
-        construct_address_space_with_staging(
-            &req,
-            &mut table,
-            &mut mapper,
-            &alloc,
-            &auth,
-            &mut [],
-            &mut cspace,
-        ),
-        Err(MemError::StagingCapacityExceeded)
-    );
-    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
-    assert_eq!(mapper.active_roots, 0);
-
-    // 1. Default 512-frame wrapper rejects in O(1) with StagingCapacityExceeded and zero leaks.
-    assert_eq!(
-        construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace),
-        Err(MemError::StagingCapacityExceeded)
-    );
-    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
-    assert_eq!(mapper.active_roots, 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
-
-    // 2. OOM at 1 frame short rolls back all 1,028 staged frames cleanly.
-    let short_alloc = reset_alloc(TOTAL_NEEDED - 1);
-    assert_eq!(
-        construct_address_space_with_staging(
-            &req,
-            &mut table,
-            &mut mapper,
-            &short_alloc,
-            &auth,
-            &mut staging_buf,
-            &mut cspace,
-        ),
-        Err(MemError::OutOfFrames)
-    );
-    assert_eq!(short_alloc.free_frame_count(), TOTAL_NEEDED - 1);
-    assert_eq!(mapper.active_roots, 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
-
-    // 3. Exact frame count succeeds with caller-supplied staging slice (> 4 MiB arena, > 1,024 frames).
-    let alloc = reset_alloc(TOTAL_NEEDED);
-    construct_address_space_with_staging(
-        &req,
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
+    let err = construct_address_space(
+        &req_over,
         &mut table,
-        &mut mapper,
-        &alloc,
-        &auth,
-        &mut staging_buf,
+        &mut services,
         &mut cspace,
+        None,
+        |_, _| Err(CapError::InvalidGrantSpec),
     )
-    .expect("> 4 MiB construction succeeds with caller staging buffer");
-    assert_eq!(alloc.free_frame_count(), 0);
-    assert_eq!(mapper.active_roots, 1);
+    .unwrap_err();
+    assert_eq!(err, MemError::Cap(CapError::MemoryBudgetExceeded));
+    assert_eq!(err.to_syscall_status(), halos_abi::SyscallStatus::OutOfMemory);
+    assert_eq!(alloc.free_frame_count(), 600, "0 leaked frames on budget rejection");
+    assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 0);
+    assert_eq!(services.mapper.active_roots, 0);
+    assert_eq!(services.mapper.leaked_mappings, 0);
+    assert!(cspace.is_empty());
 
-    let pm = table.get(pid, epoch).unwrap();
-    let heap = pm.heap_region().unwrap();
-    assert_eq!(heap.pages.page_count(), LARGE_HEAP_FRAMES);
-    let start_rec = read_start_record(&mapper, &pm.space.root, heap.pages.start).unwrap();
-    let validated = parse_start_record(&start_rec).unwrap();
-    assert!(validated.heap_len() > 4 * 1024 * 1024);
+    // Exact fit: 510 frames arena + 1 frame .text + 1 root PT frame = 512 frames <= 512 -> succeeds!
+    let exact_budget = ResourceBudget {
+        arena_bytes: (510 * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: 16,
+        poll_quota_tsc: 0,
+    };
+    let req_ok = ConstructRequest {
+        budget: exact_budget,
+        ..req_over
+    };
+    construct_address_space(&req_ok, &mut table, &mut services, &mut cspace, None, |_, _| {
+        Err(CapError::InvalidGrantSpec)
+    })
+    .expect("exact 512 frames (511 RAM + 1 PT) fits BERTH_ZERO_PRIVILEGE");
+    assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 512);
+    assert_eq!(alloc.free_frame_count(), 600 - 511);
 
-    // 4. Bulk teardown reclaims 100% of all 1,029 physical frames with zero leaked mappings.
     table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
-        .expect("bulk teardown of > 4 MiB process succeeds");
-    assert_eq!(alloc.free_frame_count(), TOTAL_NEEDED);
-    assert_eq!(mapper.active_roots, 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy, 0);
+        .destroy_process(p, e, services.mapper, &alloc, services.domains)
+        .unwrap();
+    assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 0);
+    assert_eq!(alloc.free_frame_count(), 600);
+    assert_eq!(services.mapper.active_roots, 0);
+    assert_eq!(services.mapper.leaked_mappings, 0);
+    cspace.drain_all(services.reclaimer);
 }
 
 #[test]
-fn unified_cspace_construct_preserves_existing_slots_and_rolls_back_atomically() {
+fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 16] = [const { FrameMeta::free() }; 16];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let alloc = make_allocator(&BITMAP, &HINTS, 32);
-    let auth = CapAuthority::new(TEST_SECRET);
-    let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
-    let mut staging_buf = [StagedFrame::EMPTY; 32];
 
-    let pid = ProcessId(80);
-    let epoch = Epoch(1);
-    let (manifest, image) = build_stackless_fixture(
-        pid,
-        epoch,
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 4); // Deliberately OOM (< 8 needed)
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let child_dom = domains
+        .create_child(root_dom, dom(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let mut reclaimer = TestReclaimer;
+    let mut mapper = SoftwarePageMapper::<16, 32>::new();
+    let mut table = ProcessMemoryTable::<_, 4>::new();
+
+    // Caller holds a movable Endpoint capability in slot 3.
+    let mut caller_cspace = CSpace::new();
+    let ep_handle = ep_minter.mint(1, Epoch::INITIAL);
+    caller_cspace
+        .install_at(
+            &domains,
+            root_dom,
+            CapSlot(3),
+            CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::Endpoint {
+                    ep: ep_handle,
+                    rights: EpRights::SendRecv,
+                },
+            ),
+            &mut reclaimer,
+        )
+        .unwrap();
+
+    let p = pid(63);
+    let e = Epoch::INITIAL;
+    let (manifest, image) = build_relro_stackless_fixture(
+        p,
+        e,
         ProgramAbi::HalosNative {
-            root_frame_size: 64,
+            root_frame_size: 128,
             initial_state: 0,
         },
     );
     let budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
+        arena_bytes: (2 * FRAME_SIZE) as u64,
         stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
+        max_regions: 16,
+        poll_quota_tsc: 0,
     };
-
-    // Simulate a kernel PCB whose unified CSpace already holds an initial identity cap at slot 0.
-    let mut pcb_cspace = CSpace::new();
-    let identity_cap = auth.mint_authority(999, epoch, CapClass::ENDPOINT_SEND);
-    let id_slot = pcb_cspace.insert(CSpaceEntry::authority(identity_cap)).unwrap();
-    assert_eq!(id_slot, CapSlot(0));
-
-    // 1. Failure (forged install cap) must leave `pcb_cspace` completely untouched.
-    let bad_req = ConstructRequest {
-        pid,
-        epoch,
+    let muts = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(3),
+            move_from_caller: true,
+            attenuate_rights: halos_abi::RightsAttenuation::Endpoint(EpRights::Send),
+        }),
+    }];
+    let req = ConstructRequest {
+        pid: p,
+        epoch: e,
+        target_domain: child_dom,
+        grant_domain: root_dom,
         manifest: &manifest,
         budget,
         image_bytes: &image,
-        install_caps: &[Capability(0xBAD)],
-        ipc_endpoints: &[EndpointId(42)],
+        install_mutations: &muts,
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
-    };
-    assert_eq!(
-        construct_address_space_with_staging(
-            &bad_req,
-            &mut table,
-            &mut mapper,
-            &alloc,
-            &auth,
-            &mut staging_buf,
-            &mut pcb_cspace,
-        ),
-        Err(MemError::Cap(CapError::InvalidMac))
-    );
-    assert_eq!(pcb_cspace.len(), 1, "rollback must not pollute unified CSpace");
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // 2. Valid construction populates `pcb_cspace` at slots 1 & 2!
-    let ok_req = ConstructRequest {
-        pid,
-        epoch,
-        manifest: &manifest,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(42)],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    construct_address_space_with_staging(
-        &ok_req,
-        &mut table,
-        &mut mapper,
-        &alloc,
-        &auth,
-        &mut staging_buf,
-        &mut pcb_cspace,
-    )
-    .expect("unified CSpace construction succeeds");
-
-    let pm = table.get(pid, epoch).unwrap();
-    assert_eq!(pcb_cspace.len(), 3);
-
-    // Slot 0 preserved; slot 1 is HEAP RegionGrant; slot 2 is EndpointId(42).
-    pcb_cspace
-        .validate_slot_authority(&auth, CapSlot(0), 999, epoch, CapClass::ENDPOINT_SEND)
-        .expect("pre-installed slot 0 preserved");
-    let heap = pm.heap_region().unwrap();
-    pm.validate_memory_cap(&pcb_cspace, &auth, CapSlot(1), heap.id, Protection::ReadWrite)
-        .expect("slot 1 validates against unified PCB CSpace in O(1)");
-    pcb_cspace
-        .validate_slot_authority(&auth, CapSlot(2), 42, epoch, CapClass::ENDPOINT_RECV)
-        .expect("endpoint 42 bound in slot 2");
-
-    // StartRecord handles must match the exact non-colliding slot indices (1 and 2)!
-    let sr = read_start_record(&mapper, &pm.space.root, heap.pages.start).unwrap();
-    assert_eq!(
-        sr.handles(),
-        &[
-            StartHandle {
-                slot: 1,
-                kind: HandleKind::RegionGrant,
-            },
-            StartHandle {
-                slot: 2,
-                kind: HandleKind::Endpoint,
-            },
-        ]
-    );
-
-    table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
-        .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32);
-}
-
-#[test]
-fn stackless_frame_capture_destroy_and_cross_aslr_rehydration_zero_leaks() {
-    static BITMAP: [AtomicU64; 1] = [AtomicU64::new(0)];
-    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
-    let alloc = make_allocator(&BITMAP, &HINTS, 32);
-
-    let mut mapper: SoftwarePageMapper<32, 64> = SoftwarePageMapper::new();
-    let mut table: ProcessMemoryTable<SoftwareRoot<64>, 4> = ProcessMemoryTable::new();
-    let auth = CapAuthority::new(TEST_SECRET);
-    let mut staging_buf = [StagedFrame::EMPTY; 32];
-
-    let pid = ProcessId(91);
-    let epoch1 = Epoch(1);
-    let root_frame_size = 64u32;
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size,
-        initial_state: 0,
-    };
-    let (manifest1, image) = build_stackless_fixture(pid, epoch1, abi);
-    let budget = ResourceBudget {
-        arena_bytes: FRAME_SIZE as u64,
-        stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
+        rehydrated_from_epoch: None,
     };
 
-    // 1. Construct Epoch(1) at ASLR base 0x4000_0000 and load_bias = 0.
-    let req1 = ConstructRequest {
-        pid,
-        epoch: epoch1,
-        manifest: &manifest1,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(7)],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: 0x4000_0000,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let mut cspace1 = CSpace::new();
-    construct_address_space_with_staging(
-        &req1,
-        &mut table,
-        &mut mapper,
-        &alloc,
-        &auth,
-        &mut staging_buf,
-        &mut cspace1,
-    )
-    .expect("epoch1 stackless construct");
-
-    // Mutate live FrameHeader.state = 9 and write hoisted continuation canary bytes into [16..64].
-    let pm1 = table.get(pid, epoch1).unwrap();
-    assert_eq!(pm1.heap_range.start, VirtAddr(0x4000_0000));
-    assert!(pm1.region(RegionId(0)).is_some());
-    assert!(pm1.region(RegionId(MAX_REGIONS as u64)).is_none());
-
-    let ExecModel::Stackless { frame: fref1 } = pm1.exec else {
-        panic!("expected stackless exec model");
-    };
-    let frame_va1 = (pm1.heap_range.start.as_usize() + fref1.offset) as u64;
-    let live_hdr = FrameHeader {
-        state: 9,
-        size: root_frame_size,
-        poll_entry: manifest1.entry_point as usize,
-    };
-    write_virt_bytes(
-        &mut mapper,
-        &pm1.space.root,
-        frame_va1,
-        &encode_frame_header_bytes(&live_hdr),
-    )
-    .unwrap();
-    let canary: [u8; 48] = core::array::from_fn(|i| 0xA0u8.wrapping_add(i as u8));
-    write_virt_bytes(&mut mapper, &pm1.space.root, frame_va1 + 16, &canary).unwrap();
-
-    // Capture into undersized buffer fails cleanly with FrameBufferTooSmall.
-    let mut tiny = [0u8; 16];
-    assert_eq!(
-        pm1.capture_frame(&mapper, &mut tiny),
-        Err(MemError::FrameBufferTooSmall)
-    );
-
-    // Capture live Frame bytes.
-    let mut captured = [0u8; 128];
-    let cap_len = pm1
-        .capture_frame(&mapper, &mut captured)
-        .expect("capture_frame succeeds");
-    assert_eq!(cap_len, root_frame_size as usize);
-
-    // 2. Destroy Epoch(1) -> 0 leaked frames.
-    let epoch2 = table
-        .destroy_process(pid, epoch1, &mut mapper, &alloc)
-        .unwrap();
-    assert_eq!(epoch2, Epoch(2));
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // 3. Rehydrate into Epoch(2) at a DIFFERENT ASLR synth_va_base (0x4020_0000) AND load_bias (0x0010_0000)!
-    let (manifest2, image2) = build_stackless_fixture(pid, epoch2, abi);
-    let new_load_bias = 0x0010_0000u64;
-    let new_synth_base = 0x4020_0000usize;
-    let req2 = ConstructRequest {
-        pid,
-        epoch: epoch2,
-        manifest: &manifest2,
-        budget,
-        image_bytes: &image2,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(7)],
-        allow_systemv_amd64: false,
-        load_bias: new_load_bias,
-        synth_va_base: new_synth_base,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-
-    // Wrong captured length rejects cleanly with 0 leaked frames.
-    let mut cspace2 = CSpace::new();
+    // Case 1: OOM during memory staging -> NEITHER caller_cspace NOR target_cspace (incl. slot 0) mutated!
+    let mut target_cspace = CSpace::new();
     let mut services = ConstructServices {
         mapper: &mut mapper,
         frame_alloc: &alloc,
-        authority: &auth,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
     };
     assert_eq!(
-        construct_address_space_with_rehydration(
-            &req2,
-            Some(&captured[..32]),
+        construct_address_space(
+            &req,
             &mut table,
             &mut services,
-            &mut staging_buf,
-            &mut cspace2,
+            &mut target_cspace,
+            Some(&mut caller_cspace),
+            |_, _| Err(CapError::InvalidGrantSpec),
         ),
-        Err(MemError::InvalidRootFrame)
+        Err(MemError::OutOfFrames)
     );
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // Valid rehydration succeeds!
-    let mut services = ConstructServices {
-        mapper: &mut mapper,
-        frame_alloc: &alloc,
-        authority: &auth,
-    };
-    construct_address_space_with_rehydration(
-        &req2,
-        Some(&captured[..cap_len]),
-        &mut table,
-        &mut services,
-        &mut staging_buf,
-        &mut cspace2,
-    )
-    .expect("rehydration succeeds across different ASLR base + load_bias");
-
-    let pm2 = table.get(pid, epoch2).unwrap();
-    assert_eq!(pm2.heap_range.start, VirtAddr(new_synth_base));
-    let ExecModel::Stackless { frame: fref2 } = pm2.exec else {
-        panic!("expected stackless exec model");
-    };
-    let frame_va2 = (pm2.heap_range.start.as_usize() + fref2.offset) as u64;
-    let rehydrated_hdr = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va2 as usize))
-        .expect("read rehydrated FrameHeader");
-    assert_eq!(rehydrated_hdr.state, 9, "FrameHeader.state preserved verbatim");
-    assert_eq!(rehydrated_hdr.size, root_frame_size);
-    assert_eq!(
-        rehydrated_hdr.poll_entry,
-        (manifest2.entry_point + new_load_bias) as usize,
-        "FrameHeader.poll_entry updated to newly biased entry point"
-    );
-
-    let mut rehydrated_body = [0u8; 48];
-    read_virt_bytes(&mapper, &pm2.space.root, frame_va2 + 16, &mut rehydrated_body).unwrap();
-    assert_eq!(rehydrated_body, canary, "hoisted frame bytes preserved verbatim");
-
-    // 4. Destroy Epoch(2) -> 0 leaked frames & 0 leaked roots.
-    table
-        .destroy_process(pid, epoch2, &mut mapper, &alloc)
-        .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
-}
-
-#[test]
-fn capture_frame_rejects_ring3_tampered_frame_header_size() {
-    static BITMAP: [AtomicU64; 1] = [AtomicU64::new(!0u64 << 32)];
-    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
-    let alloc = FrameAllocator::new(&BITMAP, 32, &HINTS);
-    let mut mapper = SoftwarePageMapper::<64, 64>::new();
-    let mut table = ProcessMemoryTable::<SoftwareRoot<64>, 4>::new();
-    let auth = CapAuthority::new(TEST_SECRET);
-
-    let pid = ProcessId(702);
-    let epoch = Epoch(1);
-    let root_frame_size = 64u32;
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size,
-        initial_state: 0,
-    };
-    let (manifest, image) = build_stackless_fixture(pid, epoch, abi);
-    let budget = ResourceBudget {
-        arena_bytes: (FRAME_SIZE * 2) as u64,
-        stack_bytes: 0,
-        max_regions: 8,
-    };
-
-    let req = ConstructRequest {
-        pid,
-        epoch,
-        manifest: &manifest,
-        budget,
-        image_bytes: &image,
-        install_caps: &[],
-        ipc_endpoints: &[EndpointId(9)],
-        allow_systemv_amd64: false,
-        load_bias: 0,
-        synth_va_base: 0x4000_0000,
-        synth_va_limit: USER_VA_LIMIT,
-        core: 0,
-    };
-    let mut cspace = CSpace::new();
-    construct_address_space(&req, &mut table, &mut mapper, &alloc, &auth, &mut cspace)
-        .expect("construct stackless process");
-
-    let pm = table.get(pid, epoch).unwrap();
-    assert_eq!(pm.root_frame_size, Some(root_frame_size));
-    let ExecModel::Stackless { frame } = pm.exec else {
-        panic!("expected stackless");
-    };
-    let frame_va = (pm.heap_range.start.as_usize() + frame.offset) as u64;
-
-    // Simulate Ring-3 tampering FrameHeader.size from 64 -> 4096 while writing
-    // secret heap data immediately past `root_frame_size`.
-    let tampered_hdr = FrameHeader {
-        state: 3,
-        size: 4096,
-        poll_entry: manifest.entry_point as usize,
-    };
-    write_virt_bytes(
-        &mut mapper,
-        &pm.space.root,
-        frame_va,
-        &encode_frame_header_bytes(&tampered_hdr),
-    )
-    .unwrap();
-    let heap_secret = [0x5Au8; 128];
-    write_virt_bytes(
-        &mut mapper,
-        &pm.space.root,
-        frame_va + root_frame_size as u64,
-        &heap_secret,
-    )
-    .unwrap();
-
-    // `capture_frame` MUST reject the tampered size without reading past `root_frame_size`!
-    let mut out = [0xEEu8; 4096];
-    assert_eq!(
-        pm.capture_frame(&mapper, &mut out),
-        Err(MemError::InvalidRootFrame)
-    );
+    assert!(target_cspace.is_empty(), "target_cspace (incl. CapSlot(0)) must stay untouched on OOM");
     assert!(
-        out.iter().all(|&b| b == 0xEE),
-        "capture_frame must not copy any bytes when FrameHeader.size mismatches kernel root_frame_size"
+        caller_cspace.get_live(services.domains, CapSlot(3)).is_ok(),
+        "caller_cspace moved slot MUST stay intact on OOM"
     );
+    assert_eq!(alloc.free_frame_count(), 4);
+    assert_eq!(services.domains.used_memory_frames(child_dom).unwrap(), 0);
 
-    table
-        .destroy_process(pid, epoch, &mut mapper, &alloc)
+    // Case 2: Revoked grant_domain -> fails upfront before mutating either CSpace!
+    let revocable_dom = services
+        .domains
+        .create_child(root_dom, dom(3), DomainPolicy::LOGIC_SANDBOX)
         .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32);
-    assert_eq!(mapper.active_roots(), 0);
+    let mut revoked_out = [None; halos_cap::MAX_DOMAINS];
+    services
+        .domains
+        .revoke_subtree(revocable_dom, &mut revoked_out)
+        .unwrap();
+    let req_revoked = ConstructRequest {
+        grant_domain: revocable_dom,
+        ..req
+    };
+    assert_eq!(
+        construct_address_space(
+            &req_revoked,
+            &mut table,
+            &mut services,
+            &mut target_cspace,
+            Some(&mut caller_cspace),
+            |_, _| Err(CapError::InvalidGrantSpec),
+        ),
+        Err(MemError::Cap(CapError::DomainRevoked))
+    );
+    assert!(target_cspace.is_empty());
+    assert!(caller_cspace.get_live(services.domains, CapSlot(3)).is_ok());
+
+    caller_cspace.drain_all(services.reclaimer);
 }

@@ -882,7 +882,7 @@ mod tests {
 
     #[test]
     fn silent_bit_rot_detected_by_scrub_and_invariants() {
-        let mut vol: DomainVolume<32, 8, 8, 4> = DomainVolume::new(RegionId(7), Epoch(1));
+        let mut vol: DomainVolume<32, 8, 8, 4> = DomainVolume::new(RegionId(7), Epoch::INITIAL);
         let e0 = vol.write_file(FileId(1), &[0x11; 32]).unwrap();
         let e1 = vol.write_file(FileId(2), &[0x22; 32]).unwrap();
         vol.create_snapshot(SnapshotId(1)).unwrap();
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn partial_retain_reverse_unwind_on_snapshot_create_and_restore() {
-        let mut vol: DomainVolume<32, 8, 8, 4> = DomainVolume::new(RegionId(9), Epoch(1));
+        let mut vol: DomainVolume<32, 8, 8, 4> = DomainVolume::new(RegionId(9), Epoch::INITIAL);
         let e0 = vol.write_file(FileId(1), &[0xAA; 32]).unwrap();
         let e1 = vol.write_file(FileId(2), &[0xBB; 32]).unwrap();
         let e2 = vol.write_file(FileId(3), &[0xCC; 32]).unwrap();
@@ -945,7 +945,8 @@ mod tests {
 
     #[test]
     fn zero_payload_on_refcount_zero_and_epoch_overflow() {
-        let mut vol: DomainVolume<32, 4, 4, 2> = DomainVolume::new(RegionId(3), Epoch(u64::MAX));
+        let mut vol: DomainVolume<32, 4, 4, 2> =
+            DomainVolume::new(RegionId(3), Epoch::new(u64::MAX).unwrap());
         let ext = vol.write_file(FileId(1), &[0xFE; 32]).unwrap();
         assert_eq!(vol.raw_extent_bytes_for_test(ext), &[0xFE; 32]);
 

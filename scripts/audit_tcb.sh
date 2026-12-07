@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
-# HALOS v0.5.0 Milestone M6 TCB & Supply-Chain Audit Gate:
+# HALOS v0.6.0 Mechanical TCB, Architecture & Supply-Chain Audit Gate:
 #   1. Every standalone Cargo.toml under tools/*, services/*, apps/* has a Cargo.lock
 #      with 0 external crates (plus crates/Cargo.lock), AND root ./Cargo.lock strictly
 #      matches the exact 8-crate Ring-0 allowlist
 #   2. Zero `halos_berth` references in non-test Ring-0 kernel `src/` (only `src/kernel_tests.rs`)
-#   3. `#![forbid(unsafe_code)]` dynamically enforced across all pure crates/* (excl. halos-rt)
-#      and all tools/*
-#   4. Zero forbidden multi-argument clippy suppressions across the entire repository
-#   5. Crisp TCB LOC summary table (src/, crates/*, services/*, apps/*, tools/*)
+#   3. Zero `halos-rt` dependency in Ring-0 kernel (`cargo tree -p halos`) or Ring-0 crates
+#      (`halos-mem`, `halos-cap`, `halos-ipc`)
+#   4. `#![forbid(unsafe_code)]` dynamically enforced across ALL pure crates/* (exempting ONLY
+#      `halos-kmem` and `halos-rt`) and ALL tools/*, PLUS `#![deny(unsafe_op_in_unsafe_fn)]`
+#      enforced in BOTH `halos-kmem` and `halos-rt`
+#   5. Live non-test `DomainTable` usage verified in Ring-0 `src/kernel/`
+#   6. Zero forbidden lint suppressions (`too_many_arguments`, `mut_from_ref`), zero
+#      `SingleThreadStatic`, zero `debug_assert!` in `halos-kmem` (incl. `once.rs`),
+#      `halos-cap/src`, and `halos-rt/src/recycler.rs`, and zero legacy v0.5.0 symbols
+#      in non-comment Rust code across all Rust roots (`crates`, `src`, `services`, `apps`, `tools`)
+#   7. Crisp TCB LOC summary table (src/, crates/*, services/*, apps/*, tools/*)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== HALOS v0.5.0 TCB & Zero-Dependency Supply-Chain Audit ==="
+echo "=== HALOS v0.6.0 TCB, Architecture & Zero-Dependency Supply-Chain Audit ==="
 
 # 1. Verify ZERO external crates across crates/, tools/, services/, apps/ AND exact
 #    8-crate Ring-0 allowlist in root ./Cargo.lock
@@ -34,7 +41,6 @@ def parse_external_packages(lock_path: pathlib.Path):
             externals.append((pkg, src_m.group(1)))
     return len(blocks), externals
 
-# Ensure every standalone Cargo.toml under tools/*, services/*, apps/* has a Cargo.lock
 missing_locks = []
 standalone_locks = []
 for base in ("tools", "services", "apps"):
@@ -71,7 +77,6 @@ if external_hits:
 
 print(f"  [OK] 0 external crates across {len(lockfiles)} Cargo.lock files ({total_packages} local package entries audited)")
 
-# Audit root ./Cargo.lock against the exact 8-crate Ring-0 allowlist
 root_lock = root / "Cargo.lock"
 if not root_lock.is_file():
     sys.exit("FAIL: missing root Cargo.lock")
@@ -105,15 +110,35 @@ if [ -n "$BERTH_HITS" ]; then
 fi
 echo "  [OK] 0 halos_berth references in non-test Ring-0 kernel src/ (ELF parsing strictly out of Ring 0)"
 
-# 3. Dynamically verify `#![forbid(unsafe_code)]` across all pure crates/* (excl. halos-rt) and all tools/*
+# 3. Verify Ring-0 -> halos-rt dependency is completely severed
+RING0_RT_TREE="$(cargo +nightly tree -p halos --edges normal 2>/dev/null | grep -E '\bhalos-rt\b' || true)"
+if [ -n "$RING0_RT_TREE" ]; then
+  echo "FAIL: Ring-0 kernel still depends on halos-rt:" >&2
+  echo "$RING0_RT_TREE" >&2
+  exit 1
+fi
+for r0_crate in halos-mem halos-cap halos-ipc; do
+  if grep -q 'halos-rt' "$REPO_ROOT/crates/${r0_crate}/Cargo.toml"; then
+    echo "FAIL: Ring-0 crate crates/${r0_crate}/Cargo.toml must not depend on halos-rt" >&2
+    exit 1
+  fi
+done
+echo "  [OK] 0 halos-rt dependencies in Ring-0 kernel (cargo tree -p halos) and Ring-0 crates (halos-mem/cap/ipc)"
+
+# 4. Dynamically verify `#![forbid(unsafe_code)]` across ALL pure crates/* (excl. halos-kmem & halos-rt)
+#    and ALL tools/*, plus `#![deny(unsafe_op_in_unsafe_fn)]` in halos-kmem and halos-rt
 PURE_COUNT=0
 for crate_toml in "$REPO_ROOT"/crates/*/Cargo.toml; do
   crate_dir="$(dirname "$crate_toml")"
   crate_name="$(basename "$crate_dir")"
-  if [ "$crate_name" = "halos-rt" ]; then
+  LIB_RS="${crate_dir}/src/lib.rs"
+  if [ "$crate_name" = "halos-kmem" ] || [ "$crate_name" = "halos-rt" ]; then
+    if ! grep -q '^#!\[deny(unsafe_op_in_unsafe_fn)\]' "$LIB_RS"; then
+      echo "FAIL: missing #![deny(unsafe_op_in_unsafe_fn)] in crates/${crate_name}/src/lib.rs" >&2
+      exit 1
+    fi
     continue
   fi
-  LIB_RS="${crate_dir}/src/lib.rs"
   if ! grep -q '^#!\[forbid(unsafe_code)\]' "$LIB_RS"; then
     echo "FAIL: missing #![forbid(unsafe_code)] in crates/${crate_name}/src/lib.rs" >&2
     exit 1
@@ -141,21 +166,132 @@ for tool_toml in "$REPO_ROOT"/tools/*/Cargo.toml; do
     exit 1
   fi
 done
-echo "  [OK] #![forbid(unsafe_code)] dynamically verified in ${PURE_COUNT} pure crates and ${TOOL_ROOTS} tool crate roots"
+echo "  [OK] #![forbid(unsafe_code)] verified in ${PURE_COUNT} pure crates + ${TOOL_ROOTS} tool roots; #![deny(unsafe_op_in_unsafe_fn)] verified in halos-kmem & halos-rt"
 
-# 4. Verify ZERO clippy multi-arg suppression attributes across all Rust sources
-FORBIDDEN_LINT="too_many""_arguments"
-LINT_HITS="$(grep -rn --exclude-dir=target "$FORBIDDEN_LINT" src/ crates/ tools/ services/ apps/ --include='*.rs' || true)"
-if [ -n "$LINT_HITS" ]; then
-  echo "FAIL: forbidden clippy attribute found:" >&2
-  echo "$LINT_HITS" >&2
+# 5. Verify live non-test DomainTable usage in Ring-0 src/kernel/
+DOMAIN_HITS="$(grep -rn 'DomainTable' src/kernel/ || true)"
+if [ -z "$DOMAIN_HITS" ]; then
+  echo "FAIL: expected live non-test DomainTable usage in src/kernel/" >&2
   exit 1
 fi
-echo "  [OK] 0 forbidden multi-argument clippy suppressions across all Rust sources"
+echo "  [OK] Live non-test DomainTable wired in Ring-0 src/kernel/"
 
-# 5. Print TCB LOC summary table
+# 6. Verify ZERO forbidden clippy suppressions, SingleThreadStatic, debug_assert! in
+#    halos-kmem / halos-rt/src/recycler.rs, and legacy v0.5.0 symbols in non-comment Rust code
+python3 - "$REPO_ROOT" <<'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+
+def strip_line_comments(text: str) -> list[tuple[int, str]]:
+    out = []
+    in_block = False
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw
+        if in_block:
+            end = line.find("*/")
+            if end == -1:
+                continue
+            line = line[end + 2:]
+            in_block = False
+        while "/*" in line:
+            start = line.find("/*")
+            end = line.find("*/", start + 2)
+            if end == -1:
+                line = line[:start]
+                in_block = True
+                break
+            line = line[:start] + line[end + 2:]
+        idx = line.find("//")
+        if idx != -1:
+            line = line[:idx]
+        if line.strip():
+            out.append((lineno, line))
+    return out
+
+def iter_rs(dirs):
+    for d in dirs:
+        base = root / d
+        if not base.exists():
+            continue
+        for f in sorted(base.rglob("*.rs")):
+            if "target" in f.parts:
+                continue
+            yield f
+
+failures = []
+
+all_rust_roots = ("src", "crates", "services", "apps", "tools")
+
+# 6a. Forbidden attributes & SingleThreadStatic across entire repo
+repo_patterns = [
+    ("too_many_arguments", re.compile(r"too_many" + r"_arguments")),
+    ("allow(mut_from_ref)", re.compile(r"#!?\s*\[\s*allow\([^]]*mut_from_ref")),
+    ("SingleThreadStatic", re.compile(r"\bSingleThreadStatic\b")),
+]
+for f in iter_rs(all_rust_roots):
+    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+        for label, pat in repo_patterns:
+            if pat.search(code):
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden {label}: {code.strip()}")
+
+# 6b. Zero debug_assert! in crates/halos-kmem/src/ (incl. once.rs), crates/halos-cap/src/,
+#     and crates/halos-rt/src/recycler.rs
+da_pat = re.compile(r"\bdebug_assert(?:_eq|_ne)?!")
+da_files = sorted(
+    set(iter_rs(("crates/halos-kmem/src", "crates/halos-cap/src")))
+    | {
+        root / "crates/halos-kmem/src/once.rs",
+        root / "crates/halos-rt/src/recycler.rs",
+    }
+)
+for f in da_files:
+    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+        if da_pat.search(code):
+            failures.append(f"{f.relative_to(root)}:{lineno}: forbidden debug_assert! (must be unconditional assert!): {code.strip()}")
+
+# 6c. Zero legacy v0.5.0 symbols across ALL Rust roots (crates, src, services, apps, tools)
+legacy_symbols = [
+    r"Capability\s*\(\s*u128\s*\)",
+    r"\bcompute_mac24\b",
+    r"\bCapAuthority\b",
+    r"\bCapSecret\b",
+    r"\bCapDomainTable\b",
+    r"\bLAST_CAP_PAIR\b",
+    r"\bWxSealViolation\b",
+    r"\breseal_page\b",
+    r"\bMAX_PHYS_FRAMES\b",
+    r"\bMAX_PT_FRAMES\b",
+    r"\bUSER_IO_MMIO_BASE\b",
+    r"\bUSER_IO_DMA_BASE\b",
+    r"\bVIRTIO_BLK_DEVICE_ID\b",
+    r"\bStagedFrame\b",
+    r"\bCapPair\b",
+    r"\bTraceStatus\b",
+    r"\bMINT_[A-Z0-9_]*_CAP\b",
+    r"\.low32\s*\(",
+    r"\bfull_epoch\b",
+    r"\brebind_authority_class_epoch\b",
+]
+legacy_pat = re.compile("|".join(legacy_symbols))
+for f in iter_rs(all_rust_roots):
+    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+        m = legacy_pat.search(code)
+        if m:
+            failures.append(f"{f.relative_to(root)}:{lineno}: legacy v0.5.0 symbol '{m.group(0)}': {code.strip()}")
+
+if failures:
+    print("FAIL: mechanical v0.6.0 hygiene gate violations:", file=sys.stderr)
+    for item in failures:
+        print(f"  {item}", file=sys.stderr)
+    sys.exit(1)
+
+print("  [OK] 0 forbidden lints (too_many_arguments/mut_from_ref), 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy v0.5.0 symbols")
+PY
+
+# 7. Print TCB LOC summary table
 echo ""
-echo "=== HALOS v0.5.0 TCB Lines-of-Code Summary ==="
+echo "=== HALOS v0.6.0 TCB Lines-of-Code Summary ==="
 python3 - "$REPO_ROOT" <<'PY'
 import pathlib, sys
 

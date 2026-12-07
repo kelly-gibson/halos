@@ -11,13 +11,13 @@
 
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
-use halos_abi::FRAME_SIZE;
-use halos_rt::FrameAllocator;
+use halos_abi::{FRAME_SIZE, PciBdf};
+use halos_kmem::FrameAllocator;
 use x86_64::instructions::port::Port;
 
 use crate::arch::acpi::AcpiInfo;
 use crate::arch::apic;
-use crate::arch::paging::{self, DIRECT_MAP_LIMIT, MAX_PHYS_FRAMES};
+use crate::arch::paging::{self, direct_map_limit};
 use crate::boot::boot_info::BootInfo;
 use crate::serial::IrqSpinLock;
 
@@ -67,6 +67,21 @@ pub struct VirtioBlkPciDevice {
     /// Pre-mapped supervisor VA pointing directly to `common_cfg` for synchronous
     /// kernel-side device reset on driver fault isolation (zero runtime frame allocs).
     pub kernel_common_cfg_va: u64,
+}
+
+impl VirtioBlkPciDevice {
+    /// Canonical [`PciBdf`] (`segment = 0`) for this discovered VirtIO-blk device.
+    #[inline]
+    pub const fn bdf(&self) -> PciBdf {
+        match PciBdf::new(0, self.bus, self.dev, self.func) {
+            Some(bdf) => bdf,
+            None => PciBdf {
+                segment: 0,
+                bus: self.bus,
+                dev_func: 0,
+            },
+        }
+    }
 }
 
 static PCI_CFG_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
@@ -182,7 +197,7 @@ fn bar_range_is_safe(phys_base: u64, bar_size: u64, ctx: &PciDiscoverCtx<'_>) ->
     let Some(bar_end) = phys_base.checked_add(bar_size) else {
         return false;
     };
-    if bar_end > DIRECT_MAP_LIMIT || phys_base < (MAX_PHYS_FRAMES * FRAME_SIZE) as u64 {
+    if bar_end > direct_map_limit() || phys_base < 0x0010_0000 {
         return false;
     }
 
@@ -495,6 +510,37 @@ pub fn discover_virtio_blk(
     found
 }
 
+#[cfg(test)]
+static MOCK_VIRTIO_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// RAII test helper installing a synthetic [`VirtioBlkPciDevice`] for bare-metal
+/// `kernel_tests.rs` `IO_ALLOC_DMA` / `IO_FREE_DMA` / `report_fault` /
+/// `revoke_domain_subtree` lifecycle tests when QEMU runs without `-drive`.
+#[cfg(test)]
+pub(crate) struct MockVirtioGuard {
+    prev: Option<VirtioBlkPciDevice>,
+}
+
+#[cfg(test)]
+impl MockVirtioGuard {
+    pub(crate) fn install(dev: VirtioBlkPciDevice) -> Self {
+        let mut slot = VIRTIO_BLK_DEV.lock();
+        let prev = *slot;
+        *slot = Some(dev);
+        MOCK_VIRTIO_ACTIVE.store(true, Ordering::Release);
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for MockVirtioGuard {
+    fn drop(&mut self) {
+        MOCK_VIRTIO_ACTIVE.store(false, Ordering::Release);
+        *VIRTIO_BLK_DEV.lock() = self.prev;
+    }
+}
+
 /// Return the discovered VirtIO-blk PCIe device descriptor, if present.
 pub fn virtio_blk_device() -> Option<VirtioBlkPciDevice> {
     *VIRTIO_BLK_DEV.lock()
@@ -503,6 +549,10 @@ pub fn virtio_blk_device() -> Option<VirtioBlkPciDevice> {
 /// Enable or disable PCI Memory Space + Bus Master bits on the discovered
 /// VirtIO-blk PCIe device under `PCI_CFG_LOCK`.
 pub fn set_virtio_blk_bus_master(enabled: bool) {
+    #[cfg(test)]
+    if MOCK_VIRTIO_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
     let Some(dev) = virtio_blk_device() else {
         return;
     };
@@ -522,6 +572,10 @@ pub fn set_virtio_blk_bus_master(enabled: bool) {
 /// `COMMON_DEVICE_STATUS` read back `0` within 5 ms. Re-enables PCI Bus Master
 /// ONLY when `enable_bus_master_after && reset_ok`.
 pub fn reset_virtio_blk_device(enable_bus_master_after: bool) -> bool {
+    #[cfg(test)]
+    if MOCK_VIRTIO_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
     let Some(dev) = virtio_blk_device() else {
         return false;
     };

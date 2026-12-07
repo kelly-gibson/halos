@@ -164,11 +164,12 @@ fn process_and_validate_elf(
         return Err(format!("ELF '{name}' is too small ({} bytes)", bytes.len()));
     }
 
-    let mut manifest = ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+    let template_pid = ProcessId::new(1).expect("1 is non-zero");
+    let mut manifest = ManifestBuf::new(template_pid, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
 
     if force_stamp {
         bytes[7] = HALOS_ELF_OSABI;
-        parse_elf64_into(ProcessId(0), Epoch::INITIAL, &bytes, &mut manifest)
+        parse_elf64_into(template_pid, Epoch::INITIAL, &bytes, &mut manifest)
             .map_err(|e| format!("Berth rejected stamped ELF '{name}': {e:?}"))?;
         return Ok((bytes, manifest));
     }
@@ -176,7 +177,7 @@ fn process_and_validate_elf(
     if bytes[7] == ELFOSABI_SYSV {
         // Probe with HALOS_ELF_OSABI: Berth succeeds iff a valid `.note.halos` is present.
         bytes[7] = HALOS_ELF_OSABI;
-        match parse_elf64_into(ProcessId(0), Epoch::INITIAL, &bytes, &mut manifest) {
+        match parse_elf64_into(template_pid, Epoch::INITIAL, &bytes, &mut manifest) {
             Ok(()) => return Ok((bytes, manifest)),
             Err(ParseError::UnsupportedAbi) => {
                 // No `.note.halos` present: restore SysV EI_OSABI and validate normally.
@@ -188,7 +189,7 @@ fn process_and_validate_elf(
         }
     }
 
-    parse_elf64_into(ProcessId(0), Epoch::INITIAL, &bytes, &mut manifest)
+    parse_elf64_into(template_pid, Epoch::INITIAL, &bytes, &mut manifest)
         .map_err(|e| format!("Berth rejected ELF '{name}': {e:?}"))?;
     Ok((bytes, manifest))
 }

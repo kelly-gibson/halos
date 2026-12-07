@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "halos-kmem",
     "halos-abi",
     "halos-hash",
     "halos-sign",

@@ -1,35 +1,25 @@
-//! Lifecycle states, kernel fault/exit events, resource budgets, and
-//! Sentinel Logic ↔ Core topology requests.
-//!
-//! Implements SENTINEL-SPEC v0.5.0 §4.1, §5.5, and §6.3.
+//! Lifecycle states, kernel fault/exit events (`FaultKind` `0..=7`,
+//! `SentinelFaultEvent`), resource budgets, and topology requests
+//! (`SENTINEL-SPEC-v0_6_0.md §5.3.2, §5.6`, `QA-000`).
 
-use crate::types::{Capability, CapacityError, Epoch, ProcessId};
+use crate::types::{CapacityError, Epoch, ModuleId, ProcessId};
 
 /// Maximum number of process members in a [`DefineRestartScopeBuf`].
 pub const MAX_SCOPE_MEMBERS: usize = 32;
 
 /// Lifecycle state of a topology node owned and advanced solely by
-/// Sentinel-Core (SENTINEL §4.1).
+/// Sentinel-Core (`SENTINEL-SPEC §4.1`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum LifecycleState {
-    /// Node inserted into the topology; image not yet parsed.
     Loading = 0,
-    /// `ParseImage` outstanding at Berth.
     Parsing = 1,
-    /// Manifest returned and validated by Core; not yet constructed.
     Validated = 2,
-    /// `ConstructAddressSpace` committed; not yet activated.
     Constructed = 3,
-    /// `ActivateProcess` issued; admitted to the scheduler.
     Active = 4,
-    /// Executing, or schedulably suspended at an await point.
     Running = 5,
-    /// Fault reported; process stopped and address space preserved.
     Crashed = 6,
-    /// Teardown plus reconstruction under a fresh epoch is in flight.
     Restarting = 7,
-    /// Destroyed; all regions reclaimed.
     Dead = 8,
 }
 
@@ -52,7 +42,7 @@ impl LifecycleState {
     }
 }
 
-/// Typed relationship kind between Sentinel-Core topology nodes (SENTINEL §4.1).
+/// Typed relationship kind between Sentinel-Core topology nodes.
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum EdgeKind {
@@ -78,10 +68,8 @@ impl EdgeKind {
     }
 }
 
-/// Precise hardware or capability fault classification reported by the kernel
-/// (SENTINEL §6.3).
-///
-/// There is intentionally no catch-all "unknown" variant.
+/// Precise hardware, capability, watchdog, or IOMMU fault classification
+/// (`0..=7`; `SENTINEL-SPEC §5.6`, `QA-000`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum FaultKind {
@@ -89,10 +77,16 @@ pub enum FaultKind {
     IllegalInstruction = 1,
     CapabilityViolation = 2,
     EndpointFault = 3,
+    /// Stackless `poll_step` exceeded `ResourceBudget.poll_quota_tsc` without calling `PollPark`.
+    PollTimeout = 4,
+    ArithmeticTrap = 5,
+    GeneralProtection = 6,
+    /// Hardware IOMMU (`VT-d`/`AMD-Vi`/`virtio-iommu`) blocked an illegal DMA/MSI transaction.
+    DmaViolation = 7,
 }
 
 impl FaultKind {
-    /// Decode a `u32` discriminant into a [`FaultKind`].
+    /// Decode a `u32` discriminant (`0..=7`) into a [`FaultKind`].
     #[inline]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
@@ -100,13 +94,17 @@ impl FaultKind {
             1 => Some(Self::IllegalInstruction),
             2 => Some(Self::CapabilityViolation),
             3 => Some(Self::EndpointFault),
+            4 => Some(Self::PollTimeout),
+            5 => Some(Self::ArithmeticTrap),
+            6 => Some(Self::GeneralProtection),
+            7 => Some(Self::DmaViolation),
             _ => None,
         }
     }
 }
 
 /// Fact-only fault notification emitted by the kernel to Sentinel-Core
-/// (SENTINEL §6.3).
+/// (`SENTINEL-SPEC §5.6`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct FaultNotification {
     pub pid: ProcessId,
@@ -116,7 +114,7 @@ pub struct FaultNotification {
     pub timestamp: u64,
 }
 
-/// Process termination notification emitted by the kernel (SENTINEL §6.3).
+/// Process termination notification emitted by the kernel (`SENTINEL-SPEC §5.6`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ProcessExit {
     pub pid: ProcessId,
@@ -124,16 +122,17 @@ pub struct ProcessExit {
     pub exit_code: i32,
 }
 
-/// Notification emitted when Sentinel-Core itself faults, triggering the
-/// kernel's Core-recovery primitive (SENTINEL §6.3).
+/// Latched notification delivered first to reborn `SupervisorCore` after a Core
+/// fault triggers Ring-0 `CoreRecovery` (`SENTINEL-SPEC §4.3.1, §5.6`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct SentinelFaultEvent {
     pub fault: FaultKind,
-    pub core_epoch: Epoch,
+    pub faulted_core_epoch: Epoch,
+    pub new_core_epoch: Epoch,
+    pub recovery_seq: u32,
 }
 
-/// Asynchronous event delivered from the kernel to Sentinel-Core
-/// (SENTINEL §6.3).
+/// Asynchronous event delivered from the kernel to Sentinel-Core (`SENTINEL-SPEC §5.6`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum KernelEvent {
     Fault(FaultNotification),
@@ -141,49 +140,54 @@ pub enum KernelEvent {
     SentinelFault(SentinelFaultEvent),
 }
 
-/// Policy-chosen resource envelope for a process (SENTINEL §5.5).
+/// Policy-chosen resource envelope for a process (`SENTINEL-SPEC §5.3.2`).
+#[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct ResourceBudget {
     /// Sizes the constructor-synthesized `HEAP`/arena region.
     pub arena_bytes: u64,
-    /// Process-stack size for stackful arms; ignored for stackless arms.
+    /// Must be `0` for stackless; page-aligned `> 0` for stackful.
     pub stack_bytes: u64,
-    /// Upper bound on synthesized + mapped regions; must be `<= MAX_REGIONS`.
+    /// Upper bound on synthesized + mapped regions (`<= MAX_REGIONS`).
     pub max_regions: u32,
+    /// Max TSC cycles per stackless poll burst (`0` -> kernel default `2_000_000`).
+    pub poll_quota_tsc: u32,
 }
 
-/// Advisory scheduler placement hint (SENTINEL §5.5).
+/// Advisory scheduler placement hint.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct PlacementHint {
     pub preferred_core: Option<u32>,
 }
 
-/// Client request asking Sentinel to admit and start a program (SENTINEL §5.5).
+/// Client request asking Sentinel to admit and start a program by verified
+/// boot [`ModuleId`] (slot-pure; `Capability(u128)` deleted).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct StartProgram {
-    pub image: Capability,
+    pub module_id: ModuleId,
     pub budget: ResourceBudget,
     pub placement: PlacementHint,
 }
 
-/// Proposal to link two processes in the topology graph (SENTINEL §5.5).
+/// Proposal to link two processes in the topology graph.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LinkProcesses {
     pub a: ProcessId,
     pub b: ProcessId,
 }
 
-/// Proposal for `observer` to monitor `target` (SENTINEL §5.5).
+/// Proposal for `observer` to monitor `target`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct MonitorProcess {
     pub observer: ProcessId,
     pub target: ProcessId,
 }
 
-/// Fixed-capacity, copy-only restart scope definition (SENTINEL §5.5, §5.6.1).
+/// Fixed-capacity, copy-only restart scope definition using `Option<ProcessId>`
+/// (zero sentinel `ProcessId(0)` unrepresentable).
 #[derive(Copy, Clone, Debug)]
 pub struct DefineRestartScopeBuf {
-    pub members: [ProcessId; MAX_SCOPE_MEMBERS],
+    pub members: [Option<ProcessId>; MAX_SCOPE_MEMBERS],
     pub count: u32,
     pub scope_id: u64,
 }
@@ -193,7 +197,7 @@ impl DefineRestartScopeBuf {
     #[inline]
     pub const fn new(scope_id: u64) -> Self {
         Self {
-            members: [ProcessId(0); MAX_SCOPE_MEMBERS],
+            members: [None; MAX_SCOPE_MEMBERS],
             count: 0,
             scope_id,
         }
@@ -205,14 +209,14 @@ impl DefineRestartScopeBuf {
         if idx >= MAX_SCOPE_MEMBERS {
             return Err(CapacityError);
         }
-        self.members[idx] = pid;
+        self.members[idx] = Some(pid);
         self.count += 1;
         Ok(())
     }
 
     /// Active member slice, clamped to [`MAX_SCOPE_MEMBERS`].
     #[inline]
-    pub fn members(&self) -> &[ProcessId] {
+    pub fn members(&self) -> &[Option<ProcessId>] {
         let n = (self.count as usize).min(MAX_SCOPE_MEMBERS);
         &self.members[..n]
     }
@@ -220,7 +224,7 @@ impl DefineRestartScopeBuf {
     /// Strictly checked active member slice; returns `None` if `count` exceeds
     /// [`MAX_SCOPE_MEMBERS`].
     #[inline]
-    pub fn try_members(&self) -> Option<&[ProcessId]> {
+    pub fn try_members(&self) -> Option<&[Option<ProcessId>]> {
         let n = self.count as usize;
         if n <= MAX_SCOPE_MEMBERS {
             Some(&self.members[..n])
@@ -240,26 +244,21 @@ impl PartialEq for DefineRestartScopeBuf {
 
 impl Eq for DefineRestartScopeBuf {}
 
-/// Proposal from Sentinel-Logic asking Core to restart `target` (SENTINEL §5.5).
+/// Proposal from Sentinel-Logic asking Core to restart `target`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ProposeRestart {
     pub target: ProcessId,
-    /// Opaque to Core; meaningful to Logic.
     pub reason_hint: u32,
 }
 
-/// Proposal from Sentinel-Logic asking Core to tear down `target` (SENTINEL §5.5).
+/// Proposal from Sentinel-Logic asking Core to tear down `target`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ProposeTeardown {
     pub target: ProcessId,
-    /// Opaque to Core; meaningful to Logic.
     pub reason_hint: u32,
 }
 
-/// Logic-to-Core supervision proposal (SENTINEL §5.5).
-///
-/// Inline fixed-capacity buffers are mandated by the zero-pointer `#![no_std]`
-/// wire discipline (SENTINEL §5.6.1).
+/// Logic-to-Core supervision proposal.
 #[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TopologyRequest {

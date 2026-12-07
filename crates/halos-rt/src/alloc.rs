@@ -234,7 +234,7 @@ mod tests {
         // 4. Direct GlobalAlloc::alloc returns aligned, writable memory.
         let p1 = unsafe { ArenaGlobal.alloc(Layout::from_size_align(32, 16).unwrap()) };
         assert!(!p1.is_null());
-        assert_eq!(p1 as usize % 16, 0);
+        assert_eq!(p1.addr() % 16, 0);
         unsafe { core::ptr::write_bytes(p1, 0x5A, 32) };
         for off in 0..32 {
             assert_eq!(unsafe { *p1.add(off) }, 0x5A);
@@ -243,7 +243,7 @@ mod tests {
         // 5. GlobalAlloc::alloc_zeroed clears dirty 0xCC backing bytes.
         let p2 = unsafe { ArenaGlobal.alloc_zeroed(Layout::from_size_align(64, 32).unwrap()) };
         assert!(!p2.is_null());
-        assert_eq!(p2 as usize % 32, 0);
+        assert_eq!(p2.addr() % 32, 0);
         for off in 0..64 {
             assert_eq!(unsafe { *p2.add(off) }, 0);
         }
@@ -269,13 +269,13 @@ mod tests {
             let zst = Layout::from_size_align(0, align).unwrap();
             let block = alloc.allocate(zst).expect("ZST allocate must succeed");
             assert_eq!(block.len(), 0);
-            assert_eq!(block.as_ptr().cast::<u8>() as usize % align, 0);
+            assert_eq!(block.as_ptr().cast::<u8>().addr() % align, 0);
 
             let zst_zero = alloc
                 .allocate_zeroed(zst)
                 .expect("ZST allocate_zeroed must succeed");
             assert_eq!(zst_zero.len(), 0);
-            assert_eq!(zst_zero.as_ptr().cast::<u8>() as usize % align, 0);
+            assert_eq!(zst_zero.as_ptr().cast::<u8>().addr() % align, 0);
 
             alloc.deallocate(block.cast::<u8>(), zst);
         }
@@ -299,7 +299,7 @@ mod tests {
             .allocate(Layout::from_size_align(0, 64).unwrap())
             .expect("ZST must not OOM on exhausted arena");
         assert_eq!(zst_exhausted.len(), 0);
-        assert_eq!(zst_exhausted.as_ptr().cast::<u8>() as usize % 64, 0);
+        assert_eq!(zst_exhausted.as_ptr().cast::<u8>().addr() % 64, 0);
     }
 
     #[test]
@@ -312,7 +312,7 @@ mod tests {
         let block = alloc.allocate_zeroed(layout).expect("zeroed block");
         assert_eq!(block.len(), 48);
         let ptr = block.as_ptr().cast::<u8>();
-        assert_eq!(ptr as usize % 16, 0);
+        assert_eq!(ptr.addr() % 16, 0);
         for i in 0..48 {
             assert_eq!(unsafe { *ptr.add(i) }, 0);
         }
@@ -330,7 +330,7 @@ mod tests {
 
         let zst = Allocator::allocate(&alloc, Layout::from_size_align(0, 32).unwrap()).unwrap();
         assert_eq!(zst.len(), 0);
-        assert_eq!(zst.as_ptr().cast::<u8>() as usize % 32, 0);
+        assert_eq!(zst.as_ptr().cast::<u8>().addr() % 32, 0);
 
         let buf =
             Allocator::allocate_zeroed(&alloc, Layout::from_size_align(32, 16).unwrap()).unwrap();

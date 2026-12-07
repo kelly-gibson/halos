@@ -50,7 +50,7 @@ fn pattern_block(seed: u8, tag: u16) -> [u8; 32] {
 #[test]
 fn adv_exhaustive_byte_by_byte_torn_tail_wal_recovery_sweep_with_restore() {
     const REGION: RegionId = RegionId(11);
-    let mut live: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch(1));
+    let mut live: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch::INITIAL);
     let mut wal_buf = vec![0u8; 16 * 1024];
     let mut wal = WalLog::new(&mut wal_buf);
 
@@ -211,7 +211,7 @@ fn adv_exhaustive_byte_by_byte_torn_tail_wal_recovery_sweep_with_restore() {
 
     // Exhaustive byte-by-byte torn-tail sweep across EVERY possible cut offset!
     for cut in 0..=total_len {
-        let mut recovered: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch(1));
+        let mut recovered: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch::INITIAL);
         let report = recover_domain(&mut recovered, &wal_snapshot[..cut]).unwrap();
 
         let &(_off, exp_root, exp_files, exp_snaps, exp_epoch, exp_txs) = checkpoints
@@ -238,7 +238,7 @@ fn adv_exhaustive_byte_by_byte_torn_tail_wal_recovery_sweep_with_restore() {
     let tx3_end = checkpoints[3].0;
     let tx4_end = checkpoints[4].0;
     corrupted[(tx3_end + tx4_end) / 2] ^= 0x01;
-    let mut rec_corrupt: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch(1));
+    let mut rec_corrupt: DomainVolume<32, 32, 16, 4> = DomainVolume::new(REGION, Epoch::INITIAL);
     let rep = recover_domain(&mut rec_corrupt, &corrupted).unwrap();
     assert_eq!(rep.committed_txs, 3);
     assert_eq!(rec_corrupt.merkle_root(), checkpoints[3].1);
@@ -250,8 +250,8 @@ fn adv_exhaustive_byte_by_byte_torn_tail_wal_recovery_sweep_with_restore() {
 fn adv_service_wal_roundtrip_including_restore_and_wal_full_atomicity() {
     let mut svc: VfsService<2, 8, 32, 16, 8, 4> = VfsService::new();
     let reg = RegionId(42);
-    let pid = ProcessId(1);
-    svc.create_domain(reg, Epoch(1)).unwrap();
+    let pid = ProcessId::new(1).unwrap();
+    svc.create_domain(reg, Epoch::INITIAL).unwrap();
     svc.grant_mount(pid, CapSlot(0), reg, MountRights::SnapshotAdmin)
         .unwrap();
 
@@ -307,7 +307,7 @@ fn adv_service_wal_roundtrip_including_restore_and_wal_full_atomicity() {
 
     // Recover into a fresh VfsService and verify identical root and file payload.
     let mut recovered: VfsService<2, 8, 32, 16, 8, 4> = VfsService::new();
-    recovered.create_domain(reg, Epoch(1)).unwrap();
+    recovered.create_domain(reg, Epoch::INITIAL).unwrap();
     let report = recovered.recover_from_wal(wal.as_bytes()).unwrap();
     assert_eq!(report.committed_txs, 4);
     assert_eq!(
@@ -343,8 +343,18 @@ fn adv_1500_op_splitmix64_multi_domain_differential_oracle_fuzz() {
     let mut svc: VfsService<NUM_DOMAINS, 32, 32, 24, 16, 4> = VfsService::new();
 
     let regions = [RegionId(100), RegionId(200), RegionId(300), RegionId(400)];
-    let admin_pids = [ProcessId(1), ProcessId(2), ProcessId(3), ProcessId(4)];
-    let stale_pids = [ProcessId(11), ProcessId(12), ProcessId(13), ProcessId(14)];
+    let admin_pids = [
+        ProcessId::new(1).unwrap(),
+        ProcessId::new(2).unwrap(),
+        ProcessId::new(3).unwrap(),
+        ProcessId::new(4).unwrap(),
+    ];
+    let stale_pids = [
+        ProcessId::new(11).unwrap(),
+        ProcessId::new(12).unwrap(),
+        ProcessId::new(13).unwrap(),
+        ProcessId::new(14).unwrap(),
+    ];
 
     // Differential oracle per domain: (live files, snapshots, has_stale_observer)
     let mut live_oracle: Vec<BTreeMap<u32, [u8; 32]>> = Vec::new();
@@ -352,7 +362,7 @@ fn adv_1500_op_splitmix64_multi_domain_differential_oracle_fuzz() {
     let mut has_stale = [false; NUM_DOMAINS];
 
     for i in 0..NUM_DOMAINS {
-        svc.create_domain(regions[i], Epoch(1)).unwrap();
+        svc.create_domain(regions[i], Epoch::INITIAL).unwrap();
         // Slot 0 = SnapshotAdmin, Slot 1 = attenuated ReadWrite, Slot 2 = attenuated ReadOnly
         svc.grant_mount(admin_pids[i], CapSlot(0), regions[i], MountRights::SnapshotAdmin)
             .unwrap();

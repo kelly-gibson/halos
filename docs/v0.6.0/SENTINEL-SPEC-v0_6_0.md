@@ -288,6 +288,20 @@ pub enum EpRights {
     SendRecv = 3,
 }
 
+/// Sentinel-free typed rights attenuation (`ARCH-QA-LOG QA-006`, 2 bytes `[tag, val]` on wire).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum RightsAttenuation {
+    #[default]
+    Keep,
+    Memory(Protection),
+    Endpoint(EpRights),
+    Authority(CapClass),
+    DeviceIo(IoClass),
+    Trace(TraceClass),
+    VfsMount(MountRights),
+    ImageRead,
+}
+
 /// Explicit kernel capability specification used inside `SlotOp::Replace`.
 /// All capability minting and installation in HALOS v0.6.0 occurs exclusively through
 /// `SlotOp::Replace(CapGrantSpec)` in `CreateProcess`, `ConstructAddressSpace`, and
@@ -295,11 +309,11 @@ pub enum EpRights {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum CapGrantSpec {
     /// Copy or move (with optional monotonic rights attenuation) a capability held in caller's `CSpace`.
-    /// Linear capabilities (`DeviceIo`, `IoQueue`, `Trace`) MUST set `move_from_caller = true`.
+    /// Linear capabilities (`DeviceIo`, `IoQueue`, `Trace`, `SystemShutdown`) MUST set `move_from_caller = true`.
     DelegateFromCaller {
         caller_slot: CapSlot,
         move_from_caller: bool,
-        attenuate_rights: u8,
+        attenuate_rights: RightsAttenuation,
     },
     /// Mint an IPC endpoint capability (`CapClass::IPC_ROUTE` required).
     MintEndpoint {
@@ -378,16 +392,23 @@ pub enum CapTransferMode {
     },
 }
 
+/// Fixed canonical LE wire byte size of `CapTransfer` across all three
+/// `CapTransferMode` arms (`0..4`: `src_slot`, `4..8`: `mode_tag`,
+/// `8..12`: `dst_slot`/`reply_ep_slot`, `12..16`: `0u32` pad or `dst_lease_slot`,
+/// `16..18`: 2-byte `RightsAttenuation`). Non-zero pad bytes on `Copy`/`Move`
+/// are rejected fail-closed by `CapTransfer::decode`.
+pub const CAP_TRANSFER_WIRE_SIZE: usize = 18;
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CapTransfer {
     pub src_slot: CapSlot,
     pub mode: CapTransferMode,
-    pub attenuate_rights: u8,
+    pub attenuate_rights: RightsAttenuation,
 }
 ```
 
 **Normative `LeaseUntilReply` Lifecycle Rules:**
-1. When Sentinel-Core sends `BerthParseReq` to Berth via `OpSelector::EndpointSend`, Core passes `CapTransfer { src_slot: core_img_slot, mode: CapTransferMode::LeaseUntilReply { reply_ep_slot: CORE_BERTH_REPLY_SLOT, dst_lease_slot: BERTH_IMG_LEASE_SLOT }, attenuate_rights: CapClass::IMAGE_READ.bits() }`.
+1. When Sentinel-Core sends `BerthParseReq` to Berth via `OpSelector::EndpointSend`, Core passes `CapTransfer { src_slot: core_img_slot, mode: CapTransferMode::LeaseUntilReply { reply_ep_slot: CORE_BERTH_REPLY_SLOT, dst_lease_slot: BERTH_IMG_LEASE_SLOT }, attenuate_rights: RightsAttenuation::ImageRead }` (`RightsAttenuation::Keep` is also accepted).
 2. When Berth calls `OpSelector::EndpointRecv` on its request endpoint, Ring 0 verifies that `BERTH_IMG_LEASE_SLOT` is flagged `SLOT_FLAG_LEASE_TARGET` and currently empty (`SyscallStatus::AlreadyExists` otherwise), installs `KernelCap::ImageRead { module_id, leased_reply_ep: Some(reply_ep_id) }`, and writes `leased_cap_slot = BERTH_IMG_LEASE_SLOT.0` (`RecvFlags::LEASE_ATTACHED`) into Berth's `RecvMeta`.
 3. While leased, any attempt by Berth to re-delegate `BERTH_IMG_LEASE_SLOT` via `CapTransfer` fails closed with `SyscallStatus::PermissionDenied`.
 4. **Automatic Kernel Revocation:** The instant Berth executes `OpSelector::EndpointSend` targeting `reply_ep_id` (delivering `BerthEvent::ImageParsed` or `BerthEvent::ParseFailed`)—**or** if Berth faults/exits before replying—Ring 0 **atomically clears `BERTH_IMG_LEASE_SLOT`** before `EndpointSend` returns! Zero capability slots ever leak in Berth.
@@ -631,6 +652,7 @@ Ring 0 validates user buffer pointers exclusively via `ValidatedUserSlice<'space
 | `0x04` | `CREATE_ENDPOINT` | `SupervisorCore` (`IPC_ROUTE`) | `RDX=ep_id, R10=owner_dom, R8=peer_dom_or_0, R9=bulk_quota` | `ep_id` |
 | `0x05` | `CLOSE_ENDPOINT` | `SupervisorCore` (`IPC_ROUTE`) | `RDX=ep_id` | `0` |
 | `0x06` | `FIND_BOOT_MODULE` | `SupervisorCore` (`OBSERVE`) | `RDX=name_ptr, R10=name_len` | `module_id` (`u32`) |
+| `0x07` | `FIND_PCI_DEVICE` | `SupervisorCore` (`OBSERVE`) | `RDX=vendor_id, R10=device_id, R8=ordinal, R9=class_mask` (`ARCH-QA-LOG QA-008`) | `bdf.to_u32()` |
 | `0x10` | `IO_MAP_MMIO` | `DeviceIo` (`IoClass::MMIO`) | `RDX=bar_idx, R10=out_info_ptr, R8=out_info_cap` (`IOMMU-IO-SPEC §6.2`) | `mmio_base_va` |
 | `0x11` | `IO_ALLOC_DMA` | `DeviceIo` (`IoClass::DMA`) | `RDX=num_pages, R10=dma_perm, R8=out_grant_ptr, R9=out_grant_cap` (**zero `PhysAddr`**) | `iova.0` |
 | `0x12` | `IO_FREE_DMA` | `DeviceIo` (`IoClass::DMA`) | `RDX=region_id` (unmaps SLPT + synchronous IOTLB flush + `PublishedRoot` shootdown) | `pages_freed` |
@@ -900,6 +922,32 @@ pub struct RebindCapabilitiesCmd {
     /// Executed as one atomic transaction; untouched slots are preserved (`Keep`),
     /// and any mutation with `target_slot == CapSlot(0)` (`HEAP`) fails closed!
     pub mutations: [SlotMutation; MAX_SLOT_MUTATIONS],
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum ManageDomainOp {
+    /// Register a top-level domain under system `SANDBOX` authority.
+    Register {
+        domain: DomainId,
+        policy: DomainPolicy,
+    },
+    /// Derive a child domain with monotonic privilege attenuation (`policy.is_subset_of(parent)`).
+    Derive {
+        domain: DomainId,
+        parent: DomainId,
+        parent_epoch: Epoch,
+        policy: DomainPolicy,
+    },
+    /// Iteratively revoke `domain` and its entire descendant subtree (`DomainTable::revoke_subtree`).
+    Revoke {
+        domain: DomainId,
+        expected_epoch: Epoch,
+    },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ManageDomainCmd {
+    pub op: ManageDomainOp,
 }
 ```
 

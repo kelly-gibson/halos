@@ -1,13 +1,13 @@
-//! Structured error and cross-table invariant diagnostics for `halos-ipc`.
+//! Structured error and cross-table invariant diagnostics for `halos-ipc` (v0.6.0).
 
 use halos_abi::{EndpointId, ProcessId, SyscallStatus};
 use halos_cap::CapError;
 
-/// Errors returned by kernel IPC, endpoint management, process lifecycle, and
-/// scheduler operations.
+/// Errors returned by kernel IPC, endpoint management, domain/process lifecycle,
+/// and scheduler operations.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum IpcError {
-    /// Underlying capability validation or CSpace error.
+    /// Underlying capability, `CSpace`, or `DomainTable` error.
     Cap(CapError),
     /// Referenced endpoint does not exist in the [`crate::EndpointTable`].
     EndpointNotFound,
@@ -47,7 +47,7 @@ pub enum IpcError {
     AlreadyFaulted,
     /// Sentinel-Core kernel event queue is full.
     EventQueueFull,
-    /// Fixed-capacity ABI bundle exceeded its compile-time bound.
+    /// Fixed-capacity ABI bundle or domain quota exceeded its bound.
     CapacityExceeded,
 }
 
@@ -60,7 +60,7 @@ impl From<CapError> for IpcError {
 
 impl IpcError {
     /// Map this kernel-internal [`IpcError`] onto the ABI [`SyscallStatus`]
-    /// returned in `RDX` (`SENTINEL §5.3.1`).
+    /// returned in `RDX` (`SENTINEL-SPEC v0.6.0 §5.2` Table 5.2c).
     #[inline]
     pub const fn to_syscall_status(self) -> SyscallStatus {
         match self {
@@ -71,12 +71,11 @@ impl IpcError {
             }
             Self::CrossDomainDenied => SyscallStatus::PermissionDenied,
             Self::StaleEpoch => SyscallStatus::StaleEpoch,
+            Self::InvalidStateTransition | Self::AlreadyFaulted => SyscallStatus::InvalidState,
             Self::EndpointClosed
             | Self::MessageTooLarge
             | Self::AlreadyParked
-            | Self::InvalidStateTransition
-            | Self::ExecModelMismatch
-            | Self::AlreadyFaulted => SyscallStatus::InvalidArgument,
+            | Self::ExecModelMismatch => SyscallStatus::InvalidArgument,
             Self::EndpointTableFull
             | Self::MailboxFull
             | Self::WaitQueueFull
@@ -95,18 +94,28 @@ pub enum InvariantError {
     DuplicateLivePid(ProcessId),
     /// Two endpoint slots share the same [`EndpointId`].
     DuplicateEndpointId(EndpointId),
+    /// Open endpoint handle does not match its slot index or epoch.
+    EndpointHandleMismatch(EndpointId),
+    /// Open endpoint references a revoked or non-live domain handle.
+    EndpointDomainNotLive(EndpointId),
+    /// Live process handle does not match its slot index or epoch.
+    ProcessHandleMismatch(ProcessId),
+    /// Live process references a revoked or non-live domain handle.
+    ProcessDomainNotLive(ProcessId),
     /// Cached live process count diverges from occupied non-destroyed slots.
     LiveProcessCountDrift,
     /// Process state does not match its `ExecModel` / `ResumeContext` metadata.
     InvalidProcessMetadata(ProcessId),
-    /// A destroyed process still holds capabilities in its `CSpace`.
-    DestroyedProcessHasCaps(ProcessId),
+    /// A destroyed, faulted, or exited process still holds capabilities in its `CSpace`.
+    InactiveProcessHasCaps(ProcessId),
     /// A faulted process is missing its recorded `FaultNotification`.
     FaultedProcessMissingRecord(ProcessId),
     /// An active endpoint waiter references a non-existent endpoint.
     WaiterEndpointNotFound(EndpointId),
     /// An active endpoint waiter references a closed endpoint.
     WaiterOnClosedEndpoint(EndpointId),
+    /// An active endpoint waiter's generational handle mismatches its endpoint.
+    WaiterEndpointHandleMismatch(ProcessId),
     /// An endpoint has queued messages while waiters are simultaneously parked.
     MailboxNonEmptyWithWaiters(EndpointId),
     /// An active endpoint waiter references a missing or destroyed process.
@@ -129,18 +138,12 @@ pub enum InvariantError {
     RunQueueBitmapMismatch(u8),
     /// Run-queue intrusive doubly-linked list has corrupt links, priority, or cycle.
     RunQueueLinkCorrupt(u8),
-    /// A run-queue entry references a missing or destroyed process.
-    RunQueueProcessMissing(ProcessId),
-    /// A run-queue entry's slot index disagrees with its process-table slot.
-    RunQueueSlotMismatch(ProcessId),
-    /// A run-queue entry's epoch disagrees with the live process epoch.
-    RunQueueEpochMismatch(ProcessId),
+    /// A run-queue entry references a missing or destroyed process slot.
+    RunQueueSlotMissing(usize),
     /// A run-queue entry's priority disagrees with the live process priority.
     RunQueuePriorityMismatch(ProcessId),
     /// A run-queue entry's process is not in `ProcessState::Runnable`.
     RunQueueStateMismatch(ProcessId),
-    /// The same [`ProcessId`] appears more than once in the run queue.
-    DuplicateRunQueuePid(ProcessId),
     /// Run-queue length diverges from occupied run-queue slots.
     RunQueueCountDrift,
     /// A `Runnable` process is missing from the scheduler run queue.

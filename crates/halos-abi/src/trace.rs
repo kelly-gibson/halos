@@ -1,11 +1,13 @@
-//! Shared HTrace observability capability ABI types (`TraceClass`, `TraceScope`)
-//! and shared `u8` capability bitflags macro (`HTRACE-SPEC v0.5.0`).
+//! Shared HTrace observability capability ABI types (`TraceClass`, `TraceScope`,
+//! `TraceScopeCeiling`) and shared `u8` capability bitflags macro
+//! (`HTRACE-SPEC-v0_6_0.md §3.1`, `SENTINEL-SPEC-v0_6_0.md §3.3`).
 
 use crate::types::{DomainId, ProcessId};
+use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 /// Generate the standard `const fn` bitflags helper methods (`bits`, `from_bits`,
 /// `from_bits_truncate`, `contains`, `is_subset_of`, `union`, `intersection`,
-/// `difference`, `is_empty`) for a `#[repr(transparent)] struct T(u8)` that
+/// `difference`, `is_empty`) for a `#[repr(transparent)] struct T(pub u8)` that
 /// defines `pub const ALL: Self`.
 #[doc(hidden)]
 #[macro_export]
@@ -21,7 +23,7 @@ macro_rules! impl_u8_bitflags {
             /// Construct from a raw `u8` bitmask, rejecting any undefined bits outside [`Self::ALL`].
             #[inline]
             pub const fn from_bits(bits: u8) -> Option<Self> {
-                if (bits & !Self::ALL.0) != 0 {
+                if (bits & Self::ALL.0) != bits {
                     None
                 } else {
                     Some(Self(bits))
@@ -73,37 +75,18 @@ macro_rules! impl_u8_bitflags {
     };
 }
 
-/// Bit offset of the 2-bit [`TraceScope`] tag in the 64-bit capability subject field.
-pub const TRACE_SCOPE_TAG_SHIFT: u32 = 62;
-
-/// Mask covering the 62-bit payload of an encoded [`TraceScope`] subject.
-pub const TRACE_SCOPE_PAYLOAD_MASK: u64 = (1u64 << TRACE_SCOPE_TAG_SHIFT) - 1;
-
-/// Tag discriminant for [`TraceScope::System`] (`0b00`, payload MUST be `0`).
-pub const TRACE_SCOPE_TAG_SYSTEM: u64 = 0;
-
-/// Tag discriminant for [`TraceScope::Process`] (`0b01`, payload = non-zero `ProcessId.0`).
-pub const TRACE_SCOPE_TAG_PROCESS: u64 = 1;
-
-/// Tag discriminant for [`TraceScope::Domain`] (`0b10`, payload = non-zero `DomainId.0`).
-pub const TRACE_SCOPE_TAG_DOMAIN: u64 = 2;
-
 /// Hand-rolled `const fn` capability rights bitflags for HTrace observability
-/// (`READ_RING`, `CONFIGURE`).
-///
-/// Authenticated under a dedicated 4th domain-separated BLAKE3 MAC subkey
-/// (`"HALOS-v0.5.0-CAP-MAC-TRACE"`) so trace tokens can never validate as
-/// memory, authority, or hardware device I/O tokens.
+/// (`READ_RING`, `CONFIGURE`; `HTRACE-SPEC-v0_6_0.md §4`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub struct TraceClass(u8);
+pub struct TraceClass(pub u8);
 
 impl TraceClass {
     /// Empty HTrace rights set (authorises nothing).
     pub const NONE: Self = Self(0);
-    /// Drain scope-confined `ProbeEvent` records from Ring-0 per-CPU trace rings.
+    /// Drain scope-confined `ProbeEvent` records from the session's per-CPU trace rings.
     pub const READ_RING: Self = Self(1 << 0);
-    /// Enable/disable Ring-0 static probe providers (additionally requires `TraceScope::System`).
+    /// Enable/disable providers on this session's `provider_mask`.
     pub const CONFIGURE: Self = Self(1 << 1);
     /// All defined HTrace capability rights (`READ_RING | CONFIGURE`).
     pub const ALL: Self = Self(0x03);
@@ -111,105 +94,124 @@ impl TraceClass {
 
 impl_u8_bitflags!(TraceClass);
 
-/// Confinement scope carried inside a `CSpaceKind::Trace` capability token.
-///
-/// Bijectively encoded into the 64-bit capability `subject` field via top 2-bit tag:
-/// - `00`: `System` (low 62 bits MUST be `0`)
-/// - `01`: `Process(ProcessId)` (low 62 bits = non-zero `ProcessId.0`)
-/// - `10`: `Domain(DomainId)` (low 62 bits = non-zero `DomainId.0`)
-/// - `11`: reserved / rejected
-///
-/// Sentinel `ProcessId(0)` and `DomainId(0)` are rejected across encoding,
-/// decoding, and matching so kernel-unscoped events (`pid == 0` / `domain == 0`)
-/// can never be matched by a scoped capability.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum TraceScope {
-    /// System-wide visibility across all processes and failure domains.
-    System,
-    /// Strictly confined to events belonging to one non-zero process.
-    Process(ProcessId),
-    /// Strictly confined to events belonging to one non-zero failure domain.
-    Domain(DomainId),
+/// Maximum HTrace observation scope ceiling permitted for a failure domain
+/// (`SENTINEL-SPEC-v0_6_0.md §3.3`, `HTRACE-SPEC-v0_6_0.md §4.1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
+pub enum TraceScopeCeiling {
+    #[default]
+    None = 0,
+    OwnDomain = 1,
+    System = 2,
 }
 
-impl TraceScope {
-    /// Encode this scope into a bijective 64-bit capability subject word,
-    /// returning `None` if a `ProcessId` or `DomainId` is sentinel `0` or
-    /// exceeds 62 bits.
+impl TraceScopeCeiling {
+    /// Decode a raw `u8` discriminant into a [`TraceScopeCeiling`].
     #[inline]
-    pub const fn checked_to_subject(self) -> Option<u64> {
-        match self {
-            Self::System => Some(TRACE_SCOPE_TAG_SYSTEM << TRACE_SCOPE_TAG_SHIFT),
-            Self::Process(pid) => {
-                if pid.0 == 0 || (pid.0 & !TRACE_SCOPE_PAYLOAD_MASK) != 0 {
-                    None
-                } else {
-                    Some((TRACE_SCOPE_TAG_PROCESS << TRACE_SCOPE_TAG_SHIFT) | pid.0)
-                }
-            }
-            Self::Domain(dom) => {
-                if dom.0 == 0 || (dom.0 & !TRACE_SCOPE_PAYLOAD_MASK) != 0 {
-                    None
-                } else {
-                    Some((TRACE_SCOPE_TAG_DOMAIN << TRACE_SCOPE_TAG_SHIFT) | dom.0)
-                }
-            }
-        }
-    }
-
-    /// Encode this scope into a bijective 64-bit capability subject word.
-    ///
-    /// Panics if a `ProcessId` or `DomainId` is sentinel `0` or exceeds 62 bits.
-    #[inline]
-    pub const fn to_subject(self) -> u64 {
-        match self.checked_to_subject() {
-            Some(raw) => raw,
-            None => panic!("TraceScope identifier must be non-zero and fit within 62 bits"),
-        }
-    }
-
-    /// Decode a 64-bit capability subject word into a [`TraceScope`], rejecting
-    /// reserved tags (`0b11`), non-zero `System` payloads, and sentinel-`0`
-    /// `Process(0)` / `Domain(0)` payloads.
-    #[inline]
-    pub const fn from_subject(raw: u64) -> Option<Self> {
-        let tag = raw >> TRACE_SCOPE_TAG_SHIFT;
-        let payload = raw & TRACE_SCOPE_PAYLOAD_MASK;
-        match tag {
-            TRACE_SCOPE_TAG_SYSTEM => {
-                if payload == 0 {
-                    Some(Self::System)
-                } else {
-                    None
-                }
-            }
-            TRACE_SCOPE_TAG_PROCESS => {
-                if payload == 0 {
-                    None
-                } else {
-                    Some(Self::Process(ProcessId(payload)))
-                }
-            }
-            TRACE_SCOPE_TAG_DOMAIN => {
-                if payload == 0 {
-                    None
-                } else {
-                    Some(Self::Domain(DomainId(payload)))
-                }
-            }
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::None),
+            1 => Some(Self::OwnDomain),
+            2 => Some(Self::System),
             _ => None,
         }
     }
 
+    /// Returns `true` if `self` does not exceed `parent`.
+    #[inline]
+    pub const fn is_subset_of(self, parent: Self) -> bool {
+        (self as u8) <= (parent as u8)
+    }
+}
+
+/// Confinement scope carried inside a `KernelCap::Trace` (`OwnedTraceSession`)
+/// (`HTRACE-SPEC-v0_6_0.md §3.1`).
+///
+/// Sentinel `0` targets are structurally unrepresentable because `ProcessId`
+/// and `DomainId` wrap `NonZeroU64`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum TraceScope {
+    /// System-wide visibility across all processes, domains, and hardware IRQ/IOMMU events.
+    System,
+    /// Strictly confined to events where `event.pid == Some(target_pid)`.
+    Process(ProcessId),
+    /// Strictly confined to events where `event.domain == Some(target_domain)`.
+    Domain(DomainId),
+}
+
+impl TraceScope {
     /// Returns `true` iff an event attributed to `(pid, domain)` is visible under this scope.
     ///
-    /// Guards against sentinel `0` targets so `Process(0)` / `Domain(0)` never match.
+    /// Kernel-unscoped hardware events (`pid == None` / `domain == None`) match
+    /// exclusively under [`TraceScope::System`].
     #[inline]
-    pub const fn matches(self, pid: ProcessId, domain: DomainId) -> bool {
+    pub const fn matches(self, pid: Option<ProcessId>, domain: Option<DomainId>) -> bool {
         match self {
             Self::System => true,
-            Self::Process(target) => target.0 != 0 && pid.0 == target.0,
-            Self::Domain(target) => target.0 != 0 && domain.0 == target.0,
+            Self::Process(target) => match pid {
+                Some(p) => p.get() == target.get(),
+                None => false,
+            },
+            Self::Domain(target) => match domain {
+                Some(d) => d.get() == target.get(),
+                None => false,
+            },
+        }
+    }
+}
+
+// ── WireCodec implementations ──
+
+impl WireCodec for TraceClass {
+    #[inline]
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        if Self::from_bits(self.0).is_none() {
+            return Err(WireError::InvalidFlags(u32::from(self.0)));
+        }
+        w.write_u8(self.0)
+    }
+
+    #[inline]
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let bits = r.read_u8()?;
+        Self::from_bits(bits).ok_or(WireError::InvalidFlags(u32::from(bits)))
+    }
+}
+
+impl WireCodec for TraceScopeCeiling {
+    #[inline]
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_u8(*self as u8)
+    }
+
+    #[inline]
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let raw = r.read_u8()?;
+        Self::from_u8(raw).ok_or(WireError::InvalidDiscriminant(u32::from(raw)))
+    }
+}
+
+impl WireCodec for TraceScope {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        match *self {
+            Self::System => w.write_u32(0),
+            Self::Process(pid) => {
+                w.write_u32(1)?;
+                pid.encode(w)
+            }
+            Self::Domain(dom) => {
+                w.write_u32(2)?;
+                dom.encode(w)
+            }
+        }
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match r.read_u32()? {
+            0 => Ok(Self::System),
+            1 => Ok(Self::Process(ProcessId::decode(r)?)),
+            2 => Ok(Self::Domain(DomainId::decode(r)?)),
+            other => Err(WireError::InvalidDiscriminant(other)),
         }
     }
 }

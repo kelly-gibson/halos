@@ -7,7 +7,7 @@ set -euo pipefail
 
 KERNEL_ELF="${1:?Usage: qemu_pvh_runner.sh <kernel-elf>}"
 TIMEOUT_S="${HALOS_QEMU_TIMEOUT_S:-30}"
-MEM_MB="${HALOS_QEMU_MEM_MB:-256}"
+MEM_MB="${HALOS_QEMU_MEM_MB:-512}"
 SMP_CPUS="${HALOS_QEMU_SMP:-1}"
 
 ACCEL="tcg"

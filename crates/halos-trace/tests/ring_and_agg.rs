@@ -19,8 +19,8 @@ fn make_event(seq: u64, pid: u64, domain: u64) -> ProbeEvent {
     let mut evt = ProbeEvent::new(
         ProbeProvider::SYSCALL,
         probe_id::SYSCALL_EXIT,
-        ProcessId(pid),
-        DomainId(domain),
+        ProcessId::new(pid).unwrap(),
+        DomainId::new(domain).unwrap(),
         [seq, seq.wrapping_mul(3), seq ^ 0xA5A5_5A5A, pid + domain],
     );
     evt.timestamp_tsc = 1_000 + seq;
@@ -62,7 +62,11 @@ fn multi_consumer_non_destructive_scope_isolation() {
     }
 
     // Process(10) consumer independently drains its 10 events — System consumer did NOT steal them!
-    let st_p10 = ring.drain_filtered(&mut cur_pid10, TraceScope::Process(ProcessId(10)), &mut out);
+    let st_p10 = ring.drain_filtered(
+        &mut cur_pid10,
+        TraceScope::Process(ProcessId::new(10).unwrap()),
+        &mut out,
+    );
     assert_eq!(st_p10.read, 10);
     assert_eq!(st_p10.overwritten_missed, 0);
     for evt in &out[..st_p10.read] {
@@ -70,7 +74,11 @@ fn multi_consumer_non_destructive_scope_isolation() {
     }
 
     // Process(20) consumer independently drains its 10 events.
-    let st_p20 = ring.drain_filtered(&mut cur_pid20, TraceScope::Process(ProcessId(20)), &mut out);
+    let st_p20 = ring.drain_filtered(
+        &mut cur_pid20,
+        TraceScope::Process(ProcessId::new(20).unwrap()),
+        &mut out,
+    );
     assert_eq!(st_p20.read, 10);
     assert_eq!(st_p20.overwritten_missed, 0);
     for evt in &out[..st_p20.read] {
@@ -78,12 +86,20 @@ fn multi_consumer_non_destructive_scope_isolation() {
     }
 
     // Domain(1) sees PID 10 + PID 20 = 20 events; Domain(2) sees PID 30 = 10 events.
-    let st_d1 = ring.drain_filtered(&mut cur_dom1, TraceScope::Domain(DomainId(1)), &mut out);
+    let st_d1 = ring.drain_filtered(
+        &mut cur_dom1,
+        TraceScope::Domain(DomainId::new(1).unwrap()),
+        &mut out,
+    );
     assert_eq!(st_d1.read, 20);
     for evt in &out[..st_d1.read] {
         assert_eq!(evt.domain, 1);
     }
-    let st_d2 = ring.drain_filtered(&mut cur_dom2, TraceScope::Domain(DomainId(2)), &mut out);
+    let st_d2 = ring.drain_filtered(
+        &mut cur_dom2,
+        TraceScope::Domain(DomainId::new(2).unwrap()),
+        &mut out,
+    );
     assert_eq!(st_d2.read, 10);
     for evt in &out[..st_d2.read] {
         assert_eq!(evt.domain, 2);
@@ -193,7 +209,11 @@ fn spmc_multithreaded_seqlock_consistency_under_wraparound() {
         let mut total_read = 0u64;
 
         loop {
-            let st = r_pid.drain_filtered(&mut cursor, TraceScope::Process(ProcessId(100)), &mut buf);
+            let st = r_pid.drain_filtered(
+                &mut cursor,
+                TraceScope::Process(ProcessId::new(100).unwrap()),
+                &mut buf,
+            );
             for evt in &buf[..st.read] {
                 assert_eq!(evt.pid, 100);
                 let seq = evt.arg0;

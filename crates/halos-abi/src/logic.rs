@@ -1,51 +1,54 @@
-//! Canonical Core <-> Sentinel-Logic IPC wire protocol (`SENTINEL-SPEC v0.5.0 §4.2, §4.4, §5.6.1`).
+//! Core <-> Sentinel-Logic IPC wire protocol (`SENTINEL-SPEC-v0_6_0.md §4.2, §6`).
 //!
-//! Defines the pure ABI policy-event, supervision-decision, and load/evaluate
-//! wire envelopes shared between privileged `sentinel-core` and unprivileged
-//! `sentinel-logic` without coupling `sentinel-core` to `halos-rune-vm`.
+//! Uses `NonZeroU64` identity types (`ProcessId`, `Epoch`, `Option<GroupId>`)
+//! and gates synthetic fault-injection tags behind `#[cfg(feature = "fault-injection")]`.
 
 use crate::types::{CapSlot, Epoch, GroupId, ProcessId};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 // ── Core <-> Sentinel-Logic IPC message tags ──
 
-/// IPC tag: Core -> Logic request to load a `HRNEUNIT` policy via `CAP_IMAGE_READ`.
+/// IPC tag: Core -> Logic request to load a `HRNEUNIT` policy via `IMAGE_READ`.
 pub const LOGIC_LOAD_UNIT_TAG: u32 = 0xD001;
 /// IPC tag: Logic -> Core reply to [`LOGIC_LOAD_UNIT_TAG`].
 pub const LOGIC_LOAD_REPLY_TAG: u32 = 0xD002;
 /// IPC tag: Core -> Logic policy evaluation request (`on_event`).
 pub const LOGIC_POLICY_EVENT_TAG: u32 = 0xD003;
-/// IPC tag: Logic -> Core reply carrying `Decision` + `bound_native` proposals.
+/// IPC tag: Logic -> Core reply carrying policy output.
 pub const LOGIC_DECISION_REPLY_TAG: u32 = 0xD004;
-/// IPC tag: Core -> Logic deliberate `#UD` fault trigger for containment testing.
+/// Normative v0.6.0 alias for [`LOGIC_DECISION_REPLY_TAG`] (`SENTINEL-SPEC §4.2`).
+pub const LOGIC_ACTION_REPLY_TAG: u32 = LOGIC_DECISION_REPLY_TAG;
+
+/// Gated strictly behind `#[cfg(feature = "fault-injection")]`; forbidden in
+/// default features and production release builds (`SENTINEL-SPEC §6`).
+#[cfg(feature = "fault-injection")]
 pub const LOGIC_FAULT_TRIGGER_TAG: u32 = 0xD0FF;
 
 // ── Policy event kinds ──
 
-/// Policy event kind: hardware or capability fault reported by kernel.
 pub const EVENT_KIND_FAULT: u32 = 1;
-/// Policy event kind: normal or abnormal process exit.
 pub const EVENT_KIND_EXIT: u32 = 2;
-/// Policy event kind: process start admission notification.
 pub const EVENT_KIND_START: u32 = 3;
-/// Policy event kind: periodic supervision tick.
 pub const EVENT_KIND_TICK: u32 = 4;
+pub const EVENT_KIND_PARSE_FAILED: u32 = 5;
+pub const EVENT_KIND_CORE_RECOVERED: u32 = 6;
 
 /// Maximum `bound_native` proposals carried inline in a [`LogicDecisionReply`].
 pub const MAX_LOGIC_PROPOSALS: usize = 8;
 
-/// Event record delivered by Sentinel-Core / Sentinel-Logic into `on_event(ev)`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+/// Event record delivered by Sentinel-Core to Sentinel-Logic (`on_event(ev)`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct PolicyEvent {
     pub kind: u32,
     pub pid: ProcessId,
     pub epoch: Epoch,
-    pub group_id: GroupId,
+    pub group_id: Option<GroupId>,
     pub fault_kind: u32,
     pub timestamp: u64,
 }
 
-/// Supervision decision returned by `on_event(ev)`.
+/// Supervision decision returned by `on_event(ev)` (retained through `v0.6-M2`;
+/// unified into `TopologyActionBatch` in `v0.6-M3`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum Decision {
     Ignore,
@@ -55,7 +58,7 @@ pub enum Decision {
     Escalate { group_id: GroupId, reason: u32 },
 }
 
-/// Execution status reported by Sentinel-Logic in [`LogicDecisionReply`].
+/// Execution status reported by Sentinel-Logic (`SENTINEL-SPEC §4.2`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub enum LogicVmStatus {
@@ -63,7 +66,8 @@ pub enum LogicVmStatus {
     Ok = 0,
     FuelExhausted = 1,
     NoUnit = 2,
-    Error = 3,
+    EffectsOverflow = 3,
+    TrapError = 4,
 }
 
 impl LogicVmStatus {
@@ -73,7 +77,8 @@ impl LogicVmStatus {
             0 => Some(Self::Ok),
             1 => Some(Self::FuelExhausted),
             2 => Some(Self::NoUnit),
-            3 => Some(Self::Error),
+            3 => Some(Self::EffectsOverflow),
+            4 => Some(Self::TrapError),
             _ => None,
         }
     }
@@ -107,14 +112,6 @@ pub struct LogicProposal {
     pub reason_hint: u32,
 }
 
-impl LogicProposal {
-    pub const EMPTY: Self = Self {
-        kind: LogicProposalKind::Restart,
-        target_pid: ProcessId(0),
-        reason_hint: 0,
-    };
-}
-
 /// Core -> Logic request to load a `HRNEUNIT` policy image from CSpace `unit_cap_slot`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LogicLoadReq {
@@ -124,7 +121,6 @@ pub struct LogicLoadReq {
 /// Logic -> Core response to [`LogicLoadReq`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LogicLoadReply {
-    /// `0` on success; non-zero error code on image-read, parse, or kind failure.
     pub status: u32,
     pub unit_len: u32,
     pub global_slots: u32,
@@ -137,8 +133,7 @@ pub struct LogicPolicyReq {
     pub fuel: u32,
 }
 
-/// Logic -> Core policy evaluation response containing the primary [`Decision`],
-/// fuel accounting, overflow indicator, and full inline proposal array.
+/// Logic -> Core policy evaluation response.
 #[derive(Copy, Clone, Debug)]
 pub struct LogicDecisionReply {
     pub vm_status: LogicVmStatus,
@@ -146,7 +141,7 @@ pub struct LogicDecisionReply {
     pub fuel_remaining: u32,
     pub proposals_overflowed: bool,
     pub proposal_count: u32,
-    pub proposals: [LogicProposal; MAX_LOGIC_PROPOSALS],
+    pub proposals: [Option<LogicProposal>; MAX_LOGIC_PROPOSALS],
 }
 
 impl LogicDecisionReply {
@@ -158,9 +153,11 @@ impl LogicDecisionReply {
         proposals_overflowed: bool,
         src: &[LogicProposal],
     ) -> Self {
-        let mut proposals = [LogicProposal::EMPTY; MAX_LOGIC_PROPOSALS];
+        let mut proposals = [None; MAX_LOGIC_PROPOSALS];
         let count = src.len().min(MAX_LOGIC_PROPOSALS);
-        proposals[..count].copy_from_slice(&src[..count]);
+        for (dst, &item) in proposals.iter_mut().take(count).zip(src.iter()) {
+            *dst = Some(item);
+        }
         Self {
             vm_status,
             decision,
@@ -173,7 +170,7 @@ impl LogicDecisionReply {
 
     /// Active slice of emitted proposals (`<= MAX_LOGIC_PROPOSALS`).
     #[inline]
-    pub fn proposals(&self) -> &[LogicProposal] {
+    pub fn proposals(&self) -> &[Option<LogicProposal>] {
         let n = (self.proposal_count as usize).min(MAX_LOGIC_PROPOSALS);
         &self.proposals[..n]
     }
@@ -199,7 +196,7 @@ impl WireCodec for PolicyEvent {
         w.write_u32(self.kind)?;
         self.pid.encode(w)?;
         self.epoch.encode(w)?;
-        self.group_id.encode(w)?;
+        w.write_option(&self.group_id)?;
         w.write_u32(self.fault_kind)?;
         w.write_u64(self.timestamp)
     }
@@ -209,7 +206,7 @@ impl WireCodec for PolicyEvent {
             kind: r.read_u32()?,
             pid: ProcessId::decode(r)?,
             epoch: Epoch::decode(r)?,
-            group_id: GroupId::decode(r)?,
+            group_id: r.read_option()?,
             fault_kind: r.read_u32()?,
             timestamp: r.read_u64()?,
         })
@@ -353,7 +350,19 @@ impl WireCodec for LogicDecisionReply {
         self.decision.encode(w)?;
         w.write_u32(self.fuel_remaining)?;
         w.write_u8(u8::from(self.proposals_overflowed))?;
-        w.write_bounded_slice(&self.proposals, self.proposal_count, MAX_LOGIC_PROPOSALS)
+        let count = self.proposal_count as usize;
+        if count > MAX_LOGIC_PROPOSALS {
+            return Err(WireError::CountExceedsMax {
+                count: self.proposal_count,
+                max: MAX_LOGIC_PROPOSALS as u32,
+            });
+        }
+        w.write_u32(self.proposal_count)?;
+        for slot in &self.proposals[..count] {
+            let item = slot.ok_or(WireError::ZeroSentinelForbidden)?;
+            item.encode(w)?;
+        }
+        Ok(())
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
@@ -366,8 +375,11 @@ impl WireCodec for LogicDecisionReply {
             1 => true,
             other => return Err(WireError::InvalidOptionTag(other)),
         };
-        let mut proposals = [LogicProposal::EMPTY; MAX_LOGIC_PROPOSALS];
-        let proposal_count = r.read_bounded_array(&mut proposals)?;
+        let proposal_count = r.read_count(MAX_LOGIC_PROPOSALS)?;
+        let mut proposals = [None; MAX_LOGIC_PROPOSALS];
+        for slot in proposals.iter_mut().take(proposal_count as usize) {
+            *slot = Some(LogicProposal::decode(r)?);
+        }
         Ok(Self {
             vm_status,
             decision,

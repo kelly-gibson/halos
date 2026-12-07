@@ -1,13 +1,13 @@
-//! Virtual address spaces, per-process memory roots, O(1) capability-scoped
-//! region lookup, and deterministic bulk teardown (`HALOS-MEMORY-SPEC v0.5.0`
-//! §4.3, §4.8, §6, §8).
+//! Virtual address spaces, per-process memory roots, `O(1)` MAC-free
+//! slot-capability region lookup, and deterministic `OwnedFrameChain` bulk
+//! teardown (`HALOS-MEMORY-SPEC-v0_6_0.md §4.3–§4.4, §5.2, §7`).
 
 use halos_abi::{
-    CapSlot, Capability, Epoch, ExecModel, FRAME_SIZE, MAX_REGIONS, MemoryGrant, PageRange,
-    ProcessId, Protection, RegionAttrs, RegionId, ResumeContext, VirtAddr,
+    CapSlot, Epoch, ExecModel, FRAME_SIZE, MAX_REGIONS, MemoryGrant, PageRange, ProcessId,
+    Protection, RegionAttrs, RegionBacking, RegionId, ResumeContext, VirtAddr,
 };
-use halos_cap::{CSpace, CapAuthority, CapError};
-use halos_rt::{FrameAllocator, align_up};
+use halos_cap::{CSpace, CapError, DomainHandle, DomainTable};
+use halos_kmem::{FrameAllocator, FrameState, align_up};
 
 use crate::constructor::{
     FRAME_HEADER_BYTES, MAX_CAPTURED_FRAME_BYTES, decode_frame_header_bytes,
@@ -21,16 +21,20 @@ const _: () = {
 };
 
 /// Lowest legal user-space virtual address (null page `[0, FRAME_SIZE)` is forbidden).
-pub const USER_VA_MIN: usize = FRAME_SIZE;
+pub const USER_VA_MIN: usize = halos_abi::USER_VA_MIN;
 
-/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
-/// addresses (`0x0000_7FFF_FFFF_F000`, structural CVE-2012-0217 `SYSRETQ` guard).
+/// Exclusive upper bound of per-process persistent user-space virtual addresses
+/// (`0x0000_7F80_0000_0000`, `PML4[0..255]`; reserves `PML4[255]` for Option B
+/// `CorePollStack` and top canonical page as CVE-2012-0217 `SYSRETQ` guard).
 #[cfg(target_pointer_width = "64")]
-pub const USER_VA_LIMIT: usize = halos_abi::USER_VA_LIMIT as usize;
+pub const USER_SPACE_VA_LIMIT: usize = halos_abi::USER_SPACE_VA_LIMIT;
 
 /// Exclusive upper bound on 32-bit targets (fallback for non-64-bit host checks).
 #[cfg(not(target_pointer_width = "64"))]
-pub const USER_VA_LIMIT: usize = 0x8000_0000;
+pub const USER_SPACE_VA_LIMIT: usize = 0x8000_0000;
+
+/// Alias for [`USER_SPACE_VA_LIMIT`].
+pub const USER_VA_LIMIT: usize = USER_SPACE_VA_LIMIT;
 
 /// Default monotonic base cursor for constructor-synthesized regions (`HEAP`,
 /// `GUARD`, `STACK`, `TLS`). Chosen above typical static ELF load addresses
@@ -67,9 +71,6 @@ impl<R> AddressSpace<R> {
 
     /// Construct an [`AddressSpace`] with explicit monotonic reservation bounds
     /// `[next_base, limit)`.
-    ///
-    /// Both `next_base` and `limit` must be `FRAME_SIZE`-aligned and satisfy
-    /// `USER_VA_MIN <= next_base <= limit <= USER_VA_LIMIT`.
     pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, MemError> {
         Self::validate_bounds(next_base, limit)?;
         Ok(Self {
@@ -124,7 +125,8 @@ impl<R> AddressSpace<R> {
         self.root
     }
 
-    /// Record a validated non-overlapping mapped (or guard) [`PageRange`].
+    /// Record a validated non-overlapping mapped (or guard) [`PageRange`],
+    /// reusing any vacant `None` slot left by [`Self::remove_range`].
     pub fn record_range(&mut self, range: PageRange) -> Result<(), MemError> {
         if range.len == 0
             || !range.start.is_page_aligned()
@@ -139,25 +141,43 @@ impl<R> AddressSpace<R> {
         if start < USER_VA_MIN || end > USER_VA_LIMIT {
             return Err(MemError::InvalidVirtualAddress(start as u64));
         }
-        for existing in self.mapped_ranges[..self.mapped_count].iter().flatten() {
-            if existing.overlaps(range) {
-                return Err(MemError::AlreadyMapped(range.start));
+        let mut free_idx: Option<usize> = None;
+        for (idx, slot) in self.mapped_ranges.iter().enumerate() {
+            match slot {
+                Some(existing) => {
+                    if existing.overlaps(range) {
+                        return Err(MemError::AlreadyMapped(range.start));
+                    }
+                }
+                None => {
+                    if free_idx.is_none() {
+                        free_idx = Some(idx);
+                    }
+                }
             }
         }
-        if self.mapped_count >= MAX_REGIONS {
-            return Err(MemError::AddressSpaceRegionsFull);
-        }
-        self.mapped_ranges[self.mapped_count] = Some(range);
+        let idx = free_idx.ok_or(MemError::AddressSpaceRegionsFull)?;
+        self.mapped_ranges[idx] = Some(range);
         self.mapped_count += 1;
         Ok(())
+    }
+
+    /// Remove the exact recorded [`PageRange`] from `mapped_ranges`, making
+    /// its slot immediately available for reuse.
+    pub fn remove_range(&mut self, range: PageRange) -> bool {
+        for slot in &mut self.mapped_ranges {
+            if *slot == Some(range) {
+                *slot = None;
+                self.mapped_count -= 1;
+                return true;
+            }
+        }
+        false
     }
 
     /// Reserve a contiguous, page-aligned virtual run of at least `size` bytes
     /// from the monotonic cursor, advancing past any overlapping fixed manifest
     /// segments in `existing` or `self.mapped_ranges`.
-    ///
-    /// Never collides with fixed manifest segments and returns `None` on zero
-    /// size, overflow, or virtual address space exhaustion.
     pub fn reserve_non_overlapping(
         &mut self,
         size: usize,
@@ -169,9 +189,6 @@ impl<R> AddressSpace<R> {
         let aligned_size = align_up(size, FRAME_SIZE)?;
         let mut candidate = align_up(self.next_base, FRAME_SIZE)?;
 
-        // Each conflict strictly advances `candidate` past at least one recorded
-        // region or mapped range, so the loop terminates in at most
-        // `2 * MAX_REGIONS + 1` iterations.
         for _ in 0..=(MAX_REGIONS * 2) {
             let end = candidate.checked_add(aligned_size)?;
             if end > self.limit {
@@ -191,7 +208,7 @@ impl<R> AddressSpace<R> {
                 }
             }
 
-            for tracked in self.mapped_ranges[..self.mapped_count].iter().flatten() {
+            for tracked in self.mapped_ranges.iter().flatten() {
                 if tracked.overlaps(cand) {
                     let r_end = tracked.end().as_usize();
                     max_conflict_end = Some(match max_conflict_end {
@@ -226,29 +243,58 @@ impl<R> AddressSpace<R> {
 pub struct ProcessMemory<R> {
     pub pid: ProcessId,
     pub epoch: Epoch,
+    /// Authoritative failure domain owning this process's physical frame budget.
+    pub domain: DomainHandle,
     pub space: AddressSpace<R>,
     /// Virtual range of the synthesized `HEAP`/arena region.
     pub heap_range: PageRange,
-    /// Initial bump-allocator start address inside `heap_range` (advanced past
-    /// `StartRecord` + root `Frame` for stackless arms; equal to
-    /// `heap_range.start` for stackful arms).
+    /// Initial bump-allocator start address inside `heap_range`.
     pub heap_bump_start: usize,
     pub exec: ExecModel,
     pub resume: ResumeContext,
     /// Kernel-authoritative root continuation frame byte size (`Some(size)` for
-    /// stackless processes, `None` for stackful processes). Never derived from
-    /// Ring-3-writable `FrameHeader.size`.
+    /// stackless processes, `None` for stackful processes).
     pub root_frame_size: Option<u32>,
+    /// Per-process region budget from `ResourceBudget.max_regions` (`<= MAX_REGIONS`).
+    pub max_regions: u32,
+    /// Total active physical frames (UserRam + PageTable + DmaPinned) currently
+    /// charged against `self.domain` in `DomainTable`.
+    pub(crate) charged_frames: u32,
     pub(crate) regions: [Option<Region>; MAX_REGIONS],
     pub(crate) region_count: usize,
 }
 
 impl<R> ProcessMemory<R> {
-
     /// Number of active regions in this process's region table.
     #[inline]
     pub const fn region_count(&self) -> usize {
         self.region_count
+    }
+
+    /// Configured per-process region ceiling (`<= MAX_REGIONS`).
+    #[inline]
+    pub const fn max_regions(&self) -> u32 {
+        self.max_regions
+    }
+
+    /// Active physical frames currently charged to `self.domain` for this process.
+    #[inline]
+    pub const fn charged_frames(&self) -> u32 {
+        self.charged_frames
+    }
+
+    /// Record additional physical frames charged to `self.domain` (e.g., runtime
+    /// `DmaPinned` frames or new intermediate page-table frames).
+    #[inline]
+    pub fn record_charged_frames(&mut self, count: u32) {
+        self.charged_frames = self.charged_frames.saturating_add(count);
+    }
+
+    /// Record physical frames credited back to `self.domain` prior to full
+    /// process teardown.
+    #[inline]
+    pub fn record_credited_frames(&mut self, count: u32) {
+        self.charged_frames = self.charged_frames.saturating_sub(count);
     }
 
     /// Direct read-only view of the fixed-capacity region table.
@@ -260,27 +306,92 @@ impl<R> ProcessMemory<R> {
     /// Iterate over all active [`Region`] descriptors in table order.
     #[inline]
     pub fn regions_iter(&self) -> impl Iterator<Item = &Region> {
-        self.regions[..self.region_count].iter().flatten()
+        self.regions.iter().flatten()
     }
 
-    /// Constant-time `O(1)` direct region-table probe by [`RegionId`]
-    /// (`HALOS-MEMORY §6`) with Spectre v1 index-clamping optimization barrier.
-    ///
-    /// Constructor-assigned regions store `RegionId(idx as u64)` at slot `idx`,
-    /// enabling a single bounds-checked array index with zero search.
+    /// Mutable iterator over active [`Region`] descriptors (e.g., to unpin
+    /// `DmaPinned` / `IoQueuePool` chains prior to teardown).
     #[inline]
-    pub fn find_region(&self, id: RegionId) -> Option<&Region> {
-        let raw = usize::try_from(id.0).ok()?;
-        if raw >= MAX_REGIONS {
+    pub fn regions_iter_mut(&mut self) -> impl Iterator<Item = &mut Region> {
+        self.regions.iter_mut().flatten()
+    }
+
+    /// Reserve a non-overlapping page-aligned virtual range inside this
+    /// process's synthesized VA window without colliding with any existing region.
+    #[inline]
+    pub fn reserve_non_overlapping(&mut self, len: usize) -> Option<PageRange> {
+        self.space.reserve_non_overlapping(len, &self.regions)
+    }
+
+    /// Attach a runtime region (`MmioBar`, `DmaPinned`, `IoQueuePool`, or
+    /// `TopologyState`) into `ProcessMemory.regions`, enforcing `self.max_regions`
+    /// and reusing any vacant `None` slot left by [`Self::detach_region`]
+    /// (`HALOS-MEMORY §4.4`).
+    ///
+    /// On error, returns the unconsumed [`Region`] (with its linear
+    /// [`halos_kmem::OwnedFrameChain`] intact) so callers never leak frames.
+    pub fn attach_region(&mut self, mut region: Region) -> Result<RegionId, (MemError, Region)> {
+        let limit = MAX_REGIONS.min(self.max_regions as usize);
+        if self.region_count >= limit {
+            return Err((MemError::RegionLimitExceeded, region));
+        }
+        let Some(slot_idx) = self.regions.iter().position(|r| r.is_none()) else {
+            return Err((MemError::RegionLimitExceeded, region));
+        };
+        if let Err(err) = self.space.record_range(region.pages) {
+            return Err((err, region));
+        }
+        let id = RegionId(slot_idx as u16);
+        region.id = id;
+        region.epoch = self.epoch;
+        self.regions[slot_idx] = Some(region);
+        self.region_count += 1;
+        Ok(id)
+    }
+
+    /// Detach a region by [`RegionId`], removing BOTH `regions[id]` AND its
+    /// exact entry from `space.mapped_ranges` so vacant slots can be reused
+    /// indefinitely without append-only exhaustion.
+    ///
+    /// Note: callers that charged the detached region's frames against
+    /// `DomainTable` must symmetrically credit `DomainTable::credit_frames` AND
+    /// call [`Self::record_credited_frames`] when reclaiming those frames.
+    pub fn detach_region(&mut self, id: RegionId) -> Option<Region> {
+        if !id.is_valid() {
             return None;
         }
-        // Spectre v1 mitigation: prevent speculative out-of-bounds table load.
-        let idx = core::hint::black_box(raw & (MAX_REGIONS - 1));
+        let idx = core::hint::black_box(id.index() & (MAX_REGIONS - 1));
+        if !self.regions[idx].as_ref().is_some_and(|r| r.id == id) {
+            return None;
+        }
+        let region = self.regions[idx].take()?;
+        self.region_count -= 1;
+        let _ = self.space.remove_range(region.pages);
+        Some(region)
+    }
+
+    /// Constant-time `O(1)` direct region-table probe by [`RegionId`] with
+    /// Spectre v1 index-clamping barrier (`HALOS-MEMORY §2, §4.4`, `QA-002`).
+    #[inline]
+    pub fn find_region(&self, id: RegionId) -> Option<&Region> {
+        if !id.is_valid() {
+            return None;
+        }
+        let idx = core::hint::black_box(id.index() & (MAX_REGIONS - 1));
         self.regions[idx].as_ref().filter(|r| r.id == id)
     }
 
-    /// Alias for [`ProcessMemory::find_region`] providing Spectre-v1-hardened
-    /// `O(1)` lookup by [`RegionId`].
+    /// Mutable `O(1)` region lookup by [`RegionId`].
+    #[inline]
+    pub fn find_region_mut(&mut self, id: RegionId) -> Option<&mut Region> {
+        if !id.is_valid() {
+            return None;
+        }
+        let idx = core::hint::black_box(id.index() & (MAX_REGIONS - 1));
+        self.regions[idx].as_mut().filter(|r| r.id == id)
+    }
+
+    /// Alias for [`ProcessMemory::find_region`].
     #[inline]
     pub fn region(&self, id: RegionId) -> Option<&Region> {
         self.find_region(id)
@@ -288,12 +399,6 @@ impl<R> ProcessMemory<R> {
 
     /// Capture the live stackless continuation `Frame` (`FrameHeader` + hoisted
     /// body bytes) from this process's synthesized `HEAP` region into `out`.
-    ///
-    /// Requires `ExecModel::Stackless { frame }` and a kernel-authoritative
-    /// `self.root_frame_size`. Never trusts Ring-3-writable `FrameHeader.size`
-    /// to choose the copy length: reads strictly `expected = self.root_frame_size`,
-    /// verifies `header.size == expected`, and returns `Err(MemError::InvalidRootFrame)`
-    /// on mismatch without ever reading beyond `expected`.
     pub fn capture_frame<M: PageMapper<Root = R>>(
         &self,
         mapper: &M,
@@ -364,21 +469,25 @@ impl<R> ProcessMemory<R> {
         self.find_region_with_attr(RegionAttrs::TLS)
     }
 
-    /// Constant-time `O(1)` memory capability validation by CSpace slot index
-    /// against the process's authoritative [`CSpace`] (`HALOS-MEMORY §6`).
+    /// Constant-time `O(1)` MAC-free memory capability validation by `CapSlot`
+    /// index against the process's authoritative [`CSpace`] and live
+    /// [`DomainTable`] (`HALOS-MEMORY §5.2, §5.4`).
     ///
-    /// Probes `regions[region.0]` in `O(1)`, rejects unmapped `GUARD` regions,
-    /// validates the MAC, `RegionId`, 32-bit epoch (`Epoch::low32()`), and
-    /// `required.is_subset_of(grant.rights)` via [`CSpace::validate_slot_memory`],
-    /// and verifies `required.is_subset_of(region.prot)`.
+    /// Probes `regions[region.index()]` in `O(1)`, rejects unmapped `GUARD`
+    /// regions (`Protection::None` / `RegionBacking::Guard`), verifies full
+    /// 64-bit `Epoch` equality, `DomainTable::is_live(grant_domain)`, and
+    /// `required.is_subset_of(grant.rights)` + `required.is_subset_of(region.prot)`.
     pub fn validate_memory_cap(
         &self,
         cspace: &CSpace,
-        authority: &CapAuthority,
+        domains: &DomainTable,
         slot: CapSlot,
         region: RegionId,
         required: Protection,
     ) -> Result<MemoryGrant, MemError> {
+        if required == Protection::None {
+            return Err(MemError::InvalidProtection);
+        }
         let reg = self
             .find_region(region)
             .ok_or(MemError::RegionNotFound(region))?;
@@ -386,29 +495,7 @@ impl<R> ProcessMemory<R> {
             return Err(MemError::GuardRegionAccess(region));
         }
         let grant =
-            cspace.validate_slot_memory(authority, slot, region, reg.epoch, required)?;
-        if !required.is_subset_of(reg.prot) {
-            return Err(MemError::Cap(CapError::InsufficientRights));
-        }
-        Ok(grant)
-    }
-
-    /// Constant-time `O(1)` validation of a raw [`Capability`] token directly
-    /// against `(region, region.epoch, required)` (`HALOS-MEMORY §6`).
-    pub fn validate_memory_token(
-        &self,
-        authority: &CapAuthority,
-        cap: Capability,
-        region: RegionId,
-        required: Protection,
-    ) -> Result<MemoryGrant, MemError> {
-        let reg = self
-            .find_region(region)
-            .ok_or(MemError::RegionNotFound(region))?;
-        if reg.is_guard() {
-            return Err(MemError::GuardRegionAccess(region));
-        }
-        let grant = authority.validate_memory(cap, region, reg.epoch, required)?;
+            cspace.validate_memory(domains, slot, self.pid, region, reg.epoch, required)?;
         if !required.is_subset_of(reg.prot) {
             return Err(MemError::Cap(CapError::InsufficientRights));
         }
@@ -420,8 +507,7 @@ impl<R> ProcessMemory<R> {
 /// for a `ProcessId` across teardown and restart cycles.
 #[derive(Debug)]
 struct ProcessSlot<R> {
-    used: bool,
-    pid: ProcessId,
+    pid: Option<ProcessId>,
     next_epoch: Epoch,
     live: Option<ProcessMemory<R>>,
 }
@@ -429,8 +515,7 @@ struct ProcessSlot<R> {
 impl<R> ProcessSlot<R> {
     const fn empty() -> Self {
         Self {
-            used: false,
-            pid: ProcessId(0),
+            pid: None,
             next_epoch: Epoch::INITIAL,
             live: None,
         }
@@ -438,7 +523,7 @@ impl<R> ProcessSlot<R> {
 }
 
 /// Fixed-capacity kernel table of live process address spaces keyed by
-/// `(ProcessId, Epoch)` (`HALOS-MEMORY §4.8, §7, §8`).
+/// `(ProcessId, Epoch)` (`HALOS-MEMORY §4.8, §7`).
 #[derive(Debug)]
 pub struct ProcessMemoryTable<R, const MAX_PROCS: usize> {
     slots: [ProcessSlot<R>; MAX_PROCS],
@@ -453,8 +538,6 @@ impl<R, const MAX_PROCS: usize> Default for ProcessMemoryTable<R, MAX_PROCS> {
 
 impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     /// Create an empty [`ProcessMemoryTable`].
-    ///
-    /// `const fn` so it can live directly inside a bare-metal kernel `static`.
     pub const fn new() -> Self {
         Self {
             slots: [const { ProcessSlot::empty() }; MAX_PROCS],
@@ -474,12 +557,11 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         MAX_PROCS
     }
 
-    /// Verify that `(pid, epoch)` can legally be committed into this table
-    /// (not already live, not a retired epoch, and a slot is available).
+    /// Verify that `(pid, epoch)` can legally be committed into this table.
     pub fn can_commit(&self, pid: ProcessId, epoch: Epoch) -> Result<(), MemError> {
         let mut free_slot = false;
         for slot in &self.slots {
-            if slot.used && slot.pid == pid {
+            if slot.pid == Some(pid) {
                 if slot.live.is_some() {
                     return Err(MemError::ProcessAlreadyExists(pid));
                 }
@@ -491,7 +573,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
                 }
                 return Ok(());
             }
-            if !slot.used {
+            if slot.pid.is_none() {
                 free_slot = true;
             }
         }
@@ -502,14 +584,8 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         }
     }
 
-    /// Atomically commit a fully constructed [`ProcessMemory`] into the table
-    /// (constructor Step 8). On error, `mem` remains `Some(...)` so the
-    /// constructor can reclaim its [`AddressSpace`] and execute full rollback
-    /// with zero leaked frames.
-    pub(crate) fn commit(
-        &mut self,
-        mem: &mut Option<ProcessMemory<R>>,
-    ) -> Result<(), MemError> {
+    /// Atomically commit a fully constructed [`ProcessMemory`] into the table.
+    pub(crate) fn commit(&mut self, mem: &mut Option<ProcessMemory<R>>) -> Result<(), MemError> {
         let Some(ref pm) = *mem else {
             return Err(MemError::InvalidAddressSpaceBounds);
         };
@@ -518,7 +594,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         let mut free_idx: Option<usize> = None;
 
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.used && slot.pid == pid {
+            if slot.pid == Some(pid) {
                 if slot.live.is_some() {
                     return Err(MemError::ProcessAlreadyExists(pid));
                 }
@@ -533,7 +609,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
                 self.live_count += 1;
                 return Ok(());
             }
-            if !slot.used && free_idx.is_none() {
+            if slot.pid.is_none() && free_idx.is_none() {
                 free_idx = Some(idx);
             }
         }
@@ -541,8 +617,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         match free_idx {
             Some(idx) => {
                 self.slots[idx] = ProcessSlot {
-                    used: true,
-                    pid,
+                    pid: Some(pid),
                     next_epoch: epoch,
                     live: mem.take(),
                 };
@@ -557,7 +632,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     pub fn get(&self, pid: ProcessId, epoch: Epoch) -> Option<&ProcessMemory<R>> {
         self.slots
             .iter()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .and_then(|s| s.live.as_ref())
             .filter(|m| m.epoch == epoch)
     }
@@ -566,7 +641,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     pub fn get_mut(&mut self, pid: ProcessId, epoch: Epoch) -> Option<&mut ProcessMemory<R>> {
         self.slots
             .iter_mut()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .and_then(|s| s.live.as_mut())
             .filter(|m| m.epoch == epoch)
     }
@@ -575,7 +650,7 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     pub fn get_by_pid(&self, pid: ProcessId) -> Option<&ProcessMemory<R>> {
         self.slots
             .iter()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .and_then(|s| s.live.as_ref())
     }
 
@@ -583,30 +658,32 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
     pub fn next_epoch(&self, pid: ProcessId) -> Option<Epoch> {
         self.slots
             .iter()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .map(|s| s.next_epoch)
     }
 
-    /// Deterministic single-pass bulk teardown (`HALOS-MEMORY §8`).
+    /// Deterministic single-pass bulk teardown using linear [`halos_kmem::OwnedFrameChain`]
+    /// reclamation (`HALOS-MEMORY §7`), crediting all reclaimed frames back to
+    /// `domains`.
     ///
-    /// 1. Reserves the successor generation via `Epoch::checked_next()` and
-    ///    unpublishes `(pid, epoch)` from the table.
-    /// 2. Iterates once over `regions[0..region_count]`, skipping unmapped
-    ///    `GUARD` regions, unmapping every mapped virtual page, and calling
-    ///    `frame_alloc.free_frame(frame)` **exactly once** per reclaimed frame.
-    /// 3. Destroys the page-table root via `mapper.destroy_root(...)`.
-    /// 4. Returns the fresh successor [`Epoch`] for restart construction.
+    /// - Skips `RegionBacking::Guard` (unmapped, 0 frames).
+    /// - Unmaps `RegionBacking::MmioBar` and `RegionBacking::TopologyState` PTEs
+    ///   **without** freeing physical frames (`TopologyState` frames are permanent
+    ///   `FrameState::KernelStatic`).
+    /// - Unmaps and frees `RegionBacking::Ram` (and unpinned `DmaPinned` / `IoQueuePool`)
+    ///   chains via [`FrameAllocator::free_frame_chain`].
     pub fn destroy_process<M: PageMapper<Root = R>>(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
         mapper: &mut M,
         frame_alloc: &FrameAllocator,
+        domains: &mut DomainTable,
     ) -> Result<Epoch, MemError> {
         let slot = self
             .slots
             .iter_mut()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .ok_or(MemError::ProcessNotFound(pid))?;
 
         let live_epoch = slot
@@ -621,32 +698,31 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
             });
         }
 
-        // Reserve successor generation BEFORE tearing down mappings (HALOS-MEMORY §8).
         let next_epoch = epoch.checked_next().ok_or(MemError::EpochExhausted)?;
 
         let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
         slot.next_epoch = next_epoch;
         self.live_count -= 1;
 
-        reclaim_process_memory(mem, mapper, frame_alloc);
+        reclaim_process_memory(mem, mapper, frame_alloc, domains);
         Ok(next_epoch)
     }
 
     /// Defense-in-depth rollback helper: unpublish `(pid, epoch)`, unmap and
-    /// free all frames, and destroy the page-table root **without** bumping
-    /// `slot.next_epoch` (e.g., if a higher-level coordinator fails to commit
-    /// process-table metadata after memory construction succeeded).
+    /// reclaim all frames linearly, credit `domains`, and destroy the page-table
+    /// root **without** bumping `slot.next_epoch`.
     pub fn abort_commit<M: PageMapper<Root = R>>(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
         mapper: &mut M,
         frame_alloc: &FrameAllocator,
+        domains: &mut DomainTable,
     ) -> Result<(), MemError> {
         let slot = self
             .slots
             .iter_mut()
-            .find(|s| s.used && s.pid == pid)
+            .find(|s| s.pid == Some(pid))
             .ok_or(MemError::ProcessNotFound(pid))?;
 
         let live_epoch = slot
@@ -664,18 +740,21 @@ impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
         let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
         self.live_count -= 1;
 
-        reclaim_process_memory(mem, mapper, frame_alloc);
+        reclaim_process_memory(mem, mapper, frame_alloc, domains);
         Ok(())
     }
 }
 
-fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
+pub(crate) fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
     mut mem: ProcessMemory<R>,
     mapper: &mut M,
     frame_alloc: &FrameAllocator,
+    domains: &mut DomainTable,
 ) {
-    for i in 0..mem.region_count {
-        if let Some(region) = mem.regions[i].take() {
+    let domain = mem.domain;
+    let charged = mem.charged_frames;
+    for i in 0..MAX_REGIONS {
+        if let Some(mut region) = mem.regions[i].take() {
             if region.is_guard() {
                 continue;
             }
@@ -683,12 +762,44 @@ fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
             let base = region.pages.start.as_usize();
             for p in 0..page_count {
                 let virt = VirtAddr(base + p * FRAME_SIZE);
-                if let Ok(Some(frame)) = mapper.unmap_page(&mut mem.space.root, virt) {
-                    frame_alloc.free_frame(frame);
+                let _ = mapper.unmap_page(&mut mem.space.root, virt);
+            }
+            match region.backing {
+                RegionBacking::Ram => {
+                    if let Some(chain) = region.take_frames() {
+                        frame_alloc.free_frame_chain(chain, FrameState::UserRam);
+                    }
+                }
+                RegionBacking::DmaPinned { .. } => {
+                    // Caller must unmap SLPT + flush IOTLB + transition DmaPinned -> UserRam
+                    // (or VmmResetQuarantined on defective VMM reset failure) first!
+                    if let Some(chain) = region.take_frames() {
+                        if chain.state() == FrameState::VmmResetQuarantined {
+                            let _ = chain.leak_quarantined();
+                        } else {
+                            frame_alloc.free_frame_chain(chain, FrameState::UserRam);
+                        }
+                    }
+                }
+                RegionBacking::IoQueuePool { .. } => {
+                    if let Some(chain) = region.take_frames() {
+                        if chain.state() == FrameState::VmmResetQuarantined {
+                            let _ = chain.leak_quarantined();
+                        } else {
+                            frame_alloc.free_frame_chain(chain, FrameState::UserRam);
+                        }
+                    }
+                }
+                RegionBacking::Guard
+                | RegionBacking::MmioBar { .. }
+                | RegionBacking::TopologyState => {
+                    // Never free MMIO BARs, unmapped Guards, or permanent KernelStatic TopologyState!
                 }
             }
         }
     }
     mem.region_count = 0;
+    mem.charged_frames = 0;
     mapper.destroy_root(mem.space.into_root());
+    domains.credit_frames(domain, charged);
 }

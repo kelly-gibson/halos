@@ -23,7 +23,7 @@ require-signed-boot = []
 halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
 halos-hash = { path = "crates/halos-hash" }
 halos-sign = { path = "crates/halos-sign" }
-halos-rt = { path = "crates/halos-rt", features = ["kernel-frame-alloc"] }
+halos-kmem = { path = "crates/halos-kmem" }
 halos-cap = { path = "crates/halos-cap" }
 halos-mem = { path = "crates/halos-mem" }
 halos-ipc = { path = "crates/halos-ipc" }

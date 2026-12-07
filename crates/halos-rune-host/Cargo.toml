@@ -1,6 +1,6 @@
 [package]
 name = "halos-rune-host"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "HALOS v0.5.0 normative 4-function Rune bound_native host module and compile-time CSpace-checked invoke! macro"
 

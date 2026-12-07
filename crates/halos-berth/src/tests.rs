@@ -18,17 +18,17 @@ use halos_abi::wire::{WireCodec, WireError};
 
 use crate::elf::{
     EHDR64_SIZE, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, ET_EXEC, EV_CURRENT, PF_R, PF_W, PF_X,
-    PHDR64_SIZE, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE, PT_TLS, SHDR64_SIZE, SHT_NOTE,
-    SHT_RELA, align4_u32, page_ceil, page_floor,
+    PHDR64_SIZE, PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE, PT_TLS, SHDR64_SIZE,
+    SHT_NOTE, SHT_RELA, align4_u32, page_ceil, page_floor,
 };
 use crate::{
     DEFAULT_STACK_SIZE, HALOS_NOTE_ABI_TAG_NATIVE, HALOS_NOTE_ABI_TAG_RUNE_STACKFUL,
-    HALOS_NOTE_ABI_TAG_RUNE_STACKLESS, HALOS_NOTE_ABI_TAG_SYSV_AMD64, USER_VA_LIMIT, decode_perms,
-    parse_elf64, parse_image_to_wire, synthesized_regions,
+    HALOS_NOTE_ABI_TAG_RUNE_STACKLESS, HALOS_NOTE_ABI_TAG_SYSV_AMD64, USER_SPACE_VA_LIMIT,
+    USER_VA_LIMIT, decode_perms, parse_elf64, parse_image_to_wire, synthesized_regions,
 };
 
-const PID: ProcessId = ProcessId(42);
-const EPOCH: Epoch = Epoch(7);
+const PID: ProcessId = ProcessId::new(42).unwrap();
+const EPOCH: Epoch = Epoch::new(7).unwrap();
 
 /// Raw ELF64 program header descriptor for synthetic test images.
 #[derive(Clone, Debug)]
@@ -281,6 +281,19 @@ impl Elf64Builder {
             p_filesz: 0,
             p_memsz: memsz,
             p_align: 16,
+        });
+    }
+
+    fn add_gnu_relro(&mut self, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
+        self.phdrs.push(PhdrSpec {
+            p_type: PT_GNU_RELRO,
+            p_flags: PF_R,
+            p_offset: offset,
+            p_vaddr: vaddr,
+            p_paddr: vaddr,
+            p_filesz: filesz,
+            p_memsz: memsz,
+            p_align: 1,
         });
     }
 
@@ -1029,7 +1042,7 @@ fn reject_relocation_straddling_segment_end_and_nonzero_rsym() {
     b1.add_rela_section(&[(0x0040_203C, 8, 0, 0)], 24);
     assert_eq!(
         parse_elf64(PID, EPOCH, &b1.build()),
-        Err(ParseError::MalformedSegments)
+        Err(ParseError::TextRelocationForbidden)
     );
 
     // Relocation straddling two adjacent segments `[0x401FFC, 0x402004)`.
@@ -1039,7 +1052,7 @@ fn reject_relocation_straddling_segment_end_and_nonzero_rsym() {
     b2.add_rela_section(&[(0x0040_1FFC, 8, 0, 0)], 24);
     assert_eq!(
         parse_elf64(PID, EPOCH, &b2.build()),
-        Err(ParseError::MalformedSegments)
+        Err(ParseError::TextRelocationForbidden)
     );
 
     // Non-zero r_sym rejected (both R_X86_64_64 and R_X86_64_RELATIVE).
@@ -1076,7 +1089,7 @@ fn reject_relocation_straddling_segment_end_and_nonzero_rsym() {
     b6.add_rela_section(&[(u64::MAX - 4, 8, 0, 0)], 24);
     assert_eq!(
         parse_elf64(PID, EPOCH, &b6.build()),
-        Err(ParseError::MalformedSegments)
+        Err(ParseError::TextRelocationForbidden)
     );
 
     // SHT_RELA with sh_size not divisible by 24 and out-of-bounds sh_offset.
@@ -1196,6 +1209,164 @@ fn reject_ehdr_and_alignment_malformations() {
     b_npot.add_load(0x0040_2000, &[0u8; 16], 16, PF_R, 3000);
     assert_eq!(
         parse_elf64(PID, EPOCH, &b_npot.build()),
+        Err(ParseError::MalformedSegments)
+    );
+}
+
+#[test]
+fn pt_gnu_relro_splits_rw_prefix_cleanly_and_permits_relro_relocs() {
+    let mut b = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_1000);
+    b.add_load(0x0040_1000, &[0xC3; 0x100], 0x100, PF_R | PF_X, 0x1000);
+    // RW segment spans 2 pages: [0x0040_2000..0x0040_3400), file_size = 0x1100, mem_size = 0x1400
+    let rw_off = b.add_load(0x0040_2000, &[0xAA; 0x1100], 0x1400, PF_R | PF_W, 0x1000);
+    // PT_GNU_RELRO covers page 0 [0x0040_2000..0x0040_3000).
+    b.add_gnu_relro(rw_off, 0x0040_2000, 0x1000, 0x1000);
+    // Relocations inside RelRo and inside trailing ReadWrite both succeed.
+    b.add_rela_section(
+        &[
+            (0x0040_2FF8, 1, 0, 0x0040_1000), // last 8 bytes of RelRo
+            (0x0040_3000, 8, 0, 0x0040_1000), // first 8 bytes of ReadWrite tail
+        ],
+        24,
+    );
+
+    let manifest = parse_elf64(PID, EPOCH, &b.build()).expect("RELRO split should parse");
+    assert_eq!(manifest.load_bias, 0);
+    assert_eq!(manifest.segment_count, 3);
+    assert_eq!(manifest.segments()[0].perms, SegmentPerms::ReadExecute);
+    assert_eq!(manifest.segments()[1].perms, SegmentPerms::RelRo);
+    assert_eq!(manifest.segments()[1].virt_addr, 0x0040_2000);
+    assert_eq!(manifest.segments()[1].file_size, 0x1000);
+    assert_eq!(manifest.segments()[1].mem_size, 0x1000);
+    assert_eq!(manifest.segments()[1].source_offset, rw_off);
+    assert_eq!(manifest.segments()[2].perms, SegmentPerms::ReadWrite);
+    assert_eq!(manifest.segments()[2].virt_addr, 0x0040_3000);
+    assert_eq!(manifest.segments()[2].file_size, 0x100);
+    assert_eq!(manifest.segments()[2].mem_size, 0x400);
+    assert_eq!(manifest.segments()[2].source_offset, rw_off + 0x1000);
+    assert_eq!(manifest.relocation_count, 2);
+
+    // Full-segment RELRO converts in place without splitting.
+    let mut b_full = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_1000);
+    b_full.add_load(0x0040_1000, &[0xC3; 0x100], 0x100, PF_R | PF_X, 0x1000);
+    let rw_off2 = b_full.add_load(0x0040_2000, &[0xBB; 0x200], 0x200, PF_R | PF_W, 0x1000);
+    b_full.add_gnu_relro(rw_off2, 0x0040_2000, 0x200, 0x200);
+    let m_full = parse_elf64(PID, EPOCH, &b_full.build()).expect("full RELRO converts cleanly");
+    assert_eq!(m_full.segment_count, 2);
+    assert_eq!(m_full.segments()[1].perms, SegmentPerms::RelRo);
+}
+
+#[test]
+fn reject_malformed_pt_gnu_relro_cases() {
+    // Non-page-aligned partial RELRO split rejected (cannot mix RO and RW on one 4 KiB page).
+    let mut b1 = minimal_sysv_builder();
+    let rw_off = b1.add_load(0x0040_2000, &[0xAA; 0x1200], 0x1200, PF_R | PF_W, 0x1000);
+    b1.add_gnu_relro(rw_off, 0x0040_2000, 0x800, 0x800);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b1.build()),
+        Err(ParseError::MalformedSegments)
+    );
+
+    // RELRO targeting a non-prefix offset rejected.
+    let mut b2 = minimal_sysv_builder();
+    let rw_off2 = b2.add_load(0x0040_2000, &[0xAA; 0x2000], 0x2000, PF_R | PF_W, 0x1000);
+    b2.add_gnu_relro(rw_off2 + 0x1000, 0x0040_3000, 0x1000, 0x1000);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b2.build()),
+        Err(ParseError::MalformedSegments)
+    );
+
+    // RELRO targeting RX segment rejected.
+    let mut b3 = minimal_sysv_builder();
+    b3.add_gnu_relro(0x1000, 0x0040_1000, 64, 64);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b3.build()),
+        Err(ParseError::MalformedSegments)
+    );
+
+    // Duplicate PT_GNU_RELRO rejected.
+    let mut b4 = minimal_sysv_builder();
+    let rw_off4 = b4.add_load(0x0040_2000, &[0xAA; 0x1000], 0x1000, PF_R | PF_W, 0x1000);
+    b4.add_gnu_relro(rw_off4, 0x0040_2000, 0x1000, 0x1000);
+    b4.add_gnu_relro(rw_off4, 0x0040_2000, 0x1000, 0x1000);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b4.build()),
+        Err(ParseError::MalformedSegments)
+    );
+}
+
+#[test]
+fn reject_text_rodata_and_relro_boundary_straddle_relocations() {
+    // 1. Absolute64 targeting `.text` (ReadExecute) -> TextRelocationForbidden.
+    let mut b_text = minimal_sysv_builder();
+    b_text.add_rela_section(&[(0x0040_1008, 1, 0, 0x0040_1000)], 24);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_text.build()),
+        Err(ParseError::TextRelocationForbidden)
+    );
+
+    // 2. Relative64 targeting `.rodata` (ReadOnly) -> TextRelocationForbidden.
+    let mut b_ro = minimal_sysv_builder();
+    b_ro.add_load(0x0040_2000, &[0xAA; 64], 64, PF_R, 0x1000);
+    b_ro.add_rela_section(&[(0x0040_2008, 8, 0, 0x0040_1000)], 24);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_ro.build()),
+        Err(ParseError::TextRelocationForbidden)
+    );
+
+    // 3. Relocation straddling RelRo -> ReadWrite split boundary `[0x402FFC, 0x403004)` -> TextRelocationForbidden.
+    let mut b_straddle = minimal_sysv_builder();
+    let rw_off = b_straddle.add_load(0x0040_2000, &[0xAA; 0x1200], 0x1200, PF_R | PF_W, 0x1000);
+    b_straddle.add_gnu_relro(rw_off, 0x0040_2000, 0x1000, 0x1000);
+    b_straddle.add_rela_section(&[(0x0040_2FFC, 1, 0, 0)], 24);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_straddle.build()),
+        Err(ParseError::TextRelocationForbidden)
+    );
+}
+
+#[test]
+fn reject_pt_tls_on_stackless_abi_images() {
+    // HalosNative (stackless) + PT_TLS -> TlsForbiddenInStackless.
+    let mut b_native = Elf64Builder::new(HALOS_ELF_OSABI, 0x0040_1000);
+    b_native.add_pt_note_bytes(&encode_halos_abi_note(HALOS_NOTE_ABI_TAG_NATIVE, 64, 0));
+    b_native.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
+    b_native.add_tls(&[0x11; 8], 16, 8);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_native.build()),
+        Err(ParseError::TlsForbiddenInStackless)
+    );
+
+    // HalosRune(Stackless) + PT_TLS -> TlsForbiddenInStackless.
+    let mut b_rune = Elf64Builder::new(HALOS_ELF_OSABI, 0x0040_1000);
+    b_rune.add_pt_note_bytes(&encode_halos_abi_note(
+        HALOS_NOTE_ABI_TAG_RUNE_STACKLESS,
+        64,
+        0,
+    ));
+    b_rune.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
+    b_rune.add_tls(&[0x22; 8], 16, 8);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_rune.build()),
+        Err(ParseError::TlsForbiddenInStackless)
+    );
+}
+
+#[test]
+fn enforce_user_space_va_limit_pml4_255_boundary() {
+    assert_eq!(USER_SPACE_VA_LIMIT, 0x0000_7F80_0000_0000);
+    assert_eq!(USER_VA_LIMIT, USER_SPACE_VA_LIMIT as u64);
+
+    // Exact last valid page `[USER_VA_LIMIT - 0x1000, USER_VA_LIMIT)` succeeds.
+    let mut b_ok = minimal_sysv_builder();
+    b_ok.add_load(USER_VA_LIMIT - 0x1000, &[0xAA; 64], 64, PF_R, 0x1000);
+    assert!(parse_elf64(PID, EPOCH, &b_ok.build()).is_ok());
+
+    // First page of PML4[255] (`CorePollStack` window) at `USER_VA_LIMIT` rejected!
+    let mut b_bad = minimal_sysv_builder();
+    b_bad.add_load(USER_VA_LIMIT, &[0xAA; 64], 64, PF_R, 0x1000);
+    assert_eq!(
+        parse_elf64(PID, EPOCH, &b_bad.build()),
         Err(ParseError::MalformedSegments)
     );
 }

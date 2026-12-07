@@ -38,11 +38,17 @@ echo "=== AOT-compiling Rune sources into BLAKE3-verified HRNEUNIT blobs ==="
 build_user_bin() {
   local manifest_path="$1"
   local bin_name="$2"
+  local extra_features="${3:-}"
   echo "=== Building Ring-3 ELF64: ${bin_name} ==="
+  local feat_args=()
+  if [ -n "$extra_features" ]; then
+    feat_args=(--features "$extra_features")
+  fi
   RUSTFLAGS="-C link-arg=-T${USER_LINKER}" \
     cargo +nightly build \
       --manifest-path "$manifest_path" \
       --release \
+      "${feat_args[@]}" \
       --target "$USER_TARGET" \
       --target-dir "$OUT_DIR/cargo-target" \
       -Z build-std=core,compiler_builtins \
@@ -51,10 +57,10 @@ build_user_bin() {
      "$OUT_DIR/${bin_name}.elf"
 }
 
-build_user_bin "$REPO_ROOT/services/sentinel-core/Cargo.toml"  "sentinel-core"
+build_user_bin "$REPO_ROOT/services/sentinel-core/Cargo.toml"  "sentinel-core"  "fault-injection"
 build_user_bin "$REPO_ROOT/services/berth/Cargo.toml"          "berth"
 build_user_bin "$REPO_ROOT/apps/echo-stackless/Cargo.toml"     "echo-stackless"
-build_user_bin "$REPO_ROOT/services/sentinel-logic/Cargo.toml" "sentinel-logic"
+build_user_bin "$REPO_ROOT/services/sentinel-logic/Cargo.toml" "sentinel-logic" "fault-injection"
 build_user_bin "$REPO_ROOT/apps/rune-stackless/Cargo.toml"     "rune-stackless"
 build_user_bin "$REPO_ROOT/apps/rune-stackful/Cargo.toml"      "rune-stackful"
 

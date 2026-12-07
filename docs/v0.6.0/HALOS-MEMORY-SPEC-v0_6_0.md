@@ -115,17 +115,23 @@ pub enum ProcessTag {}
 pub enum DomainTag {}
 pub enum EndpointTag {}
 pub enum BootImageTag {}
+pub enum TraceSessionTag {}
+pub enum VfsMountTag {}
 
-pub type ProcessHandle   = GenHandle<ProcessTag>;
-pub type DomainHandle    = GenHandle<DomainTag>;
-pub type EndpointHandle  = GenHandle<EndpointTag>;
-pub type BootImageHandle = GenHandle<BootImageTag>;
+pub type ProcessHandle      = GenHandle<ProcessTag>;
+pub type DomainHandle       = GenHandle<DomainTag>;
+pub type EndpointHandle     = GenHandle<EndpointTag>;
+pub type BootImageHandle    = GenHandle<BootImageTag>;
+pub type TraceSessionHandle = GenHandle<TraceSessionTag>;
+pub type VfsMountHandle     = GenHandle<VfsMountTag>;
 
-/// Dense index (`0..MAX_REGIONS`) into a single `ProcessMemory.regions` array.
+/// Dense index (`0..MAX_REGIONS`) into a single `ProcessMemory.regions` array (`0` is valid for slot 0).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct RegionId(pub u16);
 ```
+
+**Crate Placement & Unforgeable Minting (`ARCH-QA-LOG QA-003`):** `Epoch(pub NonZeroU64)` (aliased as `NonZeroEpoch`) and `RegionId(pub u16)` live in `halos-abi::types`. `GenHandle<Tag>` and the kernel tag types live in the Ring-0-only `halos-cap::handle` module (unreachable from all Ring-3 crates): `DomainHandle` is `pub(crate)`-minted solely by `DomainTable` inside `halos-cap`, while cross-crate Ring-0 tables (`ProcessTable`, `EndpointTable`, `BootModuleRegistry`, `TraceSessionTable`, `VfsMountRegistry`) mint handles exclusively through a non-`Copy`, non-`Clone` `TableMinter<Tag>` stored as a private field on the owning table.
 
 ---
 
@@ -557,7 +563,7 @@ pub struct CSpaceSlotEntry {
     pub cap: KernelCap,
 }
 
-/// MAC-free, strongly typed, non-`Copy` kernel capability object.
+/// MAC-free, strongly typed, non-`Copy`, non-`Clone` kernel capability object.
 pub enum KernelCap {
     Memory {
         owner_pid: ProcessId,
@@ -567,33 +573,33 @@ pub enum KernelCap {
     },
     Endpoint {
         ep: EndpointHandle,
-        rights: EndpointRights, // SEND | RECV | SEND_LEASE
+        rights: EpRights, // Send | Recv | SendRecv (`SENTINEL-SPEC §3.5`)
     },
     ImageRead {
         image: BootImageHandle,
+        module_id: ModuleId,
         /// Present when installed via `CapTransferMode::LeaseUntilReply`.
         lease_reply_ep: Option<EndpointHandle>,
     },
     Authority {
         scope: AuthorityScope, // System | Domain(DomainHandle) | Process(ProcessHandle)
-        rights: SysRights,     // PROC_LIFECYCLE | CONSTRUCT | IPC_ROUTE | OBSERVE | SANDBOX | IOMMU_ADMIN | TRACE_ADMIN
+        rights: CapClass,      // PROC_LIFECYCLE | CONSTRUCT | IPC_ROUTE | OBSERVE | SANDBOX
     },
     /// Linear (move-only) hardware PCIe/IOMMU device capability (`IOMMU-IO-SPEC-v0_6_0.md`).
-    /// `Drop` disables Bus Master, clears SLPT, flushes IOTLB, and transitions `DmaPinned -> UserRam`.
+    /// Reclaimed via `CapReclaimer`: disables Bus Master, clears SLPT, flushes IOTLB, transitions `DmaPinned -> UserRam`.
     DeviceIo {
         grant: OwnedDeviceGrant,
-        rights: IoRights, // MMIO | DMA | IRQ
+        rights: IoClass, // MMIO | DMA | IRQ
     },
     /// Linear (move-only) paravirtual I/O queue capability (`IOMMU-IO-SPEC-v0_6_0.md`).
     IoQueue {
         grant: OwnedIoQueueGrant,
-        rights: IoQueueRights,
     },
     /// Linear (move-only) HTrace session capability (`HTRACE-SPEC-v0_6_0.md`).
-    /// `Drop` detaches session probes and frees all per-CPU session trace ring frames.
+    /// Reclaimed via `CapReclaimer`: detaches session probes and frees per-CPU session trace ring frames.
     Trace {
         session: OwnedTraceSession,
-        rights: TraceRights, // CONFIGURE | READ_RING
+        rights: TraceClass, // READ_RING | CONFIGURE
     },
     /// Domain-scoped persistent VFS mount grant (`VFS-SPEC-v0_6_0.md`).
     VfsMount {
@@ -606,17 +612,31 @@ pub enum KernelCap {
 }
 ```
 
-Slot `CapSlot(0)` (`SLOT_SELF_HEAP`) is reserved in every constructed process for its own `HEAP` `KernelCap::Memory` grant and cannot be revoked or overwritten while the process generation is live.
+Slot `CapSlot(0)` (`SLOT_SELF_HEAP`) is reserved in every constructed process for its own `HEAP` `KernelCap::Memory` grant and cannot be revoked or overwritten while the process generation is live. In `#![forbid(unsafe_code)]` `halos-cap`, `OwnedDeviceGrant`, `OwnedIoQueueGrant`, `OwnedTraceSession`, `OwnedVfsMount`, and `OwnedShutdownGrant` carry an armed linear drop-guard (`assert!(!self.armed)` in `Drop`) disarmed exclusively through `CapReclaimer` during `CSpace::apply_slot_mutations`, `revoke_slot`, `revoke_leases_for_endpoint`, and `drain_all` (`ARCH-QA-LOG QA-004`).
 
 ### 5.3 Explicit Slot-to-Slot Delegation & Atomic Minting (`SlotMutation`, `CapGrantSpec`, & `CapTransfer`)
 
 `CreateProcess`, `ConstructAddressSpace`, and `RebindCapabilities` accept bounded arrays of explicit `SlotMutation` descriptors (`SENTINEL-SPEC-v0_6_0.md §3.5`), while IPC `OpSelector::EndpointSend` accepts an optional `CapTransfer` descriptor:
 
 ```rust
+/// Explicit, sentinel-free monotonic rights attenuation (`ARCH-QA-LOG QA-006`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum RightsAttenuation {
+    #[default]
+    Keep,
+    Memory(Protection),     // ReadOnly | ReadWrite | ReadExecute (`Protection::None` rejected)
+    Endpoint(EpRights),     // Send | Recv | SendRecv
+    Authority(CapClass),    // Non-empty subset of source `CapClass`
+    DeviceIo(IoClass),      // Non-empty subset of source `IoClass`
+    Trace(TraceClass),      // Non-empty subset of source `TraceClass`
+    VfsMount(MountRights),  // ReadOnly (0) <= ReadWrite (1) <= SnapshotAdmin (2)
+    ImageRead,              // Explicit confirmation for `KernelCap::ImageRead`
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum CapTransferMode {
     /// Duplicate a copyable capability (`Memory`, `Endpoint`, `ImageRead`, `VfsMount`, `Authority`)
-    /// into `dst_slot` with monotonic rights attenuation (`new_rights = src_rights & attenuate_rights`).
+    /// into `dst_slot` with monotonic `RightsAttenuation`.
     /// Rejected with `CapError::LinearCapCannotCopy` for `DeviceIo`, `IoQueue`, `Trace`, and `SystemShutdown`!
     Copy { dst_slot: CapSlot },
     /// Move capability out of `src_slot` (leaving caller's `src_slot` empty) into `dst_slot`.
@@ -634,7 +654,7 @@ pub enum CapTransferMode {
 pub struct CapTransfer {
     pub src_slot: CapSlot,
     pub mode: CapTransferMode,
-    pub attenuate_rights: u8,
+    pub attenuate_rights: RightsAttenuation,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

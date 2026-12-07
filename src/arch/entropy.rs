@@ -1,11 +1,11 @@
 //! x86_64 hardware entropy bootstrap (`RDSEED` -> `RDRAND`, fail-closed by default)
-//! conditioned with `RDTSC` jitter through `halos_hash::derive_key` for [`halos_cap::CapSecret`].
+//! conditioned with `RDTSC` jitter through `halos_hash::derive_key` for kernel
+//! ASLR / boot entropy seeding (zero capability MACs in HALOS v0.6.0).
 
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicU64, Ordering};
-use halos_cap::CapSecret;
-use spin::Once;
+use halos_kmem::OnceInit;
 
 use crate::arch::idt::read_tsc;
 
@@ -13,9 +13,9 @@ const RDSEED_RETRIES: usize = 64;
 const RDRAND_RETRIES: usize = 16;
 
 static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(1);
-static BOOT_ENTROPY: Once<(CapSecret, EntropySource)> = Once::new();
+static BOOT_ENTROPY: OnceInit<([u8; 32], EntropySource)> = OnceInit::new();
 
-/// Hardware entropy source active when conditioning a 256-bit [`CapSecret`].
+/// Hardware entropy source active when conditioning a 256-bit boot entropy seed.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum EntropySource {
     /// Hardware TRNG (`CPUID.(EAX=7,ECX=0):EBX[18]`).
@@ -98,7 +98,7 @@ fn fill_hw_words(sample_fn: fn() -> Option<u64>) -> Option<[u64; 4]> {
 ///
 /// Fails closed with [`EntropyError::NoHardwareRng`] if neither `RDSEED` nor
 /// `RDRAND` yields 256 bits unless `feature = "insecure-tsc-entropy"` is enabled.
-pub fn try_seed_cap_secret() -> Result<(CapSecret, EntropySource), EntropyError> {
+pub fn try_seed_boot_entropy() -> Result<([u8; 32], EntropySource), EntropyError> {
     let hw = (cpu_supports_rdseed()
         .then(|| fill_hw_words(try_rdseed64))
         .flatten()
@@ -148,25 +148,25 @@ pub fn try_seed_cap_secret() -> Result<(CapSecret, EntropySource), EntropyError>
     input[112..120].copy_from_slice(&seq.to_le_bytes());
     input[120..128].copy_from_slice(&(source as u64).to_le_bytes());
 
-    let digest = halos_hash::derive_key("HALOS v0.5.0 boot CapSecret", &input);
-    Ok((CapSecret::new(digest), source))
+    let digest = halos_hash::derive_key("HALOS v0.6.0 boot entropy seed", &input);
+    Ok((digest, source))
 }
 
-/// Seed and publish the kernel's boot-time [`CapSecret`] once during [`crate::arch::init`].
+/// Seed and publish the kernel's 256-bit boot entropy seed once during [`crate::arch::init`].
 ///
 /// Fails closed (panics) if no hardware RNG (`RDSEED`/`RDRAND`) is available
 /// unless `feature = "insecure-tsc-entropy"` is explicitly enabled.
 pub fn init_boot_entropy() -> EntropySource {
     BOOT_ENTROPY
-        .call_once(|| {
-            try_seed_cap_secret().expect(
+        .init(|| {
+            try_seed_boot_entropy().expect(
                 "FATAL: no hardware RNG (RDSEED/RDRAND) available; enable `insecure-tsc-entropy` only on non-production emulators",
             )
         })
         .1
 }
 
-/// Retrieve the boot-seeded [`CapSecret`], if [`init_boot_entropy`] has run.
-pub fn boot_cap_secret() -> Option<CapSecret> {
-    BOOT_ENTROPY.r#try().map(|(s, _)| s.clone())
+/// Retrieve the boot-seeded 256-bit entropy seed, if [`init_boot_entropy`] has run.
+pub fn boot_entropy_seed() -> Option<[u8; 32]> {
+    BOOT_ENTROPY.get().map(|(s, _)| *s)
 }

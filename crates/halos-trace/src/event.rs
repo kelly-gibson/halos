@@ -1,15 +1,18 @@
 //! Cache-line-aligned 64-byte [`ProbeEvent`], wire encoding/decoding,
-//! [`TraceScope`] confinement matching, and [`TraceStatus`] wire struct.
+//! [`TraceScope`] confinement matching, and 40-byte [`TraceSessionStatus`] wire struct
+//! (`HTRACE-SPEC-v0_6_0.md §4.2`, `ARCH-QA-LOG QA-009`).
 
 use core::mem::{align_of, size_of};
 
-use halos_abi::syscall::cap_invoke::TRACE_STATUS_WIRE_SIZE;
 use halos_abi::{DomainId, ProcessId, TraceScope};
 
 use crate::provider::ProbeProvider;
 
 /// Exact little-endian wire size of one [`ProbeEvent`] record in bytes (one x86_64 cache line).
 pub const PROBE_EVENT_WIRE_SIZE: usize = 64;
+
+/// Fixed little-endian byte size of canonical [`TraceSessionStatus`] (`HTRACE-SPEC §4.2`, `QA-009`).
+pub const TRACE_SESSION_STATUS_WIRE_SIZE: usize = 40;
 
 /// Cache-line-aligned 64-byte HTrace probe record emitted by Ring-0 SDT/USDT
 /// probe points into per-CPU lock-free seqlock rings.
@@ -61,8 +64,39 @@ impl ProbeEvent {
     ) -> Self {
         Self {
             timestamp_tsc: 0,
-            pid: pid.0,
-            domain: domain.0,
+            pid: pid.get(),
+            domain: domain.get(),
+            probe_id,
+            provider: provider.bits() as u16,
+            cpu_id: 0,
+            flags: 0,
+            arg0: args[0],
+            arg1: args[1],
+            arg2: args[2],
+            arg3: args[3],
+        }
+    }
+
+    /// Construct a new [`ProbeEvent`] allowing optional (unscoped / kernel-global)
+    /// process and domain identifiers (`None` encodes as `0` on the wire).
+    #[inline]
+    pub const fn new_optional(
+        provider: ProbeProvider,
+        probe_id: u16,
+        pid: Option<ProcessId>,
+        domain: Option<DomainId>,
+        args: [u64; 4],
+    ) -> Self {
+        Self {
+            timestamp_tsc: 0,
+            pid: match pid {
+                Some(p) => p.get(),
+                None => 0,
+            },
+            domain: match domain {
+                Some(d) => d.get(),
+                None => 0,
+            },
             probe_id,
             provider: provider.bits() as u16,
             cpu_id: 0,
@@ -82,10 +116,10 @@ impl ProbeEvent {
 
     /// Return `true` iff this event is visible under `scope`.
     ///
-    /// Sentinel `ProcessId(0)` and `DomainId(0)` targets never match.
+    /// Unscoped events (`pid == 0` / `domain == 0`) match only `TraceScope::System`.
     #[inline]
     pub const fn matches_scope(&self, scope: TraceScope) -> bool {
-        scope.matches(ProcessId(self.pid), DomainId(self.domain))
+        scope.matches(ProcessId::new(self.pid), DomainId::new(self.domain))
     }
 
     /// Pack into 8 `u64` words for atomic seqlock storage (pure safe Rust).
@@ -176,53 +210,69 @@ impl ProbeEvent {
     }
 }
 
-/// Optional 24-byte status snapshot written by `cap_invoke::TRACE_CONFIGURE`.
+/// Canonical 40-byte little-endian status snapshot written by
+/// `cap_invoke::TRACE_SESSION_CONFIGURE` (`HTRACE-SPEC-v0_6_0.md §4.2`, `QA-009`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub struct TraceStatus {
-    /// Currently active [`ProbeProvider`] bitmask.
-    pub active_mask: u32,
-    /// Number of online SMP CPU cores with active per-CPU trace rings.
+pub struct TraceSessionStatus {
+    /// Currently active [`ProbeProvider`] bitmask for this session (`0x00..0x04`).
+    pub session_provider_mask: u32,
+    /// Number of online SMP CPU cores with active per-CPU trace rings (`0x04..0x08`).
     pub online_cpus: u32,
-    /// Cumulative probe events emitted across all online CPUs since boot.
-    pub total_emitted: u64,
-    /// Fixed slot capacity of each per-CPU trace ring (e.g., `64`).
-    pub ring_capacity_per_cpu: u64,
+    /// Non-zero monotonic session epoch from `OwnedTraceSession` (`0x08..0x10`).
+    pub session_epoch: u64,
+    /// Fixed slot capacity of each per-CPU trace ring (`0x10..0x18`).
+    pub ring_slots_per_cpu: u64,
+    /// Cumulative probe events emitted into this session (`0x18..0x20`).
+    pub total_emitted_session: u64,
+    /// Cumulative overwrite drops observed by this session (`0x20..0x28`).
+    pub total_missed_session: u64,
 }
 
-impl TraceStatus {
-    /// Encode into 24 little-endian bytes (`TRACE_STATUS_WIRE_SIZE`).
+impl TraceSessionStatus {
+    /// Encode into 40 little-endian bytes (`TRACE_SESSION_STATUS_WIRE_SIZE`).
     #[inline]
     pub fn encode_bytes(&self, dst: &mut [u8]) -> Option<usize> {
-        if dst.len() < TRACE_STATUS_WIRE_SIZE {
+        if dst.len() < TRACE_SESSION_STATUS_WIRE_SIZE {
             return None;
         }
-        dst[0..4].copy_from_slice(&self.active_mask.to_le_bytes());
+        dst[0..4].copy_from_slice(&self.session_provider_mask.to_le_bytes());
         dst[4..8].copy_from_slice(&self.online_cpus.to_le_bytes());
-        dst[8..16].copy_from_slice(&self.total_emitted.to_le_bytes());
-        dst[16..24].copy_from_slice(&self.ring_capacity_per_cpu.to_le_bytes());
-        Some(TRACE_STATUS_WIRE_SIZE)
+        dst[8..16].copy_from_slice(&self.session_epoch.to_le_bytes());
+        dst[16..24].copy_from_slice(&self.ring_slots_per_cpu.to_le_bytes());
+        dst[24..32].copy_from_slice(&self.total_emitted_session.to_le_bytes());
+        dst[32..40].copy_from_slice(&self.total_missed_session.to_le_bytes());
+        Some(TRACE_SESSION_STATUS_WIRE_SIZE)
     }
 
-    /// Decode a 24-byte little-endian [`TraceStatus`].
+    /// Decode a 40-byte little-endian [`TraceSessionStatus`], rejecting unknown
+    /// [`ProbeProvider`] bits.
     #[inline]
     pub fn decode_bytes(src: &[u8]) -> Option<Self> {
-        if src.len() < TRACE_STATUS_WIRE_SIZE {
+        if src.len() < TRACE_SESSION_STATUS_WIRE_SIZE {
             return None;
         }
-        let active_mask = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
-        ProbeProvider::from_bits(active_mask)?;
+        let session_provider_mask = u32::from_le_bytes([src[0], src[1], src[2], src[3]]);
+        ProbeProvider::from_bits(session_provider_mask)?;
         let online_cpus = u32::from_le_bytes([src[4], src[5], src[6], src[7]]);
-        let total_emitted = u64::from_le_bytes([
+        let session_epoch = u64::from_le_bytes([
             src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
         ]);
-        let ring_capacity_per_cpu = u64::from_le_bytes([
+        let ring_slots_per_cpu = u64::from_le_bytes([
             src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
         ]);
+        let total_emitted_session = u64::from_le_bytes([
+            src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
+        ]);
+        let total_missed_session = u64::from_le_bytes([
+            src[32], src[33], src[34], src[35], src[36], src[37], src[38], src[39],
+        ]);
         Some(Self {
-            active_mask,
+            session_provider_mask,
             online_cpus,
-            total_emitted,
-            ring_capacity_per_cpu,
+            session_epoch,
+            ring_slots_per_cpu,
+            total_emitted_session,
+            total_missed_session,
         })
     }
 }

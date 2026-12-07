@@ -1,30 +1,38 @@
-//! BLAKE3-measured Sentinel-Core recovery primitive (`SENTINEL-SPEC v0.5.0 §6.3`).
+//! BLAKE3-measured Sentinel-Core recovery primitive (`SENTINEL-SPEC-v0_6_0.md §6.3`).
 //!
 //! Pins the immutable boot Sentinel-Core image + manifest template + resource budget
 //! under a domain-separated 256-bit BLAKE3 digest. On a Sentinel-Core fault:
 //! 1. Re-verifies the pinned digest in constant time (failing closed before mutating
 //!    any kernel state if tampered).
 //! 2. Tears down the faulted Core instance via [`KernelCoordinator::destroy_process`],
-//!    reclaiming 100% of its physical frames and advancing its monotonic [`Epoch`].
-//! 3. Mints a fresh [`CapClass::SENTINEL_CORE`] authority capability scoped to
-//!    `(core_pid, next_epoch)` (invalidating all stale prior-epoch Core capabilities).
+//!    draining all linear grants via `CapReclaimer`, reclaiming 100% of its physical
+//!    frames, and advancing its full 64-bit monotonic [`Epoch`] (zero `low32() == 0`
+//!    wraparound ceiling!).
+//! 3. Rotates `core_entry_ep` to `next_epoch` and atomically installs fresh
+//!    `SupervisorCore` (`CapSlot(1)`) and `Endpoint(SendRecv)` (`CapSlot(2)`)
+//!    capabilities via `SlotMutation` during address-space construction.
 //! 4. Reconstructs and activates Sentinel-Core from the verified image without
 //!    touching any other live process so Core can reconcile the live process table
 //!    via `OpSelector::QueryProcessTable`.
 
 use halos_abi::privileged::{ManifestBuf, ProgramAbi, RuneMode};
-use halos_abi::{Capability, DomainId, EndpointId, Epoch, ProcessId, ResourceBudget};
-use halos_cap::CapClass;
+use halos_abi::{
+    CapClass, CapGrantSpec, CapSlot, DomainId, EndpointId, EpRights, Epoch, ProcessId,
+    ResourceBudget, SlotMutation, SlotOp,
+};
+use halos_cap::DomainHandle;
 use halos_hash::Hasher;
-use halos_ipc::{IpcError, Priority, ProcessState};
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, StagedFrame};
-use halos_rt::FrameAllocator;
+use halos_ipc::{CreateProcessShellSpec, IpcError, Priority, ProcessState};
+use halos_kmem::FrameAllocator;
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError};
 
 use crate::arch::paging::X86PageMapper;
-use crate::kernel::{KernelCoordinator, KernelError, USER_IO_DMA_BASE};
+use crate::kernel::ipc_bridge::STACKLESS_POLL_GUARD_VA;
+use crate::kernel::pcb::ResolvedGrantTable;
+use crate::kernel::{KernelCoordinator, KernelError};
 
 /// Domain-separation prefix for Sentinel-Core BLAKE3 boot-image measurements.
-const CORE_MEASURE_DOMAIN: &str = "HALOS v0.5.0 measured Sentinel-Core image";
+const CORE_MEASURE_DOMAIN: &str = "HALOS v0.6.0 measured Sentinel-Core image";
 
 /// Error returned by [`MeasuredCoreImage::verify_integrity`] or [`recover_sentinel_core`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -55,6 +63,7 @@ pub struct MeasuredCoreImage<'a> {
     pub blake3_digest: [u8; 32],
     pub core_pid: ProcessId,
     pub core_domain: DomainId,
+    pub core_domain_handle: DomainHandle,
     pub core_entry_ep: EndpointId,
 }
 
@@ -63,18 +72,13 @@ pub struct MeasuredCoreImage<'a> {
 pub struct RecoveredCore {
     pub pid: ProcessId,
     pub new_epoch: Epoch,
-    pub core_cap: Capability,
     pub cr3_phys: u64,
 }
 
-/// Mutable kernel memory/staging scratch resources required by [`recover_sentinel_core`].
-///
-/// Passes a caller-owned `manifest_scratch` buffer so `ManifestBuf` (~7.5 KiB) is never
-/// allocated on the kernel stack in unoptimized debug builds.
+/// Mutable kernel memory scratch resources required by [`recover_sentinel_core`].
 pub struct CoreRecoveryContext<'a> {
     pub mapper: &'a mut X86PageMapper,
     pub frame_alloc: &'a FrameAllocator,
-    pub staging: &'a mut [StagedFrame],
     pub manifest_scratch: &'a mut ManifestBuf,
 }
 
@@ -91,15 +95,15 @@ fn compute_core_digest(
     core_entry_ep: EndpointId,
 ) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(CORE_MEASURE_DOMAIN);
-    h.update(&core_pid.0.to_le_bytes());
-    h.update(&core_domain.0.to_le_bytes());
-    h.update(&core_entry_ep.0.to_le_bytes());
+    h.update(&core_pid.get().to_le_bytes());
+    h.update(&core_domain.get().to_le_bytes());
+    h.update(&core_entry_ep.get().to_le_bytes());
     h.update(&budget.arena_bytes.to_le_bytes());
     h.update(&budget.stack_bytes.to_le_bytes());
     h.update(&budget.max_regions.to_le_bytes());
 
     // Immutable manifest template fields (excluding `manifest.epoch`).
-    h.update(&manifest.pid.0.to_le_bytes());
+    h.update(&manifest.pid.get().to_le_bytes());
     match manifest.abi {
         ProgramAbi::HalosNative {
             root_frame_size,
@@ -125,6 +129,7 @@ fn compute_core_digest(
         }
     }
     h.update(&manifest.entry_point.to_le_bytes());
+    h.update(&manifest.load_bias.to_le_bytes());
 
     h.update(&manifest.segment_count.to_le_bytes());
     for seg in manifest.segments() {
@@ -167,6 +172,7 @@ impl<'a> MeasuredCoreImage<'a> {
         budget: ResourceBudget,
         core_pid: ProcessId,
         core_domain: DomainId,
+        core_domain_handle: DomainHandle,
         core_entry_ep: EndpointId,
     ) -> Self {
         let blake3_digest = compute_core_digest(
@@ -184,6 +190,7 @@ impl<'a> MeasuredCoreImage<'a> {
             blake3_digest,
             core_pid,
             core_domain,
+            core_domain_handle,
             core_entry_ep,
         }
     }
@@ -211,11 +218,6 @@ impl<'a> MeasuredCoreImage<'a> {
 }
 
 /// Recover a faulted Sentinel-Core process from its BLAKE3-measured boot image (`SENTINEL §6.3`).
-///
-/// Validates BLAKE3 integrity, authoritative live process state/epoch/domain, next-epoch
-/// low32 non-zero invariant, manifest array bounds, and open entry endpoint ownership
-/// BEFORE mutating any kernel state. Rotates `measured.core_entry_ep` to `next_epoch`
-/// (preserving any bridged `peer_domain`) and cleans up the new shell on late failure.
 pub fn recover_sentinel_core<const MAX_PROCS: usize>(
     coord: &mut KernelCoordinator<MAX_PROCS>,
     measured: &MeasuredCoreImage<'_>,
@@ -237,7 +239,10 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         .processes()
         .get(measured.core_pid)
         .ok_or(CoreRecoveryError::IdentityMismatch)?;
-    if live.epoch != faulted_epoch || live.domain != measured.core_domain {
+    if live.epoch != faulted_epoch
+        || live.domain != measured.core_domain
+        || live.domain_handle != measured.core_domain_handle
+    {
         return Err(CoreRecoveryError::IdentityMismatch);
     }
     if live.state != ProcessState::Faulted {
@@ -246,13 +251,10 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         )));
     }
 
-    // 3. Validate monotonic next epoch and non-zero low32 before teardown.
+    // 3. Full 64-bit monotonic next epoch (zero 32-bit wraparound rejection; Audit A-1.6!).
     let next_epoch = faulted_epoch
         .checked_next()
         .ok_or(CoreRecoveryError::EpochExhausted)?;
-    if next_epoch.low32() == 0 {
-        return Err(CoreRecoveryError::EpochExhausted);
-    }
 
     // 4. Validate raw manifest segment/relocation counts before teardown.
     if measured.manifest.try_segments().is_none() {
@@ -266,7 +268,7 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         )));
     }
 
-    // 5. Validate core_entry_ep exists, is open, and belongs to core_domain; capture peer_domain.
+    // 5. Validate core_entry_ep exists, is open, and belongs to core_domain; capture peer_domain_handle.
     let ep = coord
         .runtime()
         .endpoints()
@@ -279,67 +281,111 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
             IpcError::EndpointClosed,
         )));
     }
-    if ep.domain != measured.core_domain {
+    if ep.domain != measured.core_domain || ep.domain_handle != measured.core_domain_handle {
         return Err(CoreRecoveryError::IdentityMismatch);
     }
-    let peer_domain = ep.peer_domain;
+    let peer_domain_handle = ep.peer_domain_handle;
 
     // 6. Tear down faulted Core instance and rotate its entry endpoint to `next_epoch`.
-    let destroyed_next =
-        coord.destroy_process(measured.core_pid, faulted_epoch, ctx.mapper, ctx.frame_alloc)?;
+    let destroyed_next = coord.destroy_process(
+        measured.core_pid,
+        faulted_epoch,
+        ctx.mapper,
+        ctx.frame_alloc,
+    )?;
     debug_assert_eq!(destroyed_next, next_epoch);
 
-    let _ = coord.close_endpoint(measured.core_entry_ep)?;
-    match peer_domain {
+    let _ = coord.close_endpoint(measured.core_entry_ep, ctx.mapper, ctx.frame_alloc)?;
+    match peer_domain_handle {
         Some(peer) => {
-            coord.create_bridged_endpoint(
+            let _ = coord.create_bridged_endpoint(
                 measured.core_entry_ep,
-                measured.core_domain,
+                measured.core_domain_handle,
                 peer,
                 next_epoch,
             )?;
         }
         None => {
-            coord.create_endpoint(measured.core_entry_ep, measured.core_domain, next_epoch)?;
+            let _ = coord.create_endpoint(
+                measured.core_entry_ep,
+                measured.core_domain_handle,
+                next_epoch,
+            )?;
         }
     }
 
-    // 7. Mint fresh SENTINEL_CORE authority capability scoped strictly to (core_pid, next_epoch).
-    let core_cap = coord.runtime().authority().mint_authority(
-        measured.core_pid.0,
-        next_epoch,
-        CapClass::SENTINEL_CORE,
-    );
-
-    // 8. Patch epoch into caller-owned scratch ManifestBuf (boot template stays untouched).
+    // 7. Patch epoch into caller-owned scratch ManifestBuf (boot template stays untouched).
     *ctx.manifest_scratch = *measured.manifest;
     ctx.manifest_scratch.epoch = next_epoch;
 
-    // 9. Recreate Core shell (core_cap installed once via ConstructRequest.install_caps),
-    //    construct address space, and activate (rolling back on late failure).
+    // 8. Reserve Core shell, then install Slot 1 (`SupervisorCore`) and Slot 2 (`core_entry_ep`)
+    //    atomically via `SlotMutation` during address-space construction.
     coord.create_process_shell(
-        measured.core_pid,
-        next_epoch,
-        measured.core_domain,
-        &[],
+        CreateProcessShellSpec {
+            pid: measured.core_pid,
+            epoch: next_epoch,
+            domain: measured.core_domain_handle,
+            caller: None,
+            initial_mutations: &[],
+        },
+        |_, _| Err(halos_cap::CapError::InvalidGrantSpec),
+        ctx.mapper,
+        ctx.frame_alloc,
     )?;
+
+    let install_mutations = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                target_domain: measured.core_domain,
+                rights: CapClass::SENTINEL_CORE,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: measured.core_entry_ep,
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    let resolved = ResolvedGrantTable::prepare(
+        coord.runtime(),
+        None,
+        measured.core_domain_handle,
+        measured.core_domain_handle,
+        None,
+        &install_mutations,
+    )
+    .map_err(|e| CoreRecoveryError::Kernel(KernelError::Ipc(IpcError::Cap(e))))?;
 
     let req = ConstructRequest {
         pid: measured.core_pid,
         epoch: next_epoch,
+        target_domain: measured.core_domain_handle,
+        grant_domain: measured.core_domain_handle,
         manifest: ctx.manifest_scratch,
         budget: measured.budget,
         image_bytes: measured.image_bytes,
-        install_caps: &[core_cap],
-        ipc_endpoints: &[measured.core_entry_ep],
+        install_mutations: &install_mutations,
         allow_systemv_amd64: false,
-        load_bias: 0,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: USER_IO_DMA_BASE as usize,
+        synth_va_limit: STACKLESS_POLL_GUARD_VA as usize,
         core: 0,
+        rehydrated_from_epoch: None,
     };
-    if let Err(err) = coord.construct_process(&req, ctx.mapper, ctx.frame_alloc, ctx.staging) {
-        let _ = coord.destroy_process(measured.core_pid, next_epoch, ctx.mapper, ctx.frame_alloc);
+    if let Err(err) = coord.construct_process(
+        &req,
+        None,
+        (ctx.mapper, ctx.frame_alloc),
+        |spec, rec| resolved.resolve(spec, rec),
+    ) {
+        let _ = coord.destroy_process(
+            measured.core_pid,
+            next_epoch,
+            ctx.mapper,
+            ctx.frame_alloc,
+        );
         return Err(err.into());
     }
     if let Err(err) = coord.activate_process(
@@ -348,7 +394,12 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         measured.core_entry_ep,
         priority,
     ) {
-        let _ = coord.destroy_process(measured.core_pid, next_epoch, ctx.mapper, ctx.frame_alloc);
+        let _ = coord.destroy_process(
+            measured.core_pid,
+            next_epoch,
+            ctx.mapper,
+            ctx.frame_alloc,
+        );
         return Err(err.into());
     }
 
@@ -363,7 +414,6 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
     Ok(RecoveredCore {
         pid: measured.core_pid,
         new_epoch: next_epoch,
-        core_cap,
         cr3_phys,
     })
 }

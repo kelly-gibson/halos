@@ -214,9 +214,9 @@ fn fuzz_rune_vm_5000_hostile_units() {
     let mut host = CountingHost::default();
     let ev = PolicyEvent {
         kind: EVENT_KIND_FAULT,
-        pid: ProcessId(4),
-        epoch: Epoch(1),
-        group_id: GroupId(2),
+        pid: ProcessId::new(4).unwrap(),
+        epoch: Epoch::INITIAL,
+        group_id: Some(GroupId::new(2).unwrap()),
         fault_kind: 1,
         timestamp: 42,
     };

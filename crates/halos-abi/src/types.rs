@@ -1,32 +1,41 @@
-//! Shared unprivileged ABI newtypes and system constants.
+//! Shared unprivileged ABI newtypes and system constants (`HALOS v0.6.0`).
 //!
-//! Implements SENTINEL-SPEC v0.5.0 §5.1–§5.2 and HALOS-MEMORY-SPEC v0.5.0
-//! §4.1–§4.4, §7.
+//! Implements `SENTINEL-SPEC-v0_6_0.md §3.2`, `HALOS-MEMORY-SPEC-v0_6_0.md §2`,
+//! `VFS-SPEC-v0_6_0.md §5.1`, and `ARCH-QA-LOG QA-002`.
+//!
+//! Sentinel `0` is structurally unrepresentable for all temporal/global IDs
+//! (`Epoch`, `ProcessId`, `DomainId`, `GroupId`, `EndpointId`, `VolumeId`,
+//! `ModuleId`). `Capability(u128)` and `PhysFrame` do not exist in Ring 3 ABI.
 
-use crate::syscall::CapPair;
+use core::num::{NonZeroU32, NonZeroU64};
 
 /// Architectural page / physical frame size in bytes (4 KiB).
 pub const FRAME_SIZE: usize = 4096;
 
-/// System upper bound on regions in a process's region table (HALOS-MEMORY §4.8).
+/// System upper bound on regions in a process's region table (`HALOS-MEMORY §4.4`).
 pub const MAX_REGIONS: usize = 32;
 
-/// System upper bound on inline handles in a stackless [`crate::memory::StartRecord`]
-/// (HALOS-MEMORY §7).
+/// System upper bound on inline handles in a [`crate::memory::StartRecord`]
+/// (`HALOS-MEMORY §6.3`).
 pub const MAX_START_HANDLES: usize = 16;
 
-/// System upper bound on CSpace capability slots per process (SENTINEL §4.4, §5.2).
+/// System upper bound on CSpace capability slots per process (`SENTINEL §3.2`).
 pub const MAX_CSPACE_SLOTS: usize = 64;
 
-/// Magic header identifying a valid [`crate::memory::StartRecord`] ("HALS").
+/// Slot 0 is universally reserved for a process's synthesized `HEAP` grant and
+/// is immutable across `RebindCapabilities` (`SENTINEL §3.2`, `HALOS-MEMORY §5.2`).
+pub const CAP_SLOT_HEAP: CapSlot = CapSlot(0);
+
+/// Alias for [`CAP_SLOT_HEAP`] (`HALOS-MEMORY §5.2`).
+pub const SLOT_SELF_HEAP: CapSlot = CAP_SLOT_HEAP;
+
+/// Magic header identifying a valid [`crate::memory::StartRecord`] (`"HALS"`).
 pub const START_RECORD_MAGIC: u32 = 0x4841_4C53;
 
-/// Schema version of [`crate::memory::StartRecord`] for HALOS v0.5.0.
-pub const START_RECORD_VERSION: u16 = 1;
+/// Schema version of [`crate::memory::StartRecord`] for HALOS v0.6.0.
+pub const START_RECORD_VERSION: u16 = 2;
 
-/// HALOS ELF `EI_OSABI` identifier (`0x53`, ASCII `'S'` for Sentinel/HALOS),
-/// selected outside standard System V (`0x00`), Linux (`0x03`), Solaris (`0x06`),
-/// and BSD (`0x09`..`0x0C`) assignments (SENTINEL §5.4).
+/// HALOS ELF `EI_OSABI` identifier (`0x53`, ASCII `'S'` for Sentinel/HALOS).
 pub const HALOS_ELF_OSABI: u8 = 0x53;
 
 /// Standard ELF `EI_OSABI` value for System V AMD64 compatibility binaries.
@@ -35,23 +44,48 @@ pub const ELFOSABI_SYSV: u8 = 0x00;
 /// NUL-terminated owner name in `.note.halos` (`PT_NOTE` / `SHT_NOTE`) records.
 pub const HALOS_NOTE_NAME: &[u8] = b"HALOS\0";
 
-/// Note type identifying the HALOS `ProgramAbi` descriptor inside `.note.halos`.
+/// `.note.halos` ABI note type (retained through `v0.6-M2` per `QA-005`).
 pub const HALOS_NOTE_TYPE_ABI: u32 = 0x4841_0001;
+
+/// `.note.halos` v2 orthogonal `ProgramAbi` note type (`EXEC-MODEL §2.2`, `v0.6-M3`).
+pub const HALOS_NOTE_TYPE_ABI_V2: u32 = 0x4841_0002;
+
+/// `.note.halos` v2 declarative `CSpaceLayout` note type (`SENTINEL §3.4`, `v0.6-M3`).
+pub const HALOS_NOTE_TYPE_CSPACE_SCHEMA: u32 = 0x4841_0003;
 
 /// Error returned when appending to a fixed-capacity ABI buffer that is full.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct CapacityError;
 
-/// Monotonically increasing generation identifier (SENTINEL §5.1).
+/// Monotonically advancing 64-bit lifecycle generation (`>= 1`; `SENTINEL §3.2`).
 ///
-/// Used to reject stale or replayed authority in constant time.
+/// Zero sentinel is structurally unrepresentable. Full 64-bit comparison is
+/// mandatory everywhere; 32-bit epoch truncation (`low32()`) is permanently deleted.
 #[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct Epoch(pub u64);
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct Epoch(pub NonZeroU64);
+
+/// Normative alias matching `HALOS-MEMORY-SPEC §2` and `HTRACE-SPEC §3.1`.
+pub type NonZeroEpoch = Epoch;
 
 impl Epoch {
-    /// Initial generation counter.
-    pub const INITIAL: Self = Self(0);
+    /// Initial generation counter (`1`).
+    pub const INITIAL: Self = Self(NonZeroU64::MIN);
+
+    /// Construct an [`Epoch`] from a raw `u64`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u64` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
 
     /// Advance to the next generation, returning `None` on `u64` overflow.
     #[inline]
@@ -61,60 +95,204 @@ impl Epoch {
             None => None,
         }
     }
-
-    /// Low 32 bits of the epoch used in constant-time capability validation
-    /// (HALOS-MEMORY §6).
-    #[inline]
-    pub const fn low32(self) -> u32 {
-        self.0 as u32
-    }
 }
 
-/// Kernel-assigned process identifier (SENTINEL §5.1).
-///
-/// Stable for the lifetime of a process; not reused while live.
+/// Stable 1-based process identifier (`>= 1`; `SENTINEL §3.2`, `HALOS-MEMORY §2`).
 #[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct ProcessId(pub u64);
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct ProcessId(pub NonZeroU64);
 
-/// Opaque capability token (SENTINEL §5.1).
-///
-/// User space never interprets capability bits; only the kernel may mint,
-/// validate, and revoke tokens.
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub struct Capability(pub u128);
+/// Normative alias matching `HTRACE-SPEC §3.1`.
+pub type NonZeroPid = ProcessId;
 
-impl Capability {
-    /// Split this 128-bit capability into a `(lo, hi)` register pair for the
-    /// syscall invocation convention (SENTINEL §5.3.1).
+impl ProcessId {
+    /// Construct a [`ProcessId`] from a raw `u64`, returning `None` if `raw == 0`.
     #[inline]
-    pub const fn to_reg_pair(self) -> CapPair {
-        CapPair {
-            lo: self.0 as u64,
-            hi: (self.0 >> 64) as u64,
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
         }
     }
 
-    /// Reassemble a 128-bit capability from a `(lo, hi)` register pair
-    /// (SENTINEL §5.3.1).
+    /// Return the underlying non-zero `u64` value (`>= 1`).
     #[inline]
-    pub const fn from_reg_pair(pair: CapPair) -> Self {
-        Self((pair.lo as u128) | ((pair.hi as u128) << 64))
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Zero-based slot index `(self.get() - 1) as usize`.
+    #[inline]
+    pub const fn slot_index(self) -> usize {
+        (self.0.get() - 1) as usize
     }
 }
 
-/// IPC endpoint identifier (SENTINEL §5.1).
+/// Stable 1-based failure-domain identifier (`>= 1`; `SENTINEL §3.2`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct DomainId(pub NonZeroU64);
+
+/// Normative alias matching `HTRACE-SPEC §3.1`.
+pub type NonZeroDomainId = DomainId;
+
+impl DomainId {
+    /// Construct a [`DomainId`] from a raw `u64`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u64` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    /// Zero-based slot index `(self.get() - 1) as usize`.
+    #[inline]
+    pub const fn slot_index(self) -> usize {
+        (self.0.get() - 1) as usize
+    }
+}
+
+/// Sentinel topology process-group identifier (`>= 1`; `SENTINEL §3.2`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct GroupId(pub NonZeroU64);
+
+impl GroupId {
+    /// Construct a [`GroupId`] from a raw `u64`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u64` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// IPC endpoint identifier (`>= 1`; `SENTINEL §3.2`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct EndpointId(pub NonZeroU64);
+
+impl EndpointId {
+    /// Construct an [`EndpointId`] from a raw `u64`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u64` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Persistent VFS volume identifier (`>= 1`; `VFS-SPEC §5.1`, `QA-002`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct VolumeId(pub NonZeroU64);
+
+impl VolumeId {
+    /// Construct a [`VolumeId`] from a raw `u64`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u64) -> Option<Self> {
+        match NonZeroU64::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u64` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Boot-module identifier (`>= 1`; `SENTINEL §3.2`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
+pub struct ModuleId(pub NonZeroU32);
+
+impl ModuleId {
+    /// Construct a [`ModuleId`] from a raw `u32`, returning `None` if `raw == 0`.
+    #[inline]
+    pub const fn new(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    /// Return the underlying non-zero `u32` value (`>= 1`).
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// Dense 0-based memory region slot index (`0..MAX_REGIONS`) within a single
+/// `ProcessMemory.regions` array (`HALOS-MEMORY §2`, `QA-002`).
+///
+/// Slot `0` is valid; temporal safety is enforced by `Region.epoch: NonZeroEpoch`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct EndpointId(pub u64);
+pub struct RegionId(pub u16);
 
-/// Memory region identifier within an address space (HALOS-MEMORY §4.4).
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct RegionId(pub u64);
+impl RegionId {
+    /// Construct a validated [`RegionId`] from a raw `u64` wire/register value,
+    /// returning `None` if `raw >= MAX_REGIONS`.
+    #[inline]
+    pub const fn from_raw_u64(raw: u64) -> Option<Self> {
+        if raw < MAX_REGIONS as u64 {
+            Some(Self(raw as u16))
+        } else {
+            None
+        }
+    }
 
-/// Opaque index into a process's kernel-held capability space (SENTINEL §4.4, §5.2).
+    /// Construct a validated [`RegionId`] from a raw `u32` wire/register value,
+    /// returning `None` if `raw >= MAX_REGIONS`.
+    #[inline]
+    pub const fn from_raw_u32(raw: u32) -> Option<Self> {
+        if raw < MAX_REGIONS as u32 {
+            Some(Self(raw as u16))
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if this region index lies within `0..MAX_REGIONS`.
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        (self.0 as usize) < MAX_REGIONS
+    }
+
+    /// Zero-based array index into `ProcessMemory.regions`.
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Opaque index into a process's kernel-held capability space (`0..MAX_CSPACE_SLOTS`;
+/// `SENTINEL §3.1–§3.2`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct CapSlot(pub u32);
@@ -125,47 +303,15 @@ impl CapSlot {
     pub const fn is_valid(self) -> bool {
         (self.0 as usize) < MAX_CSPACE_SLOTS
     }
-}
 
-/// Physical frame number (HALOS-MEMORY §4.2).
-///
-/// Byte address is `self.0 * FRAME_SIZE`.
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct PhysFrame(pub u64);
-
-impl PhysFrame {
-    /// Compute the physical byte address of this frame, returning `None` on
-    /// `u64` overflow.
+    /// Zero-based index into `CSpace`.
     #[inline]
-    pub const fn checked_byte_addr(self) -> Option<u64> {
-        self.0.checked_mul(FRAME_SIZE as u64)
-    }
-
-    /// Compute the physical byte address of this frame (`self.0 * FRAME_SIZE`).
-    ///
-    /// Panics if the multiplication overflows `u64`.
-    #[inline]
-    pub const fn byte_addr(self) -> u64 {
-        match self.checked_byte_addr() {
-            Some(addr) => addr,
-            None => panic!("PhysFrame::byte_addr overflow"),
-        }
-    }
-
-    /// Construct a [`PhysFrame`] from a page-aligned physical byte address.
-    #[inline]
-    pub const fn from_byte_addr(addr: u64) -> Option<Self> {
-        let page = FRAME_SIZE as u64;
-        if addr.is_multiple_of(page) {
-            Some(Self(addr / page))
-        } else {
-            None
-        }
+    pub const fn index(self) -> usize {
+        self.0 as usize
     }
 }
 
-/// Platform virtual address newtype (HALOS-MEMORY §4.3).
+/// Platform virtual address newtype (`HALOS-MEMORY §4.3`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct VirtAddr(pub usize);
@@ -183,13 +329,3 @@ impl VirtAddr {
         self.0
     }
 }
-
-/// Sentinel topology failure-domain identifier (SENTINEL §4.1).
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct DomainId(pub u64);
-
-/// Sentinel topology process-group identifier (SENTINEL §4.1).
-#[repr(transparent)]
-#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
-pub struct GroupId(pub u64);

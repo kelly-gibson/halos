@@ -4,24 +4,23 @@ version = 4
 
 [[package]]
 name = "halos-abi"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-hash",
 ]
 
 [[package]]
 name = "halos-berth"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
 ]
 
 [[package]]
 name = "halos-cap"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
- "halos-hash",
 ]
 
 [[package]]
@@ -30,31 +29,36 @@ version = "0.5.0"
 
 [[package]]
 name = "halos-ipc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-cap",
 ]
 
 [[package]]
+name = "halos-kmem"
+version = "0.6.0"
+
+[[package]]
 name = "halos-mem"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-cap",
- "halos-rt",
+ "halos-kmem",
 ]
 
 [[package]]
 name = "halos-rt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-kmem",
 ]
 
 [[package]]
 name = "halos-rune-host"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-cap",
@@ -63,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "halos-rune-vm"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",
@@ -72,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "halos-sentinel-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
 ]
@@ -87,14 +91,14 @@ dependencies = [
 
 [[package]]
 name = "halos-trace"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
 ]
 
 [[package]]
 name = "halos-vfs-svc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",

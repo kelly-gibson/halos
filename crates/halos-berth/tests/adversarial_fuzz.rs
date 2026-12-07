@@ -16,10 +16,11 @@
 mod fuzz_rng;
 
 use fuzz_rng::XorShift64;
-use halos_abi::privileged::{MAX_SEGMENTS, ManifestBuf, ProgramAbi, SegmentPerms};
+use halos_abi::privileged::{MAX_SEGMENTS, ManifestBuf, ParseError, ProgramAbi, SegmentPerms};
 use halos_abi::{Epoch, FRAME_SIZE, HALOS_ELF_OSABI, HALOS_NOTE_TYPE_ABI, ProcessId};
 use halos_berth::{
-    HALOS_NOTE_ABI_TAG_NATIVE, USER_VA_LIMIT, parse_elf64_into, parse_image_to_wire,
+    HALOS_NOTE_ABI_TAG_NATIVE, HALOS_NOTE_ABI_TAG_RUNE_STACKFUL, USER_VA_LIMIT, parse_elf64_into,
+    parse_image_to_wire,
 };
 
 fn put_u16(buf: &mut [u8], off: usize, val: u16) {
@@ -34,10 +35,11 @@ fn put_u64(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
-/// Construct a valid ELF64 image with RX code, RW data, `.note.halos`, `PT_TLS`,
-/// and a real `SHT_RELA` section containing `R_X86_64_RELATIVE` and `R_X86_64_64`.
+/// Construct a valid stackful ELF64 image with RX code, RW data (split by `PT_GNU_RELRO`),
+/// `.note.halos`, `PT_TLS`, and a real `SHT_RELA` section containing `R_X86_64_RELATIVE`
+/// and `R_X86_64_64`.
 fn build_seed_elf64() -> Vec<u8> {
-    let mut img = vec![0u8; 4096];
+    let mut img = vec![0u8; 0x3000];
 
     // ELF64 Header (64 bytes)
     img[0..4].copy_from_slice(b"\x7fELF");
@@ -53,7 +55,7 @@ fn build_seed_elf64() -> Vec<u8> {
     put_u64(&mut img, 40, 0x500); // e_shoff (2 section headers: NULL + SHT_RELA)
     put_u16(&mut img, 52, 64); // e_ehsize
     put_u16(&mut img, 54, 56); // e_phentsize
-    put_u16(&mut img, 56, 4); // e_phnum (RX, RW, PT_NOTE, PT_TLS)
+    put_u16(&mut img, 56, 5); // e_phnum (RX, RW, PT_NOTE, PT_TLS, PT_GNU_RELRO)
     put_u16(&mut img, 58, 64); // e_shentsize
     put_u16(&mut img, 60, 2); // e_shnum
 
@@ -67,14 +69,14 @@ fn build_seed_elf64() -> Vec<u8> {
     put_u64(&mut img, p0 + 40, 0x100);
     put_u64(&mut img, p0 + 48, 0x1000);
 
-    // PHDR 1: PT_LOAD RW @ 0x402300, file_off=0x300, filesz=0x80, memsz=0x200
+    // PHDR 1: PT_LOAD RW @ 0x402000, file_off=0x1000, filesz=0x1200, memsz=0x1400
     let p1 = 64 + 56;
     put_u32(&mut img, p1, 1); // PT_LOAD
     put_u32(&mut img, p1 + 4, 6); // PF_R | PF_W
-    put_u64(&mut img, p1 + 8, 0x300);
-    put_u64(&mut img, p1 + 16, 0x0040_2300);
-    put_u64(&mut img, p1 + 32, 0x80);
-    put_u64(&mut img, p1 + 40, 0x200);
+    put_u64(&mut img, p1 + 8, 0x1000);
+    put_u64(&mut img, p1 + 16, 0x0040_2000);
+    put_u64(&mut img, p1 + 32, 0x1200);
+    put_u64(&mut img, p1 + 40, 0x1400);
     put_u64(&mut img, p1 + 48, 0x1000);
 
     // PHDR 2: PT_NOTE `.note.halos` @ file_off=0x400, filesz=32
@@ -82,7 +84,7 @@ fn build_seed_elf64() -> Vec<u8> {
     put_u32(&mut img, p2, 4); // PT_NOTE
     put_u32(&mut img, p2 + 4, 4); // PF_R
     put_u64(&mut img, p2 + 8, 0x400);
-    put_u64(&mut img, p2 + 16, 0x0040_3000);
+    put_u64(&mut img, p2 + 16, 0x0040_4000);
     put_u64(&mut img, p2 + 32, 32);
     put_u64(&mut img, p2 + 40, 32);
     put_u64(&mut img, p2 + 48, 4);
@@ -92,21 +94,32 @@ fn build_seed_elf64() -> Vec<u8> {
     put_u32(&mut img, p3, 7); // PT_TLS
     put_u32(&mut img, p3 + 4, 4); // PF_R
     put_u64(&mut img, p3 + 8, 0x440);
-    put_u64(&mut img, p3 + 16, 0x0040_4000);
+    put_u64(&mut img, p3 + 16, 0x0040_5000);
     put_u64(&mut img, p3 + 32, 16);
     put_u64(&mut img, p3 + 40, 32);
     put_u64(&mut img, p3 + 48, 16);
     img[0x440..0x450].copy_from_slice(&[0xAB; 16]);
 
+    // PHDR 4: PT_GNU_RELRO @ 0x402000..0x403000 (splits PHDR 1 into RelRo + ReadWrite)
+    let p4 = 64 + 224;
+    put_u32(&mut img, p4, 0x6474_E552); // PT_GNU_RELRO
+    put_u32(&mut img, p4 + 4, 4); // PF_R
+    put_u64(&mut img, p4 + 8, 0x1000);
+    put_u64(&mut img, p4 + 16, 0x0040_2000);
+    put_u64(&mut img, p4 + 32, 0x1000);
+    put_u64(&mut img, p4 + 40, 0x1000);
+    put_u64(&mut img, p4 + 48, 1);
+
     // Note record at 0x400: namesz=6 ("HALOS\0"), descsz=12, type=HALOS_NOTE_TYPE_ABI
+    // Uses Stackful ABI so PT_TLS is valid!
     let n = 0x400;
     put_u32(&mut img, n, 6);
     put_u32(&mut img, n + 4, 12);
     put_u32(&mut img, n + 8, HALOS_NOTE_TYPE_ABI);
     img[n + 12..n + 18].copy_from_slice(b"HALOS\0");
-    put_u32(&mut img, n + 20, HALOS_NOTE_ABI_TAG_NATIVE);
-    put_u32(&mut img, n + 24, 64); // root_frame_size
-    put_u32(&mut img, n + 28, 0); // initial_state
+    put_u32(&mut img, n + 20, HALOS_NOTE_ABI_TAG_RUNE_STACKFUL);
+    put_u32(&mut img, n + 24, 0);
+    put_u32(&mut img, n + 28, 0);
 
     // SHDR 0 (NULL @ 0x500) is zeroed; SHDR 1 (SHT_RELA @ 0x540) points to 2 Rela64 entries at 0x600.
     let sh1 = 0x540;
@@ -116,15 +129,15 @@ fn build_seed_elf64() -> Vec<u8> {
     put_u64(&mut img, sh1 + 48, 8); // sh_addralign
     put_u64(&mut img, sh1 + 56, 24); // sh_entsize
 
-    // Rela 0: R_X86_64_RELATIVE (8), r_sym=0, targeting RW segment @ 0x402300
+    // Rela 0: R_X86_64_RELATIVE (8), r_sym=0, targeting RelRo segment @ 0x402300
     let r0 = 0x600;
     put_u64(&mut img, r0, 0x0040_2300); // r_offset
     put_u64(&mut img, r0 + 8, 8); // r_info (sym=0, type=R_X86_64_RELATIVE)
     put_u64(&mut img, r0 + 16, 0x0040_1200); // r_addend
 
-    // Rela 1: R_X86_64_64 (1), r_sym=0, targeting RW segment @ 0x402308
+    // Rela 1: R_X86_64_64 (1), r_sym=0, targeting RW tail segment @ 0x403008
     let r1 = 0x618;
-    put_u64(&mut img, r1, 0x0040_2308); // r_offset
+    put_u64(&mut img, r1, 0x0040_3008); // r_offset
     put_u64(&mut img, r1 + 8, 1); // r_info (sym=0, type=R_X86_64_64)
     put_u64(&mut img, r1 + 16, 0x0040_2340); // r_addend
 
@@ -146,10 +159,13 @@ fn verify_accepted_manifest(manifest: &ManifestBuf, image_len: usize) {
 
     let mut ranges = Vec::with_capacity(segs.len());
     for seg in segs {
-        // Structural W^X: only RO, RW, RX are representable and valid.
+        // Structural W^X: only RO, RW, RX, or RelRo are representable and valid.
         assert!(matches!(
             seg.perms,
-            SegmentPerms::ReadOnly | SegmentPerms::ReadWrite | SegmentPerms::ReadExecute
+            SegmentPerms::ReadOnly
+                | SegmentPerms::ReadWrite
+                | SegmentPerms::ReadExecute
+                | SegmentPerms::RelRo
         ));
         assert!(seg.mem_size > 0);
         assert!(seg.file_size <= seg.mem_size);
@@ -189,19 +205,57 @@ fn verify_accepted_manifest(manifest: &ManifestBuf, image_len: usize) {
             && (manifest.entry_point - s.virt_addr) < s.file_size
     });
     assert!(entry_in_rx, "accepted ELF entry_point not in RX file_size");
+
+    // PT_TLS is structurally forbidden on stackless ABIs.
+    assert!(
+        !(manifest.abi.is_stackless() && manifest.tls.is_some()),
+        "stackless manifest must never carry PT_TLS"
+    );
+
+    // NO-TEXT-RELOC-EVER: every relocation's full 8-byte span lies wholly inside
+    // a single ReadWrite or RelRo segment.
+    for reloc in manifest.relocations() {
+        let end = reloc
+            .at_virt_addr
+            .checked_add(8)
+            .expect("relocation end overflow");
+        let ok = segs.iter().any(|s| {
+            s.perms.permits_relocation()
+                && reloc.at_virt_addr >= s.virt_addr
+                && end <= s.virt_addr + s.mem_size
+        });
+        assert!(
+            ok,
+            "accepted relocation {:?} violates NO-TEXT-RELOC-EVER",
+            reloc
+        );
+    }
 }
 
 #[test]
 fn fuzz_berth_5000_hostile_elf64_images() {
     let seed_elf = build_seed_elf64();
-    let mut manifest = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0);
-    // Sanity-check seed ELF with PT_TLS + SHT_RELA parses cleanly!
-    parse_elf64_into(ProcessId(1), Epoch(1), &seed_elf, &mut manifest).expect("seed ELF valid");
+    let pid1 = ProcessId::new(1).unwrap();
+    let ep1 = Epoch::new(1).unwrap();
+    let mut manifest = ManifestBuf::new(pid1, ep1, ProgramAbi::SystemVAmd64, 0);
+    // Sanity-check seed ELF with PT_TLS + PT_GNU_RELRO + SHT_RELA parses cleanly!
+    parse_elf64_into(pid1, ep1, &seed_elf, &mut manifest).expect("seed ELF valid");
     verify_accepted_manifest(&manifest, seed_elf.len());
     assert!(manifest.tls.is_some(), "seed ELF must exercise PT_TLS");
+    assert_eq!(manifest.segment_count, 3, "seed ELF must split PT_GNU_RELRO");
+    assert_eq!(manifest.segments()[1].perms, SegmentPerms::RelRo);
     assert_eq!(
         manifest.relocation_count, 2,
         "seed ELF must exercise SHT_RELA relocations"
+    );
+
+    // Mutating seed ABI to stackless while keeping PT_TLS must fail with TlsForbiddenInStackless.
+    let mut stackless_tls = seed_elf.clone();
+    put_u32(&mut stackless_tls, 0x400 + 20, HALOS_NOTE_ABI_TAG_NATIVE);
+    put_u32(&mut stackless_tls, 0x400 + 24, 64);
+    assert_eq!(
+        parse_elf64_into(pid1, ep1, &stackless_tls, &mut manifest),
+        Err(ParseError::TlsForbiddenInStackless)
     );
 
     let mut rng = XorShift64(0x5EED_B3A7_0500_F022);
@@ -245,13 +299,14 @@ fn fuzz_berth_5000_hostile_elf64_images() {
             3 => {
                 // Targeted `.note.halos` / PT_INTERP / PT_GNU_STACK / PT_TLS / SHT_RELA mutations
                 let mut b = seed_elf.clone();
-                let ph_idx = rng.next_usize(4);
+                let ph_idx = rng.next_usize(5);
                 let ph_off = 64 + ph_idx * 56;
-                let malicious_type = match rng.next_usize(5) {
+                let malicious_type = match rng.next_usize(6) {
                     0 => 3u32,           // PT_INTERP
                     1 => 0x6474_E551u32, // PT_GNU_STACK
                     2 => 7u32,           // PT_TLS
                     3 => 4u32,           // PT_NOTE
+                    4 => 0x6474_E552u32, // PT_GNU_RELRO
                     _ => 1u32,           // PT_LOAD
                 };
                 put_u32(&mut b, ph_off, malicious_type);
@@ -268,8 +323,10 @@ fn fuzz_berth_5000_hostile_elf64_images() {
             }
         };
 
-        let res = parse_elf64_into(ProcessId(7), Epoch(3), &buf, &mut manifest);
-        let wire_res = parse_image_to_wire(ProcessId(7), Epoch(3), &buf, &mut wire_buf);
+        let pid7 = ProcessId::new(7).unwrap();
+        let ep3 = Epoch::new(3).unwrap();
+        let res = parse_elf64_into(pid7, ep3, &buf, &mut manifest);
+        let wire_res = parse_image_to_wire(pid7, ep3, &buf, &mut wire_buf);
         assert!(wire_res.is_ok(), "parse_image_to_wire overflowed 8 KiB buf");
 
         match res {

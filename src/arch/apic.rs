@@ -8,7 +8,7 @@
 use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, Ordering};
-use halos_rt::FrameAllocator;
+use halos_kmem::FrameAllocator;
 use x86_64::registers::model_specific::Msr;
 
 use crate::arch::IrqSavedGuard;

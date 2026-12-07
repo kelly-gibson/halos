@@ -206,7 +206,7 @@ Every HALOS v0.6.0 binary embeds a `.note.halos` `PT_NOTE` section (`owner = b"H
 | :--- | :---: | :---: | :--- | :--- |
 | `EndpointSend` | `0x00` | Stackful or Stackless | `(ep_slot, msg_ptr, msg_len, msg_tag, cap_xfer_ptr_or_0, flags)` | Non-blocking enqueue or direct rendezvous copy (`0..=64 KiB`). |
 | `EndpointRecv` | `0x01` | Stackful (`Blocking`/`NonBlocking`); Stackless (`NonBlocking` ONLY) | `(ep_slot, dst_ptr, dst_cap, recv_mode, out_meta_ptr, 0)` | Pop message + write kernel-stamped 40-byte `RecvMeta`. |
-| `CapInvoke` | `0x02` | Stackful or Stackless | `(cap_slot, sub_op, a0, a1, a2, a3)` | Type-checked operation (`0x01..=0x06` Core/IPC, `0x10..=0x19` I/O & `IoQueue`, `0x20..=0x21` HTrace, `0x25` VFS, `0x30` Shutdown; `SENTINEL-SPEC` Table 5.2b). |
+| `CapInvoke` | `0x02` | Stackful or Stackless | `(cap_slot, sub_op, a0, a1, a2, a3)` | Type-checked operation (`0x01..=0x07` Core/Discovery, `0x10..=0x19` I/O & `IoQueue`, `0x20..=0x21` HTrace, `0x25` VFS, `0x30` Shutdown; `SENTINEL-SPEC` Table 5.2b). |
 | `Trace` | `0x03` | Stackful or Stackless | `(trace_rec_ptr, trace_rec_len, 0, 0, 0, 0)` | Emit structured Ring-3 USDT audit/telemetry event. |
 | `Yield` | `0x04` | **Stackful ONLY** | `(0, 0, 0, 0, 0, 0)` | Rotate caller to tail of its priority FIFO (`InvalidState` if `StacklessPolling`). |
 | `PollPark` | `0x05` | **Stackless ONLY** | `(next_state, wait_ep_mask, arena_bump_off, 0, 0, 0)` | Scrub + unmap `CorePollStack` and park in `QuiescentAwait`. |
@@ -257,8 +257,8 @@ pub struct RecvMeta {
     pub sender_epoch: NonZeroEpoch,  // 16..24 (`NonZeroU64`) — Stamped by Ring 0 from sender's generation
     pub tag: u32,                    // 24..28 — Out-of-band message type tag from sender `R10`
     pub len: u32,                    // 28..32 — Exact payload byte length (`0..=65536`)
-    pub flags: RecvFlags,            // 32..36 — Tier & lease flags (`RecvFlags(u32)`)
-    pub leased_cap_slot: u32,        // 36..40 — Installed `CapSlot` if `LEASE_ATTACHED`, else `u32::MAX`
+    pub flags: RecvFlags,            // 32..36 — Tier & lease flags (`LEASE_ATTACHED` iff `LeaseUntilReply`)
+    pub leased_cap_slot: u32,        // 36..40 — Installed `CapSlot` (`0..64`) for any `CapTransfer`, else `u32::MAX`
 }
 const _: () = assert!(core::mem::size_of::<RecvMeta>() == 40);
 ```

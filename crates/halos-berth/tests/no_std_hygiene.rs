@@ -58,23 +58,29 @@ fn build_minimal_stack_elf() -> [u8; 0x1040] {
 #[test]
 fn no_std_parse_and_wire_roundtrip() {
     assert_eq!(DEFAULT_STACK_SIZE, 64 * 1024);
-    assert_eq!(USER_VA_LIMIT, 0x0000_7FFF_FFFF_F000);
+    assert_eq!(USER_VA_LIMIT, 0x0000_7F80_0000_0000);
     assert_eq!(decode_perms(0x5), Ok(SegmentPerms::ReadExecute));
     assert_eq!(decode_perms(0x7), Err(ParseError::MalformedSegments));
     assert_eq!(synthesized_regions(ProgramAbi::SystemVAmd64, false), 3);
 
     let img = build_minimal_stack_elf();
-    let pid = ProcessId(9);
-    let epoch = Epoch(2);
+    let pid = ProcessId::new(9).unwrap();
+    let epoch = Epoch::new(2).unwrap();
 
     let manifest = parse_elf64(pid, epoch, &img).expect("no_std parse_elf64");
     assert_eq!(manifest.abi, ProgramAbi::SystemVAmd64);
     assert_eq!(manifest.entry_point, 0x0040_1000);
+    assert_eq!(manifest.load_bias, 0);
     assert_eq!(manifest.segment_count, 1);
     assert_eq!(manifest.stack, StackRequest { size: DEFAULT_STACK_SIZE });
 
     // Verify in-place parse_elf64_into overwrites stale state identically.
-    let mut reused = ManifestBuf::new(ProcessId(99), Epoch(99), ProgramAbi::SystemVAmd64, 0xDEAD);
+    let mut reused = ManifestBuf::new(
+        ProcessId::new(99).unwrap(),
+        Epoch::new(99).unwrap(),
+        ProgramAbi::SystemVAmd64,
+        0xDEAD,
+    );
     reused.push_segment(Segment::EMPTY).unwrap();
     reused.push_relocation(Relocation::EMPTY).unwrap();
     parse_elf64_into(pid, epoch, &img, &mut reused).expect("in-place parse_elf64_into");

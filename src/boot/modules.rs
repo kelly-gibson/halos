@@ -12,16 +12,17 @@
 
 use halos_abi::{
     BUNDLE_HEADER_SIZE, BUNDLE_NAME_SIZE, BundleError, BundleKind, BundleView, MAX_BUNDLE_ENTRIES,
-    parse_bundle_header,
+    ModuleId, NonZeroEpoch, parse_bundle_header,
 };
+use halos_cap::{BootImageHandle, BootImageTag, TableMinter};
+use halos_kmem::OnceInit;
 use halos_sign::{
     SIG_TRAILER_MAGIC, SignError, has_sig_trailer, verify_bundle_digests, verify_signed_bundle,
 };
-use spin::Once;
 
 pub use halos_sign::ct_eq_32;
 
-use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
+use crate::arch::paging::{direct_map_limit, phys_to_virt};
 use crate::boot::boot_info::BootInfo;
 
 /// Default HALOS v0.5.0 qualification release verifying key (RFC 8032 §7.1 Test-1
@@ -121,8 +122,10 @@ pub fn verify_bundle_blake3(view: &BundleView<'_>) -> Result<(), BootModuleError
 /// One verified immutable boot-module entry registered in [`BootModuleRegistry`].
 #[derive(Copy, Clone, Debug)]
 pub struct BootModuleRecord {
-    /// Non-zero stable module identifier (`1..=MAX_BUNDLE_ENTRIES`) bound to `CAP_IMAGE_READ`.
-    pub module_id: u64,
+    /// Non-zero stable module identifier (`1..=MAX_BUNDLE_ENTRIES`).
+    pub module_id: ModuleId,
+    /// Unforgeable generational Ring-0 boot-image handle minted by [`BootModuleRegistry`].
+    pub handle: BootImageHandle,
     pub name: [u8; BUNDLE_NAME_SIZE],
     pub name_len: usize,
     pub kind: BundleKind,
@@ -140,10 +143,10 @@ impl BootModuleRecord {
 
 /// Immutable registry of BLAKE3-verified (and optionally Ed25519-signed)
 /// `HALOS_BUNDLE` boot modules.
-#[derive(Copy, Clone, Debug)]
 pub struct BootModuleRegistry {
     records: [Option<BootModuleRecord>; MAX_BUNDLE_ENTRIES],
     count: usize,
+    minter: TableMinter<BootImageTag>,
     /// `true` iff the loaded bundle carried a verified RFC 8032 Ed25519 `HLOSSIG1` trailer.
     pub signed: bool,
     /// 32-byte compressed Ed25519 signer public key when [`Self::signed`] is `true`.
@@ -157,6 +160,7 @@ impl BootModuleRegistry {
         Self {
             records: [None; MAX_BUNDLE_ENTRIES],
             count: 0,
+            minter: TableMinter::new(),
             signed: false,
             signer_pubkey: None,
         }
@@ -216,8 +220,12 @@ impl BootModuleRegistry {
         for (idx, entry) in view.entries().iter().enumerate() {
             let name_str = entry.name_str()?;
             let data = view.entry_data(entry);
+            let module_id = ModuleId::new((idx as u32) + 1)
+                .expect("1-based boot module id must be non-zero");
+            let handle = reg.minter.mint(idx as u16, NonZeroEpoch::INITIAL);
             reg.records[idx] = Some(BootModuleRecord {
-                module_id: (idx as u64) + 1,
+                module_id,
+                handle,
                 name: entry.name,
                 name_len: name_str.len(),
                 kind: entry.kind,
@@ -260,7 +268,7 @@ impl BootModuleRegistry {
             .phys_start
             .checked_add(first.len)
             .ok_or(BootModuleError::OutOfDirectMap(first.phys_start))?;
-        if end > DIRECT_MAP_LIMIT {
+        if end > direct_map_limit() {
             return Err(BootModuleError::OutOfDirectMap(first.phys_start));
         }
         let len_usize = usize::try_from(first.len)
@@ -284,17 +292,26 @@ impl BootModuleRegistry {
         self.count == 0
     }
 
-    /// Look up a module record by its 1-based `module_id`.
+    /// Look up a module record by its 1-based non-zero `module_id`.
     #[inline]
-    pub fn get(&self, module_id: u64) -> Option<&BootModuleRecord> {
-        if module_id == 0 {
-            return None;
-        }
-        let idx = usize::try_from(module_id - 1).ok()?;
+    pub fn get(&self, module_id: ModuleId) -> Option<&BootModuleRecord> {
+        let idx = (module_id.get() - 1) as usize;
         if idx >= self.count {
             return None;
         }
         self.records[idx].as_ref()
+    }
+
+    /// Look up a module record by its unforgeable [`BootImageHandle`].
+    #[inline]
+    pub fn get_by_handle(&self, handle: BootImageHandle) -> Option<&BootModuleRecord> {
+        let idx = handle.slot_index();
+        if idx >= self.count {
+            return None;
+        }
+        self.records[idx]
+            .as_ref()
+            .filter(|rec| rec.handle == handle)
     }
 
     /// Look up a module record by exact UTF-8 name.
@@ -307,10 +324,30 @@ impl BootModuleRegistry {
 
     /// Return a bounded slice `[offset..offset + actual_len)` of `module_id`'s
     /// immutable bytes, clamping `actual_len = dst_len.min(remaining)`.
-    ///
-    /// Returns `None` if `module_id` does not exist or `offset > bytes.len()`.
-    pub fn read_slice(&self, module_id: u64, offset: u64, dst_len: usize) -> Option<&'static [u8]> {
+    pub fn read_slice(
+        &self,
+        module_id: ModuleId,
+        offset: u64,
+        dst_len: usize,
+    ) -> Option<&'static [u8]> {
         let rec = self.get(module_id)?;
+        Self::slice_record(rec, offset, dst_len)
+    }
+
+    /// Return a bounded slice `[offset..offset + actual_len)` of `handle`'s
+    /// immutable bytes, clamping `actual_len = dst_len.min(remaining)`.
+    pub fn read_slice_by_handle(
+        &self,
+        handle: BootImageHandle,
+        offset: u64,
+        dst_len: usize,
+    ) -> Option<&'static [u8]> {
+        let rec = self.get_by_handle(handle)?;
+        Self::slice_record(rec, offset, dst_len)
+    }
+
+    #[inline]
+    fn slice_record(rec: &BootModuleRecord, offset: u64, dst_len: usize) -> Option<&'static [u8]> {
         let off = usize::try_from(offset).ok()?;
         if off > rec.bytes.len() {
             return None;
@@ -321,16 +358,22 @@ impl BootModuleRegistry {
     }
 }
 
-static BOOT_MODULES: Once<BootModuleRegistry> = Once::new();
+static BOOT_MODULES: OnceInit<BootModuleRegistry> = OnceInit::new();
 
 /// Parse, BLAKE3-verify, and publish the immutable global [`BootModuleRegistry`] once at boot.
 pub fn init_boot_modules(boot: &BootInfo) -> Result<&'static BootModuleRegistry, BootModuleError> {
+    if let Some(existing) = BOOT_MODULES.get() {
+        return Ok(existing);
+    }
     let reg = BootModuleRegistry::load_from_boot_info(boot)?;
-    Ok(BOOT_MODULES.call_once(|| reg))
+    Ok(match BOOT_MODULES.try_init(reg) {
+        Ok(r) => r,
+        Err(_) => BOOT_MODULES.get().expect("OnceInit already initialized"),
+    })
 }
 
 /// Access the globally published immutable [`BootModuleRegistry`], if initialized.
 #[inline]
 pub fn boot_modules() -> Option<&'static BootModuleRegistry> {
-    BOOT_MODULES.r#try()
+    BOOT_MODULES.get()
 }

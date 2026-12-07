@@ -20,7 +20,7 @@ use core::pin::pin;
 
 use halos_abi::{CapSlot, FrameHeader, HandleKind, ProcessId, StartRecord, TraceLevel, TraceRecord};
 use halos_rt::{
-    Reactor, SingleThreadStatic, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
+    ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
     parse_start_record, read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace,
     syscall_send, syscall_trace, syscall_yield,
 };
@@ -45,10 +45,10 @@ const TRACE_RUNE_SL_RESUMED: u32 = 0xA103;
 const ROOT_FRAME_BYTES: usize = 32;
 const MAX_UNIT_BYTES: usize = 8_192;
 
-static UNIT_BUF: SingleThreadStatic<[u8; MAX_UNIT_BYTES]> =
-    SingleThreadStatic::new([0u8; MAX_UNIT_BYTES]);
-static RX_BUF: SingleThreadStatic<[u8; 64]> = SingleThreadStatic::new([0u8; 64]);
-static TX_BUF: SingleThreadStatic<[u8; 32]> = SingleThreadStatic::new([0u8; 32]);
+static UNIT_BUF: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
+    ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
+static RX_BUF: ClaimOnceStatic<[u8; 64]> = ClaimOnceStatic::new([0u8; 64]);
+static TX_BUF: ClaimOnceStatic<[u8; 32]> = ClaimOnceStatic::new([0u8; 32]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -161,22 +161,23 @@ extern "C" fn rune_stackless_main(
     };
 
     let poller = SyscallEndpointPoller;
-    let rx_buf = unsafe { RX_BUF.get_mut() };
-    let tx_buf = unsafe { TX_BUF.get_mut() };
-    let unit_buf = unsafe { UNIT_BUF.get_mut() };
+    let rx_buf = RX_BUF.claim_or_abort().into_mut();
+    let tx_buf = TX_BUF.claim_or_abort().into_mut();
+    let unit_buf = UNIT_BUF.claim_or_abort().into_mut();
     let heap_start = validated.heap_start().as_usize() as u64;
 
     let task = pin!(async move {
-        let _ = syscall_trace(
+        let _ = syscall_trace(&TraceRecord::new(
             TRACE_RUNE_SL_READY,
             TraceLevel::Info,
+            0,
             &[
                 entry_ep.0 as u64,
                 reply_ep.0 as u64,
                 heap_start,
                 unsafe { (*frame_ptr).state as u64 },
             ],
-        );
+        ));
 
         loop {
             let Ok((tag, len)) = endpoint_recv(&poller, entry_ep, rx_buf).await else {
@@ -194,13 +195,13 @@ extern "C" fn rune_stackless_main(
             let unit_slot = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
             let Ok(unit_len) = read_image_cap(CapSlot(unit_slot), unit_buf) else {
                 let n = encode_reply(tx_buf, 1, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 continue;
             };
 
             let Ok(unit) = Unit::parse(&unit_buf[..unit_len]) else {
                 let n = encode_reply(tx_buf, 2, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 continue;
             };
             if unit.kind() != UnitKind::SentinelProcStackless
@@ -208,7 +209,7 @@ extern "C" fn rune_stackless_main(
                 || (frame_size as usize) < ROOT_FRAME_BYTES
             {
                 let n = encode_reply(tx_buf, 3, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 continue;
             }
 
@@ -230,16 +231,17 @@ extern "C" fn rune_stackless_main(
                     // Restore original constructor frame_size in FrameHeader.size if shrunk.
                     frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
 
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_RUNE_SL_DONE,
                         TraceLevel::Info,
+                        0,
                         &[
                             status_code as u64,
                             final_state as u64,
                             suspend_count as u64,
                             final_result as u64,
                         ],
-                    );
+                    ));
 
                     let n = encode_reply(
                         tx_buf,
@@ -249,7 +251,7 @@ extern "C" fn rune_stackless_main(
                         frame_size,
                         final_result,
                     );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 }
                 RUNE_STEP_ONCE_TAG => {
                     // M5 step-once: run EXACTLY ONE `poll_sentinelproc` step against the live
@@ -276,16 +278,17 @@ extern "C" fn rune_stackless_main(
                         };
                     frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
 
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_RUNE_SL_STEPPED,
                         TraceLevel::Info,
+                        0,
                         &[
                             status_code as u64,
                             initial_state as u64,
                             new_state as u64,
                             heap_start,
                         ],
-                    );
+                    ));
 
                     let n = encode_reply(
                         tx_buf,
@@ -295,7 +298,7 @@ extern "C" fn rune_stackless_main(
                         suspends,
                         result,
                     );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 }
                 RUNE_RESUME_TO_DONE_TAG => {
                     // M5 resume-to-done: record rehydrated `initial_state` (WITHOUT resetting!)
@@ -312,16 +315,17 @@ extern "C" fn rune_stackless_main(
                         poll_to_completion(&unit, frame_slice);
                     frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
 
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_RUNE_SL_RESUMED,
                         TraceLevel::Info,
+                        0,
                         &[
                             initial_state as u64,
                             final_state as u64,
                             remaining_suspends as u64,
                             final_result as u64,
                         ],
-                    );
+                    ));
 
                     let n = encode_reply(
                         tx_buf,
@@ -331,7 +335,7 @@ extern "C" fn rune_stackless_main(
                         remaining_suspends,
                         final_result,
                     );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n]);
+                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
                 }
                 _ => {}
             }

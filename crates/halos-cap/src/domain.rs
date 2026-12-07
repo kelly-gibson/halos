@@ -1,49 +1,40 @@
-//! Hardened zero-allocation delegation & iterative BFS subtree revocation tree.
+//! Live authoritative Ring-0 [`DomainTable`], `DomainPolicy` ceiling
+//! enforcement, monotonic child derivation, and bounded iterative BFS
+//! `revoke_subtree` (`HALOS-MEMORY-SPEC-v0_6_0.md §5.4`, `SENTINEL-SPEC §3.3`,
+//! `ARCH-QA-LOG QA-003`).
 //!
-//! Manages a fixed-capacity (`MAX_CAP_DOMAINS = 64`) hierarchy of capability
-//! domains (`SENTINEL-SPEC §4.1, §7`) with:
-//! - **Generational slot reuse:** revoked slots are reclaimed immediately while
-//!   advancing monotonic generation epochs via [`Epoch::checked_next()`] (never
-//!   `saturating_add` or unchecked addition), eliminating permanent slot leaks
-//!   while rejecting stale handles even after slot recycling.
-//! - **Strict monotonic rights attenuation:** child domains may only hold a
-//!   subset (`requested.is_subset_of(parent)`) of their parent's [`CapClass`].
-//! - **Atomic bounded iterative BFS revocation:** uses a fixed stack buffer
-//!   `[usize; MAX_CAP_DOMAINS]` with visited tracking and explicit overflow
-//!   protection to revoke a domain and all descendants in one bounded pass
-//!   while preserving parent and sibling domains untouched.
+//! Permanently retires v0.5.0's dead `CapDomainTable` sidecar.
 
-use halos_abi::{Capability, DomainId, Epoch};
+use halos_abi::{DomainId, DomainPolicy, NonZeroEpoch, RightsAttenuation};
 
 use crate::error::CapError;
-use crate::token::{AuthorityGrant, CapAuthority, CapClass};
+use crate::grant::KernelCap;
+use crate::handle::{DomainHandle, GenHandle};
 
-/// Maximum number of concurrently active delegation domains in a
-/// [`CapDomainTable`].
-pub const MAX_CAP_DOMAINS: usize = 64;
+/// Maximum number of concurrently active failure domains in [`DomainTable`].
+pub const MAX_DOMAINS: usize = 64;
 
-/// One slot in a [`CapDomainTable`].
-///
-/// `epoch` persists across revocation and slot reuse so stale generation
-/// references never alias a newly allocated domain.
+/// One generational slot in [`DomainTable`] (`HALOS-MEMORY-SPEC §5.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct DomainSlot {
-    pub id: DomainId,
-    pub parent: Option<DomainId>,
-    pub parent_epoch: Option<Epoch>,
-    pub rights: CapClass,
-    pub epoch: Epoch,
+    pub id: Option<DomainId>,
+    pub epoch: NonZeroEpoch,
     pub active: bool,
+    pub parent: Option<DomainHandle>,
+    pub policy: DomainPolicy,
+    /// Active physical memory frames (UserRam + PageTable + DmaPinned) currently
+    /// charged against `policy.max_memory_frames`.
+    pub used_memory_frames: u32,
 }
 
 impl DomainSlot {
     const EMPTY: Self = Self {
-        id: DomainId(0),
-        parent: None,
-        parent_epoch: None,
-        rights: CapClass::NONE,
-        epoch: Epoch::INITIAL,
+        id: None,
+        epoch: NonZeroEpoch::INITIAL,
         active: false,
+        parent: None,
+        policy: DomainPolicy::NONE,
+        used_memory_frames: 0,
     };
 }
 
@@ -53,42 +44,46 @@ impl Default for DomainSlot {
     }
 }
 
-/// Fixed-capacity, zero-allocation capability delegation and revocation table.
+/// Authoritative Ring-0 failure-domain hierarchy and privilege ceiling table
+/// (`MAX_DOMAINS = 64`).
+///
+/// Sole minter of [`DomainHandle`] across the entire OS (`QA-003`).
 #[derive(Clone, Debug)]
-pub struct CapDomainTable {
-    slots: [DomainSlot; MAX_CAP_DOMAINS],
+pub struct DomainTable {
+    slots: [DomainSlot; MAX_DOMAINS],
     count: usize,
-    next_epoch: Epoch,
+    next_epoch: NonZeroEpoch,
 }
 
-impl Default for CapDomainTable {
+impl Default for DomainTable {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CapDomainTable {
-    /// Construct an empty [`CapDomainTable`] starting at [`Epoch::INITIAL`].
+impl DomainTable {
+    /// Construct an empty [`DomainTable`] starting at `Epoch::INITIAL` (`1`).
     #[inline]
     pub const fn new() -> Self {
-        Self::with_initial_epoch(Epoch::INITIAL)
+        Self::with_initial_epoch(NonZeroEpoch::INITIAL)
     }
 
-    /// Construct an empty [`CapDomainTable`] seeded with an explicit starting
-    /// monotonic epoch counter.
+    /// Construct an empty [`DomainTable`] seeded with an explicit starting
+    /// monotonic 64-bit `NonZeroEpoch` (useful for testing `2^32` boundary
+    /// crossings with zero 32-bit truncation).
     #[inline]
-    pub const fn with_initial_epoch(initial_epoch: Epoch) -> Self {
+    pub const fn with_initial_epoch(initial_epoch: NonZeroEpoch) -> Self {
         Self {
-            slots: [DomainSlot::EMPTY; MAX_CAP_DOMAINS],
+            slots: [DomainSlot::EMPTY; MAX_DOMAINS],
             count: 0,
             next_epoch: initial_epoch,
         }
     }
 
-    /// Maximum number of active domains supported concurrently.
+    /// Static domain slot capacity (`MAX_DOMAINS = 64`).
     #[inline]
     pub const fn capacity() -> usize {
-        MAX_CAP_DOMAINS
+        MAX_DOMAINS
     }
 
     /// Number of currently active domains.
@@ -103,223 +98,303 @@ impl CapDomainTable {
         self.count == 0
     }
 
-    /// Current monotonic table epoch high-water mark.
+    /// Current monotonic 64-bit epoch high-water mark.
     #[inline]
-    pub const fn current_epoch(&self) -> Epoch {
+    pub const fn current_epoch(&self) -> NonZeroEpoch {
         self.next_epoch
     }
 
-    /// Look up an active domain slot by [`DomainId`].
-    pub fn find(&self, id: DomainId) -> Option<&DomainSlot> {
-        self.slots.iter().find(|slot| slot.active && slot.id == id)
-    }
-
-    /// Register a new root delegation domain with the given initial `rights`.
+    /// $O(1)$ liveness check called on EVERY capability use (`HALOS-MEMORY §5.4`).
     ///
-    /// Allocates a free (or previously recycled) slot and issues a strictly
-    /// fresh [`Epoch`] via [`Epoch::checked_next()`].
-    pub fn register_root(&mut self, id: DomainId, rights: CapClass) -> Result<Epoch, CapError> {
-        if self.find(id).is_some() {
-            return Err(CapError::DomainAlreadyExists);
+    /// Performs full 64-bit `NonZeroEpoch` comparison (`slot.active &&
+    /// slot.epoch == handle.epoch()`).
+    #[inline]
+    pub fn is_live(&self, handle: DomainHandle) -> bool {
+        let idx = handle.slot_index();
+        if idx >= MAX_DOMAINS {
+            return false;
         }
-        let idx = self
-            .slots
-            .iter()
-            .position(|slot| !slot.active)
-            .ok_or(CapError::DomainTableFull)?;
-
-        let new_epoch = self
-            .next_epoch
-            .checked_next()
-            .ok_or(CapError::EpochExhausted)?;
-        // Also ensure the slot's own generation never wraps.
-        if self.slots[idx].epoch.checked_next().is_none() {
-            return Err(CapError::EpochExhausted);
-        }
-
-        self.next_epoch = new_epoch;
-        self.slots[idx] = DomainSlot {
-            id,
-            parent: None,
-            parent_epoch: None,
-            rights,
-            epoch: new_epoch,
-            active: true,
-        };
-        self.count += 1;
-        Ok(new_epoch)
+        let slot = &self.slots[idx];
+        slot.active && slot.epoch == handle.epoch()
     }
 
-    /// Derive a child domain from an active `parent_id` with strictly
-    /// monotonic rights attenuation (`requested_rights.is_subset_of(parent.rights)`).
-    ///
-    /// Fails with:
-    /// - [`CapError::DomainNotFound`] if `parent_id` is not active.
-    /// - [`CapError::DomainAlreadyExists`] if `child_id` is already active (including `child_id == parent_id`).
-    /// - [`CapError::RightsEscalation`] if `requested_rights` is not a subset of the parent's rights.
-    /// - [`CapError::DomainTableFull`] if all `MAX_CAP_DOMAINS` slots are active.
-    /// - [`CapError::EpochExhausted`] if `checked_next()` overflows `u64::MAX`.
-    pub fn derive_child(
-        &mut self,
-        parent_id: DomainId,
-        child_id: DomainId,
-        requested_rights: CapClass,
-    ) -> Result<Epoch, CapError> {
-        let parent = self.find(parent_id).ok_or(CapError::DomainNotFound)?;
-        let parent_rights = parent.rights;
-        let parent_epoch = parent.epoch;
-
-        if self.find(child_id).is_some() {
-            return Err(CapError::DomainAlreadyExists);
+    /// Look up an active [`DomainHandle`] by its [`DomainId`].
+    pub fn lookup_by_id(&self, id: DomainId) -> Option<DomainHandle> {
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.active && slot.id == Some(id) {
+                return Some(GenHandle::mint_internal(idx as u16, slot.epoch));
+            }
         }
-        if !requested_rights.is_subset_of(parent_rights) {
-            return Err(CapError::RightsEscalation);
-        }
-
-        let idx = self
-            .slots
-            .iter()
-            .position(|slot| !slot.active)
-            .ok_or(CapError::DomainTableFull)?;
-
-        let new_epoch = self
-            .next_epoch
-            .checked_next()
-            .ok_or(CapError::EpochExhausted)?;
-        if self.slots[idx].epoch.checked_next().is_none() {
-            return Err(CapError::EpochExhausted);
-        }
-
-        self.next_epoch = new_epoch;
-        self.slots[idx] = DomainSlot {
-            id: child_id,
-            parent: Some(parent_id),
-            parent_epoch: Some(parent_epoch),
-            rights: requested_rights,
-            epoch: new_epoch,
-            active: true,
-        };
-        self.count += 1;
-        Ok(new_epoch)
+        None
     }
 
-    /// Verify that `domain_id` is active at `cap_epoch` and grants `required_rights`.
-    pub fn check_access(
-        &self,
-        domain_id: DomainId,
-        required_rights: CapClass,
-        cap_epoch: Epoch,
-    ) -> Result<(), CapError> {
-        let domain = self.find(domain_id).ok_or(CapError::DomainNotFound)?;
-        if domain.epoch != cap_epoch {
-            return Err(CapError::StaleEpoch);
+    /// Read the immutable [`DomainPolicy`] of a live [`DomainHandle`].
+    #[inline]
+    pub fn policy_of(&self, handle: DomainHandle) -> Result<DomainPolicy, CapError> {
+        if !self.is_live(handle) {
+            return Err(CapError::DomainRevoked);
         }
-        if !required_rights.is_subset_of(domain.rights) {
-            return Err(CapError::InsufficientRights);
+        Ok(self.slots[handle.slot_index()].policy)
+    }
+
+    /// Read the [`DomainId`] of a live [`DomainHandle`].
+    #[inline]
+    pub fn domain_id_of(&self, handle: DomainHandle) -> Result<DomainId, CapError> {
+        if !self.is_live(handle) {
+            return Err(CapError::DomainRevoked);
         }
+        self.slots[handle.slot_index()]
+            .id
+            .ok_or(CapError::DomainNotFound)
+    }
+
+    /// Inspect a live [`DomainSlot`] by [`DomainHandle`].
+    #[inline]
+    pub fn get(&self, handle: DomainHandle) -> Option<&DomainSlot> {
+        if self.is_live(handle) {
+            Some(&self.slots[handle.slot_index()])
+        } else {
+            None
+        }
+    }
+
+    /// Read the active physical frame count currently charged to a live domain.
+    #[inline]
+    pub fn used_memory_frames(&self, handle: DomainHandle) -> Result<u32, CapError> {
+        if !self.is_live(handle) {
+            return Err(CapError::DomainRevoked);
+        }
+        Ok(self.slots[handle.slot_index()].used_memory_frames)
+    }
+
+    /// Charge `count` physical frames (UserRam, PageTable, or DmaPinned) against
+    /// `handle`'s `DomainPolicy.max_memory_frames` ceiling, failing closed with
+    /// [`CapError::MemoryBudgetExceeded`] (`SyscallStatus::OutOfMemory`) if
+    /// `used + count > policy.max_memory_frames` or on `u32` overflow.
+    #[inline]
+    pub fn charge_frames(&mut self, handle: DomainHandle, count: u32) -> Result<(), CapError> {
+        if !self.is_live(handle) {
+            return Err(CapError::DomainRevoked);
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let slot = &mut self.slots[handle.slot_index()];
+        let next = slot
+            .used_memory_frames
+            .checked_add(count)
+            .ok_or(CapError::MemoryBudgetExceeded)?;
+        if next > slot.policy.max_memory_frames {
+            return Err(CapError::MemoryBudgetExceeded);
+        }
+        slot.used_memory_frames = next;
         Ok(())
     }
 
-    /// Validate a [`Capability`] authority token against both [`CapAuthority`]
-    /// and an active delegation domain in this table.
+    /// Credit `count` reclaimed physical frames back to `handle`.
     ///
-    /// Enforces that the token is authentic, matches `domain_id` and its live
-    /// epoch, covers `required_rights`, and does not exceed the domain's ceiling.
-    pub fn validate_domain_cap(
-        &self,
-        authority: &CapAuthority,
-        cap: Capability,
-        domain_id: DomainId,
-        required_rights: CapClass,
-    ) -> Result<AuthorityGrant, CapError> {
-        let domain = self.find(domain_id).ok_or(CapError::DomainNotFound)?;
-        let grant =
-            authority.validate_authority(cap, domain_id.0, domain.epoch, required_rights)?;
-        if !grant.class.is_subset_of(domain.rights) {
-            return Err(CapError::InsufficientRights);
+    /// Safely a no-op if `handle` has already been revoked (since `revoke_subtree`
+    /// resets `used_memory_frames` to `0` upon teardown).
+    #[inline]
+    pub fn credit_frames(&mut self, handle: DomainHandle, count: u32) {
+        if count == 0 || !self.is_live(handle) {
+            return;
         }
-        Ok(grant)
+        let slot = &mut self.slots[handle.slot_index()];
+        slot.used_memory_frames = slot.used_memory_frames.saturating_sub(count);
     }
 
-    /// Atomically revoke `root_id` and its entire descendant subtree using a
-    /// zero-allocation iterative BFS over a fixed stack buffer
-    /// `[usize; MAX_CAP_DOMAINS]`.
+    /// Create a top-level root domain with the given [`DomainPolicy`] ceiling.
+    pub fn create_root(
+        &mut self,
+        id: DomainId,
+        policy: DomainPolicy,
+    ) -> Result<DomainHandle, CapError> {
+        if !policy.is_well_formed() {
+            return Err(CapError::InvalidRights);
+        }
+        if self.lookup_by_id(id).is_some() {
+            return Err(CapError::DomainAlreadyExists);
+        }
+        let idx = self
+            .slots
+            .iter()
+            .position(|slot| !slot.active)
+            .ok_or(CapError::DomainTableFull)?;
+
+        let new_epoch = self
+            .next_epoch
+            .checked_next()
+            .ok_or(CapError::EpochExhausted)?;
+
+        self.next_epoch = new_epoch;
+        self.slots[idx] = DomainSlot {
+            id: Some(id),
+            epoch: new_epoch,
+            active: true,
+            parent: None,
+            policy,
+            used_memory_frames: 0,
+        };
+        self.count += 1;
+        Ok(GenHandle::mint_internal(idx as u16, new_epoch))
+    }
+
+    /// Derive a child domain from a live `parent` handle with strictly
+    /// monotonic policy attenuation (`requested_policy.is_subset_of(&parent.policy)`).
+    pub fn create_child(
+        &mut self,
+        parent: DomainHandle,
+        child_id: DomainId,
+        requested_policy: DomainPolicy,
+    ) -> Result<DomainHandle, CapError> {
+        if !requested_policy.is_well_formed() {
+            return Err(CapError::InvalidRights);
+        }
+        let parent_policy = self.policy_of(parent)?;
+        if self.lookup_by_id(child_id).is_some() {
+            return Err(CapError::DomainAlreadyExists);
+        }
+        if !requested_policy.is_subset_of(&parent_policy) {
+            return Err(CapError::RightsEscalation);
+        }
+        let idx = self
+            .slots
+            .iter()
+            .position(|slot| !slot.active)
+            .ok_or(CapError::DomainTableFull)?;
+
+        let new_epoch = self
+            .next_epoch
+            .checked_next()
+            .ok_or(CapError::EpochExhausted)?;
+
+        self.next_epoch = new_epoch;
+        self.slots[idx] = DomainSlot {
+            id: Some(child_id),
+            epoch: new_epoch,
+            active: true,
+            parent: Some(parent),
+            policy: requested_policy,
+            used_memory_frames: 0,
+        };
+        self.count += 1;
+        Ok(GenHandle::mint_internal(idx as u16, new_epoch))
+    }
+
+    /// Enforce point (a) of the Two-Point Domain Ceiling Contract: verify that
+    /// `target_domain` is live AND its [`DomainPolicy`] ceiling allows holding
+    /// `cap` (`HALOS-MEMORY-SPEC §5.4`, `SENTINEL-SPEC §3.3`).
     ///
-    /// Revoked slots are reclaimed immediately for generational reuse while
-    /// advancing their epochs via [`Epoch::checked_next()`]. Parent and sibling
-    /// domains are preserved untouched.
+    /// Blocks even a Byzantine `sentinel-core` attempting to install
+    /// `CONSTRUCT`, `PROC_LIFECYCLE`, `DeviceIo`, `IoQueue`, `Trace`,
+    /// `VfsMount`, or `SystemShutdown` into `DomainPolicy::BERTH_ZERO_PRIVILEGE`.
+    #[inline]
+    pub fn check_install_allowed(
+        &self,
+        target_domain: DomainHandle,
+        cap: &KernelCap,
+    ) -> Result<(), CapError> {
+        if !self.is_live(target_domain) {
+            return Err(CapError::DomainRevoked);
+        }
+        let slot = &self.slots[target_domain.slot_index()];
+        let target_id = slot.id.ok_or(CapError::DomainNotFound)?;
+        cap.check_domain_ceiling(target_id, &slot.policy)
+    }
+
+    /// Validate a move-with-attenuation against `target_domain`'s ceiling
+    /// without mutating `cap`.
+    #[inline]
+    pub(crate) fn check_move_allowed(
+        &self,
+        target_domain: DomainHandle,
+        cap: &KernelCap,
+        attenuate_rights: RightsAttenuation,
+    ) -> Result<(), CapError> {
+        if !self.is_live(target_domain) {
+            return Err(CapError::DomainRevoked);
+        }
+        let slot = &self.slots[target_domain.slot_index()];
+        let target_id = slot.id.ok_or(CapError::DomainNotFound)?;
+        cap.check_domain_ceiling_after_move_attenuation(target_id, &slot.policy, attenuate_rights)
+    }
+
+    /// Atomically revoke `root` and its entire descendant subtree using a
+    /// bounded zero-allocation iterative BFS over `[u16; MAX_DOMAINS]`.
     ///
-    /// Writes the revoked [`DomainId`]s into `revoked_out[..count]` in BFS
+    /// Advances `epoch` via `checked_next()` and sets `active = false` across
+    /// `root` and all descendants while preserving parent and sibling domains
+    /// untouched. Because every capability in every `CSpace` checks
+    /// `domain_table.is_live(entry.grant_domain)`, any capability originated by
+    /// a revoked domain — even if delegated into a surviving domain — becomes
+    /// unusable in $O(1)$ immediately (`RevokedImpliesUnusable`).
+    ///
+    /// Writes the revoked [`DomainHandle`]s into `revoked_out[..count]` in BFS
     /// discovery order and returns `Ok(count)`.
     pub fn revoke_subtree(
         &mut self,
-        root_id: DomainId,
-        revoked_out: &mut [DomainId; MAX_CAP_DOMAINS],
+        root: DomainHandle,
+        revoked_out: &mut [Option<DomainHandle>; MAX_DOMAINS],
     ) -> Result<usize, CapError> {
-        let root_idx = self
-            .slots
-            .iter()
-            .position(|slot| slot.active && slot.id == root_id)
-            .ok_or(CapError::DomainNotFound)?;
+        if !self.is_live(root) {
+            return Err(CapError::DomainNotFound);
+        }
+        let root_idx = root.slot();
 
-        // Phase 1: Read-only bounded BFS discovery into a fixed stack buffer.
-        let mut queue = [0usize; MAX_CAP_DOMAINS];
-        let mut visited = [false; MAX_CAP_DOMAINS];
+        // Phase 1: Read-only bounded iterative BFS discovery.
+        let mut queue = [0u16; MAX_DOMAINS];
+        let mut visited = [false; MAX_DOMAINS];
         let mut head = 0usize;
         let mut tail = 0usize;
 
         queue[tail] = root_idx;
-        visited[root_idx] = true;
+        visited[root_idx as usize] = true;
         tail += 1;
 
         while head < tail {
             let curr_idx = queue[head];
             head += 1;
-            let curr_id = self.slots[curr_idx].id;
-            let curr_epoch = self.slots[curr_idx].epoch;
+            let curr_handle = GenHandle::mint_internal(curr_idx, self.slots[curr_idx as usize].epoch);
 
             for (idx, slot) in self.slots.iter().enumerate() {
-                if slot.active
-                    && !visited[idx]
-                    && slot.parent == Some(curr_id)
-                    && slot.parent_epoch == Some(curr_epoch)
-                {
-                    if tail >= MAX_CAP_DOMAINS {
+                if slot.active && !visited[idx] && slot.parent == Some(curr_handle) {
+                    if tail >= MAX_DOMAINS {
                         return Err(CapError::QueueOverflow);
                     }
                     visited[idx] = true;
-                    queue[tail] = idx;
+                    queue[tail] = idx as u16;
                     tail += 1;
                 }
             }
         }
 
-        // Phase 2: Pre-check epoch budget via checked_next() so revocation is
-        // all-or-nothing and never partially mutates on overflow.
+        // Phase 2: Pre-check monotonic epoch budget via checked_next() so
+        // revocation is strictly all-or-nothing on u64::MAX exhaustion.
         let mut probe_epoch = self.next_epoch;
-        for &idx in &queue[..tail] {
+        for _ in 0..tail {
             probe_epoch = probe_epoch.checked_next().ok_or(CapError::EpochExhausted)?;
-            if self.slots[idx].epoch.checked_next().is_none() {
-                return Err(CapError::EpochExhausted);
-            }
         }
 
-        // Phase 3: Commit revocation and immediately reclaim each slot for
-        // generational reuse.
-        for (out_pos, &idx) in queue[..tail].iter().enumerate() {
-            let id = self.slots[idx].id;
+        // Phase 3: Commit revocation and immediately release slots for
+        // generational reuse under strictly higher epochs.
+        for (out_pos, &slot_u16) in queue[..tail].iter().enumerate() {
+            let idx = slot_u16 as usize;
+            let old_handle = GenHandle::mint_internal(slot_u16, self.slots[idx].epoch);
             self.next_epoch = self
                 .next_epoch
                 .checked_next()
                 .ok_or(CapError::EpochExhausted)?;
             self.slots[idx].epoch = self.next_epoch;
             self.slots[idx].active = false;
+            self.slots[idx].id = None;
             self.slots[idx].parent = None;
-            self.slots[idx].parent_epoch = None;
-            self.slots[idx].rights = CapClass::NONE;
+            self.slots[idx].policy = DomainPolicy::NONE;
+            self.slots[idx].used_memory_frames = 0;
             self.count -= 1;
-            revoked_out[out_pos] = id;
+            revoked_out[out_pos] = Some(old_handle);
         }
+        revoked_out[tail..].fill(None);
 
         Ok(tail)
     }

@@ -19,7 +19,7 @@ use core::panic::PanicInfo;
 
 use halos_abi::{CapSlot, HandleKind, ProcessId, RecvMode, TraceLevel, TraceRecord};
 use halos_rt::{
-    ArenaRecycler, SingleThreadStatic, find_handle_nth, init_process_recycler, parse_stackful_auxv,
+    ArenaRecycler, ClaimOnceStatic, find_handle_nth, init_process_recycler, parse_stackful_auxv,
     read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace, syscall_recv, syscall_send,
     syscall_trace, syscall_yield,
 };
@@ -39,12 +39,12 @@ const TRACE_RUNE_SF_DONE: u32 = 0xB101;
 
 const MAX_UNIT_BYTES: usize = 8_192;
 
-static RECYCLER_SLOT: SingleThreadStatic<Option<ArenaRecycler>> = SingleThreadStatic::new(None);
-static VM_SLOT: SingleThreadStatic<Vm> = SingleThreadStatic::new(Vm::new());
-static UNIT_BUF: SingleThreadStatic<[u8; MAX_UNIT_BYTES]> =
-    SingleThreadStatic::new([0u8; MAX_UNIT_BYTES]);
-static RX_BUF: SingleThreadStatic<[u8; 64]> = SingleThreadStatic::new([0u8; 64]);
-static TX_BUF: SingleThreadStatic<[u8; 32]> = SingleThreadStatic::new([0u8; 32]);
+static RECYCLER_SLOT: ClaimOnceStatic<Option<ArenaRecycler>> = ClaimOnceStatic::new(None);
+static VM_SLOT: ClaimOnceStatic<Vm> = ClaimOnceStatic::new(Vm::new());
+static UNIT_BUF: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
+    ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
+static RX_BUF: ClaimOnceStatic<[u8; 64]> = ClaimOnceStatic::new([0u8; 64]);
+static TX_BUF: ClaimOnceStatic<[u8; 32]> = ClaimOnceStatic::new([0u8; 32]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -101,8 +101,8 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    unsafe {
-        let slot = RECYCLER_SLOT.get_mut();
+    {
+        let slot = RECYCLER_SLOT.claim_or_abort().into_mut();
         *slot = Some(ArenaRecycler::new(
             core::ptr::with_exposed_provenance_mut(start_info.heap_start as usize),
             start_info.heap_len as usize,
@@ -117,28 +117,30 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
     };
     let default_reply_ep = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1);
 
-    let _ = syscall_trace(
+    let _ = syscall_trace(&TraceRecord::new(
         TRACE_RUNE_SF_READY,
         TraceLevel::Info,
+        0,
         &[
             entry_ep.0 as u64,
             default_reply_ep.map_or(0, |s| s.0 as u64),
             start_info.heap_start,
             start_info.heap_len,
         ],
-    );
+    ));
 
-    let rx_buf = unsafe { RX_BUF.get_mut() };
-    let tx_buf = unsafe { TX_BUF.get_mut() };
-    let unit_buf = unsafe { UNIT_BUF.get_mut() };
-    let vm = unsafe { VM_SLOT.get_mut() };
+    let rx_buf = RX_BUF.claim_or_abort().into_mut();
+    let tx_buf = TX_BUF.claim_or_abort().into_mut();
+    let unit_buf = UNIT_BUF.claim_or_abort().into_mut();
+    let vm = VM_SLOT.claim_or_abort().into_mut();
 
     loop {
-        let Ok((tag, len)) = syscall_recv(entry_ep, RecvMode::Blocking, rx_buf) else {
+        let Ok(meta) = syscall_recv(entry_ep, RecvMode::Blocking, rx_buf) else {
             let _ = syscall_yield();
             continue;
         };
-        if tag != RUNE_SF_RUN_TAG || len < 4 {
+        let len = meta.len as usize;
+        if meta.tag != RUNE_SF_RUN_TAG || len < 4 {
             continue;
         }
 
@@ -158,18 +160,18 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
 
         let Ok(unit_len) = read_image_cap(CapSlot(unit_slot), unit_buf) else {
             let n = encode_reply(tx_buf, 1, u32::MAX, 0, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n]);
+            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
             continue;
         };
 
         let Ok(unit) = Unit::parse(&unit_buf[..unit_len]) else {
             let n = encode_reply(tx_buf, 2, u32::MAX, unit_len as u64, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n]);
+            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
             continue;
         };
         if unit.kind() != UnitKind::Stackful {
             let n = encode_reply(tx_buf, 3, u32::MAX, unit_len as u64, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n]);
+            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
             continue;
         }
 
@@ -179,16 +181,17 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
             Err(_) => (4u32, 0i64),
         };
 
-        let _ = syscall_trace(
+        let _ = syscall_trace(&TraceRecord::new(
             TRACE_RUNE_SF_DONE,
             TraceLevel::Info,
+            0,
             &[
                 status_code as u64,
                 host.last_cap_status as u64,
                 unit_len as u64,
                 result as u64,
             ],
-        );
+        ));
 
         let n = encode_reply(
             tx_buf,
@@ -197,6 +200,6 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
             unit_len as u64,
             result,
         );
-        let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n]);
+        let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
     }
 }

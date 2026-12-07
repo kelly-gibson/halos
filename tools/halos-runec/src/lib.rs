@@ -79,12 +79,22 @@ mod tests {
         let mut vm = Vm::new();
         let mut host = HarnessHost::default();
 
+        fn pid(n: u64) -> ProcessId {
+            ProcessId::new(n).unwrap()
+        }
+        fn ep(n: u64) -> Epoch {
+            Epoch::new(n).unwrap()
+        }
+        fn grp(n: u64) -> GroupId {
+            GroupId::new(n).unwrap()
+        }
+
         // Non-fault event is ignored cleanly.
         let tick = PolicyEvent {
             kind: EVENT_KIND_TICK,
-            pid: ProcessId(10),
-            epoch: Epoch(1),
-            group_id: GroupId(1),
+            pid: pid(10),
+            epoch: ep(1),
+            group_id: Some(grp(1)),
             fault_kind: 0,
             timestamp: 100,
         };
@@ -97,9 +107,9 @@ mod tests {
         for attempt in 1..=3u64 {
             let ev = PolicyEvent {
                 kind: EVENT_KIND_FAULT,
-                pid: ProcessId(10),
-                epoch: Epoch(attempt),
-                group_id: GroupId(1),
+                pid: pid(10),
+                epoch: ep(attempt),
+                group_id: Some(grp(1)),
                 fault_kind: 0,
                 timestamp: attempt * 100,
             };
@@ -108,7 +118,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Restart {
-                        pid: ProcessId(10),
+                        pid: pid(10),
                         reason: 0x1001
                     }
                 );
@@ -116,7 +126,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Escalate {
-                        group_id: GroupId(1),
+                        group_id: grp(1),
                         reason: 0x10FF
                     }
                 );
@@ -127,9 +137,9 @@ mod tests {
         for attempt in 1..=3u64 {
             let ev = PolicyEvent {
                 kind: EVENT_KIND_FAULT,
-                pid: ProcessId(20),
-                epoch: Epoch(attempt),
-                group_id: GroupId(2),
+                pid: pid(20),
+                epoch: ep(attempt),
+                group_id: Some(grp(2)),
                 fault_kind: 1,
                 timestamp: attempt * 200,
             };
@@ -138,7 +148,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::RestartGroup {
-                        group_id: GroupId(2),
+                        group_id: grp(2),
                         reason: 0x2001
                     }
                 );
@@ -146,7 +156,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Escalate {
-                        group_id: GroupId(2),
+                        group_id: grp(2),
                         reason: 0x20FF
                     }
                 );
@@ -159,9 +169,9 @@ mod tests {
         for attempt in 1..=3u64 {
             let ev = PolicyEvent {
                 kind: EVENT_KIND_FAULT,
-                pid: ProcessId(30),
-                epoch: Epoch(attempt),
-                group_id: GroupId(3),
+                pid: pid(30),
+                epoch: ep(attempt),
+                group_id: Some(grp(3)),
                 fault_kind: 2,
                 timestamp: attempt * 300,
             };
@@ -172,7 +182,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Escalate {
-                        group_id: GroupId(3),
+                        group_id: grp(3),
                         reason: 0x30FF
                     }
                 );
@@ -182,10 +192,10 @@ mod tests {
         assert_eq!(
             host.restarts,
             vec![
-                (ProcessId(30), 0x3001),
-                (ProcessId(31), 0x3002),
-                (ProcessId(30), 0x3001),
-                (ProcessId(31), 0x3002),
+                (pid(30), 0x3001),
+                (pid(31), 0x3002),
+                (pid(30), 0x3001),
+                (pid(31), 0x3002),
             ]
         );
         // 3 groups escalated once each -> 3 teardowns.
@@ -195,16 +205,16 @@ mod tests {
         // Group 1 counter resets and admits Restart again cleanly!
         let ev_after_window = PolicyEvent {
             kind: EVENT_KIND_FAULT,
-            pid: ProcessId(10),
-            epoch: Epoch(4),
-            group_id: GroupId(1),
+            pid: pid(10),
+            epoch: ep(4),
+            group_id: Some(grp(1)),
             fault_kind: 0,
             timestamp: 1200,
         };
         assert_eq!(
             vm.call_on_event(&unit, &mut host, ev_after_window, 500),
             Ok(Decision::Restart {
-                pid: ProcessId(10),
+                pid: pid(10),
                 reason: 0x1001
             })
         );
@@ -224,9 +234,9 @@ mod tests {
         for attempt in 1..=6u64 {
             let ev = PolicyEvent {
                 kind: EVENT_KIND_FAULT,
-                pid: ProcessId(42),
-                epoch: Epoch(attempt),
-                group_id: GroupId(1),
+                pid: ProcessId::new(42).unwrap(),
+                epoch: Epoch::new(attempt).unwrap(),
+                group_id: GroupId::new(1),
                 fault_kind: 0,
                 timestamp: attempt * 50,
             };
@@ -235,7 +245,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Restart {
-                        pid: ProcessId(42),
+                        pid: ProcessId::new(42).unwrap(),
                         reason: 0x5002
                     }
                 );
@@ -243,7 +253,7 @@ mod tests {
                 assert_eq!(
                     dec,
                     Decision::Escalate {
-                        group_id: GroupId(1),
+                        group_id: GroupId::new(1).unwrap(),
                         reason: 0x50FF
                     }
                 );
@@ -552,16 +562,16 @@ mod tests {
         // v1 matches SYSCALL (0x0101) with elapsed TSC in timestamp (arg2 = 512)
         let sc_ev = PolicyEvent {
             kind: 1,
-            pid: ProcessId(3),
-            epoch: Epoch(0),
-            group_id: GroupId(0),
+            pid: ProcessId::new(3).unwrap(),
+            epoch: Epoch::INITIAL,
+            group_id: None,
             fault_kind: 0x0101,
             timestamp: 512,
         };
         assert_eq!(
             vm.call_on_event(&u1, &mut host, sc_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0101),
+                pid: ProcessId::new(0x0101).unwrap(),
                 reason: 1
             })
         );
@@ -573,16 +583,16 @@ mod tests {
         // v1 matches non-internal USDT (0x0700, arg0=0x3002, arg1=42)
         let usdt_ev = PolicyEvent {
             kind: 64,
-            pid: ProcessId(3),
-            epoch: Epoch(0x3002),
-            group_id: GroupId(42),
+            pid: ProcessId::new(3).unwrap(),
+            epoch: Epoch::new(0x3002).unwrap(),
+            group_id: GroupId::new(42),
             fault_kind: 0x0700,
             timestamp: 0,
         };
         assert_eq!(
             vm.call_on_event(&u1, &mut host, usdt_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0700),
+                pid: ProcessId::new(0x0700).unwrap(),
                 reason: 1
             })
         );
@@ -592,9 +602,9 @@ mod tests {
         // v1 ignores internal HTrace summary USDT (arg0 = 0x8101) and IPC (provider = 2)
         let internal_usdt = PolicyEvent {
             kind: 64,
-            pid: ProcessId(12),
-            epoch: Epoch(0x8101),
-            group_id: GroupId(99),
+            pid: ProcessId::new(12).unwrap(),
+            epoch: Epoch::new(0x8101).unwrap(),
+            group_id: GroupId::new(99),
             fault_kind: 0x0700,
             timestamp: 0,
         };
@@ -604,9 +614,9 @@ mod tests {
         );
         let ipc_ev = PolicyEvent {
             kind: 2,
-            pid: ProcessId(3),
-            epoch: Epoch(1),
-            group_id: GroupId(128),
+            pid: ProcessId::new(3).unwrap(),
+            epoch: Epoch::INITIAL,
+            group_id: GroupId::new(128),
             fault_kind: 0x0200,
             timestamp: 0xE001,
         };
@@ -629,7 +639,7 @@ mod tests {
         assert_eq!(
             vm.call_on_event(&u2, &mut host, ipc_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0200),
+                pid: ProcessId::new(0x0200).unwrap(),
                 reason: 2
             })
         );
@@ -641,16 +651,16 @@ mod tests {
         // IPC_RECV uses arg1 directly as bytes_copied (with high tag in arg2, never packed).
         let ipc_recv_ev = PolicyEvent {
             kind: 2,
-            pid: ProcessId(3),
-            epoch: Epoch(0),
-            group_id: GroupId(1024),
+            pid: ProcessId::new(3).unwrap(),
+            epoch: Epoch::INITIAL,
+            group_id: GroupId::new(1024),
             fault_kind: 0x0201,
             timestamp: 0xE002_FFFF,
         };
         assert_eq!(
             vm.call_on_event(&u2, &mut host, ipc_recv_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0201),
+                pid: ProcessId::new(0x0201).unwrap(),
                 reason: 2
             })
         );
@@ -660,31 +670,31 @@ mod tests {
 
         let cap_ev = PolicyEvent {
             kind: 8,
-            pid: ProcessId(1),
-            epoch: Epoch(12),
-            group_id: GroupId(3),
+            pid: ProcessId::new(1).unwrap(),
+            epoch: Epoch::new(12).unwrap(),
+            group_id: GroupId::new(3),
             fault_kind: 0x0400,
             timestamp: 1,
         };
         assert_eq!(
             vm.call_on_event(&u2, &mut host, cap_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0400),
+                pid: ProcessId::new(0x0400).unwrap(),
                 reason: 2
             })
         );
         let lc_ev = PolicyEvent {
             kind: 32,
-            pid: ProcessId(5),
-            epoch: Epoch(1),
-            group_id: GroupId(1),
+            pid: ProcessId::new(5).unwrap(),
+            epoch: Epoch::INITIAL,
+            group_id: GroupId::new(1),
             fault_kind: 0x0600,
             timestamp: 0,
         };
         assert_eq!(
             vm.call_on_event(&u2, &mut host, lc_ev, 5_000),
             Ok(Decision::Restart {
-                pid: ProcessId(0x0600),
+                pid: ProcessId::new(0x0600).unwrap(),
                 reason: 2
             })
         );

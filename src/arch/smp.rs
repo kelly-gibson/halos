@@ -16,8 +16,8 @@ use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
-use halos_abi::{FRAME_SIZE, PhysFrame};
-use halos_rt::FrameAllocator;
+use halos_abi::FRAME_SIZE;
+use halos_kmem::{FrameAllocator, FrameState, OwnedPhysFrame};
 use x86_64::PhysAddr;
 use x86_64::structures::paging::{PageTable, PageTableFlags};
 
@@ -121,11 +121,11 @@ pub fn is_cpu_online(core_id: usize) -> bool {
     core_id < MAX_CPUS && AP_ONLINE[core_id].load(Ordering::Acquire)
 }
 
-fn alloc_zeroed_frame(phys_alloc: &'static FrameAllocator) -> (PhysFrame, u64) {
+fn alloc_zeroed_frame(phys_alloc: &'static FrameAllocator) -> (OwnedPhysFrame, u64) {
     let frame = phys_alloc
-        .alloc_frame()
+        .alloc_frame(FrameState::PageTable)
         .expect("out of physical frames during SMP AP bring-up");
-    let phys = frame.0 * (FRAME_SIZE as u64);
+    let phys = frame.phys_addr();
     unsafe {
         ptr::write_bytes(paging::phys_to_virt(phys) as usize as *mut u8, 0, FRAME_SIZE);
     }
@@ -135,10 +135,10 @@ fn alloc_zeroed_frame(phys_alloc: &'static FrameAllocator) -> (PhysFrame, u64) {
 /// Temporary 4-frame page table hierarchy cloning `master_pml4[256..512]` plus an
 /// executable 4 KiB identity mapping of `0..2 MiB` in `PML4[0]` for the AP trampoline.
 struct TempApBootTables {
-    pml4: PhysFrame,
-    pdpt: PhysFrame,
-    pd: PhysFrame,
-    pt: PhysFrame,
+    pml4: OwnedPhysFrame,
+    pdpt: OwnedPhysFrame,
+    pd: OwnedPhysFrame,
+    pt: OwnedPhysFrame,
     pml4_phys: u64,
 }
 
@@ -188,10 +188,10 @@ impl TempApBootTables {
     }
 
     fn free_all(self, phys_alloc: &'static FrameAllocator) {
-        phys_alloc.free_frame(self.pt);
-        phys_alloc.free_frame(self.pd);
-        phys_alloc.free_frame(self.pdpt);
-        phys_alloc.free_frame(self.pml4);
+        phys_alloc.free_frame(self.pt, FrameState::PageTable);
+        phys_alloc.free_frame(self.pd, FrameState::PageTable);
+        phys_alloc.free_frame(self.pdpt, FrameState::PageTable);
+        phys_alloc.free_frame(self.pml4, FrameState::PageTable);
     }
 }
 
@@ -434,9 +434,9 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
         "AP active_core_id() IA32_TSC_AUX mismatch"
     );
     assert_eq!(
-        halos_rt::frame::core_id(),
+        halos_kmem::core_id(),
         cid,
-        "AP halos_rt::frame::core_id() mismatch"
+        "AP halos_kmem::core_id() mismatch"
     );
 
     // 4. Sync TLB shootdown generation and current work generation BEFORE publishing online.

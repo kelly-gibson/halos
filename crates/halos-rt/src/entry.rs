@@ -1,15 +1,16 @@
-//! `StartRecord` state-0 entry-glue parser (HALOS-MEMORY-SPEC v0.5.0 §7,
-//! EXEC-MODEL-SPEC v0.5.0 §4.3).
+//! `StartRecord` v2 state-0 entry-glue parser (`HALOS-MEMORY-SPEC v0.6.0 §6.3`,
+//! `EXEC-MODEL-SPEC v0.6.0 §4.3`).
 //!
 //! For stackless processes (`HalosNative` and `HalosRune(Stackless)`), the
-//! constructor writes a pointer-free [`StartRecord`] at the base of the `HEAP`
-//! region below the arena's initial bump cursor. `halos-rt`'s entry glue parses
-//! and validates it once at state-0 to extract the initial capability handles
-//! and initialize the process's [`ProcessArena`].
+//! constructor writes a pointer-free [`StartRecord`] (v2, 160 bytes) at the
+//! base of the `HEAP` region below the arena's initial bump cursor. `halos-rt`
+//! parses and validates it once at state-0 to extract initial capability slots
+//! (`HandleKind` `0..=8`), optional `rehydrated_from_epoch`, and initialize the
+//! process's [`ProcessArena`].
 
 use halos_abi::{
-    CapSlot, HandleKind, MAX_START_HANDLES, START_RECORD_MAGIC, START_RECORD_VERSION, StartHandle,
-    StartRecord, VirtAddr,
+    CapSlot, Epoch, HandleKind, MAX_START_HANDLES, START_RECORD_MAGIC, START_RECORD_VERSION,
+    StartHandle, StartRecord, VirtAddr,
 };
 
 use crate::arena::ProcessArena;
@@ -33,7 +34,7 @@ pub enum StartRecordError {
     BackingTooSmall { expected: usize, actual: usize },
 }
 
-/// Validated borrowed view over a constructor-populated [`StartRecord`].
+/// Validated borrowed view over a constructor-populated [`StartRecord`] v2.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ValidatedStartRecord<'a> {
     record: &'a StartRecord,
@@ -41,7 +42,7 @@ pub struct ValidatedStartRecord<'a> {
     heap_len: usize,
 }
 
-/// Validate a [`StartRecord`] according to the HALOS v0.5.0 entry contract.
+/// Validate a [`StartRecord`] according to the HALOS v0.6.0 entry contract.
 #[inline]
 pub fn parse_start_record(record: &StartRecord) -> Result<ValidatedStartRecord<'_>, StartRecordError> {
     ValidatedStartRecord::parse(record)
@@ -49,14 +50,6 @@ pub fn parse_start_record(record: &StartRecord) -> Result<ValidatedStartRecord<'
 
 impl<'a> ValidatedStartRecord<'a> {
     /// Validate `record` and construct a [`ValidatedStartRecord`] view.
-    ///
-    /// Checks:
-    /// - `magic == START_RECORD_MAGIC`
-    /// - `version == START_RECORD_VERSION`
-    /// - `handle_count as usize <= MAX_START_HANDLES`
-    /// - `heap_start != 0`
-    /// - `heap_len > 0`
-    /// - `heap_start.checked_add(heap_len).is_some()` (in both `u64` and `usize`)
     pub fn parse(record: &'a StartRecord) -> Result<Self, StartRecordError> {
         if record.magic != START_RECORD_MAGIC {
             return Err(StartRecordError::BadMagic {
@@ -121,10 +114,16 @@ impl<'a> ValidatedStartRecord<'a> {
         VirtAddr(self.heap_start + self.heap_len)
     }
 
+    /// Prior process generation epoch if this instance was rehydrated from a
+    /// captured continuation, or `None` on cold start (`StartRecord` v2).
+    #[inline]
+    pub const fn rehydrated_from_epoch(&self) -> Option<Epoch> {
+        Epoch::new(self.record.rehydrated_from_epoch)
+    }
+
     /// Active slice of initial handles installed by the constructor.
     #[inline]
     pub fn handles(&self) -> &'a [StartHandle] {
-        // Guaranteed in bounds by `parse`.
         &self.record.handles[..self.record.handle_count as usize]
     }
 
@@ -145,9 +144,6 @@ impl<'a> ValidatedStartRecord<'a> {
 
     /// Safely initialize a [`ProcessArena`] backed by a caller-owned mutable
     /// slice whose length is at least [`Self::heap_len`].
-    ///
-    /// Preserves the backing slice's pointer provenance (ADR-0001 Decision 5),
-    /// making this helper safe and Miri-clean on host harnesses and unit tests.
     pub fn init_arena_from_slice(
         &self,
         backing: &mut [u8],
@@ -174,7 +170,7 @@ impl<'a> ValidatedStartRecord<'a> {
         if base.is_null() {
             return Err(StartRecordError::NullHeapStart);
         }
-        let base_addr = base as usize;
+        let base_addr = base.addr();
         if base_addr.checked_add(self.heap_len).is_none() {
             return Err(StartRecordError::HeapRangeOverflow);
         }
@@ -204,6 +200,7 @@ mod tests {
 
     fn sample_record() -> StartRecord {
         let mut rec = StartRecord::new(0x0000_1000_0000, 1024);
+        rec.rehydrated_from_epoch = 41;
         rec.push_handle(StartHandle {
             slot: 0,
             kind: HandleKind::RegionGrant,
@@ -216,27 +213,26 @@ mod tests {
         .unwrap();
         rec.push_handle(StartHandle {
             slot: 7,
-            kind: HandleKind::Endpoint,
+            kind: HandleKind::VfsMount,
         })
         .unwrap();
         rec
     }
 
     #[test]
-    fn valid_start_record_parses_handles_and_inits_arena() {
+    fn valid_start_record_v2_parses_handles_epoch_and_inits_arena() {
         let rec = sample_record();
-        let parsed = parse_start_record(&rec).expect("valid StartRecord");
+        assert_eq!(core::mem::size_of::<StartRecord>(), 160);
+        let parsed = parse_start_record(&rec).expect("valid StartRecord v2");
         assert_eq!(parsed.heap_start(), VirtAddr(0x0000_1000_0000));
         assert_eq!(parsed.heap_len(), 1024);
         assert_eq!(parsed.heap_end(), VirtAddr(0x0000_1000_0400));
+        assert_eq!(parsed.rehydrated_from_epoch(), Epoch::new(41));
         assert_eq!(parsed.handles().len(), 3);
         assert_eq!(parsed.first_endpoint(), Some(CapSlot(3)));
 
-        let endpoints: Vec<CapSlot> = parsed.handles_of_kind(HandleKind::Endpoint).collect();
-        assert_eq!(endpoints, vec![CapSlot(3), CapSlot(7)]);
-
-        let grants: Vec<CapSlot> = parsed.handles_of_kind(HandleKind::RegionGrant).collect();
-        assert_eq!(grants, vec![CapSlot(0)]);
+        let mounts: Vec<CapSlot> = parsed.handles_of_kind(HandleKind::VfsMount).collect();
+        assert_eq!(mounts, vec![CapSlot(7)]);
 
         let mut backing = vec![0u8; 2048];
         let arena = parsed
@@ -250,29 +246,31 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_magic() {
+    fn cold_start_record_has_none_rehydrated_epoch() {
+        let rec = StartRecord::new(0x1000_0000, 4096);
+        let parsed = parse_start_record(&rec).unwrap();
+        assert_eq!(parsed.rehydrated_from_epoch(), None);
+    }
+
+    #[test]
+    fn rejects_bad_magic_and_version() {
         let mut rec = sample_record();
         rec.magic = 0xDEAD_BEEF;
         assert_eq!(
             parse_start_record(&rec),
             Err(StartRecordError::BadMagic { found: 0xDEAD_BEEF })
         );
-    }
 
-    #[test]
-    fn rejects_unsupported_version() {
-        let mut rec = sample_record();
-        rec.version = START_RECORD_VERSION + 1;
+        let mut rec2 = sample_record();
+        rec2.version = 1; // v0.5.0 v1 record rejected in v0.6.0
         assert_eq!(
-            parse_start_record(&rec),
-            Err(StartRecordError::UnsupportedVersion {
-                found: START_RECORD_VERSION + 1
-            })
+            parse_start_record(&rec2),
+            Err(StartRecordError::UnsupportedVersion { found: 1 })
         );
     }
 
     #[test]
-    fn rejects_handle_count_overflow() {
+    fn rejects_handle_count_overflow_and_invalid_heap() {
         let mut rec = sample_record();
         rec.handle_count = (MAX_START_HANDLES + 1) as u16;
         assert_eq!(
@@ -281,47 +279,34 @@ mod tests {
                 count: (MAX_START_HANDLES + 1) as u16
             })
         );
-    }
 
-    #[test]
-    fn rejects_null_heap_start() {
-        let rec = StartRecord::new(0, 4096);
-        assert_eq!(parse_start_record(&rec), Err(StartRecordError::NullHeapStart));
-    }
-
-    #[test]
-    fn rejects_empty_heap_len() {
-        let rec = StartRecord::new(0x1000, 0);
-        assert_eq!(parse_start_record(&rec), Err(StartRecordError::EmptyHeap));
-    }
-
-    #[test]
-    fn rejects_heap_range_overflow() {
-        let rec = StartRecord::new(u64::MAX - 16, 32);
         assert_eq!(
-            parse_start_record(&rec),
+            parse_start_record(&StartRecord::new(0, 4096)),
+            Err(StartRecordError::NullHeapStart)
+        );
+        assert_eq!(
+            parse_start_record(&StartRecord::new(0x1000, 0)),
+            Err(StartRecordError::EmptyHeap)
+        );
+        assert_eq!(
+            parse_start_record(&StartRecord::new(u64::MAX - 16, 32)),
             Err(StartRecordError::HeapRangeOverflow)
         );
     }
 
     #[test]
-    fn rejects_backing_slice_smaller_than_heap_len() {
-        let rec = StartRecord::new(0x1000, 512);
+    fn init_arena_from_ptr_and_slice_validate_bounds() {
+        let rec = StartRecord::new(0x1000, 128);
         let parsed = parse_start_record(&rec).unwrap();
-        let mut too_small = vec![0u8; 256];
+
+        let mut too_small = vec![0u8; 64];
         assert_eq!(
             parsed.init_arena_from_slice(&mut too_small).err(),
             Some(StartRecordError::BackingTooSmall {
-                expected: 512,
-                actual: 256
+                expected: 128,
+                actual: 64
             })
         );
-    }
-
-    #[test]
-    fn init_arena_from_ptr_validates_null_and_overflow() {
-        let rec = StartRecord::new(0x1000, 128);
-        let parsed = parse_start_record(&rec).unwrap();
 
         assert_eq!(
             unsafe { parsed.init_arena_from_ptr(core::ptr::null_mut()) }.err(),

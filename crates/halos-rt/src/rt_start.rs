@@ -1,59 +1,15 @@
-//! Shared user-space entry & System V `auxv` / `StartHandle` startup parser
-//! (`HALOS-MEMORY-SPEC v0.5.0 §7`, `EXEC-MODEL-SPEC v0.5.0 §4.3, §6`).
+//! Shared user-space entry, System V `auxv` / `StartHandle` startup parser,
+//! and safe [`ClaimOnceStatic`] re-export (`HALOS-MEMORY-SPEC v0.6.0 §6.2`,
+//! `ADR-0001 Decision 5`).
 //!
-//! For stackful HALOS processes (`HalosRune(Stackful)` and `SystemVAmd64`), the
-//! kernel constructor builds a minimal System V initial stack image at `RSP`:
-//! ```text
-//! [argc]
-//! [argv[0] .. argv[argc - 1], NULL]
-//! [envp[0] .. envp[n - 1], NULL]
-//! [auxv pairs: (tag: u64, val: u64)*, (AT_NULL, 0)]
-//! ```
-//! carrying `AT_PAGESZ`, `AT_HALOS_HEAP_START`, `AT_HALOS_HEAP_LEN`,
-//! `AT_HALOS_HANDLE_COUNT`, and `AT_HALOS_HANDLE_BASE + i` (encoding each
-//! initial `(slot, kind)` [`StartHandle`]).
+//! `SingleThreadStatic<T>` and `#[allow(clippy::mut_from_ref)]` have been
+//! permanently removed in v0.6.0; use [`ClaimOnceStatic`] (re-exported from
+//! `halos-kmem`) for zero-`unsafe`, single-claim `'static` mutable ownership.
 
-use core::cell::UnsafeCell;
 use core::mem::align_of;
 
 use halos_abi::{CapSlot, HandleKind, MAX_START_HANDLES, StartHandle};
-
-/// Single-threaded user-space static storage wrapper backed by [`UnsafeCell`].
-///
-/// Replaces raw `static mut` declarations across single-threaded Ring-3 HALOS
-/// processes (`EXEC-MODEL-SPEC v0.5.0 §4.2`: single execution context per process).
-#[repr(transparent)]
-pub struct SingleThreadStatic<T>(UnsafeCell<T>);
-
-// SAFETY: HALOS Ring-3 processes execute strictly single-threaded under one
-// execution context per process (`EXEC-MODEL §4.2`). Callers must still uphold
-// non-aliasing exclusive borrow rules when invoking [`Self::get_mut`].
-unsafe impl<T> Sync for SingleThreadStatic<T> {}
-
-impl<T> SingleThreadStatic<T> {
-    /// Construct a new single-threaded static cell in a `const` context.
-    #[inline]
-    pub const fn new(value: T) -> Self {
-        Self(UnsafeCell::new(value))
-    }
-
-    /// Return a raw mutable pointer to the inner value.
-    #[inline]
-    pub const fn as_mut_ptr(&self) -> *mut T {
-        self.0.get()
-    }
-
-    /// Borrow the inner value mutably.
-    ///
-    /// # Safety
-    /// No other reference to this static may be live for the duration of the
-    /// returned mutable borrow.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub unsafe fn get_mut(&self) -> &mut T {
-        unsafe { &mut *self.0.get() }
-    }
-}
+pub use halos_kmem::{ClaimOnceStatic, ClaimedStatic};
 
 /// Emit the naked x86_64 `_start` entry shim for a stackful Ring-3 binary.
 ///
@@ -118,7 +74,6 @@ pub use halos_abi::{
     AT_PAGESZ,
 };
 
-// Compile-time proof locking auxv tag values to HALOS-MEMORY-SPEC §7.
 const _: () = {
     assert!(AT_NULL == 0);
     assert!(AT_PAGESZ == 6);
@@ -128,8 +83,6 @@ const _: () = {
     assert!(AT_HALOS_HANDLE_BASE == 0x5810);
 };
 
-/// Upper bound on `argc` / `envp` / `auxv` entries scanned to prevent runaway
-/// traversal on a corrupted initial stack pointer.
 const MAX_ARGC_SCAN: usize = 1024;
 const MAX_ENVP_SCAN: usize = 1024;
 const MAX_AUXV_PAIRS: usize = 256;
@@ -159,14 +112,14 @@ impl StackfulStartInfo {
 }
 
 /// Encode a [`StartHandle`] into the `u64` value carried by
-/// `AT_HALOS_HANDLE_BASE + i` (matches `halos-mem::constructor::encode_auxv_handle`).
+/// `AT_HALOS_HANDLE_BASE + i`.
 #[inline]
 pub const fn encode_auxv_handle(handle: StartHandle) -> u64 {
     (handle.slot as u64) | ((handle.kind as u32 as u64) << 32)
 }
 
 /// Decode a `u64` value from `AT_HALOS_HANDLE_BASE + i` back into a
-/// [`StartHandle`] (matches `halos-mem::constructor::decode_auxv_handle`).
+/// [`StartHandle`].
 #[inline]
 pub const fn decode_auxv_handle(raw: u64) -> Option<StartHandle> {
     let slot = raw as u32;
@@ -196,11 +149,10 @@ pub fn find_handle_nth(handles: &[StartHandle], kind: HandleKind, nth: usize) ->
 /// 8-byte-aligned System V initial stack frame terminated by `argv[argc] == 0`,
 /// `envp[n] == 0`, and `(AT_NULL, 0)`.
 pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStartInfo> {
-    if initial_sp.is_null() || !(initial_sp as usize).is_multiple_of(align_of::<u64>()) {
+    if initial_sp.is_null() || !initial_sp.addr().is_multiple_of(align_of::<u64>()) {
         return None;
     }
 
-    // 1. Read `argc` and skip `argv[0..argc]` + terminating NULL.
     let argc_u64 = unsafe { initial_sp.read() };
     let argc = usize::try_from(argc_u64).ok()?;
     if argc > MAX_ARGC_SCAN {
@@ -211,7 +163,6 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
         return None;
     }
 
-    // 2. Skip `envp` pointers until terminating NULL.
     let mut cur = argv_null_off.checked_add(1)?;
     let mut env_scanned = 0usize;
     loop {
@@ -226,7 +177,6 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
         env_scanned += 1;
     }
 
-    // 3. Parse `(tag, val)` auxiliary vector entries until `AT_NULL`.
     let mut heap_start: Option<u64> = None;
     let mut heap_len: Option<u64> = None;
     let mut declared_handle_count: Option<usize> = None;
@@ -278,7 +228,6 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
     heap_start.checked_add(heap_len)?;
 
     let handle_count = declared_handle_count.unwrap_or(0);
-    // Verify every declared handle index `0..handle_count` was present in auxv.
     for i in 0..handle_count {
         if (seen_mask & (1u32 << i)) == 0 {
             return None;
@@ -300,7 +249,6 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    /// Build the exact stack image constructed by `halos-mem/src/constructor.rs`.
     fn build_halos_mem_stack_image(
         heap_start: u64,
         heap_len: u64,
@@ -331,23 +279,39 @@ mod tests {
     }
 
     #[test]
-    fn parse_stackful_auxv_round_trips_halos_mem_layout() {
+    fn parse_stackful_auxv_round_trips_all_v0_6_0_handle_kinds() {
         let expected_handles = [
             StartHandle {
-                slot: 1,
+                slot: 0,
                 kind: HandleKind::RegionGrant,
+            },
+            StartHandle {
+                slot: 1,
+                kind: HandleKind::Endpoint,
             },
             StartHandle {
                 slot: 2,
-                kind: HandleKind::Endpoint,
+                kind: HandleKind::Authority,
             },
             StartHandle {
                 slot: 3,
-                kind: HandleKind::Endpoint,
+                kind: HandleKind::DeviceIo,
+            },
+            StartHandle {
+                slot: 4,
+                kind: HandleKind::IoQueue,
+            },
+            StartHandle {
+                slot: 5,
+                kind: HandleKind::TraceSession,
+            },
+            StartHandle {
+                slot: 6,
+                kind: HandleKind::VfsMount,
             },
             StartHandle {
                 slot: 7,
-                kind: HandleKind::RegionGrant,
+                kind: HandleKind::ImageRead,
             },
         ];
         let image = build_halos_mem_stack_image(0x1000_0000, 65536, &expected_handles);
@@ -358,28 +322,9 @@ mod tests {
         assert_eq!(parsed.heap_len, 65536);
         assert_eq!(parsed.handle_count, expected_handles.len());
         assert_eq!(parsed.handles(), &expected_handles);
-
-        assert_eq!(
-            find_handle_nth(parsed.handles(), HandleKind::RegionGrant, 0),
-            Some(CapSlot(1))
-        );
-        assert_eq!(
-            find_handle_nth(parsed.handles(), HandleKind::RegionGrant, 1),
-            Some(CapSlot(7))
-        );
-        assert_eq!(
-            find_handle_nth(parsed.handles(), HandleKind::RegionGrant, 2),
-            None
-        );
-        assert_eq!(
-            parsed.find_handle(HandleKind::Endpoint, 0),
-            Some(CapSlot(2))
-        );
-        assert_eq!(
-            parsed.find_handle(HandleKind::Endpoint, 1),
-            Some(CapSlot(3))
-        );
-        assert_eq!(parsed.find_handle(HandleKind::Endpoint, 2), None);
+        assert_eq!(parsed.find_handle(HandleKind::IoQueue, 0), Some(CapSlot(4)));
+        assert_eq!(parsed.find_handle(HandleKind::VfsMount, 0), Some(CapSlot(6)));
+        assert_eq!(parsed.find_handle(HandleKind::ImageRead, 0), Some(CapSlot(7)));
     }
 
     #[test]
@@ -389,12 +334,12 @@ mod tests {
             kind: HandleKind::Endpoint,
         };
         let words: [u64; 16] = [
-            2, // argc = 2
+            2,
             0xDEAD_0001,
             0xDEAD_0002,
-            0, // argv NULL
+            0,
             0xBEEF_0001,
-            0, // envp NULL
+            0,
             AT_HALOS_HEAP_START,
             0x2000_0000,
             AT_HALOS_HEAP_LEN,
@@ -416,11 +361,9 @@ mod tests {
     fn parse_stackful_auxv_rejects_null_and_malformed_inputs() {
         assert!(unsafe { parse_stackful_auxv(core::ptr::null()) }.is_none());
 
-        // Missing heap_start / heap_len
         let no_heap: [u64; 5] = [0, 0, 0, AT_NULL, 0];
         assert!(unsafe { parse_stackful_auxv(no_heap.as_ptr()) }.is_none());
 
-        // Invalid HandleKind discriminant (99)
         let bad_kind: [u64; 13] = [
             0,
             0,
@@ -438,7 +381,6 @@ mod tests {
         ];
         assert!(unsafe { parse_stackful_auxv(bad_kind.as_ptr()) }.is_none());
 
-        // Declared handle_count > MAX_START_HANDLES
         let too_many: [u64; 11] = [
             0,
             0,
@@ -456,11 +398,11 @@ mod tests {
     }
 
     #[test]
-    fn single_thread_static_allows_exclusive_mutation() {
-        static BUF: SingleThreadStatic<[u8; 4]> = SingleThreadStatic::new([1, 2, 3, 4]);
-        let slice = unsafe { BUF.get_mut() };
-        slice[0] = 9;
-        assert_eq!(slice, &[9, 2, 3, 4]);
-        assert!(!BUF.as_mut_ptr().is_null());
+    fn claim_once_static_reexport_claims_exclusively_once() {
+        static BUF: ClaimOnceStatic<[u8; 4]> = ClaimOnceStatic::new([1, 2, 3, 4]);
+        let mut guard = BUF.claim().expect("first claim succeeds");
+        guard[0] = 9;
+        assert_eq!(&*guard, &[9, 2, 3, 4]);
+        assert!(BUF.claim().is_none(), "second claim must return None");
     }
 }

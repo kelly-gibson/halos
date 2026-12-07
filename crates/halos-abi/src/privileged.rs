@@ -1,14 +1,12 @@
 //! Privileged constructor-facing ABI types: manifests, Berth parser messages,
-//! and kernel lifecycle/constructor commands.
+//! and pure slot-capability kernel lifecycle/constructor commands
+//! (`SENTINEL-SPEC-v0_6_0.md §5.4–§5.5`, `HALOS-MEMORY-SPEC §4.4, §6.1`, `QA-005`).
 //!
 //! Manifest and Berth types are gated behind `manifest`; kernel lifecycle and
-//! constructor command types are gated behind `kernel-cmd` (SENTINEL §5.6.1).
-//!
-//! Implements SENTINEL-SPEC v0.5.0 §5.3–§5.4, HALOS-MEMORY-SPEC v0.5.0 §7,
-//! and EXEC-MODEL-SPEC v0.5.0 §2.
+//! constructor commands are gated behind `kernel-cmd`.
 
 use crate::memory::Protection;
-use crate::types::{CapSlot, Capability, CapacityError, Epoch, MAX_REGIONS, ProcessId};
+use crate::types::{CapSlot, CapacityError, Epoch, MAX_REGIONS, ProcessId};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 /// Maximum number of loadable segments in a [`ManifestBuf`].
@@ -25,37 +23,31 @@ const _: () = assert!(
 /// Maximum number of relocations in a [`ManifestBuf`].
 pub const MAX_RELOCATIONS: usize = 256;
 
-/// How a Rune program image is hosted (SENTINEL §5.4, EXEC-MODEL §2.1).
+/// How a Rune program image is hosted (retained through `v0.6-M2` per `QA-005`;
+/// refactored into orthogonal `RuntimeSubstrate × ExecFlavour` in `v0.6-M3`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum RuneMode {
-    /// Transformed at compile time by `#[sentinelproc]` into a flat-state
-    /// stackless machine whose continuation is a position-independent `Frame`.
     Stackless {
         root_frame_size: u32,
         initial_state: u32,
     },
-    /// Plain Rune program executed on the Runestick VM atop a persistent
-    /// guard-bounded per-process stack; cold-restarted on fault.
     Stackful,
 }
 
-/// Three-arm execution-model discriminant carried on a manifest
-/// (SENTINEL §5.4, EXEC-MODEL §2).
+/// Execution-model discriminant carried on a manifest (retained through `v0.6-M2`
+/// per `QA-005`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ProgramAbi {
-    /// HALOS-native stackless state machine produced by rustc coroutine lowering.
     HalosNative {
         root_frame_size: u32,
         initial_state: u32,
     },
-    /// Rune image hosted in either stackless or stackful mode.
     HalosRune(RuneMode),
-    /// Statically linked System V AMD64 ELF (far-forward stackful target).
     SystemVAmd64,
 }
 
 impl ProgramAbi {
-    /// Returns `true` if this arm executes under `ExecModel::Stackless`.
+    /// Returns `true` if this arm executes under stackless mode.
     #[inline]
     pub const fn is_stackless(&self) -> bool {
         matches!(
@@ -64,7 +56,7 @@ impl ProgramAbi {
         )
     }
 
-    /// Returns `true` if this arm executes under `ExecModel::Stackful`.
+    /// Returns `true` if this arm executes under stackful mode.
     #[inline]
     pub const fn is_stackful(&self) -> bool {
         !self.is_stackless()
@@ -88,11 +80,7 @@ impl ProgramAbi {
     }
 
     /// Number of constructor-synthesized regions required beyond manifest
-    /// `PT_LOAD` segments (`HALOS-MEMORY §4.8, §7`):
-    ///
-    /// - Stackless arms (`HalosNative`, `HalosRune(Stackless)`): 1 (`HEAP`).
-    /// - Stackful arms (`HalosRune(Stackful)`, `SystemVAmd64`): 3 (`HEAP`,
-    ///   `STACK`, `GUARD`), plus 1 when `has_tls` is `true` (`TLS`).
+    /// `PT_LOAD` segments.
     #[inline]
     pub const fn synthesized_region_count(self, has_tls: bool) -> usize {
         if self.is_stackless() {
@@ -103,51 +91,63 @@ impl ProgramAbi {
     }
 }
 
-/// Structural W^X segment permissions on a manifest (SENTINEL §5.4).
+/// Structural W^X segment permissions on a manifest (`SENTINEL-SPEC §5.4`,
+/// `HALOS-MEMORY-SPEC §4.4`, `QA-005`).
+///
+/// `From<Protection> <-> SegmentPerms` is intentionally deleted because
+/// `Protection::None` (unmapped guard) is not a loadable segment permission and
+/// `SegmentPerms::RelRo` maps to `Protection::ReadOnly` after relocation.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum SegmentPerms {
+    /// `.rodata`: relocations FORBIDDEN; mapped `Protection::ReadOnly`.
     ReadOnly = 0,
+    /// `.data`/`.bss`: relocations permitted; mapped `Protection::ReadWrite`.
     ReadWrite = 1,
+    /// `.text`: relocations FORBIDDEN; populated via `PHYS_MAP_BASE`, mapped `Protection::ReadExecute`.
     ReadExecute = 2,
+    /// `.data.rel.ro` / GOT (`GNU_RELRO`): relocated via `PHYS_MAP_BASE`, mapped `Protection::ReadOnly`.
+    RelRo = 3,
 }
 
 impl SegmentPerms {
-    /// Convert a raw `u32` wire discriminant into [`SegmentPerms`].
+    /// Normative alias matching `HALOS-MEMORY-SPEC §4.4, §6.1`.
+    #[allow(non_upper_case_globals)]
+    pub const ReadOnlyAfterReloc: Self = Self::RelRo;
+
+    /// Convert a raw `u32` wire discriminant (`0..=3`) into [`SegmentPerms`].
     #[inline]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
             0 => Some(Self::ReadOnly),
             1 => Some(Self::ReadWrite),
             2 => Some(Self::ReadExecute),
+            3 => Some(Self::RelRo),
             _ => None,
         }
     }
-}
 
-impl From<SegmentPerms> for Protection {
+    /// Returns `true` iff static relocations (`Absolute64` / `Relative64`) are
+    /// permitted to target bytes inside a segment with these permissions
+    /// (`NO-TEXT-RELOC-EVER`, `SENTINEL-SPEC §5.4`).
     #[inline]
-    fn from(perms: SegmentPerms) -> Self {
-        match perms {
-            SegmentPerms::ReadOnly => Protection::ReadOnly,
-            SegmentPerms::ReadWrite => Protection::ReadWrite,
-            SegmentPerms::ReadExecute => Protection::ReadExecute,
+    pub const fn permits_relocation(self) -> bool {
+        matches!(self, Self::ReadWrite | Self::RelRo)
+    }
+
+    /// Final hardware PTE [`Protection`] installed in `StagingRoot` after
+    /// `PHYS_MAP_BASE` population (and relocation for `ReadWrite`/`RelRo`).
+    #[inline]
+    pub const fn final_protection(self) -> Protection {
+        match self {
+            Self::ReadOnly | Self::RelRo => Protection::ReadOnly,
+            Self::ReadWrite => Protection::ReadWrite,
+            Self::ReadExecute => Protection::ReadExecute,
         }
     }
 }
 
-impl From<Protection> for SegmentPerms {
-    #[inline]
-    fn from(prot: Protection) -> Self {
-        match prot {
-            Protection::ReadOnly => SegmentPerms::ReadOnly,
-            Protection::ReadWrite => SegmentPerms::ReadWrite,
-            Protection::ReadExecute => SegmentPerms::ReadExecute,
-        }
-    }
-}
-
-/// One loadable segment in a manifest (SENTINEL §5.4).
+/// One loadable segment in a manifest (`SENTINEL-SPEC §5.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct Segment {
     pub virt_addr: u64,
@@ -168,14 +168,13 @@ impl Segment {
     };
 }
 
-/// Stack sizing request for stackful images; ignored for stackless arms
-/// (SENTINEL §5.4).
+/// Stack sizing request for stackful images; must be `0` for stackless arms.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct StackRequest {
     pub size: u64,
 }
 
-/// Thread-local-storage initialization template (`PT_TLS`, SENTINEL §5.4).
+/// Thread-local-storage initialization template (`PT_TLS`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct TlsTemplate {
     pub source_offset: u64,
@@ -184,7 +183,7 @@ pub struct TlsTemplate {
     pub align: u64,
 }
 
-/// Static relocation kind supported by the constructor (SENTINEL §5.4).
+/// Static relocation kind supported by the constructor (`SENTINEL-SPEC §5.4`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum RelocationKind {
@@ -193,7 +192,6 @@ pub enum RelocationKind {
 }
 
 impl RelocationKind {
-    /// Convert a raw `u32` wire discriminant into [`RelocationKind`].
     #[inline]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
@@ -204,7 +202,7 @@ impl RelocationKind {
     }
 }
 
-/// One static relocation entry in a manifest (SENTINEL §5.4).
+/// One static relocation entry in a manifest (`SENTINEL-SPEC §5.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct Relocation {
     pub at_virt_addr: u64,
@@ -213,7 +211,6 @@ pub struct Relocation {
 }
 
 impl Relocation {
-    /// Zero-initialized placeholder relocation for unused inline array slots.
     pub const EMPTY: Self = Self {
         at_virt_addr: 0,
         kind: RelocationKind::Absolute64,
@@ -223,13 +220,14 @@ impl Relocation {
 
 /// Fixed-capacity, copy-only, zero-pointer manifest record emitted by Berth,
 /// validated by Sentinel-Core, and consumed by the kernel constructor
-/// (SENTINEL §5.4, §5.6.1).
+/// (`SENTINEL-SPEC §5.4`, `QA-005`).
 #[derive(Copy, Clone, Debug)]
 pub struct ManifestBuf {
     pub pid: ProcessId,
     pub epoch: Epoch,
     pub abi: ProgramAbi,
     pub entry_point: u64,
+    pub load_bias: u64,
     pub segments: [Segment; MAX_SEGMENTS],
     pub segment_count: u32,
     pub relocations: [Relocation; MAX_RELOCATIONS],
@@ -240,7 +238,7 @@ pub struct ManifestBuf {
 
 impl ManifestBuf {
     /// Create a fresh manifest buffer with no segments, no relocations,
-    /// zero stack request, and no TLS template.
+    /// `load_bias = 0`, zero stack request, and no TLS template.
     #[inline]
     pub const fn new(pid: ProcessId, epoch: Epoch, abi: ProgramAbi, entry_point: u64) -> Self {
         Self {
@@ -248,6 +246,7 @@ impl ManifestBuf {
             epoch,
             abi,
             entry_point,
+            load_bias: 0,
             segments: [Segment::EMPTY; MAX_SEGMENTS],
             segment_count: 0,
             relocations: [Relocation::EMPTY; MAX_RELOCATIONS],
@@ -257,15 +256,12 @@ impl ManifestBuf {
         }
     }
 
-    /// Active segment slice, clamped to [`MAX_SEGMENTS`].
     #[inline]
     pub fn segments(&self) -> &[Segment] {
         let n = (self.segment_count as usize).min(MAX_SEGMENTS);
         &self.segments[..n]
     }
 
-    /// Strictly checked active segment slice; returns `None` if `segment_count`
-    /// exceeds [`MAX_SEGMENTS`].
     #[inline]
     pub fn try_segments(&self) -> Option<&[Segment]> {
         let n = self.segment_count as usize;
@@ -276,15 +272,12 @@ impl ManifestBuf {
         }
     }
 
-    /// Active relocation slice, clamped to [`MAX_RELOCATIONS`].
     #[inline]
     pub fn relocations(&self) -> &[Relocation] {
         let n = (self.relocation_count as usize).min(MAX_RELOCATIONS);
         &self.relocations[..n]
     }
 
-    /// Strictly checked active relocation slice; returns `None` if
-    /// `relocation_count` exceeds [`MAX_RELOCATIONS`].
     #[inline]
     pub fn try_relocations(&self) -> Option<&[Relocation]> {
         let n = self.relocation_count as usize;
@@ -295,7 +288,6 @@ impl ManifestBuf {
         }
     }
 
-    /// Append a segment to this manifest.
     pub fn push_segment(&mut self, segment: Segment) -> Result<(), CapacityError> {
         let idx = self.segment_count as usize;
         if idx >= MAX_SEGMENTS {
@@ -306,7 +298,6 @@ impl ManifestBuf {
         Ok(())
     }
 
-    /// Append a relocation to this manifest.
     pub fn push_relocation(&mut self, relocation: Relocation) -> Result<(), CapacityError> {
         let idx = self.relocation_count as usize;
         if idx >= MAX_RELOCATIONS {
@@ -318,21 +309,24 @@ impl ManifestBuf {
     }
 
     /// Zero-stack-copy decoder reading a wire-encoded [`ManifestBuf`] directly
-    /// into `self` from `r`.
+    /// into `self` from `r`, zeroing any unused tail slots so reused buffers
+    /// never retain stale segments or relocations.
     pub fn decode_into(&mut self, r: &mut WireReader<'_>) -> Result<(), WireError> {
         self.pid = ProcessId::decode(r)?;
         self.epoch = Epoch::decode(r)?;
         self.abi = ProgramAbi::decode(r)?;
         self.entry_point = r.read_u64()?;
+        self.load_bias = r.read_u64()?;
         self.segment_count = r.read_bounded_array(&mut self.segments)?;
+        self.segments[self.segment_count as usize..].fill(Segment::EMPTY);
         self.relocation_count = r.read_bounded_array(&mut self.relocations)?;
+        self.relocations[self.relocation_count as usize..].fill(Relocation::EMPTY);
         self.stack = StackRequest::decode(r)?;
         self.tls = r.read_option()?;
         Ok(())
     }
 
-    /// Zero-stack-copy exact decoder reading a wire-encoded [`ManifestBuf`]
-    /// directly into `self`, rejecting any trailing bytes.
+    /// Zero-stack-copy exact decoder rejecting any trailing bytes.
     pub fn decode_exact_into(&mut self, bytes: &[u8]) -> Result<(), WireError> {
         let mut r = WireReader::new(bytes);
         self.decode_into(&mut r)?;
@@ -349,6 +343,7 @@ impl PartialEq for ManifestBuf {
             && self.epoch == other.epoch
             && self.abi == other.abi
             && self.entry_point == other.entry_point
+            && self.load_bias == other.load_bias
             && self.segment_count == other.segment_count
             && self.segments() == other.segments()
             && self.relocation_count == other.relocation_count
@@ -360,9 +355,10 @@ impl PartialEq for ManifestBuf {
 
 impl Eq for ManifestBuf {}
 
-// ── Sentinel ↔ Berth ABI (SENTINEL §5.4) ──
+// ── Sentinel ↔ Berth ABI (`SENTINEL-SPEC §5.4`) ──
 
-/// Structured parse failure returned by Berth (SENTINEL §5.4).
+/// Structured parse failure returned by Berth (`0..=8`; `SENTINEL-SPEC §5.4`,
+/// `QA-005`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ParseError {
@@ -372,10 +368,15 @@ pub enum ParseError {
     ResourceExhaustion = 3,
     UnsupportedDynamicLink = 4,
     ExecutableStackRejected = 5,
+    /// Relocation targeted `SegmentPerms::ReadExecute` or `SegmentPerms::ReadOnly`.
+    TextRelocationForbidden = 6,
+    /// `PT_TLS` present on a stackless image.
+    TlsForbiddenInStackless = 7,
+    /// Missing or malformed `.note.halos` descriptor.
+    InvalidHalosNote = 8,
 }
 
 impl ParseError {
-    /// Convert a raw `u32` wire discriminant into [`ParseError`].
     #[inline]
     pub const fn from_u32(raw: u32) -> Option<Self> {
         match raw {
@@ -385,28 +386,30 @@ impl ParseError {
             3 => Some(Self::ResourceExhaustion),
             4 => Some(Self::UnsupportedDynamicLink),
             5 => Some(Self::ExecutableStackRejected),
+            6 => Some(Self::TextRelocationForbidden),
+            7 => Some(Self::TlsForbiddenInStackless),
+            8 => Some(Self::InvalidHalosNote),
             _ => None,
         }
     }
 }
 
-/// Request from Sentinel-Core asking Berth to parse a program image
-/// (SENTINEL §5.4).
+/// Request from Sentinel-Core asking Berth to parse a program image via its
+/// leased `CapSlot` (`SENTINEL-SPEC §3.5, §5.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ParseImage {
     pub pid: ProcessId,
     pub epoch: Epoch,
-    pub elf_image: Capability,
+    pub img_cap_slot: CapSlot,
 }
 
-/// Command sent from Sentinel-Core to Berth (SENTINEL §5.4).
+/// Command sent from Sentinel-Core to Berth.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BerthCommand {
     ParseImage(ParseImage),
 }
 
-/// Successful parse result emitted by Berth carrying an inline [`ManifestBuf`]
-/// (SENTINEL §5.4, §5.6.1).
+/// Successful parse result emitted by Berth carrying an inline [`ManifestBuf`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ImageParsed {
     pub pid: ProcessId,
@@ -414,7 +417,7 @@ pub struct ImageParsed {
     pub manifest: ManifestBuf,
 }
 
-/// Failed parse result emitted by Berth (SENTINEL §5.4).
+/// Failed parse result emitted by Berth.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ParseFailed {
     pub pid: ProcessId,
@@ -423,7 +426,7 @@ pub struct ParseFailed {
 }
 
 /// Compact 28-byte wire request from Sentinel-Core to Ring-3 Berth to parse an
-/// immutable boot module referenced by `img_cap_slot`.
+/// immutable boot module leased into `img_cap_slot`.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct BerthParseReq {
     pub pid: ProcessId,
@@ -439,16 +442,11 @@ pub const BERTH_PARSE_REQ_WIRE_SIZE: usize = 28;
 /// Zero-stack decoded outcome returned by [`BerthEvent::decode_into`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum DecodedBerthEvent {
-    /// Parsed manifest was decoded directly into the caller's `ManifestBuf`.
     ImageParsed { pid: ProcessId, epoch: Epoch },
-    /// Berth reported a structured parse failure.
     ParseFailed(ParseFailed),
 }
 
-/// Event emitted from Berth back to Sentinel-Core (SENTINEL §5.4).
-///
-/// Inline fixed-capacity [`ManifestBuf`] is mandated by the zero-pointer
-/// `#![no_std]` wire discipline (SENTINEL §5.6.1).
+/// Event emitted from Berth back to Sentinel-Core.
 #[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BerthEvent {
@@ -457,8 +455,7 @@ pub enum BerthEvent {
 }
 
 impl BerthEvent {
-    /// Zero-stack wire encoder for [`BerthEvent::ParseFailed`] (avoids placing a
-    /// 7.5 KiB `BerthEvent` enum on a Ring-3 stack).
+    /// Zero-stack wire encoder for [`BerthEvent::ParseFailed`].
     pub fn encode_parse_failed(
         w: &mut WireWriter<'_>,
         ev: &ParseFailed,
@@ -467,8 +464,8 @@ impl BerthEvent {
         ev.encode(w)
     }
 
-    /// Zero-stack decoder for a wire-encoded [`BerthEvent`], writing any
-    /// `ImageParsed` manifest directly into `manifest_out`.
+    /// Zero-stack decoder writing any `ImageParsed` manifest directly into
+    /// `manifest_out`.
     pub fn decode_into(
         r: &mut WireReader<'_>,
         manifest_out: &mut ManifestBuf,
@@ -485,8 +482,7 @@ impl BerthEvent {
         }
     }
 
-    /// Zero-stack exact decoder for a wire-encoded [`BerthEvent`], rejecting
-    /// any trailing bytes.
+    /// Zero-stack exact decoder rejecting any trailing bytes.
     pub fn decode_exact_into(
         bytes: &[u8],
         manifest_out: &mut ManifestBuf,
@@ -500,251 +496,279 @@ impl BerthEvent {
     }
 }
 
-// ── Sentinel-Core → Kernel Primitive Commands (SENTINEL §5.3, §5.6.1) ──
+// ── Sentinel-Core → Kernel Primitive Commands (`SENTINEL-SPEC §5.5`) ──
 
 #[cfg(feature = "kernel-cmd")]
 mod kernel_cmd {
     use super::ManifestBuf;
+    use crate::cap::{DomainPolicy, MAX_SLOT_MUTATIONS, SlotMutation};
     use crate::event::ResourceBudget;
-    use crate::types::{Capability, CapacityError, EndpointId, Epoch, ProcessId};
+    use crate::types::{CapSlot, CapacityError, DomainId, EndpointId, Epoch, ProcessId};
 
-    /// Maximum number of capabilities installed or rebound in a single kernel command.
-    pub const MAX_INSTALL_CAPS: usize = 16;
-
-    /// Maximum number of IPC endpoints wired during [`ConstructAddressSpace`].
-    pub const MAX_INSTALL_ENDPOINTS: usize = 16;
-
-    /// Reserve a `(pid, epoch)` process shell and install identity capabilities
-    /// without allocating memory or starting execution (SENTINEL §5.3).
-    #[derive(Copy, Clone, Debug)]
-    pub struct CreateProcess {
-        pub pid: ProcessId,
-        pub epoch: Epoch,
-        pub initial_caps: [Capability; MAX_INSTALL_CAPS],
-        pub initial_cap_count: u32,
+    /// Validated caller user-space slice pointing to a captured continuation
+    /// frame for `ConstructAddressSpaceCmd` rehydration (`SENTINEL-SPEC §5.5`).
+    #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+    pub struct RehydrationSliceRef {
+        pub ptr: u64,
+        pub len: u32,
     }
 
-    impl CreateProcess {
-        /// Construct a [`CreateProcess`] command with no initial capabilities.
+    /// Reserve a `(pid, epoch)` process shell in `domain` and apply initial
+    /// atomic [`SlotMutation`]s (`OpSelector::CreateProcess = 0x100`;
+    /// `SENTINEL-SPEC §5.5`).
+    #[derive(Copy, Clone, Debug)]
+    pub struct CreateProcessCmd {
+        pub pid: ProcessId,
+        pub epoch: Epoch,
+        pub domain: DomainId,
+        /// `0..64` static FIFO priority in per-CPU `BitmapRunQueue`.
+        pub priority: u8,
+        pub initial_mutation_count: u32,
+        pub initial_mutations: [SlotMutation; MAX_SLOT_MUTATIONS],
+    }
+
+    /// Alias for ergonomic imports.
+    pub type CreateProcess = CreateProcessCmd;
+
+    impl CreateProcessCmd {
         #[inline]
-        pub const fn new(pid: ProcessId, epoch: Epoch) -> Self {
+        pub const fn new(pid: ProcessId, epoch: Epoch, domain: DomainId, priority: u8) -> Self {
             Self {
                 pid,
                 epoch,
-                initial_caps: [Capability(0); MAX_INSTALL_CAPS],
-                initial_cap_count: 0,
+                domain,
+                priority,
+                initial_mutation_count: 0,
+                initial_mutations: [SlotMutation::EMPTY; MAX_SLOT_MUTATIONS],
             }
         }
 
-        /// Append an initial identity capability.
-        pub fn push_cap(&mut self, cap: Capability) -> Result<(), CapacityError> {
-            let idx = self.initial_cap_count as usize;
-            if idx >= MAX_INSTALL_CAPS {
+        pub fn push_mutation(&mut self, mutation: SlotMutation) -> Result<(), CapacityError> {
+            let idx = self.initial_mutation_count as usize;
+            if idx >= MAX_SLOT_MUTATIONS {
                 return Err(CapacityError);
             }
-            self.initial_caps[idx] = cap;
-            self.initial_cap_count += 1;
+            self.initial_mutations[idx] = mutation;
+            self.initial_mutation_count += 1;
             Ok(())
         }
 
-        /// Active initial capability slice, clamped to [`MAX_INSTALL_CAPS`].
         #[inline]
-        pub fn initial_caps(&self) -> &[Capability] {
-            let n = (self.initial_cap_count as usize).min(MAX_INSTALL_CAPS);
-            &self.initial_caps[..n]
+        pub fn initial_mutations(&self) -> &[SlotMutation] {
+            let n = (self.initial_mutation_count as usize).min(MAX_SLOT_MUTATIONS);
+            &self.initial_mutations[..n]
         }
     }
 
-    impl PartialEq for CreateProcess {
+    impl PartialEq for CreateProcessCmd {
         fn eq(&self, other: &Self) -> bool {
             self.pid == other.pid
                 && self.epoch == other.epoch
-                && self.initial_cap_count == other.initial_cap_count
-                && self.initial_caps() == other.initial_caps()
+                && self.domain == other.domain
+                && self.priority == other.priority
+                && self.initial_mutation_count == other.initial_mutation_count
+                && self.initial_mutations() == other.initial_mutations()
         }
     }
 
-    impl Eq for CreateProcess {}
+    impl Eq for CreateProcessCmd {}
 
-    /// Atomic kernel constructor command building an address space from a
-    /// Sentinel-Core-validated manifest, resource budget, and capability/endpoint
-    /// bundles (SENTINEL §5.3, HALOS-MEMORY §7).
+    /// Atomic kernel constructor command (`OpSelector::ConstructAddressSpace = 0x101`;
+    /// `SENTINEL-SPEC §5.5`).
+    ///
+    /// Carries `source_image_slot`, `synth_va_base`, `manifest`, `budget`,
+    /// `install_mutations`, and optional `rehydrate_frame` cleanly on wire —
+    /// permanently eliminating `Capability(u128)` arrays and `R9`/`R10` bit-packing!
     #[derive(Copy, Clone, Debug)]
-    pub struct ConstructAddressSpace {
+    pub struct ConstructAddressSpaceCmd {
         pub pid: ProcessId,
         pub epoch: Epoch,
+        /// Caller's `ImageRead` capability slot (replaces raw `module_id` in `R10`).
+        pub source_image_slot: CapSlot,
+        /// Explicit page-aligned VA base for synthesized regions (`0` = default; replaces `R9` packing).
+        pub synth_va_base: u64,
         pub manifest: ManifestBuf,
         pub budget: ResourceBudget,
-        pub install_caps: [Capability; MAX_INSTALL_CAPS],
-        pub install_cap_count: u32,
-        pub ipc_endpoints: [EndpointId; MAX_INSTALL_ENDPOINTS],
-        pub ipc_endpoint_count: u32,
+        pub mutation_count: u32,
+        pub install_mutations: [SlotMutation; MAX_SLOT_MUTATIONS],
+        pub rehydrate_frame: Option<RehydrationSliceRef>,
     }
 
-    impl ConstructAddressSpace {
-        /// Construct a [`ConstructAddressSpace`] command with empty capability and
-        /// IPC endpoint bundles.
+    /// Alias for ergonomic imports.
+    pub type ConstructAddressSpace = ConstructAddressSpaceCmd;
+
+    impl ConstructAddressSpaceCmd {
         #[inline]
         pub const fn new(
             pid: ProcessId,
             epoch: Epoch,
+            source_image_slot: CapSlot,
             manifest: ManifestBuf,
             budget: ResourceBudget,
         ) -> Self {
             Self {
                 pid,
                 epoch,
+                source_image_slot,
+                synth_va_base: 0,
                 manifest,
                 budget,
-                install_caps: [Capability(0); MAX_INSTALL_CAPS],
-                install_cap_count: 0,
-                ipc_endpoints: [EndpointId(0); MAX_INSTALL_ENDPOINTS],
-                ipc_endpoint_count: 0,
+                mutation_count: 0,
+                install_mutations: [SlotMutation::EMPTY; MAX_SLOT_MUTATIONS],
+                rehydrate_frame: None,
             }
         }
 
-        /// Append a capability to install in the new address space.
-        pub fn push_cap(&mut self, cap: Capability) -> Result<(), CapacityError> {
-            let idx = self.install_cap_count as usize;
-            if idx >= MAX_INSTALL_CAPS {
+        pub fn push_mutation(&mut self, mutation: SlotMutation) -> Result<(), CapacityError> {
+            let idx = self.mutation_count as usize;
+            if idx >= MAX_SLOT_MUTATIONS {
                 return Err(CapacityError);
             }
-            self.install_caps[idx] = cap;
-            self.install_cap_count += 1;
+            self.install_mutations[idx] = mutation;
+            self.mutation_count += 1;
             Ok(())
         }
 
-        /// Append an IPC endpoint to wire into the new address space.
-        pub fn push_endpoint(&mut self, endpoint: EndpointId) -> Result<(), CapacityError> {
-            let idx = self.ipc_endpoint_count as usize;
-            if idx >= MAX_INSTALL_ENDPOINTS {
-                return Err(CapacityError);
-            }
-            self.ipc_endpoints[idx] = endpoint;
-            self.ipc_endpoint_count += 1;
-            Ok(())
-        }
-
-        /// Active capability slice, clamped to [`MAX_INSTALL_CAPS`].
         #[inline]
-        pub fn install_caps(&self) -> &[Capability] {
-            let n = (self.install_cap_count as usize).min(MAX_INSTALL_CAPS);
-            &self.install_caps[..n]
-        }
-
-        /// Active IPC endpoint slice, clamped to [`MAX_INSTALL_ENDPOINTS`].
-        #[inline]
-        pub fn ipc_endpoints(&self) -> &[EndpointId] {
-            let n = (self.ipc_endpoint_count as usize).min(MAX_INSTALL_ENDPOINTS);
-            &self.ipc_endpoints[..n]
+        pub fn install_mutations(&self) -> &[SlotMutation] {
+            let n = (self.mutation_count as usize).min(MAX_SLOT_MUTATIONS);
+            &self.install_mutations[..n]
         }
     }
 
-    impl PartialEq for ConstructAddressSpace {
+    impl PartialEq for ConstructAddressSpaceCmd {
         fn eq(&self, other: &Self) -> bool {
             self.pid == other.pid
                 && self.epoch == other.epoch
+                && self.source_image_slot == other.source_image_slot
+                && self.synth_va_base == other.synth_va_base
                 && self.manifest == other.manifest
                 && self.budget == other.budget
-                && self.install_cap_count == other.install_cap_count
-                && self.install_caps() == other.install_caps()
-                && self.ipc_endpoint_count == other.ipc_endpoint_count
-                && self.ipc_endpoints() == other.ipc_endpoints()
+                && self.mutation_count == other.mutation_count
+                && self.install_mutations() == other.install_mutations()
+                && self.rehydrate_frame == other.rehydrate_frame
         }
     }
 
-    impl Eq for ConstructAddressSpace {}
+    impl Eq for ConstructAddressSpaceCmd {}
 
-    /// Transition a constructed process into a schedulable state (SENTINEL §5.3,
-    /// EXEC-MODEL §4.2–§4.3).
+    /// Transition a constructed process into a schedulable state (`0x102`).
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub struct ActivateProcess {
         pub pid: ProcessId,
         pub epoch: Epoch,
-        pub entry_endpoint: EndpointId,
+        pub entry_endpoint: Option<EndpointId>,
     }
 
-    /// Suspend execution of a running process (SENTINEL §5.3).
+    /// Administratively suspend a live process (`0x103`).
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub struct SuspendProcess {
         pub pid: ProcessId,
         pub epoch: Epoch,
     }
 
-    /// Tear down a process and reclaim all of its regions in bulk (SENTINEL §5.3,
-    /// HALOS-MEMORY §8).
+    /// Tear down a process and advance its slot generation (`0x104`).
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub struct DestroyProcess {
         pub pid: ProcessId,
         pub epoch: Epoch,
     }
 
-    /// Replace the capability set of an existing process under a new epoch without
-    /// user-memory fix-up (SENTINEL §5.3).
+    /// Atomically mutate selected capability slots of an existing process
+    /// (`OpSelector::RebindCapabilities = 0x105`; `SENTINEL-SPEC §5.5`).
+    ///
+    /// Untouched slots remain intact (`Keep`); any mutation targeting
+    /// `CapSlot(0)` (`HEAP`) fails closed with `PermissionDenied`.
     #[derive(Copy, Clone, Debug)]
-    pub struct RebindCapabilities {
+    pub struct RebindCapabilitiesCmd {
         pub pid: ProcessId,
         pub epoch: Epoch,
-        pub new_caps: [Capability; MAX_INSTALL_CAPS],
-        pub new_cap_count: u32,
+        pub mutation_count: u32,
+        pub mutations: [SlotMutation; MAX_SLOT_MUTATIONS],
     }
 
-    impl RebindCapabilities {
-        /// Construct a [`RebindCapabilities`] command with an empty capability set.
+    /// Alias for ergonomic imports.
+    pub type RebindCapabilities = RebindCapabilitiesCmd;
+
+    impl RebindCapabilitiesCmd {
         #[inline]
         pub const fn new(pid: ProcessId, epoch: Epoch) -> Self {
             Self {
                 pid,
                 epoch,
-                new_caps: [Capability(0); MAX_INSTALL_CAPS],
-                new_cap_count: 0,
+                mutation_count: 0,
+                mutations: [SlotMutation::EMPTY; MAX_SLOT_MUTATIONS],
             }
         }
 
-        /// Append a capability to the replacement capability bundle.
-        pub fn push_cap(&mut self, cap: Capability) -> Result<(), CapacityError> {
-            let idx = self.new_cap_count as usize;
-            if idx >= MAX_INSTALL_CAPS {
+        pub fn push_mutation(&mut self, mutation: SlotMutation) -> Result<(), CapacityError> {
+            let idx = self.mutation_count as usize;
+            if idx >= MAX_SLOT_MUTATIONS {
                 return Err(CapacityError);
             }
-            self.new_caps[idx] = cap;
-            self.new_cap_count += 1;
+            self.mutations[idx] = mutation;
+            self.mutation_count += 1;
             Ok(())
         }
 
-        /// Active replacement capability slice, clamped to [`MAX_INSTALL_CAPS`].
         #[inline]
-        pub fn new_caps(&self) -> &[Capability] {
-            let n = (self.new_cap_count as usize).min(MAX_INSTALL_CAPS);
-            &self.new_caps[..n]
+        pub fn mutations(&self) -> &[SlotMutation] {
+            let n = (self.mutation_count as usize).min(MAX_SLOT_MUTATIONS);
+            &self.mutations[..n]
         }
     }
 
-    impl PartialEq for RebindCapabilities {
+    impl PartialEq for RebindCapabilitiesCmd {
         fn eq(&self, other: &Self) -> bool {
             self.pid == other.pid
                 && self.epoch == other.epoch
-                && self.new_cap_count == other.new_cap_count
-                && self.new_caps() == other.new_caps()
+                && self.mutation_count == other.mutation_count
+                && self.mutations() == other.mutations()
         }
     }
 
-    impl Eq for RebindCapabilities {}
+    impl Eq for RebindCapabilitiesCmd {}
 
-    /// Privileged Sentinel-Core → Kernel primitive command bundle
-    /// (SENTINEL §5.3, §5.6.1).
-    ///
-    /// Inline fixed-capacity buffers are mandated by the zero-pointer `#![no_std]`
-    /// wire discipline (SENTINEL §5.6.1).
+    /// Operation inside [`ManageDomainCmd`] (`OpSelector::ManageDomain = 0x108`;
+    /// `SENTINEL-SPEC §5.5`, `QA-004`).
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    pub enum ManageDomainOp {
+        /// Register a top-level domain under system `SANDBOX` authority.
+        Register {
+            domain: DomainId,
+            policy: DomainPolicy,
+        },
+        /// Derive a child domain with monotonic privilege attenuation.
+        Derive {
+            domain: DomainId,
+            parent: DomainId,
+            parent_epoch: Epoch,
+            policy: DomainPolicy,
+        },
+        /// Iteratively revoke `domain` and its entire descendant subtree.
+        Revoke {
+            domain: DomainId,
+            expected_epoch: Epoch,
+        },
+    }
+
+    /// Command payload for `OpSelector::ManageDomain` (`0x108`).
+    #[derive(Copy, Clone, Eq, PartialEq, Debug)]
+    pub struct ManageDomainCmd {
+        pub op: ManageDomainOp,
+    }
+
+    /// Privileged Sentinel-Core → Kernel primitive command bundle.
     #[allow(clippy::large_enum_variant)]
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub enum KernelCommand {
-        CreateProcess(CreateProcess),
-        ConstructAddressSpace(ConstructAddressSpace),
+        CreateProcess(CreateProcessCmd),
+        ConstructAddressSpace(ConstructAddressSpaceCmd),
         ActivateProcess(ActivateProcess),
         SuspendProcess(SuspendProcess),
         DestroyProcess(DestroyProcess),
-        RebindCapabilities(RebindCapabilities),
+        RebindCapabilities(RebindCapabilitiesCmd),
+        ManageDomain(ManageDomainCmd),
     }
 }
 

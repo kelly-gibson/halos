@@ -47,7 +47,7 @@ pub struct HardwareFaultRecord {
 pub struct ArmedExecContext {
     pub pid: ProcessId,
     pub epoch: Epoch,
-    pub domain: DomainId,
+    pub domain: Option<DomainId>,
     /// Ring-0 recovery RIP to redirect `IRETQ` to on fault (stops offending process immediately).
     pub recover_rip: u64,
     /// Ring-0 recovery RSP paired with `recover_rip`.
@@ -100,7 +100,7 @@ pub fn disarm_exec_context() {
 
 /// Update `(pid, epoch, domain)` on the currently armed execution context during a preemptive switch.
 #[inline]
-pub fn update_armed_identity(pid: ProcessId, epoch: Epoch, domain: DomainId) {
+pub fn update_armed_identity(pid: ProcessId, epoch: Epoch, domain: Option<DomainId>) {
     if let Some(ctx) = ARMED_CTX.lock().as_mut() {
         ctx.pid = pid;
         ctx.epoch = epoch;
@@ -225,10 +225,10 @@ fn dispatch_hardware_fault(
     };
 
     if crate::kernel::htrace::is_provider_enabled(halos_trace::ProbeProvider::FAULT) {
-        let mut evt = halos_trace::ProbeEvent::new(
+        let mut evt = halos_trace::ProbeEvent::new_optional(
             halos_trace::ProbeProvider::FAULT,
             halos_trace::probe_id::FAULT_RING3,
-            ctx.pid,
+            Some(ctx.pid),
             ctx.domain,
             [kind as u64, rip, cr2, error_code],
         );
@@ -380,9 +380,9 @@ extern "x86-interrupt" fn page_fault_handler(
     security::clac_on_entry();
     let cr2 = Cr2::read_raw();
     // Ring-0 uaccess #PF fixup table check: strictly requires CPL=0, CR2 within
-    // canonical user range [USER_VA_MIN, USER_VA_LIMIT), and non-instruction-fetch.
+    // canonical user range [USER_VA_MIN, USER_SPACE_VA_LIMIT), and non-instruction-fetch.
     if (stack_frame.code_segment.0 & 0x3) == 0
-        && (halos_mem::USER_VA_MIN as u64..halos_abi::USER_VA_LIMIT).contains(&cr2)
+        && (halos_mem::USER_VA_MIN as u64..halos_abi::USER_SPACE_VA_LIMIT as u64).contains(&cr2)
         && !error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH)
     {
         let fault_rip = stack_frame.instruction_pointer.as_u64();

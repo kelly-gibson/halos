@@ -1,973 +1,1421 @@
-//! Functional, security, proactive state-0 poll, capability enforcement,
-//! endpoint teardown, and exact-once fault isolation tests for `halos-ipc`.
-
-#![no_std]
-#![forbid(unsafe_code)]
+//! Comprehensive v0.6.0 security, `LeaseUntilReply`, `QA-007` queued
+//! `InFlightCapTransfer`, `DomainTable::revoke_subtree`, `RebindCapabilities`,
+//! 64-bit epoch wraparound immunity, and O(1) scheduler tests for `halos-ipc`.
 
 use halos_abi::{
-    CapSlot, Capability, DomainId, EndpointId, Epoch, ExecModel, FaultKind, FaultNotification,
-    FrameRef, KernelEvent, MAX_CSPACE_SLOTS, ProcessId, Protection, RecvMode, RegionId,
-    ResumeContext,
+    CAP_SLOT_HEAP, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainId,
+    DomainPolicy, EndpointId, EpRights, Epoch, ExecModel, FaultKind, FrameRef, IoClass,
+    KernelEvent, ModuleId, MountRights, PciBdf, ProcessId, ProcessSnapshotRecord,
+    RECV_NO_LEASED_SLOT, RecvFlags, RecvMode, RegionId, ResumeContext, RightsAttenuation,
+    SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope, VolumeId,
 };
-use halos_cap::{CSpace, CSpaceEntry, CapClass, CapError, CapSecret};
+use halos_cap::{
+    AuthorityScope, BootImageTag, CSpaceSlotEntry, CapError, CapReclaimer, KernelCap,
+    MAX_DOMAINS, OwnedDeviceGrant, OwnedVfsMount, TableMinter, TraceSessionHandle, VfsMountHandle,
+};
 use halos_ipc::{
-    BitmapRunQueue, ENDPOINT_QUEUE_CAP, EndpointTable, IpcError, KernelRuntime, MAX_PROCESSES,
-    NUM_PRIORITIES, Priority, ProcessSnapshot, ProcessState, RecvOutcome, SendOutcome,
+    CommitConstructedSpec, CreateProcessShellSpec, ENDPOINT_QUEUE_CAP, IpcError, KernelRuntime,
+    Priority, ProcessState, RecvOutcome, SendOutcome, SendRequest,
 };
 
-const SECRET: CapSecret = CapSecret::new([
-    0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0xED, 0xCB, 0xA9, 0x87, 0x65, 0x43, 0x21,
-    0x19, 0x28, 0x37, 0x46, 0x55, 0x64, 0x73, 0x82, 0x91, 0xA0, 0xBF, 0xCE, 0xDD, 0xEC, 0xFB, 0x0A,
-]);
-
-fn spawn_stackless(
-    rt: &mut KernelRuntime,
-    pid: ProcessId,
-    epoch: Epoch,
-    domain: DomainId,
-    entry_ep: EndpointId,
-    caps: &[Capability],
-) {
-    spawn_stackless_prio(rt, pid, epoch, domain, entry_ep, caps, Priority::DEFAULT);
+#[derive(Default, Debug)]
+struct CountingReclaimer {
+    reclaimed_devices: usize,
+    reclaimed_io_queues: usize,
+    reclaimed_traces: usize,
+    reclaimed_mounts: usize,
+    reclaimed_shutdowns: usize,
 }
 
-fn spawn_stackless_prio(
-    rt: &mut KernelRuntime,
-    pid: ProcessId,
-    epoch: Epoch,
-    domain: DomainId,
-    entry_ep: EndpointId,
-    caps: &[Capability],
-    priority: Priority,
-) {
-    rt.create_process_shell(pid, epoch, domain, caps).unwrap();
-    let frame = FrameRef {
-        region: RegionId(100 + pid.0),
-        offset: 64,
-    };
-    rt.commit_constructed(
-        pid,
-        epoch,
-        ExecModel::Stackless { frame },
-        ResumeContext::Stackless { frame },
-        &[],
-        &[entry_ep],
-    )
-    .unwrap();
-    rt.activate_process_with_priority(pid, epoch, entry_ep, priority)
-        .unwrap();
+impl CapReclaimer for CountingReclaimer {
+    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+        self.reclaimed_devices += 1;
+    }
+    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {
+        self.reclaimed_io_queues += 1;
+    }
+    fn reclaim_trace_session(
+        &mut self,
+        _handle: TraceSessionHandle,
+        _scope: TraceScope,
+        _owner_domain: DomainId,
+        _ring_pages_per_cpu: u16,
+        _exclude_owner_domain: bool,
+        _rights: TraceClass,
+    ) {
+        self.reclaimed_traces += 1;
+    }
+    fn reclaim_vfs_mount(
+        &mut self,
+        _handle: VfsMountHandle,
+        _volume_id: VolumeId,
+        _volume_epoch: Epoch,
+        _rights: MountRights,
+    ) {
+        self.reclaimed_mounts += 1;
+    }
+    fn reclaim_shutdown(&mut self) {
+        self.reclaimed_shutdowns += 1;
+    }
+    fn clone_vfs_mount(
+        &mut self,
+        handle: VfsMountHandle,
+        volume_id: VolumeId,
+        volume_epoch: Epoch,
+        new_rights: MountRights,
+    ) -> Result<OwnedVfsMount, CapError> {
+        Ok(OwnedVfsMount::new(handle, volume_id, volume_epoch, new_rights))
+    }
+}
+
+fn pid(n: u64) -> ProcessId {
+    ProcessId::new(n).unwrap()
+}
+fn dom_id(n: u64) -> DomainId {
+    DomainId::new(n).unwrap()
+}
+fn ep_id(n: u64) -> EndpointId {
+    EndpointId::new(n).unwrap()
+}
+fn ep(n: u64) -> Epoch {
+    Epoch::new(n).unwrap()
 }
 
 fn spawn_stackful(
     rt: &mut KernelRuntime,
-    pid: ProcessId,
-    epoch: Epoch,
-    domain: DomainId,
-    entry_ep: EndpointId,
-    caps: &[Capability],
+    proc_id: (ProcessId, Epoch),
+    domain: halos_cap::DomainHandle,
+    sched: (EndpointId, Priority),
+    mutations: &[SlotMutation],
+    resolve: impl FnMut(&CapGrantSpec, &mut CountingReclaimer) -> Result<CSpaceSlotEntry, CapError>,
+    reclaimer: &mut CountingReclaimer,
 ) {
-    rt.create_process_shell(pid, epoch, domain, caps).unwrap();
-    let stack = RegionId(200 + pid.0);
-    rt.commit_constructed(
-        pid,
-        epoch,
-        ExecModel::Stackful { stack },
-        ResumeContext::Stackful {
-            stack,
-            entry_ip: 0x4000_1000,
-            entry_sp: 0x7FFF_F000,
+    let (p, epoch) = proc_id;
+    let (entry_ep, prio) = sched;
+    rt.create_process_shell(
+        CreateProcessShellSpec {
+            pid: p,
+            epoch,
+            domain,
+            caller: None,
+            initial_mutations: mutations,
         },
-        &[],
-        &[entry_ep],
+        resolve,
+        reclaimer,
     )
     .unwrap();
-    rt.activate_process(pid, epoch, entry_ep).unwrap();
+    rt.commit_constructed(
+        CommitConstructedSpec {
+            pid: p,
+            epoch,
+            exec: ExecModel::Stackful { stack: RegionId(2) },
+            resume: ResumeContext::Stackful {
+                stack: RegionId(2),
+                entry_ip: 0x4000,
+                entry_sp: 0x8000,
+            },
+            heap_region: Some(RegionId(0)),
+            caller: None,
+            mutations: &[],
+        },
+        |_, _| Err(CapError::InvalidGrantSpec),
+        reclaimer,
+    )
+    .unwrap();
+    rt.activate_process_with_priority(p, epoch, entry_ep, prio)
+        .unwrap();
 }
 
 #[test]
-fn stackless_activate_enqueues_proactive_state0_poll_before_any_message() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let domain = DomainId(1);
-    let ep = EndpointId(10);
-    rt.create_endpoint(ep, domain, Epoch(1)).unwrap();
+fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+    let img_minter: TableMinter<BootImageTag> = TableMinter::new();
 
-    let recv_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
-    let send_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_SEND);
-
-    // Endpoint has ZERO messages before activation.
-    assert!(rt.endpoints().get(ep).unwrap().is_mailbox_empty());
-
-    // Create, construct, and activate stackless receiver.
-    spawn_stackless(&mut rt, ProcessId(1), Epoch(1), domain, ep, &[recv_cap]);
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().state,
-        ProcessState::Runnable
-    );
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().entry_endpoint,
-        Some(ep)
-    );
-    assert!(
-        rt.processes()
-            .get(ProcessId(1))
-            .unwrap()
-            .proactive_state0_pending
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Proactive state-0 poll dispatches IMMEDIATELY with zero messages on ep!
-    let (pid, epoch, resume, is_proactive_state0) = rt.dispatch_next().unwrap();
-    assert_eq!(pid, ProcessId(1));
-    assert_eq!(epoch, Epoch(1));
-    assert!(matches!(resume, ResumeContext::Stackless { .. }));
-    assert!(is_proactive_state0, "first stackless poll MUST be state-0");
-    assert!(
-        !rt.processes()
-            .get(ProcessId(1))
-            .unwrap()
-            .proactive_state0_pending
-    );
-
-    // Non-blocking poll on empty entry_endpoint returns WouldBlock and keeps Running.
-    assert_eq!(
-        rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::NonBlocking),
-        Ok(RecvOutcome::WouldBlock)
-    );
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().state,
-        ProcessState::Running
-    );
-
-    // Blocking recv on empty entry_endpoint parks the process on `ep`.
-    assert_eq!(
-        rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking),
-        Ok(RecvOutcome::Parked)
-    );
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().state,
-        ProcessState::ParkedOnEndpoint(ep)
-    );
-    assert_eq!(rt.endpoints().get(ep).unwrap().waiter_count(), 1);
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Spawn a sender process and dispatch it.
-    spawn_stackful(&mut rt, ProcessId(2), Epoch(1), domain, ep, &[send_cap]);
-    let (spid, sepoch, sresume, s_proactive) = rt.dispatch_next().unwrap();
-    assert_eq!((spid, sepoch), (ProcessId(2), Epoch(1)));
-    assert!(matches!(sresume, ResumeContext::Stackful { .. }));
-    assert!(!s_proactive, "stackful arms do NOT get proactive state-0");
-
-    // Capability-validated send wakes the parked stackless receiver directly!
-    let outcome = rt
-        .send_message(ProcessId(2), Epoch(1), CapSlot(0), 0xCAFE, b"hello-halos")
+    let core_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
         .unwrap();
-    match outcome {
+    let berth_dom = rt
+        .create_child_domain(core_dom, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+
+    let req_ep = ep_id(10);
+    let reply_ep = ep_id(11);
+    let req_handle = rt
+        .create_bridged_endpoint(req_ep, core_dom, berth_dom, ep(1))
+        .unwrap();
+    let reply_handle = rt
+        .create_bridged_endpoint(reply_ep, berth_dom, core_dom, ep(1))
+        .unwrap();
+
+    let boot_img = img_minter.mint(0, ep(1));
+    let mod_id = ModuleId::new(42).unwrap();
+
+    // Core holds: slot 1 = req_ep(Send), slot 2 = reply_ep(Recv), slot 3 = ImageRead(mod 42).
+    let core_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: req_ep,
+                rights: EpRights::Send,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: reply_ep,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintImageRead { module_id: mod_id }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(1), ep(1)),
+        core_dom,
+        (reply_ep, Priority::new(1).unwrap()),
+        &core_muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { endpoint, rights } => {
+                let h = if *endpoint == req_ep {
+                    req_handle
+                } else {
+                    reply_handle
+                };
+                Ok(CSpaceSlotEntry::new(
+                    core_dom,
+                    KernelCap::Endpoint {
+                        ep: h,
+                        rights: *rights,
+                    },
+                ))
+            }
+            CapGrantSpec::MintImageRead { module_id } => Ok(CSpaceSlotEntry::new(
+                core_dom,
+                KernelCap::ImageRead {
+                    image: boot_img,
+                    module_id: *module_id,
+                    lease_reply_ep: None,
+                },
+            )),
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
+    );
+
+    // Berth holds: slot 1 = req_ep(Recv), slot 2 = reply_ep(Send), slot 4 = empty lease slot.
+    let berth_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: req_ep,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: reply_ep,
+                rights: EpRights::Send,
+            }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(2), ep(1)),
+        berth_dom,
+        (req_ep, Priority::new(2).unwrap()),
+        &berth_muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { endpoint, rights } => {
+                let h = if *endpoint == req_ep {
+                    req_handle
+                } else {
+                    reply_handle
+                };
+                Ok(CSpaceSlotEntry::new(
+                    core_dom,
+                    KernelCap::Endpoint {
+                        ep: h,
+                        rights: *rights,
+                    },
+                ))
+            }
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
+    );
+
+    // ── Phase A: Queued LeaseUntilReply (Core sends before Berth parks) ──
+    let (p_core, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_core, pid(1));
+
+    let lease_xfer = CapTransfer {
+        src_slot: CapSlot(3),
+        mode: CapTransferMode::LeaseUntilReply {
+            reply_ep_slot: CapSlot(2),
+            dst_lease_slot: CapSlot(4),
+        },
+        attenuate_rights: RightsAttenuation::ImageRead,
+    };
+    let send_res = rt
+        .send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 0xB001,
+                payload: b"parse-req-1",
+                cap_transfer: Some(lease_xfer),
+            },
+            &mut reclaimer,
+        )
+        .unwrap();
+    assert_eq!(send_res, SendOutcome::Enqueued { queued_len: 1 });
+    rt.yield_running(pid(1), ep(1)).unwrap();
+
+    // Dispatch Berth (priority 2): Core yielded at prio 1, so park Core on reply_ep first.
+    let (p_core2, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_core2, pid(1));
+    assert_eq!(
+        rt.park_on_recv(pid(1), ep(1), CapSlot(2), RecvMode::Blocking, &mut reclaimer)
+            .unwrap(),
+        RecvOutcome::Parked
+    );
+
+    let (p_berth, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_berth, pid(2));
+    let RecvOutcome::Message(req_msg) = rt
+        .park_on_recv(
+            pid(2),
+            ep(1),
+            CapSlot(1),
+            RecvMode::NonBlocking,
+            &mut reclaimer,
+        )
+        .unwrap()
+    else {
+        panic!("Berth must receive queued BerthParseReq");
+    };
+    assert_eq!(req_msg.sender_pid(), pid(1));
+    assert_eq!(req_msg.sender_domain(), dom_id(1));
+    assert_eq!(req_msg.leased_cap_slot(), Some(CapSlot(4)));
+    assert!(req_msg.is_lease_attached());
+    assert!(req_msg.meta.flags.contains(RecvFlags::TIER_A_INLINE));
+
+    // Verify Berth's slot 4 holds the leased ImageRead bound to reply_handle.
+    let (img, mid, bound_ep) = rt
+        .cspace(pid(2), ep(1))
+        .unwrap()
+        .validate_image_read(rt.domains(), CapSlot(4))
+        .unwrap();
+    assert_eq!((img, mid, bound_ep), (boot_img, mod_id, Some(reply_handle)));
+
+    // Berth MUST NOT be able to re-delegate its leased slot (Copy or Move -> PermissionDenied).
+    let redelegate = CapTransfer {
+        src_slot: CapSlot(4),
+        mode: CapTransferMode::Copy {
+            dst_slot: CapSlot(5),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    assert_eq!(
+        rt.send_message(
+            pid(2),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(2),
+                tag: 0xBAD1,
+                payload: b"steal",
+                cap_transfer: Some(redelegate),
+            },
+            &mut reclaimer,
+        ),
+        Err(IpcError::Cap(CapError::LeaseCannotDelegate))
+    );
+    // Lease must still be intact after failed re-delegation attempt, and Core still parked!
+    assert!(rt
+        .cspace(pid(2), ep(1))
+        .unwrap()
+        .validate_image_read(rt.domains(), CapSlot(4))
+        .is_ok());
+
+    // Berth sends legitimate reply on reply_ep -> lease in slot 4 auto-revoked immediately!
+    let reply_out = rt
+        .send_message(
+            pid(2),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(2),
+                tag: 0xB002,
+                payload: b"manifest-ok",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        )
+        .unwrap();
+    assert!(matches!(
+        reply_out,
         SendOutcome::DeliveredToWaiter {
             woken_pid,
-            woken_epoch,
-            msg,
-        } => {
-            assert_eq!(woken_pid, ProcessId(1));
-            assert_eq!(woken_epoch, Epoch(1));
-            assert_eq!(msg.sender_pid, ProcessId(2));
-            assert_eq!(msg.sender_epoch, Epoch(1));
-            assert_eq!(msg.tag, 0xCAFE);
-            assert_eq!(msg.payload(), b"hello-halos");
+            ..
+        } if woken_pid == pid(1)
+    ));
+    assert_eq!(
+        rt.cspace(pid(2), ep(1)).unwrap().get_raw(CapSlot(4)),
+        Err(CapError::SlotEmpty),
+        "LeaseUntilReply slot MUST be auto-revoked on reply EndpointSend"
+    );
+
+    // ── Phase B: Direct Rendezvous LeaseUntilReply + Auto-Revoke on Fault ──
+    assert_eq!(
+        rt.park_on_recv(pid(2), ep(1), CapSlot(1), RecvMode::Blocking, &mut reclaimer)
+            .unwrap(),
+        RecvOutcome::Parked
+    );
+    let (p_core3, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_core3, pid(1));
+    let _ = rt.take_delivered_message(pid(1), ep(1)).unwrap().unwrap();
+
+    let rendezvous_out = rt
+        .send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 0xB003,
+                payload: b"parse-req-2",
+                cap_transfer: Some(lease_xfer),
+            },
+            &mut reclaimer,
+        )
+        .unwrap();
+    match rendezvous_out {
+        SendOutcome::DeliveredToWaiter { woken_pid, msg, .. } => {
+            assert_eq!(woken_pid, pid(2));
+            assert_eq!(msg.leased_cap_slot(), Some(CapSlot(4)));
+            assert!(msg.is_lease_attached());
         }
         other => panic!("expected DeliveredToWaiter, got {other:?}"),
     }
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().state,
-        ProcessState::Runnable
-    );
-    assert_eq!(rt.endpoints().get(ep).unwrap().waiter_count(), 0);
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Next dispatch resumes ProcessId(1) with is_proactive_state0 == false and
-    // its delivered copy-only message intact.
-    let (rpid, repoch, _, r_proactive) = rt.dispatch_next().unwrap();
-    assert_eq!((rpid, repoch), (ProcessId(1), Epoch(1)));
-    assert!(!r_proactive);
-    let msg = rt
-        .take_delivered_message(ProcessId(1), Epoch(1))
+    assert!(rt
+        .cspace(pid(2), ep(1))
         .unwrap()
-        .expect("delivered message must be present");
-    assert_eq!(msg.tag, 0xCAFE);
-    assert_eq!(msg.payload(), b"hello-halos");
-    assert_eq!(
-        rt.take_delivered_message(ProcessId(1), Epoch(1)).unwrap(),
-        None
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
+        .validate_image_read(rt.domains(), CapSlot(4))
+        .is_ok());
 
-#[test]
-fn bitmap_priority_selection_and_fifo_waiter_wakeup() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let domain = DomainId(1);
-    let ep = EndpointId(5);
-    rt.create_endpoint(ep, domain, Epoch(1)).unwrap();
-
-    let recv_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
-    let send_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_SEND);
-
-    // Enqueue 4 runnable processes with explicit priorities:
-    // PID 1 (prio 20), PID 2 (prio 50), PID 3 (prio 5), PID 4 (prio 20).
-    let prio_for = |id: u64| match id {
-        3 => Priority::new(5).unwrap(),
-        1 | 4 => Priority::new(20).unwrap(),
-        2 => Priority::new(50).unwrap(),
-        _ => Priority::DEFAULT,
-    };
-    for id in 1..=4u64 {
-        spawn_stackless_prio(
-            &mut rt,
-            ProcessId(id),
-            Epoch(1),
-            domain,
-            ep,
-            &[recv_cap],
-            prio_for(id),
-        );
-    }
-
-    // Strict O(1) bitmap selection: PID 3 (5), then FIFO within prio 20 -> PID 1, PID 4, then PID 2 (50).
-    let order = [
-        rt.dispatch_next().unwrap().0,
-        rt.dispatch_next().unwrap().0,
-        rt.dispatch_next().unwrap().0,
-        rt.dispatch_next().unwrap().0,
-    ];
-    assert_eq!(
-        order,
-        [ProcessId(3), ProcessId(1), ProcessId(4), ProcessId(2)]
-    );
-
-    // Park them on `ep` in order: 2, 4, 1, 3.
-    for id in [2u64, 4, 1, 3] {
-        assert_eq!(
-            rt.park_on_recv(ProcessId(id), Epoch(1), CapSlot(0), RecvMode::Blocking),
-            Ok(RecvOutcome::Parked)
-        );
-    }
-
-    // Spawn sender PID 10.
-    spawn_stackful(&mut rt, ProcessId(10), Epoch(1), domain, ep, &[send_cap]);
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(10));
-
-    // Waiter wakeups use deterministic (Priority, enqueue_seq):
-    // PID 3 (prio 5) wakes first; PID 4 & PID 1 tie at prio 20, and PID 4
-    // parked BEFORE PID 1 so FIFO enqueue_seq wakes PID 4 before PID 1;
-    // PID 2 (prio 50) wakes last!
-    let mut woken = [ProcessId(0); 4];
-    for slot in &mut woken {
-        match rt
-            .send_message(ProcessId(10), Epoch(1), CapSlot(0), 1, b"wake")
-            .unwrap()
-        {
-            SendOutcome::DeliveredToWaiter { woken_pid, .. } => *slot = woken_pid,
-            other => panic!("expected wakeup, got {other:?}"),
-        }
-    }
-    assert_eq!(
-        woken,
-        [ProcessId(3), ProcessId(4), ProcessId(1), ProcessId(2)]
-    );
-
-    // Promote a parked waiter in-place via set_priority and verify wakeup order updates!
-    for id in [2u64, 1] {
-        // Dispatch and re-park PID 1 (prio 20) and PID 2 (prio 50)
-        assert!(rt.dispatch_next().is_some());
-        let _ = id;
-    }
-    // Drain remaining runnable (4 and 3)
-    while rt.dispatch_next().is_some() {}
-    rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking)
-        .unwrap();
-    rt.park_on_recv(ProcessId(2), Epoch(1), CapSlot(0), RecvMode::Blocking)
-        .unwrap();
-    // Promote PID 2 from 50 -> HIGHEST (0) while parked!
-    rt.set_priority(ProcessId(2), Epoch(1), Priority::HIGHEST)
-        .unwrap();
-    assert_eq!(rt.verify_invariants(), Ok(()));
-    match rt
-        .send_message(ProcessId(10), Epoch(1), CapSlot(0), 2, b"promo")
-        .unwrap()
-    {
-        SendOutcome::DeliveredToWaiter { woken_pid, .. } => assert_eq!(woken_pid, ProcessId(2)),
-        other => panic!("expected PID 2 wakeup, got {other:?}"),
-    }
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn bitmap_run_queue_all_64_priorities_round_robin_reprioritize_and_o1_removal() {
-    // 1. Standalone BitmapRunQueue: all 64 priority levels + O(1) unlink (head, middle, tail).
-    let mut rq = BitmapRunQueue::new();
-    let mut level_to_slot = [0usize; NUM_PRIORITIES];
-    for step in 0..NUM_PRIORITIES {
-        // Insert in scrambled order: (step * 17 + 5) % 64 covers every 0..64 bijectively.
-        let level = ((step * 17 + 5) % NUM_PRIORITIES) as u8;
-        let prio = Priority::new(level).unwrap();
-        rq.enqueue(step, prio).unwrap();
-        level_to_slot[level as usize] = step;
-    }
-    assert_eq!(rq.len(), NUM_PRIORITIES);
-    assert_eq!(rq.bitmap(), u64::MAX);
-    assert_eq!(rq.highest_priority(), Some(Priority::HIGHEST));
-    assert_eq!(rq.verify_invariants(), Ok(()));
-
-    // Duplicate slot and out-of-range slot are rejected cleanly.
-    assert_eq!(
-        rq.enqueue(0, Priority::HIGHEST),
-        Err(IpcError::ProcessAlreadyExists)
-    );
-    assert_eq!(
-        rq.enqueue(MAX_PROCESSES, Priority::HIGHEST),
-        Err(IpcError::RunQueueFull)
-    );
-
-    // Dequeue pops strictly in ascending numeric priority order 0..=63.
-    for expected in 0..NUM_PRIORITIES as u8 {
-        assert_eq!(rq.highest_priority(), Priority::new(expected));
-        let entry = rq.dequeue().unwrap();
-        assert_eq!(entry.priority.as_u8(), expected);
-        assert_eq!(entry.slot, level_to_slot[expected as usize]);
-    }
-    assert!(rq.is_empty());
-    assert_eq!(rq.bitmap(), 0);
-    assert_eq!(rq.dequeue(), None);
-    assert_eq!(rq.verify_invariants(), Ok(()));
-
-    // 2. KernelRuntime: strict FIFO round-robin on yield_running within one priority level.
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom = DomainId(1);
-    let ep = EndpointId(1);
-    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
-    let p10 = Priority::new(10).unwrap();
-
-    for id in 1..=3u64 {
-        spawn_stackless_prio(&mut rt, ProcessId(id), Epoch(1), dom, ep, &[], p10);
-    }
-    assert_eq!(rt.run_queue().bitmap(), 1u64 << 10);
-
-    // Two full round-robin rotations: 1 -> 2 -> 3 -> 1 -> 2 -> 3.
-    for expected in [1u64, 2, 3, 1, 2, 3] {
-        let (pid, epoch, _, _) = rt.dispatch_next().unwrap();
-        assert_eq!(pid, ProcessId(expected));
-        rt.yield_running(pid, epoch).unwrap();
-        assert_eq!(rt.verify_invariants(), Ok(()));
-    }
-
-    // 3. O(1) set_priority promotion & demotion while Runnable.
-    // Current queue at prio 10 is [1, 2, 3].
-    // Promote PID 3 -> prio 2 (moves to front of global dispatch).
-    rt.set_priority(ProcessId(3), Epoch(1), Priority::new(2).unwrap())
-        .unwrap();
-    // Demote PID 1 -> prio 40.
-    rt.set_priority(ProcessId(1), Epoch(1), Priority::new(40).unwrap())
-        .unwrap();
-    assert_eq!(rt.run_queue().bitmap(), (1u64 << 2) | (1u64 << 10) | (1u64 << 40));
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(3));
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(2));
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(1));
-    assert_eq!(rt.run_queue().bitmap(), 0);
-
-    // 4. O(1) removal on suspend_process (head), report_fault (middle), destroy_process (tail)
-    //    within a 5-element shared priority queue [10, 11, 12, 13, 14].
-    let p25 = Priority::new(25).unwrap();
-    for id in 10..=14u64 {
-        spawn_stackless_prio(&mut rt, ProcessId(id), Epoch(1), dom, ep, &[], p25);
-    }
-    assert_eq!(rt.run_queue().len(), 5);
-
-    // Remove head (10) via suspend_process.
-    rt.suspend_process(ProcessId(10), Epoch(1)).unwrap();
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Remove middle (12) via report_fault.
-    rt.report_fault(ProcessId(12), Epoch(1), FaultKind::PageFault, 0x1000, 1)
-        .unwrap();
-    // Faulted process rejects set_priority.
-    assert_eq!(
-        rt.set_priority(ProcessId(12), Epoch(1), Priority::HIGHEST),
-        Err(IpcError::InvalidStateTransition)
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Remove tail (14) via destroy_process.
-    rt.destroy_process(ProcessId(14), Epoch(1)).unwrap();
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Remaining FIFO order must be [11, 13], then bitmap bit 25 clears!
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(11));
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(13));
-    assert_eq!(rt.run_queue().bitmap(), 0);
-    assert_eq!(rt.dispatch_next(), None);
-
-    // Resume suspended PID 10 -> re-enqueued at its preserved priority 25.
-    rt.resume_suspended(ProcessId(10), Epoch(1)).unwrap();
-    assert_eq!(rt.run_queue().highest_priority(), Some(p25));
-    assert_eq!(rt.dispatch_next().unwrap().0, ProcessId(10));
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn process_snapshot_and_cspace_rebind_seams() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom = DomainId(3);
-    let ep = EndpointId(9);
-    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
-
-    let send_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_SEND);
-    let recv_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
-    let forged = Capability(send_cap.0 ^ (1u128 << 100));
-
-    let p4 = Priority::new(4).unwrap();
-    let p60 = Priority::new(60).unwrap();
-    spawn_stackless_prio(&mut rt, ProcessId(1), Epoch(1), dom, ep, &[send_cap], p4);
-    spawn_stackless_prio(&mut rt, ProcessId(2), Epoch(1), dom, ep, &[recv_cap], p60);
-    spawn_stackless(&mut rt, ProcessId(3), Epoch(1), dom, ep, &[]);
-    rt.destroy_process(ProcessId(3), Epoch(1)).unwrap();
-
-    // Snapshot excludes Destroyed PID 3 and captures live metadata.
-    let mut snaps = [ProcessSnapshot {
-        pid: ProcessId(0),
-        epoch: Epoch::INITIAL,
-        domain: DomainId(0),
-        state: ProcessState::Destroyed,
-        priority: Priority::DEFAULT,
-        entry_endpoint: None,
-    }; 8];
-    let n = rt.snapshot_processes(&mut snaps);
-    assert_eq!(n, 2);
-    assert_eq!(snaps[0].pid, ProcessId(1));
-    assert_eq!(snaps[0].priority, p4);
-    assert_eq!(snaps[0].state, ProcessState::Runnable);
-    assert_eq!(snaps[0].entry_endpoint, Some(ep));
-    assert_eq!(snaps[1].pid, ProcessId(2));
-    assert_eq!(snaps[1].priority, p60);
-
-    // Bounded output slice truncates cleanly without panic.
-    let mut small = [snaps[0]; 1];
-    assert_eq!(rt.snapshot_processes(&mut small), 1);
-
-    // cspace / cspace_mut share the single authoritative CSpace.
-    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 1);
-    assert_eq!(
-        rt.cspace(ProcessId(1), Epoch(99)).err(),
-        Some(IpcError::StaleEpoch)
-    );
-    rt.cspace_mut(ProcessId(1), Epoch(1))
-        .unwrap()
-        .insert_at(CapSlot(7), CSpaceEntry::authority(recv_cap))
-        .unwrap();
-    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 2);
-
-    // rebind_process_cspace rejects forged caps atomically without clobbering existing CSpace.
-    let mut bad_cspace = CSpace::new();
-    bad_cspace
-        .insert_at(CapSlot(5), CSpaceEntry::authority(forged))
-        .unwrap();
-    assert_eq!(
-        rt.rebind_process_cspace(ProcessId(1), Epoch(1), &bad_cspace),
-        Err(IpcError::Cap(CapError::InvalidMac))
-    );
-    assert_eq!(rt.cspace(ProcessId(1), Epoch(1)).unwrap().len(), 2);
-
-    // Valid rebind_process_cspace preserves explicit slot index 12.
-    let mut good_cspace = CSpace::new();
-    good_cspace
-        .insert_at(CapSlot(12), CSpaceEntry::authority(send_cap))
-        .unwrap();
-    assert_eq!(
-        rt.rebind_process_cspace(ProcessId(1), Epoch(1), &good_cspace),
-        Ok(1)
-    );
-    assert!(
-        rt.cspace(ProcessId(1), Epoch(1))
-            .unwrap()
-            .get(CapSlot(12))
-            .is_ok()
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn capability_enforcement_wrong_slot_forged_stale_rights_and_cross_domain() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom1 = DomainId(1);
-    let dom2 = DomainId(2);
-    let ep1 = EndpointId(1);
-    rt.create_endpoint(ep1, dom1, Epoch(1)).unwrap();
-
-    let send_only = rt
-        .authority()
-        .mint_authority(ep1.0, Epoch(1), CapClass::ENDPOINT_SEND);
-    let recv_only = rt
-        .authority()
-        .mint_authority(ep1.0, Epoch(1), CapClass::ENDPOINT_RECV);
-    let mem_cap = rt
-        .authority()
-        .mint_memory(RegionId(ep1.0), Epoch(1), Protection::ReadWrite);
-    let forged = Capability(send_only.0 ^ (1u128 << 110));
-
-    // Forged capability is rejected atomically at process creation and rebind!
-    assert_eq!(
-        rt.create_process_shell(ProcessId(99), Epoch(1), dom1, &[forged]),
-        Err(IpcError::Cap(CapError::InvalidMac))
-    );
-    assert!(rt.processes().get(ProcessId(99)).is_none());
-
-    // Direct EndpointTable test with a manually-injected forged cap in CSpace.
-    {
-        let mut table = EndpointTable::new();
-        table.create_endpoint(ep1, dom1, Epoch(1)).unwrap();
-        let mut forged_cspace = CSpace::new();
-        forged_cspace.insert(CSpaceEntry::authority(forged)).unwrap();
-        let caller = halos_ipc::IpcCaller {
-            cspace: &forged_cspace,
-            domain: dom1,
-            pid: ProcessId(1),
-            epoch: Epoch(1),
-            priority: Priority::DEFAULT,
-        };
-        assert_eq!(
-            table.send(rt.authority(), caller, CapSlot(0), 1, b"x"),
-            Err(IpcError::Cap(CapError::InvalidMac))
-        );
-        assert_eq!(
-            table.recv(rt.authority(), caller, CapSlot(0), RecvMode::NonBlocking),
-            Err(IpcError::Cap(CapError::InvalidMac))
-        );
-    }
-
-    // Install: slot 0 = send_only, slot 1 = recv_only, slot 2 = mem_cap.
-    spawn_stackless(
-        &mut rt,
-        ProcessId(1),
-        Epoch(1),
-        dom1,
-        ep1,
-        &[send_only, recv_only, mem_cap],
-    );
-    rt.dispatch_next().unwrap();
-
-    // Wrong slot: out-of-range, empty, and memory-cap kind mismatch.
-    assert_eq!(
-        rt.send_message(
-            ProcessId(1),
-            Epoch(1),
-            CapSlot(MAX_CSPACE_SLOTS as u32),
-            1,
-            b"a",
-        ),
-        Err(IpcError::Cap(CapError::InvalidSlot))
-    );
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(5), 1, b"a"),
-        Err(IpcError::Cap(CapError::SlotEmpty))
-    );
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(2), 1, b"a"),
-        Err(IpcError::Cap(CapError::KindMismatch))
-    );
-
-    // Missing ENDPOINT_SEND on recv_only slot, and missing ENDPOINT_RECV on send_only slot.
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(1), 1, b"a"),
-        Err(IpcError::Cap(CapError::InsufficientRights))
-    );
-    assert_eq!(
-        rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::NonBlocking),
-        Err(IpcError::Cap(CapError::InsufficientRights))
-    );
-
-    // Cross-domain rejection: process in dom2 holding validly-MAC'd ep1 send/recv caps.
-    spawn_stackless(
-        &mut rt,
-        ProcessId(2),
-        Epoch(1),
-        dom2,
-        ep1,
-        &[send_only, recv_only],
-    );
-    rt.dispatch_next().unwrap();
-    assert_eq!(
-        rt.send_message(ProcessId(2), Epoch(1), CapSlot(0), 1, b"x"),
-        Err(IpcError::CrossDomainDenied)
-    );
-    assert_eq!(
-        rt.park_on_recv(ProcessId(2), Epoch(1), CapSlot(1), RecvMode::NonBlocking),
-        Err(IpcError::CrossDomainDenied)
-    );
-
-    // Stale endpoint epoch + in-place rebind_capabilities!
-    rt.close_endpoint(ep1).unwrap();
-    // Reopening with same/lower epoch fails StaleEpoch.
-    assert_eq!(
-        rt.create_endpoint(ep1, dom1, Epoch(1)),
-        Err(IpcError::StaleEpoch)
-    );
-    rt.create_endpoint(ep1, dom1, Epoch(2)).unwrap();
-
-    // Process 1's slot 0 still holds Epoch(1) cap -> rejected as StaleEpoch!
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"old"),
-        Err(IpcError::Cap(CapError::StaleEpoch))
-    );
-
-    // Rebinding with a forged cap fails atomically without mutating CSpace.
-    assert_eq!(
-        rt.rebind_capabilities(ProcessId(1), Epoch(1), &[forged]),
-        Err(IpcError::Cap(CapError::InvalidMac))
-    );
-    // Rebinding with stale process epoch fails StaleEpoch.
-    let send_ep2 = rt
-        .authority()
-        .mint_authority(ep1.0, Epoch(2), CapClass::ENDPOINT_SEND);
-    let recv_ep2 = rt
-        .authority()
-        .mint_authority(ep1.0, Epoch(2), CapClass::ENDPOINT_RECV);
-    assert_eq!(
-        rt.rebind_capabilities(ProcessId(1), Epoch(99), &[send_ep2, recv_ep2]),
-        Err(IpcError::StaleEpoch)
-    );
-
-    // Valid in-place rebind updates slot 0 and slot 1 under current process epoch!
-    assert_eq!(
-        rt.rebind_capabilities(ProcessId(1), Epoch(1), &[send_ep2, recv_ep2]),
-        Ok(2)
-    );
-    // Same slot 0 now works under Epoch(2) with zero user-memory fix-up!
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 7, b"fresh"),
-        Ok(SendOutcome::Enqueued { queued_len: 1 })
-    );
-    match rt
-        .park_on_recv(ProcessId(1), Epoch(1), CapSlot(1), RecvMode::NonBlocking)
-        .unwrap()
-    {
-        RecvOutcome::Message(m) => {
-            assert_eq!(m.tag, 7);
-            assert_eq!(m.payload(), b"fresh");
-        }
-        other => panic!("expected Message, got {other:?}"),
-    }
-
-    // Destroy process 1 -> stale epoch reuse is rejected; strictly newer epoch succeeds.
-    rt.destroy_process(ProcessId(1), Epoch(1)).unwrap();
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 1, b"dead"),
-        Err(IpcError::ProcessNotFound)
-    );
-    assert_eq!(
-        rt.create_process_shell(ProcessId(1), Epoch(1), dom1, &[send_ep2]),
-        Err(IpcError::StaleEpoch)
-    );
-    spawn_stackless(&mut rt, ProcessId(1), Epoch(2), dom1, ep1, &[send_ep2]);
-    // Trying to dispatch/operate with old Epoch(1) fails StaleEpoch.
-    assert_eq!(
-        rt.suspend_process(ProcessId(1), Epoch(1)),
-        Err(IpcError::StaleEpoch)
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn mailbox_ring_capacity_and_domain_teardown_evicts_all_waiters() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom = DomainId(7);
-    let ep_a = EndpointId(1);
-    let ep_b = EndpointId(2);
-    rt.create_endpoint(ep_a, dom, Epoch(1)).unwrap();
-    rt.create_endpoint(ep_b, dom, Epoch(1)).unwrap();
-
-    let send_a = rt
-        .authority()
-        .mint_authority(ep_a.0, Epoch(1), CapClass::ENDPOINT_SEND);
-    let recv_a = rt
-        .authority()
-        .mint_authority(ep_a.0, Epoch(1), CapClass::ENDPOINT_RECV);
-    let recv_b = rt
-        .authority()
-        .mint_authority(ep_b.0, Epoch(1), CapClass::ENDPOINT_RECV);
-
-    // Fill ep_a mailbox to ENDPOINT_QUEUE_CAP (8).
-    spawn_stackful(&mut rt, ProcessId(1), Epoch(1), dom, ep_a, &[send_a, recv_a]);
-    rt.dispatch_next().unwrap();
-    for i in 0..ENDPOINT_QUEUE_CAP {
-        assert_eq!(
-            rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), i as u32, &[i as u8]),
-            Ok(SendOutcome::Enqueued { queued_len: i + 1 })
-        );
-    }
-    assert_eq!(
-        rt.send_message(ProcessId(1), Epoch(1), CapSlot(0), 99, b"full"),
-        Err(IpcError::MailboxFull)
-    );
-    // Drain oldest 8 FIFO.
-    for i in 0..ENDPOINT_QUEUE_CAP {
-        match rt
-            .park_on_recv(ProcessId(1), Epoch(1), CapSlot(1), RecvMode::NonBlocking)
-            .unwrap()
-        {
-            RecvOutcome::Message(m) => {
-                assert_eq!(m.tag, i as u32);
-                assert_eq!(m.payload(), &[i as u8]);
-            }
-            other => panic!("expected message {i}, got {other:?}"),
-        }
-    }
-
-    // Park 2 waiters on ep_a and 2 waiters on ep_b.
-    for (pid, cap, ep) in [
-        (ProcessId(10), recv_a, ep_a),
-        (ProcessId(11), recv_a, ep_a),
-        (ProcessId(12), recv_b, ep_b),
-        (ProcessId(13), recv_b, ep_b),
-    ] {
-        spawn_stackless(&mut rt, pid, Epoch(1), dom, ep, &[cap]);
-        assert_eq!(rt.dispatch_next().unwrap().0, pid);
-        assert_eq!(
-            rt.park_on_recv(pid, Epoch(1), CapSlot(0), RecvMode::Blocking),
-            Ok(RecvOutcome::Parked)
-        );
-    }
-    assert_eq!(rt.endpoints().active_waiter_count(), 4);
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Teardown all endpoints in dom -> evicts all 4 waiters back to Runnable!
-    let evicted = rt.teardown_domain_endpoints(dom);
-    assert_eq!(evicted.len(), 4);
-    assert_eq!(rt.endpoints().active_waiter_count(), 0);
-    assert_eq!(rt.endpoints().open_count(), 0);
-    assert_eq!(rt.run_queue().len(), 4);
-    for id in 10..=13u64 {
-        assert_eq!(
-            rt.processes().get(ProcessId(id)).unwrap().state,
-            ProcessState::Runnable
-        );
-    }
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn fault_isolation_purges_queues_preserves_metadata_and_emits_exact_once_event() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom = DomainId(1);
-    let ep = EndpointId(42);
-    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
-
-    let recv_cap = rt
-        .authority()
-        .mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
-
-    // 1. Fault a PARKED process -> immediately evicted from endpoint wait queue!
-    spawn_stackless(&mut rt, ProcessId(1), Epoch(1), dom, ep, &[recv_cap]);
-    rt.dispatch_next().unwrap();
-    rt.park_on_recv(ProcessId(1), Epoch(1), CapSlot(0), RecvMode::Blocking)
-        .unwrap();
-    assert_eq!(rt.endpoints().active_waiter_count(), 1);
-
-    let f1 = rt
-        .report_fault(
-            ProcessId(1),
-            Epoch(1),
-            FaultKind::CapabilityViolation,
-            0xDEAD_0001,
-            1000,
-        )
-        .unwrap();
-    assert_eq!(
-        f1,
-        FaultNotification {
-            pid: ProcessId(1),
-            epoch: Epoch(1),
-            fault: FaultKind::CapabilityViolation,
-            instruction_pointer: 0xDEAD_0001,
-            timestamp: 1000,
-        }
-    );
-    assert_eq!(rt.endpoints().active_waiter_count(), 0);
-    assert_eq!(rt.endpoints().get(ep).unwrap().waiter_count(), 0);
-    let p1 = rt.processes().get(ProcessId(1)).unwrap();
-    assert_eq!(p1.state, ProcessState::Faulted);
-    assert!(p1.exec.is_some(), "address-space metadata preserved");
-    assert!(p1.resume.is_some(), "resume metadata preserved");
-    assert_eq!(p1.cspace.len(), 1, "CSpace preserved for inspection");
-
-    // Duplicate fault on already-Faulted process is rejected & emits NO second event!
-    assert_eq!(
-        rt.report_fault(
-            ProcessId(1),
-            Epoch(1),
-            FaultKind::PageFault,
-            0xDEAD_0002,
-            1001,
-        ),
-        Err(IpcError::AlreadyFaulted)
-    );
-    assert_eq!(rt.pending_event_count(), 1);
-    assert_eq!(rt.pop_kernel_event(), Some(KernelEvent::Fault(f1)));
-    assert_eq!(rt.pop_kernel_event(), None);
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // 2. Fault a RUNNABLE process -> immediately purged from RunQueue so it can
-    //    never be dispatched!
-    spawn_stackless(&mut rt, ProcessId(2), Epoch(1), dom, ep, &[recv_cap]);
-    assert_eq!(rt.run_queue().len(), 1);
-
-    let f2 = rt
-        .report_fault(
-            ProcessId(2),
-            Epoch(1),
-            FaultKind::PageFault,
-            0xDEAD_0003,
-            2000,
-        )
-        .unwrap();
-    assert_eq!(rt.run_queue().len(), 0);
-    assert_eq!(rt.dispatch_next(), None);
-    assert_eq!(rt.pop_kernel_event(), Some(KernelEvent::Fault(f2)));
-    assert_eq!(rt.pop_kernel_event(), None);
-
-    // Faulted process cannot execute syscalls.
-    assert_eq!(
-        rt.park_on_recv(ProcessId(2), Epoch(1), CapSlot(0), RecvMode::NonBlocking),
-        Err(IpcError::InvalidStateTransition)
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-
-    // Destroy faulted process -> clears CSpace and allows fresh epoch reuse.
-    rt.destroy_process(ProcessId(1), Epoch(1)).unwrap();
-    rt.destroy_process(ProcessId(2), Epoch(1)).unwrap();
-    assert_eq!(rt.processes().live_count(), 0);
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn exec_model_mismatch_and_invalid_transitions_rejected() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let dom = DomainId(1);
-    let ep = EndpointId(1);
-    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
-    rt.create_process_shell(ProcessId(1), Epoch(1), dom, &[])
-        .unwrap();
-
-    // Cannot activate before construction.
-    assert_eq!(
-        rt.activate_process(ProcessId(1), Epoch(1), ep),
-        Err(IpcError::InvalidStateTransition)
-    );
-
-    // Mixed Stackless ExecModel + Stackful ResumeContext is forbidden.
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
-    assert_eq!(
-        rt.commit_constructed(
-            ProcessId(1),
-            Epoch(1),
-            ExecModel::Stackless { frame },
-            ResumeContext::Stackful {
-                stack: RegionId(2),
-                entry_ip: 0x1000,
-                entry_sp: 0x2000,
-            },
-            &[],
-            &[],
-        ),
-        Err(IpcError::ExecModelMismatch)
-    );
-    assert_eq!(
-        rt.processes().get(ProcessId(1)).unwrap().state,
-        ProcessState::ShellReserved
-    );
-    assert_eq!(rt.verify_invariants(), Ok(()));
-}
-
-#[test]
-fn report_fault_isolates_when_event_queue_full_and_activate_preserves_priority() {
-    let mut rt = KernelRuntime::new(SECRET);
-    let new_secret = CapSecret::new([0x77u8; 32]);
-    // Reseeding succeeds while completely idle.
-    assert_eq!(rt.reseed_secret(new_secret.clone()), Ok(()));
-
-    let dom = DomainId(1);
-    let ep = EndpointId(1);
-    rt.create_endpoint(ep, dom, Epoch(1)).unwrap();
-    // Reseeding is rejected once an endpoint is open.
-    assert_eq!(
-        rt.reseed_secret(SECRET),
-        Err(IpcError::InvalidStateTransition)
-    );
-
-    // Pre-activation set_priority must NOT be clobbered by activate_process!
-    let pid = ProcessId(1);
-    rt.create_process_shell(pid, Epoch(1), dom, &[]).unwrap();
-    let high = Priority::new(5).unwrap();
-    rt.set_priority(pid, Epoch(1), high).unwrap();
-    {
-        let (auth, cs) = rt.authority_and_cspace_mut(pid, Epoch(1)).unwrap();
-        let cap = auth.mint_authority(ep.0, Epoch(1), CapClass::ENDPOINT_RECV);
-        cs.insert(CSpaceEntry::authority(cap)).unwrap();
-    }
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
-    rt.commit_constructed(
-        pid,
-        Epoch(1),
-        ExecModel::Stackless { frame },
-        ResumeContext::Stackless { frame },
-        &[],
-        &[ep],
+    // Berth faults before replying -> CSpace drained immediately, lease gone!
+    rt.report_fault(
+        pid(2),
+        ep(1),
+        FaultKind::PageFault,
+        0xDEAD_BEEF,
+        999,
+        &mut reclaimer,
     )
     .unwrap();
-    rt.activate_process(pid, Epoch(1), ep).unwrap();
-    assert_eq!(rt.processes().get(pid).unwrap().priority, high);
-    assert_eq!(rt.run_queue().highest_priority(), Some(high));
+    assert!(rt.cspace(pid(2), ep(1)).unwrap().is_empty());
+    assert!(matches!(
+        rt.pop_kernel_event(),
+        Some(KernelEvent::Fault(f)) if f.pid == pid(2) && f.fault == FaultKind::PageFault
+    ));
     assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
+}
 
-    // Fill the 128-entry KernelEventQueue completely by faulting & destroying 128 epochs.
-    rt.destroy_process(pid, Epoch(1)).unwrap();
-    for g in 2..=(halos_ipc::KERNEL_EVENT_QUEUE_CAP as u64 + 1) {
-        let ep_gen = Epoch(g);
-        spawn_stackless(&mut rt, pid, ep_gen, dom, ep, &[]);
-        rt.report_fault(pid, ep_gen, FaultKind::PageFault, 0x1000, g)
-            .unwrap();
-        rt.destroy_process(pid, ep_gen).unwrap();
-    }
-    assert_eq!(rt.pending_event_count(), halos_ipc::KERNEL_EVENT_QUEUE_CAP);
 
-    // Next fault sees a full event queue, yet MUST still isolate & halt the process immediately!
-    let overflow_epoch = Epoch(halos_ipc::KERNEL_EVENT_QUEUE_CAP as u64 + 2);
-    spawn_stackless(&mut rt, pid, overflow_epoch, dom, ep, &[]);
-    assert_eq!(
-        rt.report_fault(pid, overflow_epoch, FaultKind::PageFault, 0xDEAD, 999),
-        Err(IpcError::EventQueueFull)
+#[test]
+fn byzantine_berth_ceiling_enforced_both_rendezvous_and_queued_with_zero_leaks() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+
+    let core_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let berth_dom = rt
+        .create_child_domain(core_dom, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+
+    let bridge_ep = ep_id(20);
+    let bridge_handle = rt
+        .create_bridged_endpoint(bridge_ep, core_dom, berth_dom, ep(1))
+        .unwrap();
+
+    let bdf = PciBdf::new(0, 0, 4, 0).unwrap();
+
+    // Core holds: slot 1 = bridge_ep(Send), slot 2 = Authority(CONSTRUCT), slot 3 = DeviceIo(linear!).
+    let core_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: bridge_ep,
+                rights: EpRights::Send,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                target_domain: dom_id(1),
+                rights: CapClass::CONSTRUCT,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain: dom_id(1),
+                rights: IoClass::MMIO,
+            }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(1), ep(1)),
+        core_dom,
+        (bridge_ep, Priority::new(1).unwrap()),
+        &core_muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { rights, .. } => Ok(CSpaceSlotEntry::new(
+                core_dom,
+                KernelCap::Endpoint {
+                    ep: bridge_handle,
+                    rights: *rights,
+                },
+            )),
+            CapGrantSpec::MintSupervisor { rights, .. } => Ok(CSpaceSlotEntry::new(
+                core_dom,
+                KernelCap::Authority {
+                    scope: AuthorityScope::System,
+                    rights: *rights,
+                },
+            )),
+            CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain,
+                rights,
+            } => Ok(CSpaceSlotEntry::new(
+                core_dom,
+                KernelCap::DeviceIo {
+                    grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                    rights: *rights,
+                },
+            )),
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
     );
-    let p = rt.processes().get(pid).unwrap();
-    assert_eq!(p.state, ProcessState::Faulted);
-    assert!(p.last_fault().is_some());
-    assert!(rt.run_queue().is_empty());
-    assert_eq!(rt.dispatch_next(), None);
+
+    // Berth holds: slot 1 = bridge_ep(Recv).
+    let berth_muts = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: bridge_ep,
+            rights: EpRights::Recv,
+        }),
+    }];
+    spawn_stackful(
+        &mut rt,
+        (pid(2), ep(1)),
+        berth_dom,
+        (bridge_ep, Priority::new(2).unwrap()),
+        &berth_muts,
+        |_, _| {
+            Ok(CSpaceSlotEntry::new(
+                core_dom,
+                KernelCap::Endpoint {
+                    ep: bridge_handle,
+                    rights: EpRights::Recv,
+                },
+            ))
+        },
+        &mut reclaimer,
+    );
+
+    // 1. Queued path (`QA-007` rule 2): Byzantine Core tries to queue CONSTRUCT and DeviceIo toward Berth.
+    rt.dispatch_next().unwrap(); // Core running
+    let copy_construct = CapTransfer {
+        src_slot: CapSlot(2),
+        mode: CapTransferMode::Copy {
+            dst_slot: CapSlot(5),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    let err = rt
+        .send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 1,
+                payload: b"byz-construct",
+                cap_transfer: Some(copy_construct),
+            },
+            &mut reclaimer,
+        )
+        .unwrap_err();
+    assert_eq!(err, IpcError::Cap(CapError::DomainCeilingExceeded));
+    assert_eq!(err.to_syscall_status(), SyscallStatus::PermissionDenied);
+
+    let move_device = CapTransfer {
+        src_slot: CapSlot(3),
+        mode: CapTransferMode::Move {
+            dst_slot: CapSlot(6),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    let err2 = rt
+        .send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 2,
+                payload: b"byz-device",
+                cap_transfer: Some(move_device),
+            },
+            &mut reclaimer,
+        )
+        .unwrap_err();
+    assert_eq!(err2, IpcError::Cap(CapError::DomainCeilingExceeded));
+    // Core's linear DeviceIo grant MUST remain intact in slot 3 (rollback-atomic)!
+    assert!(rt.cspace(pid(1), ep(1)).unwrap().get_raw(CapSlot(3)).is_ok());
+    assert_eq!(reclaimer.reclaimed_devices, 0);
+
+    // 2. Direct rendezvous path: park Berth, then Byzantine Core tries Move(DeviceIo) directly.
+    rt.yield_running(pid(1), ep(1)).unwrap();
+    rt.set_priority(pid(1), ep(1), Priority::new(10).unwrap())
+        .unwrap();
+    let (p_berth, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_berth, pid(2));
+    assert_eq!(
+        rt.park_on_recv(pid(2), ep(1), CapSlot(1), RecvMode::Blocking, &mut reclaimer)
+            .unwrap(),
+        RecvOutcome::Parked
+    );
+    let (p_core, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_core, pid(1));
+
+    let err3 = rt
+        .send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 3,
+                payload: b"byz-rendezvous",
+                cap_transfer: Some(move_device),
+            },
+            &mut reclaimer,
+        )
+        .unwrap_err();
+    assert_eq!(err3, IpcError::Cap(CapError::DomainCeilingExceeded));
+    // Berth MUST still be parked; Core's slot 3 MUST still be intact!
+    assert_eq!(
+        rt.processes().get(pid(2)).unwrap().state,
+        ProcessState::ParkedOnEndpoint(bridge_ep)
+    );
+    assert!(rt.cspace(pid(1), ep(1)).unwrap().get_raw(CapSlot(3)).is_ok());
     assert_eq!(rt.verify_invariants(), Ok(()));
+
+    rt.drain_all_for_teardown(&mut reclaimer);
+    assert_eq!(reclaimer.reclaimed_devices, 1);
+}
+
+#[test]
+fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+
+    let root_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let sub_dom = rt
+        .create_child_domain(root_dom, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+
+    let chan_ep = ep_id(30);
+    let chan_handle = rt.create_endpoint(chan_ep, root_dom, ep(1)).unwrap();
+    let bdf_a = PciBdf::new(0, 0, 5, 0).unwrap();
+    let bdf_b = PciBdf::new(0, 0, 6, 0).unwrap();
+
+    // Sender (pid 1, root_dom): slot 1 = chan_ep(Send), slot 2 = DeviceIo(granted by sub_dom), slot 3 = DeviceIo(granted by root_dom).
+    let sender_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: chan_ep,
+                rights: EpRights::Send,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf: bdf_a,
+                iommu_domain: dom_id(2),
+                rights: IoClass::MMIO,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf: bdf_b,
+                iommu_domain: dom_id(1),
+                rights: IoClass::MMIO,
+            }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(1), ep(1)),
+        root_dom,
+        (chan_ep, Priority::new(1).unwrap()),
+        &sender_muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { rights, .. } => Ok(CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::Endpoint {
+                    ep: chan_handle,
+                    rights: *rights,
+                },
+            )),
+            CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain,
+                rights,
+            } => {
+                let grant_dom = if *iommu_domain == dom_id(2) {
+                    sub_dom
+                } else {
+                    root_dom
+                };
+                Ok(CSpaceSlotEntry::new(
+                    grant_dom,
+                    KernelCap::DeviceIo {
+                        grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                        rights: *rights,
+                    },
+                ))
+            }
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
+    );
+
+    // Receiver (pid 2, root_dom): slot 1 = chan_ep(Recv), slot 5 = pre-occupied dummy endpoint cap.
+    let recv_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: chan_ep,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(5),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: chan_ep,
+                rights: EpRights::Send,
+            }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(2), ep(1)),
+        root_dom,
+        (chan_ep, Priority::new(2).unwrap()),
+        &recv_muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { rights, .. } => Ok(CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::Endpoint {
+                    ep: chan_handle,
+                    rights: *rights,
+                },
+            )),
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
+    );
+
+    // Sender queues msg 1 (Move DeviceIo from sub_dom -> dst slot 5) and msg 2 (Move DeviceIo from root_dom -> dst slot 5).
+    rt.dispatch_next().unwrap(); // pid 1 running
+    rt.send_message(
+        pid(1),
+        ep(1),
+        SendRequest {
+            slot: CapSlot(1),
+            tag: 101,
+            payload: b"msg-sub-dom",
+            cap_transfer: Some(CapTransfer {
+                src_slot: CapSlot(2),
+                mode: CapTransferMode::Move {
+                    dst_slot: CapSlot(5),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            }),
+        },
+        &mut reclaimer,
+    )
+    .unwrap();
+    rt.send_message(
+        pid(1),
+        ep(1),
+        SendRequest {
+            slot: CapSlot(1),
+            tag: 102,
+            payload: b"msg-root-dom",
+            cap_transfer: Some(CapTransfer {
+                src_slot: CapSlot(3),
+                mode: CapTransferMode::Move {
+                    dst_slot: CapSlot(5),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            }),
+        },
+        &mut reclaimer,
+    )
+    .unwrap();
+    rt.yield_running(pid(1), ep(1)).unwrap();
+
+    // Revoke sub_dom while msg 1 is in flight!
+    let mut revoked = [None; MAX_DOMAINS];
+    assert_eq!(
+        rt.revoke_domain_subtree(sub_dom, &mut revoked, &mut reclaimer)
+            .unwrap(),
+        1
+    );
+
+    // Dispatch receiver (pid 2): first recv encounters msg 1 whose grant_domain (sub_dom) is revoked!
+    // Even though slot 5 is occupied, QA-007 checks security/liveness BEFORE SlotOccupied,
+    // immediately reclaims bdf_a, and discards msg 1 so msg 2 is NOT HoL-blocked!
+    rt.set_priority(pid(1), ep(1), Priority::new(10).unwrap())
+        .unwrap();
+    let (p_recv, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p_recv, pid(2));
+    assert_eq!(
+        rt.park_on_recv(
+            pid(2),
+            ep(1),
+            CapSlot(1),
+            RecvMode::NonBlocking,
+            &mut reclaimer,
+        ),
+        Err(IpcError::Cap(CapError::DomainRevoked))
+    );
+    assert_eq!(
+        reclaimer.reclaimed_devices, 1,
+        "stale queued DeviceIo MUST be reclaimed on discard"
+    );
+
+    // Next recv reaches msg 2 (healthy root_dom grant), which fails with transient SlotOccupied
+    // and leaves msg 2 + bdf_b intact in the mailbox!
+    assert_eq!(
+        rt.park_on_recv(
+            pid(2),
+            ep(1),
+            CapSlot(1),
+            RecvMode::NonBlocking,
+            &mut reclaimer,
+        ),
+        Err(IpcError::Cap(CapError::SlotOccupied))
+    );
+    assert_eq!(reclaimer.reclaimed_devices, 1);
+
+    // Receiver clears slot 5 via RebindCapabilities (leaving CapSlot(0) HEAP untouched!) and retries recv.
+    rt.rebind_capabilities(
+        pid(2),
+        ep(1),
+        None,
+        &[SlotMutation {
+            target_slot: CapSlot(5),
+            op: SlotOp::Revoke,
+        }],
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    )
+    .unwrap();
+    let RecvOutcome::Message(m2) = rt
+        .park_on_recv(
+            pid(2),
+            ep(1),
+            CapSlot(1),
+            RecvMode::NonBlocking,
+            &mut reclaimer,
+        )
+        .unwrap()
+    else {
+        panic!("retry must receive msg 2 with bdf_b installed");
+    };
+    assert_eq!(m2.tag(), 102);
+    assert_eq!(m2.leased_cap_slot(), Some(CapSlot(5)));
+    assert!(!m2.is_lease_attached());
+    let (dev, rights) = rt
+        .cspace(pid(2), ep(1))
+        .unwrap()
+        .validate_device_io(rt.domains(), CapSlot(5), IoClass::MMIO)
+        .unwrap();
+    assert_eq!(dev.bdf(), bdf_b);
+    assert_eq!(rights, IoClass::MMIO);
+
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
+    assert_eq!(reclaimer.reclaimed_devices, 2);
+}
+
+#[test]
+fn close_endpoint_reclaims_queued_linear_grants_without_drop_panic() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+
+    let dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let e = ep_id(40);
+    let eh = rt.create_endpoint(e, dom, ep(1)).unwrap();
+    let bdf = PciBdf::new(0, 0, 7, 0).unwrap();
+
+    let muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e,
+                rights: EpRights::Send,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain: dom_id(1),
+                rights: IoClass::MMIO,
+            }),
+        },
+    ];
+    spawn_stackful(
+        &mut rt,
+        (pid(1), ep(1)),
+        dom,
+        (e, Priority::DEFAULT),
+        &muts,
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { rights, .. } => Ok(CSpaceSlotEntry::new(
+                dom,
+                KernelCap::Endpoint {
+                    ep: eh,
+                    rights: *rights,
+                },
+            )),
+            CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain,
+                rights,
+            } => Ok(CSpaceSlotEntry::new(
+                dom,
+                KernelCap::DeviceIo {
+                    grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                    rights: *rights,
+                },
+            )),
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut reclaimer,
+    );
+
+    rt.dispatch_next().unwrap();
+    rt.send_message(
+        pid(1),
+        ep(1),
+        SendRequest {
+            slot: CapSlot(1),
+            tag: 77,
+            payload: b"queued-device",
+            cap_transfer: Some(CapTransfer {
+                src_slot: CapSlot(2),
+                mode: CapTransferMode::Move {
+                    dst_slot: CapSlot(3),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            }),
+        },
+        &mut reclaimer,
+    )
+    .unwrap();
+
+    // Closing the endpoint MUST disarm and reclaim the queued OwnedDeviceGrant!
+    rt.close_endpoint(e, &mut reclaimer).unwrap();
+    assert_eq!(reclaimer.reclaimed_devices, 1);
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
+}
+
+
+#[test]
+fn rebind_capabilities_protects_slot0_heap_and_64bit_epoch_wraparound() {
+    // Seed DomainTable epoch right at the u32 wraparound boundary (`2^32 - 1`).
+    let boundary = Epoch::new((1u64 << 32) - 1).unwrap();
+    let wrap = Epoch::new(1u64 << 32).unwrap();
+    let post_wrap = Epoch::new((1u64 << 32) + 1).unwrap();
+
+    let mut rt = KernelRuntime::with_initial_domain_epoch(boundary);
+    let mut reclaimer = CountingReclaimer::default();
+
+    let dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    assert_eq!(dom.epoch(), wrap);
+
+    // Create endpoint at `boundary`, close it, recreate at `post_wrap` (`low32` == 1, same as Epoch(1)!).
+    let e = ep_id(50);
+    let h_old = rt.create_endpoint(e, dom, ep(1)).unwrap();
+    rt.close_endpoint(e, &mut reclaimer).unwrap();
+    let h_new = rt.create_endpoint(e, dom, post_wrap).unwrap();
+    assert_ne!(h_old, h_new);
+    assert_eq!(h_old.epoch().get() as u32, h_new.epoch().get() as u32);
+
+    // Install stale h_old into slot 2 and fresh h_new into slot 3; CapSlot(0) is HEAP!
+    let muts = [
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e,
+                rights: EpRights::SendRecv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e,
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    let mut first = true;
+    spawn_stackful(
+        &mut rt,
+        (pid(1), post_wrap),
+        dom,
+        (e, Priority::DEFAULT),
+        &muts,
+        |_, _| {
+            let handle = if first {
+                first = false;
+                h_old
+            } else {
+                h_new
+            };
+            Ok(CSpaceSlotEntry::new(
+                dom,
+                KernelCap::Endpoint {
+                    ep: handle,
+                    rights: EpRights::SendRecv,
+                },
+            ))
+        },
+        &mut reclaimer,
+    );
+
+    // Attempting to revoke CapSlot(0) HEAP MUST fail with HeapSlotImmutable!
+    assert_eq!(
+        rt.rebind_capabilities(
+            pid(1),
+            post_wrap,
+            None,
+            &[SlotMutation {
+                target_slot: CAP_SLOT_HEAP,
+                op: SlotOp::Revoke,
+            }],
+            |_, _| Err(CapError::InvalidGrantSpec),
+            &mut reclaimer,
+        ),
+        Err(IpcError::Cap(CapError::HeapSlotImmutable))
+    );
+    // CapSlot(0) HEAP must remain valid under full 64-bit `post_wrap` epoch.
+    assert!(rt
+        .cspace(pid(1), post_wrap)
+        .unwrap()
+        .validate_memory(
+            rt.domains(),
+            CAP_SLOT_HEAP,
+            pid(1),
+            RegionId(0),
+            post_wrap,
+            halos_abi::Protection::ReadWrite,
+        )
+        .is_ok());
+
+    // Dispatch pid 1: sending via slot 2 (h_old, epoch 1) MUST fail with StaleEpoch even
+    // though `(h_old.epoch().get() as u32) == (h_new.epoch().get() as u32)`!
+    rt.dispatch_next().unwrap();
+    assert_eq!(
+        rt.send_message(
+            pid(1),
+            post_wrap,
+            SendRequest {
+                slot: CapSlot(2),
+                tag: 1,
+                payload: b"stale-wrap",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        ),
+        Err(IpcError::StaleEpoch)
+    );
+    // Sending via slot 3 (h_new, epoch 2^32 + 1) succeeds!
+    assert_eq!(
+        rt.send_message(
+            pid(1),
+            post_wrap,
+            SendRequest {
+                slot: CapSlot(3),
+                tag: 1,
+                payload: b"fresh-wrap",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        ),
+        Ok(SendOutcome::Enqueued { queued_len: 1 })
+    );
+
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
+}
+
+
+#[test]
+fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+    let dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let e = ep_id(60);
+    let _ = rt.create_endpoint(e, dom, ep(1)).unwrap();
+
+    let frame = FrameRef {
+        region: RegionId(1),
+        offset: 0,
+    };
+    rt.create_process_shell(
+        CreateProcessShellSpec {
+            pid: pid(1),
+            epoch: ep(1),
+            domain: dom,
+            caller: None,
+            initial_mutations: &[],
+        },
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    )
+    .unwrap();
+    rt.commit_constructed(
+        CommitConstructedSpec {
+            pid: pid(1),
+            epoch: ep(1),
+            exec: ExecModel::Stackless { frame },
+            resume: ResumeContext::Stackless { frame },
+            heap_region: Some(RegionId(0)),
+            caller: None,
+            mutations: &[],
+        },
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    )
+    .unwrap();
+    rt.activate_process_with_priority(pid(1), ep(1), e, Priority::new(5).unwrap())
+        .unwrap();
+
+    // Two stackful processes at priority 10 (FIFO order: pid 2 then pid 3).
+    spawn_stackful(
+        &mut rt,
+        (pid(2), ep(1)),
+        dom,
+        (e, Priority::new(10).unwrap()),
+        &[],
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    );
+    spawn_stackful(
+        &mut rt,
+        (pid(3), ep(1)),
+        dom,
+        (e, Priority::new(10).unwrap()),
+        &[],
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    );
+
+    // 1. Stackless pid 1 dispatches first (prio 5) with proactive_state0 = true.
+    let (p1, e1, _, proactive) = rt.dispatch_next().unwrap();
+    assert_eq!((p1, e1, proactive), (pid(1), ep(1), true));
+    // Stackless PollPark transitions Running -> QuiescentAwait.
+    rt.poll_park(pid(1), ep(1)).unwrap();
+    assert_eq!(
+        rt.processes().get(pid(1)).unwrap().state,
+        ProcessState::QuiescentAwait
+    );
+
+    // 2. Stackful pid 2 dispatches next (prio 10, FIFO #1) with proactive = false;
+    //    PollPark MUST be rejected on stackful with InvalidStateTransition!
+    let (p2, _, _, proactive2) = rt.dispatch_next().unwrap();
+    assert_eq!((p2, proactive2), (pid(2), false));
+    assert_eq!(
+        rt.poll_park(pid(2), ep(1)),
+        Err(IpcError::InvalidStateTransition)
+    );
+    rt.exit_process(pid(2), ep(1), 0, &mut reclaimer).unwrap();
+    assert!(matches!(
+        rt.pop_kernel_event(),
+        Some(KernelEvent::ProcessExited(ex)) if ex.pid == pid(2) && ex.exit_code == 0
+    ));
+
+    // 3. Snapshot canonical 40-byte ProcessSnapshotRecords.
+    let mut records: [Option<ProcessSnapshotRecord>; 4] = [None; 4];
+    assert_eq!(rt.snapshot_abi_records(&mut records), 3);
+
+    // 4. Resume QuiescentAwait -> Runnable -> proactive_state0 is now false!
+    rt.resume_quiescent(pid(1), ep(1)).unwrap();
+    let (p1b, _, _, proactive1b) = rt.dispatch_next().unwrap();
+    assert_eq!((p1b, proactive1b), (pid(1), false));
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // 5. Mailbox full check without losing messages.
+    let eh = rt.resolve_endpoint_handle(e).unwrap();
+    rt.rebind_capabilities(
+        pid(1),
+        ep(1),
+        None,
+        &[SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e,
+                rights: EpRights::SendRecv,
+            }),
+        }],
+        |_, _| {
+            Ok(CSpaceSlotEntry::new(
+                dom,
+                KernelCap::Endpoint {
+                    ep: eh,
+                    rights: EpRights::SendRecv,
+                },
+            ))
+        },
+        &mut reclaimer,
+    )
+    .unwrap();
+    for i in 0..ENDPOINT_QUEUE_CAP {
+        assert_eq!(
+            rt.send_message(
+                pid(1),
+                ep(1),
+                SendRequest {
+                    slot: CapSlot(1),
+                    tag: i as u32,
+                    payload: b"x",
+                    cap_transfer: None,
+                },
+                &mut reclaimer,
+            )
+                .unwrap(),
+            SendOutcome::Enqueued { queued_len: i + 1 }
+        );
+    }
+    assert_eq!(
+        rt.send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 99,
+                payload: b"full",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        ),
+        Err(IpcError::MailboxFull)
+    );
+    let RecvOutcome::Message(first_msg) = rt
+        .park_on_recv(pid(1), ep(1), CapSlot(1), RecvMode::NonBlocking, &mut reclaimer)
+        .unwrap()
+    else {
+        panic!("expected message");
+    };
+    assert_eq!(first_msg.tag(), 0);
+    assert_eq!(first_msg.meta.leased_cap_slot, RECV_NO_LEASED_SLOT);
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
+}
+
+#[test]
+fn domain_subtree_revocation_cascades_and_invalidates_delegated_caps_in_surviving_domains() {
+    let mut rt = KernelRuntime::new();
+    let mut reclaimer = CountingReclaimer::default();
+
+    let root_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let mid_dom = rt
+        .create_child_domain(root_dom, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let leaf_dom = rt
+        .create_child_domain(mid_dom, dom_id(3), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+
+    let root_ep = ep_id(70);
+    let mid_ep = ep_id(71);
+    let root_ep_h = rt.create_endpoint(root_ep, root_dom, ep(1)).unwrap();
+    let mid_ep_h = rt
+        .create_bridged_endpoint(mid_ep, mid_dom, root_dom, ep(1))
+        .unwrap();
+
+    // Surviving root process holds:
+    // - slot 1: root_ep (minted by root_dom)
+    // - slot 2: mid_ep (Recv, bridged from mid_dom -> root_dom)
+    // - slot 3: root_ep (Send, DELEGATED/granted by mid_dom!)
+    let root_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: root_ep,
+                rights: EpRights::SendRecv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: mid_ep,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: root_ep,
+                rights: EpRights::Send,
+            }),
+        },
+    ];
+    let mut slot3_next = 0u8;
+    spawn_stackful(
+        &mut rt,
+        (pid(1), ep(1)),
+        root_dom,
+        (root_ep, Priority::new(1).unwrap()),
+        &root_muts,
+        |spec, _| {
+            slot3_next += 1;
+            match (slot3_next, spec) {
+                (1, CapGrantSpec::MintEndpoint { rights, .. }) => Ok(CSpaceSlotEntry::new(
+                    root_dom,
+                    KernelCap::Endpoint {
+                        ep: root_ep_h,
+                        rights: *rights,
+                    },
+                )),
+                (2, CapGrantSpec::MintEndpoint { rights, .. }) => Ok(CSpaceSlotEntry::new(
+                    mid_dom,
+                    KernelCap::Endpoint {
+                        ep: mid_ep_h,
+                        rights: *rights,
+                    },
+                )),
+                (3, CapGrantSpec::MintEndpoint { rights, .. }) => Ok(CSpaceSlotEntry::new(
+                    mid_dom,
+                    KernelCap::Endpoint {
+                        ep: root_ep_h,
+                        rights: *rights,
+                    },
+                )),
+                _ => Err(CapError::InvalidGrantSpec),
+            }
+        },
+        &mut reclaimer,
+    );
+
+    // Spawn a process in mid_dom and a process in leaf_dom.
+    spawn_stackful(
+        &mut rt,
+        (pid(2), ep(1)),
+        mid_dom,
+        (mid_ep, Priority::new(2).unwrap()),
+        &[],
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    );
+    spawn_stackful(
+        &mut rt,
+        (pid(3), ep(1)),
+        leaf_dom,
+        (mid_ep, Priority::new(3).unwrap()),
+        &[],
+        |_, _| Err(CapError::InvalidGrantSpec),
+        &mut reclaimer,
+    );
+
+    // Park surviving root process (pid 1) on bridged mid_ep!
+    let (p1, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p1, pid(1));
+    assert_eq!(
+        rt.park_on_recv(pid(1), ep(1), CapSlot(2), RecvMode::Blocking, &mut reclaimer)
+            .unwrap(),
+        RecvOutcome::Parked
+    );
+
+    // Revoke mid_dom subtree (revokes mid_dom + leaf_dom, leaves root_dom alive).
+    let mut revoked = [None; MAX_DOMAINS];
+    let count = rt
+        .revoke_domain_subtree(mid_dom, &mut revoked, &mut reclaimer)
+        .unwrap();
+    assert_eq!(count, 2);
+    assert!(rt.domains().is_live(root_dom));
+    assert!(!rt.domains().is_live(mid_dom));
+    assert!(!rt.domains().is_live(leaf_dom));
+
+    // Doomed processes pid 2 and pid 3 MUST be destroyed; surviving pid 1 MUST be woken to Runnable!
+    assert!(rt.processes().get(pid(2)).is_none());
+    assert!(rt.processes().get(pid(3)).is_none());
+    assert_eq!(
+        rt.processes().get(pid(1)).unwrap().state,
+        ProcessState::Runnable
+    );
+
+    // Dispatch surviving pid 1: using slot 3 (delegated by mid_dom targeting live root_ep!)
+    // MUST immediately fail in O(1) with DomainRevoked!
+    let (p1b, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(p1b, pid(1));
+    assert_eq!(
+        rt.send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(3),
+                tag: 1,
+                payload: b"revoked-delegation",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        ),
+        Err(IpcError::Cap(CapError::DomainRevoked))
+    );
+    // Meanwhile slot 1 (minted by surviving root_dom) continues working!
+    assert_eq!(
+        rt.send_message(
+            pid(1),
+            ep(1),
+            SendRequest {
+                slot: CapSlot(1),
+                tag: 2,
+                payload: b"root-ok",
+                cap_transfer: None,
+            },
+            &mut reclaimer,
+        ),
+        Ok(SendOutcome::Enqueued { queued_len: 1 })
+    );
+
+    assert_eq!(rt.verify_invariants(), Ok(()));
+    rt.drain_all_for_teardown(&mut reclaimer);
 }

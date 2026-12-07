@@ -1,8 +1,8 @@
 [package]
 name = "halos-sentinel-core"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "HALOS v0.5.0 Sentinel-Core: authoritative process topology, manifest validation, and privileged chokepoint controller"
+description = "HALOS v0.6.0 Sentinel-Core: authoritative process topology, manifest validation, and pure slot-capability chokepoint controller"
 
 [dependencies]
 halos-abi = { path = "../halos-abi", features = ["kernel-cmd"] }

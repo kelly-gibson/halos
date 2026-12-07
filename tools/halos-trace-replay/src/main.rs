@@ -1921,16 +1921,16 @@ SMP OK (online=4/4 CPUs)\n\
         let mut ev1 = ProbeEvent::new(
             ProbeProvider::SYSCALL,
             probe_id::SYSCALL_EXIT,
-            ProcessId(3),
-            DomainId(3),
+            ProcessId::new(3).unwrap(),
+            DomainId::new(3).unwrap(),
             [1, 0, 256, 0],
         );
         ev1.timestamp_tsc = 1000;
         let mut ev2 = ProbeEvent::new(
             ProbeProvider::IPC,
             probe_id::IPC_SEND,
-            ProcessId(3),
-            DomainId(3),
+            ProcessId::new(3).unwrap(),
+            DomainId::new(3).unwrap(),
             [0, 64, 0xE001, 0],
         );
         ev2.timestamp_tsc = 2000;

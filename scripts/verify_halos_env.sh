@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Portable 11-gate HALOS v0.5.0 local verification harness:
+# Portable 11-gate HALOS v0.6.0 local verification harness:
 #   1. Host workspace unit + RFC 8032 Ed25519 + adversarial fuzz tests & ALL 4 tools
 #      (`halos-runec`, `mkinitrd`, `halos-sign`, `halos-trace-replay`)
 #   2. Workspace, ALL 4 tools, root PVH kernel (default + `require-signed-boot`),
 #      & ALL 9 Ring-3 service/app binaries Clippy (`-D warnings`)
-#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`, incl. `halos-sign` & `halos-trace`)
-#      + isolated feature-gate checks
-#   4. Miri UB / provenance / atomic ordering audit (`halos-rt --features kernel-frame-alloc` + `halos-trace`)
+#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`, incl. `halos-kmem`,
+#      `halos-sign`, & `halos-trace`) + isolated feature-gate checks
+#   4. Miri strict-provenance UB / atomic ordering audit (`halos-kmem`, `halos-rt`,
+#      `halos-cap`, `halos-mem`, & `halos-trace`)
 #   5. Bare-metal Xen PVH kernel build (default + `require-signed-boot`)
-#      + 4-core SMP QEMU KVM/TCG `kernel-test` (20/20 incl. HTrace, Ring-0 Ed25519 & chaos soak)
+#      + 4-core SMP QEMU KVM/TCG `kernel-test` (23/23 incl. v0.6-M1 exit gates, HTrace,
+#      Ring-0 Ed25519 & chaos soak)
 #   6. Milestone M3 bundle build (`halos-runec`, 6 Ring-3 ELF64s, `mkinitrd`, Exit Gate #1 audit)
 #   7. Live QEMU Milestone M3 initrd boot verification (`target/halos-m3-bundle.img`)
 #   8. Live 4-core SMP Milestone M4 2-boot VirtIO-blk + VFS persistence & driver crash-isolation proof
@@ -31,11 +33,19 @@ QEMU_SMP="${HALOS_QEMU_SMP:-4}"
 WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
 USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
 
-echo "=== [1/11] Workspace & All 4 Host Tool Tests (crates, halos-runec, mkinitrd, halos-sign, halos-trace-replay) ==="
+echo "=== [1/11] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
   --workspace \
+  -- --test-threads=1
+cargo +nightly test \
+  --release \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target "$HOST_TRIPLE" \
+  -p halos-kmem \
+  -p halos-cap \
+  -p halos-rt \
   -- --test-threads=1
 for tool_crate in \
   tools/halos-runec \
@@ -72,6 +82,7 @@ cargo +nightly clippy \
   --target x86_64-halos.json \
   -Z build-std=core,compiler_builtins \
   -Z build-std-features=compiler-builtins-mem \
+  -Z panic-abort-tests \
   --all-targets \
   -- -D warnings
 cargo +nightly clippy \
@@ -119,6 +130,10 @@ cargo +nightly check \
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
+  -p halos-kmem
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
   -p halos-rt --no-default-features
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
@@ -130,16 +145,21 @@ cargo +nightly check \
   -p halos-trace
 
 echo ""
-echo "=== [4/11] Miri Audit (halos-rt --features kernel-frame-alloc & halos-trace) ==="
-MIRIFLAGS="-Zmiri-ignore-leaks" cargo +nightly miri test \
+echo "=== [4/11] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
+MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
+  -p halos-kmem \
   -p halos-rt \
-  --features kernel-frame-alloc \
-  --target "$HOST_TRIPLE"
-cargo +nightly miri test \
-  --manifest-path "$WORKSPACE_MANIFEST" \
+  -p halos-cap \
+  -p halos-mem \
   -p halos-trace \
-  --target "$HOST_TRIPLE"
+  --target "$HOST_TRIPLE" \
+  -- --test-threads=1
+RUSTFLAGS="--cfg loom" cargo +nightly test \
+  --release \
+  --manifest-path "$REPO_ROOT/tests/loom-kmem/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  -- --test-threads=1
 
 echo ""
 echo "=== [5/11] Bare-Metal Xen PVH Kernel Build (default + require-signed-boot) & ${QEMU_SMP}-Core SMP QEMU Tests ==="

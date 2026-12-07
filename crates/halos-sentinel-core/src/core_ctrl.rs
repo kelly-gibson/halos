@@ -1,23 +1,23 @@
-//! Sentinel-Core Chokepoint Controller (SENTINEL-SPEC v0.5.0 §5.3–§5.5 & §6).
+//! Sentinel-Core Chokepoint Controller (`SENTINEL-SPEC-v0_6_0.md §3, §5.4–§5.5`).
 //!
-//! Mediates every interaction between Sentinel-Logic, Berth, and the kernel:
+//! Mediates every interaction between Sentinel-Logic, Berth, and the kernel
+//! using pure slot-capability [`SlotMutation`] descriptors (zero `Capability(u128)`):
 //! - Reserves `(pid, epoch)` process shells and tracks node lifecycles in [`Topology`].
 //! - Validates Berth-produced [`ImageParsed`] manifests via [`validate_manifest`] before
 //!   emitting [`KernelCommand::ConstructAddressSpace`].
-//! - Enforces epoch-based temporal integrity (SENTINEL §7) on all Berth and kernel events.
+//! - Enforces 64-bit `NonZero` epoch temporal integrity on all Berth and kernel events.
 //! - Validates Logic [`TopologyRequest`] proposals without mutating topology on rejection.
 //! - Emits **facts only** ([`CoreFactEvent`]) and concrete [`KernelCommand`]s — zero
 //!   supervision policy lives here.
 
 use halos_abi::privileged::{
-    ActivateProcess, BerthCommand, ConstructAddressSpace, CreateProcess, DestroyProcess,
-    ImageParsed, KernelCommand, MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf, ParseError,
-    ParseFailed, ParseImage,
+    ActivateProcess, BerthCommand, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess,
+    ImageParsed, KernelCommand, ManifestBuf, ParseError, ParseFailed, ParseImage,
 };
 use halos_abi::{
-    Capability, DomainId, EdgeKind, EndpointId, Epoch, FaultKind, GroupId, KernelEvent,
-    LifecycleState, LinkProcesses, MonitorProcess, ProcessId, ProposeRestart, ProposeTeardown,
-    ResourceBudget, TopologyRequest,
+    CapSlot, DomainId, EdgeKind, EndpointId, Epoch, FaultKind, GroupId, KernelEvent,
+    LifecycleState, LinkProcesses, MAX_SLOT_MUTATIONS, MonitorProcess, ProcessId, ProposeRestart,
+    ProposeTeardown, ResourceBudget, SlotMutation, TopologyRequest,
 };
 
 use crate::topology::{InvariantViolation, Topology, TopologyError};
@@ -41,11 +41,7 @@ pub enum CoreError {
         got_pid: ProcessId,
         got_epoch: Epoch,
     },
-    TooManyCapabilities {
-        count: usize,
-        max: usize,
-    },
-    TooManyEndpoints {
+    TooManyMutations {
         count: usize,
         max: usize,
     },
@@ -66,7 +62,7 @@ impl From<ValidationError> for CoreError {
     }
 }
 
-/// Fact-only event emitted by Sentinel-Core to Sentinel-Logic (SENTINEL §4.1, §6.2–§6.3).
+/// Fact-only event emitted by Sentinel-Core to Sentinel-Logic (`SENTINEL-SPEC §4.1–§4.3`).
 ///
 /// Core never interprets faults or assigns recovery policy; it reports immutable facts.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -100,7 +96,9 @@ pub enum CoreFactEvent {
     },
     SentinelFaulted {
         fault: FaultKind,
-        core_epoch: Epoch,
+        faulted_core_epoch: Epoch,
+        new_core_epoch: Epoch,
+        recovery_seq: u32,
     },
     ProcessesLinked {
         a: ProcessId,
@@ -165,10 +163,10 @@ impl CoreController {
         }
     }
 
-    /// Create a controller with the normative HALOS v0.5.0 [`CorePolicyBounds`].
+    /// Create a controller with the normative HALOS v0.6.0 [`CorePolicyBounds`].
     #[inline]
     pub const fn with_default_policy() -> Self {
-        Self::new(CorePolicyBounds::v0_5_default())
+        Self::new(CorePolicyBounds::v0_6_default())
     }
 
     /// Immutable reference to the authoritative process topology graph.
@@ -196,52 +194,59 @@ impl CoreController {
         self.topology.verify_invariants()
     }
 
-    /// Step 1 of program start (SENTINEL §6.1): reserve a fresh `(ProcessId, Epoch)`
-    /// shell, insert the node into `domain` in [`LifecycleState::Loading`], and emit
-    /// [`KernelCommand::CreateProcess`].
+    /// Step 1 of program start: reserve a fresh `(ProcessId, Epoch)` shell,
+    /// insert the node into `domain` in [`LifecycleState::Loading`], and emit
+    /// [`KernelCommand::CreateProcess`] carrying atomic [`SlotMutation`]s.
     pub fn begin_start_program(
         &mut self,
         domain: DomainId,
         budget: ResourceBudget,
-        entry_endpoint: EndpointId,
-        initial_caps: &[Capability],
+        entry_endpoint: Option<EndpointId>,
+        priority: u8,
+        initial_mutations: &[SlotMutation],
     ) -> Result<(ProcessId, Epoch, KernelCommand), CoreError> {
-        if initial_caps.len() > MAX_INSTALL_CAPS {
-            return Err(CoreError::TooManyCapabilities {
-                count: initial_caps.len(),
-                max: MAX_INSTALL_CAPS,
+        if initial_mutations.len() > MAX_SLOT_MUTATIONS {
+            return Err(CoreError::TooManyMutations {
+                count: initial_mutations.len(),
+                max: MAX_SLOT_MUTATIONS,
             });
         }
         let next_after = self
             .next_pid
             .checked_add(1)
             .ok_or(CoreError::PidSpaceExhausted)?;
-        let pid = ProcessId(self.next_pid);
+        let pid = ProcessId::new(self.next_pid).ok_or(CoreError::PidSpaceExhausted)?;
         let epoch = Epoch::INITIAL;
 
         // Validate and insert node first; fails cleanly if domain missing or table full.
-        self.topology
-            .create_node(pid, epoch, domain, budget, entry_endpoint)?;
+        self.topology.create_node_with_priority(
+            pid,
+            epoch,
+            domain,
+            budget,
+            entry_endpoint,
+            priority,
+        )?;
         self.next_pid = next_after;
 
-        let mut cmd = CreateProcess::new(pid, epoch);
-        for &cap in initial_caps {
-            cmd.push_cap(cap).map_err(|_| CoreError::TooManyCapabilities {
-                count: initial_caps.len(),
-                max: MAX_INSTALL_CAPS,
+        let mut cmd = CreateProcessCmd::new(pid, epoch, domain, priority);
+        for &m in initial_mutations {
+            cmd.push_mutation(m).map_err(|_| CoreError::TooManyMutations {
+                count: initial_mutations.len(),
+                max: MAX_SLOT_MUTATIONS,
             })?;
         }
 
         Ok((pid, epoch, KernelCommand::CreateProcess(cmd)))
     }
 
-    /// Step 2 of program start (SENTINEL §5.4, §6.1): advance `Loading -> Parsing`
-    /// and emit [`BerthCommand::ParseImage`] for the read-scoped `elf_image` capability.
+    /// Step 2 of program start: advance `Loading -> Parsing` and emit
+    /// [`BerthCommand::ParseImage`] referencing Berth's leased [`CapSlot`].
     pub fn dispatch_parse_image(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
-        elf_image: Capability,
+        img_cap_slot: CapSlot,
     ) -> Result<BerthCommand, CoreError> {
         let node = self
             .topology
@@ -259,7 +264,7 @@ impl CoreController {
         Ok(BerthCommand::ParseImage(ParseImage {
             pid,
             epoch,
-            elf_image,
+            img_cap_slot,
         }))
     }
 
@@ -269,20 +274,13 @@ impl CoreController {
         pid: ProcessId,
         epoch: Epoch,
         manifest: &ManifestBuf,
-        install_caps: &[Capability],
-        ipc_endpoints: &[EndpointId],
+        install_mutations: &[SlotMutation],
         states: (LifecycleState, LifecycleState),
     ) -> Result<ResourceBudget, CoreError> {
-        if install_caps.len() > MAX_INSTALL_CAPS {
-            return Err(CoreError::TooManyCapabilities {
-                count: install_caps.len(),
-                max: MAX_INSTALL_CAPS,
-            });
-        }
-        if ipc_endpoints.len() > MAX_INSTALL_ENDPOINTS {
-            return Err(CoreError::TooManyEndpoints {
-                count: ipc_endpoints.len(),
-                max: MAX_INSTALL_ENDPOINTS,
+        if install_mutations.len() > MAX_SLOT_MUTATIONS {
+            return Err(CoreError::TooManyMutations {
+                count: install_mutations.len(),
+                max: MAX_SLOT_MUTATIONS,
             });
         }
         if manifest.pid != pid || manifest.epoch != epoch {
@@ -316,47 +314,51 @@ impl CoreController {
         Ok(node.budget)
     }
 
-    /// Step 3 of program start (SENTINEL §5.4, §6.1), stack-lean in-place variant:
-    /// verify `(pid, epoch)` matches the live node in `Parsing`, independently run
-    /// [`validate_manifest`], populate `out` in place, and transition `Parsing -> Validated`.
+    /// Step 3 of program start (stack-lean in-place variant): verify `(pid, epoch)`
+    /// matches the live node in `Parsing`, independently run [`validate_manifest`],
+    /// populate `out` in place, and transition `Parsing -> Validated`.
     ///
     /// On error, neither `self.topology` nor `out` is mutated.
     pub fn on_berth_image_parsed_into(
         &mut self,
         parsed: &ImageParsed,
-        install_caps: &[Capability],
-        ipc_endpoints: &[EndpointId],
-        out: &mut ConstructAddressSpace,
+        source_image_slot: CapSlot,
+        install_mutations: &[SlotMutation],
+        out: &mut ConstructAddressSpaceCmd,
     ) -> Result<(), CoreError> {
         let budget = self.validate_construct_proposal(
             parsed.pid,
             parsed.epoch,
             &parsed.manifest,
-            install_caps,
-            ipc_endpoints,
+            install_mutations,
             (LifecycleState::Parsing, LifecycleState::Validated),
         )?;
         self.topology
             .transition_state(parsed.pid, LifecycleState::Validated)?;
-        populate_construct_cmd(&parsed.manifest, budget, install_caps, ipc_endpoints, out);
+        populate_construct_cmd(
+            &parsed.manifest,
+            budget,
+            source_image_slot,
+            install_mutations,
+            out,
+        );
         Ok(())
     }
 
-    /// Step 3 of program start (SENTINEL §5.4, §6.1): verify `(pid, epoch)` matches
-    /// the live node in `Parsing`, independently run [`validate_manifest`], transition
+    /// Step 3 of program start: verify `(pid, epoch)` matches the live node in
+    /// `Parsing`, independently run [`validate_manifest`], transition
     /// `Parsing -> Validated`, and emit [`KernelCommand::ConstructAddressSpace`].
     pub fn on_berth_image_parsed(
         &mut self,
         parsed: &ImageParsed,
-        install_caps: &[Capability],
-        ipc_endpoints: &[EndpointId],
+        source_image_slot: CapSlot,
+        install_mutations: &[SlotMutation],
     ) -> Result<KernelCommand, CoreError> {
         let budget = self.validate_construct_proposal(
             parsed.pid,
             parsed.epoch,
             &parsed.manifest,
-            install_caps,
-            ipc_endpoints,
+            install_mutations,
             (LifecycleState::Parsing, LifecycleState::Validated),
         )?;
         self.topology
@@ -364,8 +366,8 @@ impl CoreController {
         Ok(KernelCommand::ConstructAddressSpace(build_construct_cmd(
             &parsed.manifest,
             budget,
-            install_caps,
-            ipc_endpoints,
+            source_image_slot,
+            install_mutations,
         )))
     }
 
@@ -417,19 +419,18 @@ impl CoreController {
         pid: ProcessId,
         epoch: Epoch,
         manifest: &ManifestBuf,
-        install_caps: &[Capability],
-        ipc_endpoints: &[EndpointId],
-        out: &mut ConstructAddressSpace,
+        source_image_slot: CapSlot,
+        install_mutations: &[SlotMutation],
+        out: &mut ConstructAddressSpaceCmd,
     ) -> Result<(), CoreError> {
         let budget = self.validate_construct_proposal(
             pid,
             epoch,
             manifest,
-            install_caps,
-            ipc_endpoints,
+            install_mutations,
             (LifecycleState::Restarting, LifecycleState::Constructed),
         )?;
-        populate_construct_cmd(manifest, budget, install_caps, ipc_endpoints, out);
+        populate_construct_cmd(manifest, budget, source_image_slot, install_mutations, out);
         Ok(())
     }
 
@@ -440,27 +441,26 @@ impl CoreController {
         pid: ProcessId,
         epoch: Epoch,
         manifest: &ManifestBuf,
-        install_caps: &[Capability],
-        ipc_endpoints: &[EndpointId],
+        source_image_slot: CapSlot,
+        install_mutations: &[SlotMutation],
     ) -> Result<KernelCommand, CoreError> {
         let budget = self.validate_construct_proposal(
             pid,
             epoch,
             manifest,
-            install_caps,
-            ipc_endpoints,
+            install_mutations,
             (LifecycleState::Restarting, LifecycleState::Constructed),
         )?;
         Ok(KernelCommand::ConstructAddressSpace(build_construct_cmd(
             manifest,
             budget,
-            install_caps,
-            ipc_endpoints,
+            source_image_slot,
+            install_mutations,
         )))
     }
 
-    /// Step 4 of program start / restart (SENTINEL §5.3, §6.1): record kernel commit
-    /// of `ConstructAddressSpace`, transition `Validated | Restarting -> Constructed -> Active`,
+    /// Step 4 of program start / restart: record kernel commit of
+    /// `ConstructAddressSpace`, transition `Validated | Restarting -> Constructed -> Active`,
     /// and emit [`KernelCommand::ActivateProcess`].
     pub fn on_construct_committed(
         &mut self,
@@ -527,7 +527,7 @@ impl CoreController {
         })
     }
 
-    /// Handle an asynchronous [`KernelEvent`] (SENTINEL §6.2–§6.3, §7).
+    /// Handle an asynchronous [`KernelEvent`].
     ///
     /// Enforces epoch-based temporal integrity: stale-epoch `Fault` or `ProcessExited`
     /// notifications are rejected without mutating topology state.
@@ -581,12 +581,14 @@ impl CoreController {
             }
             KernelEvent::SentinelFault(sf) => Ok(CoreFactEvent::SentinelFaulted {
                 fault: sf.fault,
-                core_epoch: sf.core_epoch,
+                faulted_core_epoch: sf.faulted_core_epoch,
+                new_core_epoch: sf.new_core_epoch,
+                recovery_seq: sf.recovery_seq,
             }),
         }
     }
 
-    /// Validate and execute a Sentinel-Logic [`TopologyRequest`] proposal (SENTINEL §5.5).
+    /// Validate and execute a Sentinel-Logic [`TopologyRequest`] proposal.
     ///
     /// On any invariant or lifecycle rejection, returns `Err(CoreError)` with zero
     /// topology mutation.
@@ -646,8 +648,11 @@ impl CoreController {
                         pid: *target,
                         epoch: old_epoch,
                     }),
-                    create_new: KernelCommand::CreateProcess(CreateProcess::new(
-                        *target, new_epoch,
+                    create_new: KernelCommand::CreateProcess(CreateProcessCmd::new(
+                        *target,
+                        new_epoch,
+                        node.domain,
+                        node.priority,
                     )),
                 })
             }
@@ -678,30 +683,36 @@ impl CoreController {
 fn populate_construct_cmd(
     manifest: &ManifestBuf,
     budget: ResourceBudget,
-    install_caps: &[Capability],
-    ipc_endpoints: &[EndpointId],
-    out: &mut ConstructAddressSpace,
+    source_image_slot: CapSlot,
+    install_mutations: &[SlotMutation],
+    out: &mut ConstructAddressSpaceCmd,
 ) {
     out.pid = manifest.pid;
     out.epoch = manifest.epoch;
+    out.source_image_slot = source_image_slot;
+    out.synth_va_base = 0;
     out.manifest = *manifest;
     out.budget = budget;
-    out.install_caps[..install_caps.len()].copy_from_slice(install_caps);
-    out.install_cap_count = install_caps.len() as u32;
-    out.ipc_endpoints[..ipc_endpoints.len()].copy_from_slice(ipc_endpoints);
-    out.ipc_endpoint_count = ipc_endpoints.len() as u32;
+    out.install_mutations[..install_mutations.len()].copy_from_slice(install_mutations);
+    out.install_mutations[install_mutations.len()..].fill(SlotMutation::EMPTY);
+    out.mutation_count = install_mutations.len() as u32;
+    out.rehydrate_frame = None;
 }
 
 fn build_construct_cmd(
     manifest: &ManifestBuf,
     budget: ResourceBudget,
-    install_caps: &[Capability],
-    ipc_endpoints: &[EndpointId],
-) -> ConstructAddressSpace {
-    let mut cmd = ConstructAddressSpace::new(manifest.pid, manifest.epoch, *manifest, budget);
-    cmd.install_caps[..install_caps.len()].copy_from_slice(install_caps);
-    cmd.install_cap_count = install_caps.len() as u32;
-    cmd.ipc_endpoints[..ipc_endpoints.len()].copy_from_slice(ipc_endpoints);
-    cmd.ipc_endpoint_count = ipc_endpoints.len() as u32;
+    source_image_slot: CapSlot,
+    install_mutations: &[SlotMutation],
+) -> ConstructAddressSpaceCmd {
+    let mut cmd = ConstructAddressSpaceCmd::new(
+        manifest.pid,
+        manifest.epoch,
+        source_image_slot,
+        *manifest,
+        budget,
+    );
+    cmd.install_mutations[..install_mutations.len()].copy_from_slice(install_mutations);
+    cmd.mutation_count = install_mutations.len() as u32;
     cmd
 }

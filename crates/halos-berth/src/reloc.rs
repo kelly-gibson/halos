@@ -83,21 +83,25 @@ fn decode_rela64_section(bytes: &[u8], manifest: &mut ManifestBuf) -> Result<(),
             _ => return Err(ParseError::UnsupportedDynamicLink),
         };
 
-        // Relocation target `[r_offset, r_offset + 8)` must fit completely
-        // inside a single mapped `PT_LOAD` segment.
+        // Normative `NO-TEXT-RELOC-EVER` (`SENTINEL-SPEC §5.4`):
+        // The full 8-byte relocation span `[r_offset, r_offset + 8)` MUST lie
+        // wholly within a SINGLE segment whose permission is `ReadWrite` or
+        // `RelRo`. Relocations into `.text`, `.rodata`, unmapped holes, or
+        // straddling any segment boundary fail closed with
+        // `ParseError::TextRelocationForbidden`.
         let target_end = r_offset
             .checked_add(RELOC64_WIDTH)
-            .ok_or(ParseError::MalformedSegments)?;
+            .ok_or(ParseError::TextRelocationForbidden)?;
 
-        let contained = manifest.segments().iter().any(|seg| {
+        let permitted = manifest.segments().iter().any(|seg| {
             // `seg.virt_addr + seg.mem_size` was verified overflow-free when
             // the segment was pushed.
             let seg_end = seg.virt_addr + seg.mem_size;
-            r_offset >= seg.virt_addr && target_end <= seg_end
+            seg.perms.permits_relocation() && r_offset >= seg.virt_addr && target_end <= seg_end
         });
 
-        if !contained {
-            return Err(ParseError::MalformedSegments);
+        if !permitted {
+            return Err(ParseError::TextRelocationForbidden);
         }
 
         manifest

@@ -8,6 +8,9 @@ description = "Unprivileged Ring-3 HALOS Sentinel-Logic Rune policy VM service (
 name = "sentinel-logic"
 path = "src/main.rs"
 
+[features]
+fault-injection = ["halos-abi/fault-injection"]
+
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false }
 halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }

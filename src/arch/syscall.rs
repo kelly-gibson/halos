@@ -9,17 +9,16 @@
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicU64, Ordering};
 use halos_abi::{
-    CapPair, Capability, DomainId, Epoch, FaultKind, FaultNotification, OpSelector, ProcessId,
-    RecvMode, SyscallStatus, TraceLevel, TraceRecord,
+    DomainId, Epoch, FaultKind, FaultNotification, OpSelector, ProcessId, RecvMode, SyscallStatus,
+    TraceRecord, WireCodec,
 };
-use halos_cap::CapClass;
-use halos_ipc::{AuditRing, ProcessSnapshot};
+use halos_ipc::AuditRing;
 use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
 use x86_64::registers::rflags::RFlags;
 
 use crate::arch::gdt::Selectors;
 use crate::arch::idt::{self, ArmedExecContext, HardwareFaultRecord};
-use crate::kernel::KernelCoordinator;
+use crate::arch::uaccess::{self, ValidatedCallerRange};
 use crate::kernel::ipc_bridge::SyscallSessionOps;
 use crate::serial::IrqSpinLock;
 
@@ -56,7 +55,6 @@ pub struct SyscallFrame {
 static SYSCALL_COUNT: AtomicU64 = AtomicU64::new(0);
 static YIELD_COUNT: AtomicU64 = AtomicU64::new(0);
 static PENDING_FAULT_DOMAIN: AtomicU64 = AtomicU64::new(0);
-static LAST_CAP_PAIR: IrqSpinLock<Option<CapPair>> = IrqSpinLock::new(None);
 static KERNEL_TRACE_RING: IrqSpinLock<AuditRing<TraceRecord, 32>> =
     IrqSpinLock::new(AuditRing::new());
 
@@ -103,31 +101,6 @@ pub fn latest_trace_record() -> Option<TraceRecord> {
     KERNEL_TRACE_RING.lock().latest().copied()
 }
 
-/// Last `CapPair` observed across `OpSelector::CapInvoke` (proves `(lo, hi)` register-pair marshalling).
-pub fn last_cap_pair() -> Option<CapPair> {
-    *LAST_CAP_PAIR.lock()
-}
-
-/// Privileged kernel handler backing `OpSelector::QueryProcessTable`, gated on
-/// a validated `CAP_OBSERVE` authority capability (`SENTINEL §5.2, §6.3`).
-pub fn dispatch_query_process_table<const MAX_PROCS: usize>(
-    coord: &KernelCoordinator<MAX_PROCS>,
-    observe_cap: Capability,
-    expected_subject: u64,
-    live_epoch: Epoch,
-    out: &mut [ProcessSnapshot],
-) -> (usize, SyscallStatus) {
-    match coord.runtime().authority().validate_authority(
-        observe_cap,
-        expected_subject,
-        live_epoch,
-        CapClass::OBSERVE,
-    ) {
-        Ok(_) => (coord.query_process_table(out), SyscallStatus::Ok),
-        Err(err) => (0, err.to_syscall_status()),
-    }
-}
-
 struct LiveSessionPtr(*mut (dyn SyscallSessionOps + 'static));
 
 // SAFETY: Accessed strictly on BSP under `IrqSpinLock` with interrupts masked.
@@ -169,21 +142,42 @@ pub fn record_trace(rec: TraceRecord) {
     KERNEL_TRACE_RING.lock().push(rec);
 }
 
-/// Construct and push a [`TraceRecord`] from an `OpSelector::Trace` syscall frame,
-/// returning the emitted `event_id`.
-#[inline]
-pub fn emit_trace_from_frame(frame: &SyscallFrame) -> u32 {
-    let event_id = frame.arg0 as u32;
-    let level = TraceLevel::from_u32(frame.arg1 as u32).unwrap_or(TraceLevel::Info);
-    let ts = idt::read_tsc();
-    let rec = TraceRecord::new(
-        event_id,
-        level,
-        ts,
-        &[frame.arg2, frame.arg3, frame.arg4, frame.arg5],
-    );
+/// Decode and record a wire-encoded [`TraceRecord`] from a validated non-MMIO/non-Guard
+/// Ring-3 [`ValidatedCallerRange`] (`OpSelector::Trace`, `SENTINEL §5.2` Table 5.2a).
+pub fn emit_trace_from_frame(wire_range: ValidatedCallerRange) -> Result<TraceRecord, SyscallStatus> {
+    let wire_len = wire_range.len();
+    if wire_len == 0 || wire_len > 64 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut wire = [0u8; 64];
+    uaccess::copy_from_user(wire_range, &mut wire[..wire_len])
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    let mut rec =
+        TraceRecord::decode_exact(&wire[..wire_len]).map_err(|_| SyscallStatus::InvalidArgument)?;
+    if rec.timestamp == 0 {
+        rec.timestamp = idt::read_tsc();
+    }
     record_trace(rec);
-    event_id
+    Ok(rec)
+}
+
+#[cfg(test)]
+fn emit_trace_standalone_test(frame: &SyscallFrame) -> Result<TraceRecord, SyscallStatus> {
+    let wire_ptr = frame.arg0;
+    let wire_len = usize::try_from(frame.arg1).map_err(|_| SyscallStatus::InvalidArgument)?;
+    if wire_len == 0 || wire_len > 64 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut wire = [0u8; 64];
+    uaccess::copy_from_user_standalone_test(wire_ptr, &mut wire[..wire_len])
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    let mut rec =
+        TraceRecord::decode_exact(&wire[..wire_len]).map_err(|_| SyscallStatus::InvalidArgument)?;
+    if rec.timestamp == 0 {
+        rec.timestamp = idt::read_tsc();
+    }
+    record_trace(rec);
+    Ok(rec)
 }
 
 /// Increment and return the global `OpSelector::Yield` counter.
@@ -230,9 +224,22 @@ pub extern "C" fn halos_syscall_dispatch(
 
     match selector {
         OpSelector::Trace => {
-            let event_id = emit_trace_from_frame(frame);
-            frame.ret_val = event_id as u64;
-            frame.ret_status = SyscallStatus::Ok as u64;
+            #[cfg(test)]
+            match emit_trace_standalone_test(frame) {
+                Ok(rec) => {
+                    frame.ret_val = rec.event_id as u64;
+                    frame.ret_status = SyscallStatus::Ok as u64;
+                }
+                Err(status) => {
+                    frame.ret_val = 0;
+                    frame.ret_status = status as u64;
+                }
+            }
+            #[cfg(not(test))]
+            {
+                frame.ret_val = 0;
+                frame.ret_status = SyscallStatus::InvalidState as u64;
+            }
         }
         OpSelector::Yield => {
             let n = YIELD_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
@@ -240,22 +247,12 @@ pub extern "C" fn halos_syscall_dispatch(
             frame.ret_status = SyscallStatus::Ok as u64;
         }
         OpSelector::CapInvoke => {
-            // SENTINEL §5.3.1: demonstrate register-pair Capability marshalling (R10=lo, R8=hi)
-            // alongside CSpace slot index (RDI) and sub-selector (RSI).
-            let slot = frame.arg0;
-            let sub_sel = frame.arg1;
-            let pair = CapPair {
-                lo: frame.arg3, // R10 (4th arg, substitutes for clobbered RCX)
-                hi: frame.arg4, // R8  (5th arg)
-            };
-            let cap = Capability::from_reg_pair(pair);
-            *LAST_CAP_PAIR.lock() = Some(cap.to_reg_pair());
-            frame.ret_val = (slot << 32) | (sub_sel & 0xFFFF_FFFF);
-            frame.ret_status = SyscallStatus::Ok as u64;
+            frame.ret_val = 0;
+            frame.ret_status = SyscallStatus::InvalidCapability as u64;
         }
         OpSelector::EndpointRecv => {
-            // Validate single blocking/non-blocking mode flag in RSI (`SENTINEL §5.3.1`).
-            match RecvMode::from_u64(frame.arg1) {
+            // Validate blocking/non-blocking mode flag in R10 (`SENTINEL §5.2` Table 5.2a).
+            match RecvMode::from_u64(frame.arg3) {
                 Some(RecvMode::NonBlocking) => {
                     frame.ret_val = 0;
                     frame.ret_status = SyscallStatus::WouldBlock as u64;
@@ -270,12 +267,13 @@ pub extern "C" fn halos_syscall_dispatch(
                 }
             }
         }
-        OpSelector::EndpointSend => {
+        OpSelector::EndpointSend
+        | OpSelector::PollPark
+        | OpSelector::EndpointWait
+        | OpSelector::ProcessExit => {
             frame.ret_val = 0;
             frame.ret_status = SyscallStatus::NotFound as u64;
         }
-        // Privileged Sentinel-Core primitives (including `QueryProcessTable`, which
-        // requires a validated `CAP_OBSERVE` authority capability) require Ring-0/CAP_CONSTRUCT/CAP_OBSERVE gate.
         s if s.is_privileged() => {
             frame.ret_val = 0;
             frame.ret_status = SyscallStatus::PermissionDenied as u64;
@@ -320,11 +318,11 @@ pub unsafe fn run_ring3_until_fault(
             from_ring3: true,
         });
     }
-    PENDING_FAULT_DOMAIN.store(domain.0, Ordering::Release);
+    PENDING_FAULT_DOMAIN.store(domain.get(), Ordering::Release);
     unsafe {
         _halos_enter_ring3_catch_fault(
-            pid.0,
-            epoch.0,
+            pid.get(),
+            epoch.get(),
             user_cr3,
             kernel_cr3,
             user_rip,
@@ -343,10 +341,10 @@ extern "C" fn halos_arm_ring3_fault_ctx(
     recover_rsp: u64,
     kernel_cr3: u64,
 ) {
-    let domain = DomainId(PENDING_FAULT_DOMAIN.swap(0, Ordering::AcqRel));
+    let domain = DomainId::new(PENDING_FAULT_DOMAIN.swap(0, Ordering::AcqRel));
     idt::arm_exec_context(ArmedExecContext {
-        pid: ProcessId(pid_raw),
-        epoch: Epoch(epoch_raw),
+        pid: ProcessId::new(pid_raw).expect("armed Ring-3 pid must be non-zero"),
+        epoch: Epoch::new(epoch_raw).expect("armed Ring-3 epoch must be non-zero"),
         domain,
         recover_rip,
         recover_rsp,

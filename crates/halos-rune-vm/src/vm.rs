@@ -610,12 +610,14 @@ impl Vm {
             // ── Exhaustive 4-function bound_native dispatch (SENTINEL §4.4) ──
             Opcode::NativeProposeRestart => {
                 let reason_hint = self.pop()? as u32;
-                let target_pid = ProcessId(self.pop()? as u64);
+                let target_pid =
+                    ProcessId::new(self.pop()? as u64).ok_or(VmError::InvalidDecisionKind)?;
                 bound_native::propose_restart(host, target_pid, reason_hint);
             }
             Opcode::NativeProposeTeardown => {
                 let reason_hint = self.pop()? as u32;
-                let target_pid = ProcessId(self.pop()? as u64);
+                let target_pid =
+                    ProcessId::new(self.pop()? as u64).ok_or(VmError::InvalidDecisionKind)?;
                 bound_native::propose_teardown(host, target_pid, reason_hint);
             }
             Opcode::NativeCapInvoke(argc) => {
@@ -658,9 +660,9 @@ impl Vm {
                 };
                 let val = match field {
                     EVENT_FIELD_KIND => ev.kind as i64,
-                    EVENT_FIELD_PID => ev.pid.0 as i64,
-                    EVENT_FIELD_EPOCH => ev.epoch.0 as i64,
-                    EVENT_FIELD_GROUP_ID => ev.group_id.0 as i64,
+                    EVENT_FIELD_PID => ev.pid.get() as i64,
+                    EVENT_FIELD_EPOCH => ev.epoch.get() as i64,
+                    EVENT_FIELD_GROUP_ID => ev.group_id.map_or(0, GroupId::get) as i64,
                     EVENT_FIELD_FAULT_KIND => ev.fault_kind as i64,
                     EVENT_FIELD_TIMESTAMP => ev.timestamp as i64,
                     _ => return Err(VmError::InvalidEventAccess),
@@ -677,19 +679,19 @@ impl Vm {
                 let decision = match kind {
                     DECISION_IGNORE => Decision::Ignore,
                     DECISION_RESTART => Decision::Restart {
-                        pid: ProcessId(target_id),
+                        pid: ProcessId::new(target_id).ok_or(VmError::InvalidDecisionKind)?,
                         reason: reason_hint,
                     },
                     DECISION_RESTART_GROUP => Decision::RestartGroup {
-                        group_id: GroupId(target_id),
+                        group_id: GroupId::new(target_id).ok_or(VmError::InvalidDecisionKind)?,
                         reason: reason_hint,
                     },
                     DECISION_TEARDOWN => Decision::Teardown {
-                        pid: ProcessId(target_id),
+                        pid: ProcessId::new(target_id).ok_or(VmError::InvalidDecisionKind)?,
                         reason: reason_hint,
                     },
                     DECISION_ESCALATE => Decision::Escalate {
-                        group_id: GroupId(target_id),
+                        group_id: GroupId::new(target_id).ok_or(VmError::InvalidDecisionKind)?,
                         reason: reason_hint,
                     },
                     _ => return Err(VmError::InvalidDecisionKind),
@@ -728,14 +730,14 @@ mod tests {
     impl BoundNativeHost for TestHost {
         fn propose_restart(&mut self, target: ProcessId, reason_hint: u32) {
             if self.restart_count < self.restarts.len() {
-                self.restarts[self.restart_count] = (target.0, reason_hint);
+                self.restarts[self.restart_count] = (target.get(), reason_hint);
                 self.restart_count += 1;
             }
         }
 
         fn propose_teardown(&mut self, target: ProcessId, reason_hint: u32) {
             if self.teardown_count < self.teardowns.len() {
-                self.teardowns[self.teardown_count] = (target.0, reason_hint);
+                self.teardowns[self.teardown_count] = (target.get(), reason_hint);
                 self.teardown_count += 1;
             }
         }
@@ -1090,8 +1092,16 @@ mod tests {
         let mut vm = Vm::new();
         vm.set_global(0, 100).unwrap();
         let mut host = TestHost::default();
+        let ev = PolicyEvent {
+            kind: EVENT_KIND_FAULT,
+            pid: ProcessId::new(1).unwrap(),
+            epoch: halos_abi::Epoch::INITIAL,
+            group_id: None,
+            fault_kind: 0,
+            timestamp: 0,
+        };
         assert_eq!(
-            vm.call_on_event(&unit, &mut host, PolicyEvent::default(), 20),
+            vm.call_on_event(&unit, &mut host, ev, 20),
             Err(VmError::FuelExhausted)
         );
         // Atomic rollback preserved pre-call global[0] == 100!

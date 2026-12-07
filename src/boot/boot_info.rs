@@ -4,7 +4,7 @@
 //! UEFI and Multiboot2 loaders drop in without modifying architecture or memory
 //! subsystems.
 
-use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
+use crate::arch::paging::{direct_map_limit, phys_to_virt};
 use crate::boot::pvh_info::{HVM_MEMMAP_TYPE_RAM, PvhBootInfo};
 
 /// Maximum length scanned for a PVH NUL-terminated command-line string.
@@ -152,7 +152,7 @@ impl BootInfo {
             return None;
         }
         let end = paddr.checked_add(len)?;
-        if end > DIRECT_MAP_LIMIT {
+        if end > direct_map_limit() {
             return None;
         }
         let ptr = phys_to_virt(paddr) as usize as *const u8;

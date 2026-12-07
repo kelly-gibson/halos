@@ -16,11 +16,13 @@ use core::panic::PanicInfo;
 use core::pin::pin;
 
 use halos_abi::syscall::cap_invoke;
-use halos_abi::{CapSlot, FrameHeader, HandleKind, StartRecord, SyscallStatus, TraceLevel};
+use halos_abi::{
+    CapSlot, FrameHeader, HandleKind, StartRecord, SyscallStatus, TraceLevel, TraceRecord,
+};
 use halos_rt::{
-    ProcessArena, Reactor, SingleThreadStatic, SyscallEndpointPoller, endpoint_recv,
-    find_handle_nth, init_process_arena, parse_start_record, syscall_send, syscall_trace,
-    syscall_trace_configure, syscall_trace_drain, syscall_yield,
+    ClaimOnceStatic, ProcessArena, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
+    init_process_arena, parse_start_record, syscall_send, syscall_trace, syscall_trace_configure,
+    syscall_trace_drain, syscall_yield,
 };
 
 halos_rt::halos_note_native!(64, 0);
@@ -41,14 +43,14 @@ const MAX_ECHO_PAYLOAD: usize = 2048;
 const SCOPE_DRAIN_EVENTS: usize = 32;
 const PROBE_EVENT_BYTES: usize = 64;
 
-static PROCESS_ARENA_SLOT: SingleThreadStatic<Option<ProcessArena>> =
-    SingleThreadStatic::new(None);
-static RX_BUF: SingleThreadStatic<[u8; MAX_ECHO_PAYLOAD]> =
-    SingleThreadStatic::new([0u8; MAX_ECHO_PAYLOAD]);
-static TX_BUF: SingleThreadStatic<[u8; MAX_ECHO_PAYLOAD + 4]> =
-    SingleThreadStatic::new([0u8; MAX_ECHO_PAYLOAD + 4]);
-static SCOPE_DRAIN_BUF: SingleThreadStatic<[u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]> =
-    SingleThreadStatic::new([0u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]);
+static PROCESS_ARENA_SLOT: ClaimOnceStatic<Option<ProcessArena>> =
+    ClaimOnceStatic::new(None);
+static RX_BUF: ClaimOnceStatic<[u8; MAX_ECHO_PAYLOAD]> =
+    ClaimOnceStatic::new([0u8; MAX_ECHO_PAYLOAD]);
+static TX_BUF: ClaimOnceStatic<[u8; MAX_ECHO_PAYLOAD + 4]> =
+    ClaimOnceStatic::new([0u8; MAX_ECHO_PAYLOAD + 4]);
+static SCOPE_DRAIN_BUF: ClaimOnceStatic<[u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]> =
+    ClaimOnceStatic::new([0u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -75,9 +77,9 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
     }
 
     // Initialize the process-local bump arena from the constructor's StartRecord.
-    unsafe {
-        let slot = PROCESS_ARENA_SLOT.get_mut();
-        *slot = Some(validated.init_arena_mapped());
+    {
+        let slot = PROCESS_ARENA_SLOT.claim_or_abort().into_mut();
+        *slot = Some(unsafe { validated.init_arena_mapped() });
         if let Some(arena_ref) = slot.as_ref() {
             let _ = init_process_arena(arena_ref);
         }
@@ -91,8 +93,9 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
     };
 
     let poller = SyscallEndpointPoller;
-    let rx_buf = unsafe { RX_BUF.get_mut() };
-    let tx_buf = unsafe { TX_BUF.get_mut() };
+    let rx_buf = RX_BUF.claim_or_abort().into_mut();
+    let tx_buf = TX_BUF.claim_or_abort().into_mut();
+    let scope_buf = SCOPE_DRAIN_BUF.claim_or_abort().into_mut();
     let heap_start = validated.heap_start().as_usize() as u64;
 
     let echo_task = pin!(async move {
@@ -128,11 +131,12 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
         // Record active ASLR `StartRecord.heap_start` inside the hoisted frame (`[24..32]`).
         frame_bytes[24..32].copy_from_slice(&heap_start.to_le_bytes());
 
-        let _ = syscall_trace(
+        let _ = syscall_trace(&TraceRecord::new(
             TRACE_ECHO_STATE0_POLL,
             TraceLevel::Info,
+            0,
             &[entry_ep.0 as u64, reply_ep.0 as u64, heap_start, start_counter],
-        );
+        ));
 
         loop {
             let Ok((tag, len)) = endpoint_recv(&poller, entry_ep, rx_buf).await else {
@@ -160,12 +164,13 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
 
                     tx_buf[0..4].copy_from_slice(&state_u32.to_le_bytes());
                     tx_buf[4..4 + copy_len].copy_from_slice(&rx_buf[..copy_len]);
-                    let _ = syscall_send(reply_ep, ECHO_PONG_TAG, &tx_buf[..4 + copy_len]);
-                    let _ = syscall_trace(
+                    let _ = syscall_send(reply_ep, ECHO_PONG_TAG, &tx_buf[..4 + copy_len], None, 0);
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_ECHO_PONG,
                         TraceLevel::Info,
+                        0,
                         &[counter, copy_len as u64, heap_start, 0],
-                    );
+                    ));
                 }
                 ECHO_SCOPE_PROOF_TAG => {
                     if len < 12 {
@@ -181,11 +186,12 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
 
                     // Emit own-PID USDT probes to guarantee non-empty process-scoped capture.
                     for seq in 1..=3u64 {
-                        let _ = syscall_trace(
+                        let _ = syscall_trace(&TraceRecord::new(
                             TRACE_ECHO_SCOPE_USDT,
                             TraceLevel::Info,
+                            0,
                             &[seq, seq * 64, expected_pid, 0],
-                        );
+                        ));
                     }
 
                     // 1. Prove Process-scoped TraceCap is denied TRACE_CONFIGURE.
@@ -199,7 +205,6 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
                     };
 
                     // 2. Drain and audit every event's PID field (offset 8..16 in 64B ProbeEvent).
-                    let scope_buf = unsafe { SCOPE_DRAIN_BUF.get_mut() };
                     let mut drain_status = SyscallStatus::Ok as u32;
                     let mut own_events = 0u32;
                     let mut foreign_leaks = 0u32;
@@ -243,14 +248,15 @@ extern "C" fn echo_main(start_record_ptr: *const StartRecord, frame_ptr: *mut Fr
                     tx_buf[8..12].copy_from_slice(&own_events.to_le_bytes());
                     tx_buf[12..16].copy_from_slice(&foreign_leaks.to_le_bytes());
                     tx_buf[16..20].copy_from_slice(&total_events.to_le_bytes());
-                    let _ = syscall_send(reply_ep, ECHO_SCOPE_PROOF_REPLY_TAG, &tx_buf[..20]);
+                    let _ = syscall_send(reply_ep, ECHO_SCOPE_PROOF_REPLY_TAG, &tx_buf[..20], None, 0);
                 }
                 ECHO_FAULT_TAG => {
-                    let _ = syscall_trace(
+                    let _ = syscall_trace(&TraceRecord::new(
                         TRACE_ECHO_FAULT_TRIGGER,
                         TraceLevel::Warn,
+                        0,
                         &[0xDEAD_BEEF, 0, 0, 0],
-                    );
+                    ));
                     // Gate 2: Real hardware Ring-3 `#PF` at unmapped address `0xDEAD_BEEF`.
                     let _ = unsafe { core::ptr::read_volatile(0xDEAD_BEEF as *const u64) };
                     unsafe { asm!("ud2", options(noreturn)) }

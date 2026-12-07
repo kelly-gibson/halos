@@ -1,13 +1,14 @@
 //! Unprivileged, `#![no_std]`, `#![forbid(unsafe_code)]`, zero-dependency
-//! ELF64-to-Manifest parser for HALOS v0.5.0 **Berth**.
+//! ELF64-to-Manifest parser for HALOS v0.6.0 **Berth**.
 //!
 //! Berth holds zero kernel authority, performs no memory mapping, performs no
 //! heap allocation, and never resolves symbols. It validates an opaque ELF64
 //! byte slice and emits a fixed-capacity, copy-only [`ManifestBuf`] (or wire-
 //! encoded [`BerthEvent`]) conforming to:
 //!
-//! - `SENTINEL-SPEC v0.5.0` (§2.1–§2.2, §5.4, §5.6.1)
-//! - `HALOS-MEMORY-SPEC v0.5.0` (§4.6, §4.8, §7)
+//! - `SENTINEL-SPEC-v0_6_0.md` (§2.1–§2.2, §5.4)
+//! - `HALOS-MEMORY-SPEC-v0_6_0.md` (§1, §4.4, §6.1)
+//! - `ARCH-QA-LOG.md` (`QA-005`)
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -27,8 +28,9 @@ use halos_abi::types::{ELFOSABI_SYSV, Epoch, MAX_REGIONS, ProcessId};
 use halos_abi::wire::{WireCodec, WireError, WireWriter};
 
 use crate::elf::{
-    Ehdr64, PF_R, PF_W, PF_X, PHDR64_SIZE, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE, PT_TLS,
-    SHDR64_SIZE, SHT_NOTE, checked_slice, page_ceil, page_floor, read_u32_le, read_u64_le,
+    Ehdr64, PAGE_SIZE, PF_R, PF_W, PF_X, PHDR64_SIZE, PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP,
+    PT_LOAD, PT_NOTE, PT_TLS, SHDR64_SIZE, SHT_NOTE, checked_slice, page_ceil, page_floor,
+    read_u32_le, read_u64_le,
 };
 use crate::note::parse_note_records;
 
@@ -41,10 +43,20 @@ pub use crate::note::{
 /// absent or carries `p_memsz == 0` (SENTINEL §5.4).
 pub const DEFAULT_STACK_SIZE: u64 = 64 * 1024;
 
-/// Exclusive upper bound of mappable canonical x86-64 user-space virtual
-/// addresses (`0x0000_0000_0000_1000..0x0000_7FFF_FFFF_F000`, leaving the top
-/// canonical page unmapped as a CVE-2012-0217 `SYSRETQ` guard).
-pub use halos_abi::USER_VA_LIMIT;
+/// Exclusive upper bound of per-process persistent user-space virtual addresses
+/// (`0x0000_0000_0000_1000..0x0000_7F80_0000_0000`, `PML4[0..255]`, reserving
+/// `PML4[255]` for Option B `CorePollStack` and the top canonical page as a
+/// CVE-2012-0217 `SYSRETQ` guard).
+pub use halos_abi::{USER_SPACE_VA_LIMIT, USER_VA_LIMIT, USER_VA_MIN};
+
+/// Validated ELF64 `PT_GNU_RELRO` range recorded during PHDR scanning.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct GnuRelroSpec {
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+    end: u64,
+}
 
 /// Decode ELF64 `p_flags` into structural W^X [`SegmentPerms`].
 ///
@@ -95,8 +107,10 @@ pub fn parse_elf64_into(
 ) -> Result<(), ParseError> {
     let res = parse_elf64_inner(pid, epoch, image, out);
     if res.is_err() {
+        out.load_bias = 0;
         out.segment_count = 0;
         out.relocation_count = 0;
+        out.tls = None;
     }
     res
 }
@@ -113,6 +127,7 @@ fn parse_elf64_inner(
     out.epoch = epoch;
     out.abi = ProgramAbi::SystemVAmd64;
     out.entry_point = ehdr.e_entry;
+    out.load_bias = 0;
     out.segment_count = 0;
     out.relocation_count = 0;
     out.stack = StackRequest { size: 0 };
@@ -122,6 +137,7 @@ fn parse_elf64_inner(
     let mut seen_gnu_stack = false;
     let mut stack_size = DEFAULT_STACK_SIZE;
     let mut tls: Option<TlsTemplate> = None;
+    let mut relro: Option<GnuRelroSpec> = None;
     let mut found_abi: Option<ProgramAbi> = None;
 
     // Single-pass PHDR scan.
@@ -153,6 +169,35 @@ fn parse_elf64_inner(
                 if p_memsz != 0 {
                     stack_size = p_memsz;
                 }
+            }
+            PT_GNU_RELRO => {
+                if relro.is_some() || p_memsz == 0 || p_filesz > p_memsz {
+                    return Err(ParseError::MalformedSegments);
+                }
+                if checked_slice(image, p_offset, p_filesz).is_none() {
+                    return Err(ParseError::MalformedSegments);
+                }
+                let relro_end = p_vaddr
+                    .checked_add(p_memsz)
+                    .ok_or(ParseError::MalformedSegments)?;
+                let relro_page_start = page_floor(p_vaddr);
+                if relro_page_start == 0 {
+                    return Err(ParseError::MalformedSegments);
+                }
+                let relro_page_end = page_ceil(relro_end).ok_or(ParseError::MalformedSegments)?;
+                if relro_page_end <= relro_page_start
+                    || p_vaddr >= USER_VA_LIMIT
+                    || relro_end > USER_VA_LIMIT
+                    || relro_page_end > USER_VA_LIMIT
+                {
+                    return Err(ParseError::MalformedSegments);
+                }
+                relro = Some(GnuRelroSpec {
+                    offset: p_offset,
+                    vaddr: p_vaddr,
+                    filesz: p_filesz,
+                    end: relro_end,
+                });
             }
             PT_TLS => {
                 if tls.is_some() {
@@ -252,18 +297,19 @@ fn parse_elf64_inner(
         None => return Err(ParseError::UnsupportedAbi),
     };
 
+    // Normative `PT_TLS` prohibition on stackless images (`SENTINEL-SPEC §5.4`, `QA-005`).
+    if abi.is_stackless() && tls.is_some() {
+        return Err(ParseError::TlsForbiddenInStackless);
+    }
+
     out.abi = abi;
     out.stack = StackRequest { size: stack_size };
     out.tls = tls;
 
-    // Cross-segment and region-budget invariants.
-    let seg_count = out.segment_count as usize;
+    // Cross-segment invariants before RELRO splitting.
+    let mut seg_count = out.segment_count as usize;
     if seg_count == 0 {
         return Err(ParseError::MalformedSegments);
-    }
-
-    if seg_count.saturating_add(abi.synthesized_region_count(tls.is_some())) > MAX_REGIONS {
-        return Err(ParseError::ResourceExhaustion);
     }
 
     // Pairwise page-granular overlap check (zero heap).
@@ -274,6 +320,91 @@ fn parse_elf64_inner(
                 return Err(ParseError::MalformedSegments);
             }
         }
+    }
+
+    // Apply `PT_GNU_RELRO` splitting when present: `PT_GNU_RELRO` must match
+    // the prefix of a single `PF_R | PF_W` `PT_LOAD` segment and split cleanly
+    // into page-aligned non-overlapping `RelRo` + `ReadWrite` segments (or
+    // convert the entire segment to `RelRo` if it covers `100%` of the segment).
+    if let Some(relro) = relro {
+        let mut matched_idx: Option<usize> = None;
+        for (i, seg) in out.segments.iter().enumerate().take(seg_count) {
+            let seg_end = seg.virt_addr + seg.mem_size;
+            if relro.vaddr < seg_end && seg.virt_addr < relro.end {
+                if matched_idx.is_some() {
+                    return Err(ParseError::MalformedSegments);
+                }
+                matched_idx = Some(i);
+            }
+        }
+
+        let target_idx = matched_idx.ok_or(ParseError::MalformedSegments)?;
+        let seg = out.segments[target_idx];
+        let seg_end = seg.virt_addr + seg.mem_size;
+
+        if seg.perms != SegmentPerms::ReadWrite
+            || relro.vaddr != seg.virt_addr
+            || relro.end > seg_end
+            || (relro.filesz > 0 && relro.offset != seg.source_offset)
+        {
+            return Err(ParseError::MalformedSegments);
+        }
+
+        if relro.end == seg_end {
+            // Entire RW segment is covered by PT_GNU_RELRO -> convert in place.
+            out.segments[target_idx].perms = SegmentPerms::RelRo;
+        } else {
+            // Partial prefix split requires a 4 KiB page boundary at `relro.end`
+            // so `RelRo` (`ReadOnly`) and trailing `ReadWrite` never share a page.
+            if !relro.end.is_multiple_of(PAGE_SIZE) {
+                return Err(ParseError::MalformedSegments);
+            }
+            if seg_count >= MAX_SEGMENTS {
+                return Err(ParseError::ResourceExhaustion);
+            }
+
+            let prefix_len = relro.end - seg.virt_addr;
+            let prefix_filesz = seg.file_size.min(prefix_len);
+            let tail_memsz = seg_end - relro.end;
+            let tail_filesz = seg.file_size.saturating_sub(prefix_len);
+            let tail_offset = if tail_filesz > 0 {
+                seg.source_offset
+                    .checked_add(prefix_len)
+                    .ok_or(ParseError::MalformedSegments)?
+            } else {
+                seg.source_offset
+                    .checked_add(seg.file_size)
+                    .ok_or(ParseError::MalformedSegments)?
+            };
+
+            let relro_seg = Segment {
+                virt_addr: seg.virt_addr,
+                file_size: prefix_filesz,
+                mem_size: prefix_len,
+                source_offset: seg.source_offset,
+                perms: SegmentPerms::RelRo,
+            };
+            let rw_tail = Segment {
+                virt_addr: relro.end,
+                file_size: tail_filesz,
+                mem_size: tail_memsz,
+                source_offset: tail_offset,
+                perms: SegmentPerms::ReadWrite,
+            };
+
+            // Preserve original segment ordering by shifting entries after `target_idx`.
+            for j in ((target_idx + 1)..seg_count).rev() {
+                out.segments[j + 1] = out.segments[j];
+            }
+            out.segments[target_idx] = relro_seg;
+            out.segments[target_idx + 1] = rw_tail;
+            seg_count += 1;
+            out.segment_count = seg_count as u32;
+        }
+    }
+
+    if seg_count.saturating_add(abi.synthesized_region_count(tls.is_some())) > MAX_REGIONS {
+        return Err(ParseError::ResourceExhaustion);
     }
 
     // Entry point must lie inside a `ReadExecute` segment's initialized
@@ -287,7 +418,9 @@ fn parse_elf64_inner(
         return Err(ParseError::MalformedSegments);
     }
 
-    // Static relocation extraction (`SHT_RELA`).
+    // Static relocation extraction (`SHT_RELA`) AFTER `PT_GNU_RELRO` splitting so
+    // `RelRo` relocations succeed while `.text`, `.rodata`, and cross-segment
+    // straddles fail closed with `ParseError::TextRelocationForbidden`.
     reloc::extract_static_relocations(image, &ehdr, out)?;
 
     Ok(())

@@ -52,6 +52,9 @@ pub(crate) const PT_TLS: u32 = 7;
 /// `p_type`: GNU stack permission and sizing header.
 pub(crate) const PT_GNU_STACK: u32 = 0x6474_E551;
 
+/// `p_type`: GNU read-only-after-relocation (`RELRO`) prefix descriptor.
+pub(crate) const PT_GNU_RELRO: u32 = 0x6474_E552;
+
 /// `p_flags`: execute permission bit.
 pub(crate) const PF_X: u32 = 1 << 0;
 

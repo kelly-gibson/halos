@@ -6,14 +6,13 @@
 
 use core::mem::{align_of, size_of};
 
-use halos_abi::syscall::cap_invoke::{
-    TRACE_STATUS_WIRE_SIZE, pack_trace_drain_rax, unpack_trace_drain_rax,
-};
+use halos_abi::syscall::cap_invoke::{pack_trace_drain_rax, unpack_trace_drain_rax};
 use halos_abi::{DomainId, ProcessId};
 use halos_trace::{
     AGG_ENTRY_WIRE_SIZE, AGG_SUMMARY_WIRE_SIZE, AggEntry, AggregationTable, MAX_AGG_KEYS,
     PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider, QUANTIZE_BUCKETS,
-    TraceScope, TraceStatus, probe_id, quantize_bucket, quantize_bucket_bounds,
+    TRACE_SESSION_STATUS_WIRE_SIZE, TraceScope, TraceSessionStatus, probe_id, quantize_bucket,
+    quantize_bucket_bounds,
 };
 
 #[test]
@@ -21,7 +20,7 @@ fn layout_and_constants_match_spec() {
     assert_eq!(size_of::<ProbeEvent>(), 64);
     assert_eq!(align_of::<ProbeEvent>(), 64);
     assert_eq!(PROBE_EVENT_WIRE_SIZE, 64);
-    assert_eq!(TRACE_STATUS_WIRE_SIZE, 24);
+    assert_eq!(TRACE_SESSION_STATUS_WIRE_SIZE, 40);
     assert_eq!(MAX_AGG_KEYS, 32);
     assert_eq!(QUANTIZE_BUCKETS, 64);
     assert_eq!(AGG_SUMMARY_WIRE_SIZE, 40);
@@ -68,8 +67,8 @@ fn probe_event_and_trace_status_wire_roundtrip() {
     let mut evt = ProbeEvent::new(
         ProbeProvider::IPC,
         probe_id::IPC_SEND,
-        ProcessId(17),
-        DomainId(3),
+        ProcessId::new(17).unwrap(),
+        DomainId::new(3).unwrap(),
         [0x11, 0x22, 0x33, 0x44],
     );
     evt.timestamp_tsc = 0x1234_5678_9ABC_DEF0;
@@ -90,36 +89,36 @@ fn probe_event_and_trace_status_wire_roundtrip() {
     bad[26] = 0x80;
     assert_eq!(ProbeEvent::decode_bytes(&bad), None);
 
-    // Scope matching via unified TraceScope (including sentinel-0 rejection).
+    // Scope matching via unified TraceScope (including unscoped kernel events).
     assert!(evt.matches_scope(TraceScope::System));
-    assert!(evt.matches_scope(TraceScope::Process(ProcessId(17))));
-    assert!(!evt.matches_scope(TraceScope::Process(ProcessId(18))));
-    assert!(!evt.matches_scope(TraceScope::Process(ProcessId(0))));
-    assert!(evt.matches_scope(TraceScope::Domain(DomainId(3))));
-    assert!(!evt.matches_scope(TraceScope::Domain(DomainId(4))));
-    assert!(!evt.matches_scope(TraceScope::Domain(DomainId(0))));
-    let zero_evt = ProbeEvent::new(
+    assert!(evt.matches_scope(TraceScope::Process(ProcessId::new(17).unwrap())));
+    assert!(!evt.matches_scope(TraceScope::Process(ProcessId::new(18).unwrap())));
+    assert!(evt.matches_scope(TraceScope::Domain(DomainId::new(3).unwrap())));
+    assert!(!evt.matches_scope(TraceScope::Domain(DomainId::new(4).unwrap())));
+    let zero_evt = ProbeEvent::new_optional(
         ProbeProvider::FAULT,
         probe_id::FAULT_RING3,
-        ProcessId(0),
-        DomainId(0),
+        None,
+        None,
         [0; 4],
     );
-    assert!(!zero_evt.matches_scope(TraceScope::Process(ProcessId(0))));
-    assert!(!zero_evt.matches_scope(TraceScope::Domain(DomainId(0))));
+    assert!(!zero_evt.matches_scope(TraceScope::Process(ProcessId::new(17).unwrap())));
+    assert!(!zero_evt.matches_scope(TraceScope::Domain(DomainId::new(3).unwrap())));
     assert!(zero_evt.matches_scope(TraceScope::System));
 
-    // TraceStatus wire roundtrip.
-    let status = TraceStatus {
-        active_mask: ProbeProvider::SYSCALL.union(ProbeProvider::USDT).bits(),
+    // TraceSessionStatus 40-byte wire roundtrip (`HTRACE-SPEC §4.2`, `QA-009`).
+    let status = TraceSessionStatus {
+        session_provider_mask: ProbeProvider::SYSCALL.union(ProbeProvider::USDT).bits(),
         online_cpus: 4,
-        total_emitted: 12_345,
-        ring_capacity_per_cpu: 64,
+        session_epoch: 7,
+        ring_slots_per_cpu: 64,
+        total_emitted_session: 12_345,
+        total_missed_session: 3,
     };
-    let mut sbuf = [0u8; 24];
-    assert_eq!(status.encode_bytes(&mut sbuf[..23]), None);
-    assert_eq!(status.encode_bytes(&mut sbuf), Some(24));
-    assert_eq!(TraceStatus::decode_bytes(&sbuf), Some(status));
+    let mut sbuf = [0u8; 40];
+    assert_eq!(status.encode_bytes(&mut sbuf[..39]), None);
+    assert_eq!(status.encode_bytes(&mut sbuf), Some(40));
+    assert_eq!(TraceSessionStatus::decode_bytes(&sbuf), Some(status));
 
     // RAX drain packing roundtrip.
     let packed = pack_trace_drain_rax(19, 42);
@@ -132,8 +131,8 @@ fn no_std_ring_and_agg_smoke() {
     let e = ProbeEvent::new(
         ProbeProvider::SYSCALL,
         probe_id::SYSCALL_EXIT,
-        ProcessId(1),
-        DomainId(1),
+        ProcessId::new(1).unwrap(),
+        DomainId::new(1).unwrap(),
         [1, 0, 500, 0],
     );
     ring.push(e);

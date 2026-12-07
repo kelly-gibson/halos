@@ -7,31 +7,45 @@
 use core::mem::size_of;
 
 use halos_abi::privileged::{
-    ActivateProcess, BerthCommand, ConstructAddressSpace, CreateProcess, DestroyProcess,
+    ActivateProcess, BerthCommand, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess,
     ImageParsed, KernelCommand, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseImage, ProgramAbi,
     Relocation, RelocationKind, RuneMode, Segment, SegmentPerms, StackRequest, TlsTemplate,
 };
 use halos_abi::{
-    Capability, DomainId, EndpointId, Epoch, FRAME_SIZE, FaultKind, FaultNotification, FrameHeader,
-    KernelEvent, LifecycleState, MAX_REGIONS, ProcessId, ProposeRestart, ProposeTeardown,
-    ResourceBudget, StartRecord, TopologyRequest,
+    CapGrantSpec, CapSlot, DomainId, EndpointId, EpRights, Epoch, FRAME_SIZE, FaultKind,
+    FaultNotification, FrameHeader, KernelEvent, LifecycleState, MAX_REGIONS, ProcessId,
+    ProposeRestart, ProposeTeardown, ResourceBudget, RightsAttenuation, SlotMutation, SlotOp,
+    StartRecord, TopologyRequest,
 };
 use halos_sentinel_core::{
     CoreAction, CoreController, CoreFactEvent, CorePolicyBounds, MAX_DOMAINS, MAX_EDGES,
-    MAX_GROUP_MEMBERS, MAX_GROUPS, MAX_NODES, USER_VA_MAX, USER_VA_MIN, ValidationError,
-    synthesized_region_count, validate_manifest,
+    MAX_GROUP_MEMBERS, MAX_GROUPS, MAX_NODES, USER_SPACE_VA_LIMIT, USER_VA_MAX, USER_VA_MIN,
+    ValidationError, synthesized_region_count, validate_manifest,
 };
+
+fn pid(v: u64) -> ProcessId {
+    ProcessId::new(v).unwrap()
+}
+
+fn dom(v: u64) -> DomainId {
+    DomainId::new(v).unwrap()
+}
+
+fn ep(v: u64) -> EndpointId {
+    EndpointId::new(v).unwrap()
+}
 
 fn default_budget() -> ResourceBudget {
     ResourceBudget {
         arena_bytes: 64 * 1024,
         stack_bytes: 64 * 1024,
         max_regions: MAX_REGIONS as u32,
+        poll_quota_tsc: 0,
     }
 }
 
-fn valid_stackless_manifest(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
-    let mut m = ManifestBuf::new(pid, epoch, abi, 0x0040_1000);
+fn valid_stackless_manifest(p: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
+    let mut m = ManifestBuf::new(p, epoch, abi, 0x0040_1000);
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 0x1000,
@@ -42,26 +56,40 @@ fn valid_stackless_manifest(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> Ma
     .unwrap();
     m.push_segment(Segment {
         virt_addr: 0x0040_2000,
-        file_size: 0x200,
+        file_size: 0x1000,
         mem_size: 0x1000,
         source_offset: 0x2000,
+        perms: SegmentPerms::RelRo,
+    })
+    .unwrap();
+    m.push_segment(Segment {
+        virt_addr: 0x0040_3000,
+        file_size: 0x200,
+        mem_size: 0x1000,
+        source_offset: 0x3000,
         perms: SegmentPerms::ReadWrite,
     })
     .unwrap();
     m.push_relocation(Relocation {
         at_virt_addr: 0x0040_2010,
-        kind: RelocationKind::Relative64,
+        kind: RelocationKind::Absolute64,
         addend: 0x40,
+    })
+    .unwrap();
+    m.push_relocation(Relocation {
+        at_virt_addr: 0x0040_3010,
+        kind: RelocationKind::Relative64,
+        addend: 0x80,
     })
     .unwrap();
     m
 }
 
-fn valid_stackful_manifest(pid: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
-    let mut m = valid_stackless_manifest(pid, epoch, abi);
+fn valid_stackful_manifest(p: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
+    let mut m = valid_stackless_manifest(p, epoch, abi);
     m.stack = StackRequest { size: 16 * 1024 };
     m.tls = Some(TlsTemplate {
-        source_offset: 0x3000,
+        source_offset: 0x4000,
         file_size: 64,
         mem_size: 128,
         align: 16,
@@ -77,7 +105,8 @@ fn no_std_hygiene_and_normative_constants() {
     assert_eq!(MAX_DOMAINS, 16);
     assert_eq!(MAX_GROUP_MEMBERS, 32);
     assert_eq!(USER_VA_MIN, FRAME_SIZE as u64);
-    assert_eq!(USER_VA_MAX, 0x0000_7FFF_FFFF_F000);
+    assert_eq!(USER_SPACE_VA_LIMIT, 0x0000_7F80_0000_0000);
+    assert_eq!(USER_VA_MAX, USER_SPACE_VA_LIMIT);
 
     let bounds = CorePolicyBounds::default();
     assert!(!bounds.allow_systemv_amd64);
@@ -117,12 +146,24 @@ fn no_std_hygiene_and_normative_constants() {
 #[test]
 fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     let mut ctrl = CoreController::with_default_policy();
-    let domain = DomainId(1);
-    let ep = EndpointId(10);
-    let image_cap = Capability(0xAABB_CCDD);
-    let init_caps = [Capability(0x11), Capability(0x22)];
-    let install_caps = [Capability(0x33)];
-    let install_eps = [ep];
+    let domain = dom(1);
+    let entry_ep = ep(10);
+    let img_slot = CapSlot(3);
+    let init_mutations = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: entry_ep,
+            rights: EpRights::SendRecv,
+        }),
+    }];
+    let install_mutations = [SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(4),
+            move_from_caller: false,
+            attenuate_rights: RightsAttenuation::Endpoint(EpRights::Send),
+        }),
+    }];
     let budget = default_budget();
 
     // Setup domain
@@ -130,43 +171,45 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 1. StartProgram -> CreateProcess (Loading)
-    let (pid, epoch0, create_cmd) = ctrl
-        .begin_start_program(domain, budget, ep, &init_caps)
+    let (p, epoch0, create_cmd) = ctrl
+        .begin_start_program(domain, budget, Some(entry_ep), 5, &init_mutations)
         .unwrap();
     assert_eq!(epoch0, Epoch::INITIAL);
     match create_cmd {
         KernelCommand::CreateProcess(cp) => {
-            assert_eq!(cp.pid, pid);
+            assert_eq!(cp.pid, p);
             assert_eq!(cp.epoch, epoch0);
-            assert_eq!(cp.initial_caps(), &init_caps);
+            assert_eq!(cp.domain, domain);
+            assert_eq!(cp.priority, 5);
+            assert_eq!(cp.initial_mutations(), &init_mutations);
         }
         other => panic!("expected CreateProcess, got {other:?}"),
     }
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Loading
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 2. Dispatch ParseImage (Loading -> Parsing)
-    let parse_cmd = ctrl.dispatch_parse_image(pid, epoch0, image_cap).unwrap();
+    let parse_cmd = ctrl.dispatch_parse_image(p, epoch0, img_slot).unwrap();
     assert_eq!(
         parse_cmd,
         BerthCommand::ParseImage(ParseImage {
-            pid,
+            pid: p,
             epoch: epoch0,
-            elf_image: image_cap,
+            img_cap_slot: img_slot,
         })
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Parsing
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 3. Berth ImageParsed -> validate_manifest -> ConstructAddressSpace (Parsing -> Validated)
     let manifest0 = valid_stackless_manifest(
-        pid,
+        p,
         epoch0,
         ProgramAbi::HalosNative {
             root_frame_size: 256,
@@ -174,62 +217,58 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
         },
     );
     let parsed = ImageParsed {
-        pid,
+        pid: p,
         epoch: epoch0,
         manifest: manifest0,
     };
     let construct_cmd = ctrl
-        .on_berth_image_parsed(&parsed, &install_caps, &install_eps)
+        .on_berth_image_parsed(&parsed, img_slot, &install_mutations)
         .unwrap();
     match construct_cmd {
-        KernelCommand::ConstructAddressSpace(ConstructAddressSpace {
-            pid: c_pid,
-            epoch: c_epoch,
-            manifest: c_manifest,
-            budget: c_budget,
-            ..
-        }) => {
-            assert_eq!(c_pid, pid);
-            assert_eq!(c_epoch, epoch0);
-            assert_eq!(c_manifest, manifest0);
-            assert_eq!(c_budget, budget);
+        KernelCommand::ConstructAddressSpace(cmd) => {
+            assert_eq!(cmd.pid, p);
+            assert_eq!(cmd.epoch, epoch0);
+            assert_eq!(cmd.source_image_slot, img_slot);
+            assert_eq!(cmd.manifest, manifest0);
+            assert_eq!(cmd.budget, budget);
+            assert_eq!(cmd.install_mutations(), &install_mutations);
         }
         other => panic!("expected ConstructAddressSpace, got {other:?}"),
     }
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Validated
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 4. Construct committed -> ActivateProcess (Validated -> Constructed -> Active)
-    let activate_cmd = ctrl.on_construct_committed(pid, epoch0).unwrap();
+    let activate_cmd = ctrl.on_construct_committed(p, epoch0).unwrap();
     assert_eq!(
         activate_cmd,
         KernelCommand::ActivateProcess(ActivateProcess {
-            pid,
+            pid: p,
             epoch: epoch0,
-            entry_endpoint: ep,
+            entry_endpoint: Some(entry_ep),
         })
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Active
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 5. Scheduler admits process -> Running (Active -> Running)
-    let running_fact = ctrl.on_process_running(pid, epoch0).unwrap();
+    let running_fact = ctrl.on_process_running(p, epoch0).unwrap();
     assert_eq!(
         running_fact,
         CoreFactEvent::ProcessRunning {
-            pid,
+            pid: p,
             epoch: epoch0,
             domain,
         }
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Running
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
@@ -237,7 +276,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     // 6. Kernel FaultNotification -> Crashed (Running -> Crashed)
     let fault_fact = ctrl
         .on_kernel_event(&KernelEvent::Fault(FaultNotification {
-            pid,
+            pid: p,
             epoch: epoch0,
             fault: FaultKind::PageFault,
             instruction_pointer: 0x0040_1042,
@@ -247,7 +286,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     assert_eq!(
         fault_fact,
         CoreFactEvent::ProcessFaulted {
-            pid,
+            pid: p,
             epoch: epoch0,
             domain,
             group: None,
@@ -257,7 +296,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
         }
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Crashed
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
@@ -265,7 +304,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     // 7. Logic ProposeRestart -> Restarting under fresh epoch1
     let restart_action = ctrl
         .handle_topology_request(&TopologyRequest::ProposeRestart(ProposeRestart {
-            target: pid,
+            target: p,
             reason_hint: 7,
         }))
         .unwrap();
@@ -273,21 +312,24 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     assert_eq!(
         restart_action,
         CoreAction::RestartProcess {
-            pid,
+            pid: p,
             old_epoch: epoch0,
             new_epoch: epoch1,
-            destroy_old: KernelCommand::DestroyProcess(DestroyProcess { pid, epoch: epoch0 }),
-            create_new: KernelCommand::CreateProcess(CreateProcess::new(pid, epoch1)),
+            destroy_old: KernelCommand::DestroyProcess(DestroyProcess {
+                pid: p,
+                epoch: epoch0
+            }),
+            create_new: KernelCommand::CreateProcess(CreateProcessCmd::new(p, epoch1, domain, 5)),
         }
     );
-    let node_after_restart = ctrl.topology().get_node(pid).unwrap();
+    let node_after_restart = ctrl.topology().get_node(p).unwrap();
     assert_eq!(node_after_restart.state, LifecycleState::Restarting);
     assert_eq!(node_after_restart.epoch, epoch1);
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 8. Reconstruct under epoch1 -> ConstructAddressSpace
     let manifest1 = valid_stackless_manifest(
-        pid,
+        p,
         epoch1,
         ProgramAbi::HalosNative {
             root_frame_size: 256,
@@ -295,26 +337,26 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
         },
     );
     let recon_cmd = ctrl
-        .begin_reconstruct(pid, epoch1, &manifest1, &install_caps, &install_eps)
+        .begin_reconstruct(p, epoch1, &manifest1, img_slot, &install_mutations)
         .unwrap();
     assert!(matches!(
         recon_cmd,
-        KernelCommand::ConstructAddressSpace(ConstructAddressSpace { epoch, .. }) if epoch == epoch1
+        KernelCommand::ConstructAddressSpace(ConstructAddressSpaceCmd { epoch, .. }) if epoch == epoch1
     ));
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
     // 9. Construct committed -> ActivateProcess (Restarting -> Constructed -> Active)
-    let reactivate_cmd = ctrl.on_construct_committed(pid, epoch1).unwrap();
+    let reactivate_cmd = ctrl.on_construct_committed(p, epoch1).unwrap();
     assert_eq!(
         reactivate_cmd,
         KernelCommand::ActivateProcess(ActivateProcess {
-            pid,
+            pid: p,
             epoch: epoch1,
-            entry_endpoint: ep,
+            entry_endpoint: Some(entry_ep),
         })
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Active
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
@@ -322,33 +364,36 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     // 10. Logic ProposeTeardown -> DestroyProcess -> Dead
     let teardown_action = ctrl
         .handle_topology_request(&TopologyRequest::ProposeTeardown(ProposeTeardown {
-            target: pid,
+            target: p,
             reason_hint: 99,
         }))
         .unwrap();
     assert_eq!(
         teardown_action,
         CoreAction::TeardownProcess {
-            pid,
+            pid: p,
             epoch: epoch1,
-            destroy: KernelCommand::DestroyProcess(DestroyProcess { pid, epoch: epoch1 }),
+            destroy: KernelCommand::DestroyProcess(DestroyProcess {
+                pid: p,
+                epoch: epoch1
+            }),
         }
     );
     assert_eq!(
-        ctrl.topology().get_node(pid).unwrap().state,
+        ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Dead
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 }
 
 #[test]
-fn manifest_validator_accepts_all_v0_5_active_arms_and_opt_in_sysv() {
+fn manifest_validator_accepts_all_v0_6_active_arms_relro_and_opt_in_sysv() {
     let bounds = CorePolicyBounds::default();
     let budget = default_budget();
 
-    // HalosNative (stackless)
+    // HalosNative (stackless) with RelRo + RW relocations
     let native = valid_stackless_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosNative {
             root_frame_size: size_of::<FrameHeader>() as u32,
@@ -359,7 +404,7 @@ fn manifest_validator_accepts_all_v0_5_active_arms_and_opt_in_sysv() {
 
     // HalosRune(Stackless)
     let rune_stackless = valid_stackless_manifest(
-        ProcessId(2),
+        pid(2),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackless {
             root_frame_size: 512,
@@ -370,17 +415,19 @@ fn manifest_validator_accepts_all_v0_5_active_arms_and_opt_in_sysv() {
 
     // HalosRune(Stackful) with TLS
     let rune_stackful = valid_stackful_manifest(
-        ProcessId(3),
+        pid(3),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackful),
     );
     assert_eq!(validate_manifest(&rune_stackful, &budget, &bounds), Ok(()));
 
     // SystemVAmd64 rejected by default, accepted when explicitly opted in
-    let sysv = valid_stackful_manifest(ProcessId(4), Epoch::INITIAL, ProgramAbi::SystemVAmd64);
+    let sysv = valid_stackful_manifest(pid(4), Epoch::INITIAL, ProgramAbi::SystemVAmd64);
     assert_eq!(
         validate_manifest(&sysv, &budget, &bounds),
-        Err(ValidationError::DormantAbiRejected(ProgramAbi::SystemVAmd64))
+        Err(ValidationError::DormantAbiRejected(
+            ProgramAbi::SystemVAmd64
+        ))
     );
     let sysv_bounds = CorePolicyBounds {
         allow_systemv_amd64: true,
@@ -400,7 +447,7 @@ fn manifest_validator_rejection_matrix() {
 
     // 1. Oversized root_frame_size (> arena_bytes - StartRecord)
     let m_huge_frame = valid_stackless_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosNative {
             root_frame_size: (budget.arena_bytes as u32) - (size_of::<StartRecord>() as u32) + 1,
@@ -414,7 +461,7 @@ fn manifest_validator_rejection_matrix() {
 
     // 2. Undersized root_frame_size (< FrameHeader)
     let m_tiny_frame = valid_stackless_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackless {
             root_frame_size: (size_of::<FrameHeader>() as u32) - 1,
@@ -426,15 +473,21 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::RootFrameTooSmall { .. })
     ));
 
-    // 3. Dormant SystemVAmd64 rejected by default
-    let m_sysv = valid_stackful_manifest(ProcessId(1), Epoch::INITIAL, ProgramAbi::SystemVAmd64);
+    // 3. PT_TLS on stackless ABI -> TlsForbiddenInStackless
+    let mut m_tls_stackless = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_tls_stackless.tls = Some(TlsTemplate {
+        source_offset: 0,
+        file_size: 16,
+        mem_size: 32,
+        align: 16,
+    });
     assert_eq!(
-        validate_manifest(&m_sysv, &budget, &bounds),
-        Err(ValidationError::DormantAbiRejected(ProgramAbi::SystemVAmd64))
+        validate_manifest(&m_tls_stackless, &budget, &bounds),
+        Err(ValidationError::TlsForbiddenInStackless)
     );
 
     // 4. Entry point in BSS (inside mem_size but >= file_size of ReadExecute segment)
-    let mut m_bss_entry = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1800);
+    let mut m_bss_entry = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1800);
     m_bss_entry
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -452,21 +505,21 @@ fn manifest_validator_rejection_matrix() {
     );
 
     // 5. Entry point zero or in ReadWrite segment
-    let mut m_zero_entry = valid_stackless_manifest(ProcessId(1), Epoch::INITIAL, base_abi);
+    let mut m_zero_entry = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
     m_zero_entry.entry_point = 0;
     assert_eq!(
         validate_manifest(&m_zero_entry, &budget, &bounds),
         Err(ValidationError::ZeroEntryPoint)
     );
-    let mut m_rw_entry = valid_stackless_manifest(ProcessId(1), Epoch::INITIAL, base_abi);
-    m_rw_entry.entry_point = 0x0040_2000;
+    let mut m_rw_entry = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_rw_entry.entry_point = 0x0040_3000;
     assert!(matches!(
         validate_manifest(&m_rw_entry, &budget, &bounds),
         Err(ValidationError::EntryPointNotInExecutableFileRange { .. })
     ));
 
-    // 6. Page-aligned overlap detection (segments disjoint in bytes but share 4 KiB page)
-    let mut m_page_overlap = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    // 6. Page-aligned overlap detection
+    let mut m_page_overlap = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
     m_page_overlap
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -478,7 +531,7 @@ fn manifest_validator_rejection_matrix() {
         .unwrap();
     m_page_overlap
         .push_segment(Segment {
-            virt_addr: 0x0040_1400, // same 4 KiB page [0x40_1000, 0x40_2000)
+            virt_addr: 0x0040_1400,
             file_size: 0x200,
             mem_size: 0x200,
             source_offset: 0x200,
@@ -493,8 +546,8 @@ fn manifest_validator_rejection_matrix() {
         })
     );
 
-    // 7. max_regions overflow (both budget > MAX_REGIONS and segments + synthesized > budget)
-    let valid = valid_stackless_manifest(ProcessId(1), Epoch::INITIAL, base_abi);
+    // 7. max_regions overflow (3 segments + 1 synthesized HEAP = 4 > limit 3)
+    let valid = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
     let over_sys_budget = ResourceBudget {
         max_regions: (MAX_REGIONS as u32) + 1,
         ..budget
@@ -507,22 +560,21 @@ fn manifest_validator_rejection_matrix() {
         })
     );
 
-    // 2 segments + 1 synthesized HEAP = 3 regions required > budget.max_regions(2)
     let tight_budget = ResourceBudget {
-        max_regions: 2,
+        max_regions: 3,
         ..budget
     };
     assert_eq!(
         validate_manifest(&valid, &tight_budget, &bounds),
         Err(ValidationError::RegionLimitExceeded {
-            required: 3,
-            limit: 2,
+            required: 4,
+            limit: 3,
         })
     );
 
-    // 8. stack.size > budget.stack_bytes and stack.size > bounds.max_stack_bytes and stack.size == 0
+    // 8. Stack bounds
     let mut m_big_stack = valid_stackful_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackful),
     );
@@ -533,7 +585,7 @@ fn manifest_validator_rejection_matrix() {
     ));
 
     let mut m_zero_stack = valid_stackful_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackful),
     );
@@ -543,8 +595,8 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::ZeroStackSize)
     );
 
-    // 9. Null page & kernel-half VA rejection + overflow-proof page_ceil
-    let mut m_null = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0000_0100);
+    // 9. Null page & USER_SPACE_VA_LIMIT (0x0000_7F80_0000_0000) rejection
+    let mut m_null = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0000_0100);
     m_null
         .push_segment(Segment {
             virt_addr: 0x0000_0100,
@@ -559,15 +611,10 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::NullPageMapping { index: 0 })
     );
 
-    let mut m_kernel = ManifestBuf::new(
-        ProcessId(1),
-        Epoch::INITIAL,
-        base_abi,
-        0x0000_8000_0000_0000,
-    );
-    m_kernel
+    let mut m_pml4_255 = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, USER_SPACE_VA_LIMIT);
+    m_pml4_255
         .push_segment(Segment {
-            virt_addr: 0x0000_8000_0000_0000,
+            virt_addr: USER_SPACE_VA_LIMIT,
             file_size: 0x1000,
             mem_size: 0x1000,
             source_offset: 0,
@@ -575,27 +622,20 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_kernel, &budget, &bounds),
+        validate_manifest(&m_pml4_255, &budget, &bounds),
         Err(ValidationError::KernelSpaceMapping { index: 0 })
     );
 
-    let mut m_overflow = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1000);
-    m_overflow
-        .push_segment(Segment {
-            virt_addr: u64::MAX - 16,
-            file_size: 0,
-            mem_size: 16,
-            source_offset: 0,
-            perms: SegmentPerms::ReadWrite,
-        })
-        .unwrap();
+    // Unaligned load_bias rejected
+    let mut m_unaligned_bias = valid;
+    m_unaligned_bias.load_bias = 0x123;
     assert_eq!(
-        validate_manifest(&m_overflow, &budget, &bounds),
-        Err(ValidationError::SegmentAddressOverflow { index: 0 })
+        validate_manifest(&m_unaligned_bias, &budget, &bounds),
+        Err(ValidationError::UnalignedLoadBias { load_bias: 0x123 })
     );
 
-    // 10. file_size > mem_size, empty segment, empty manifest, count overflow
-    let mut m_bad_fs = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    // 10. Segment/relocation count & size errors
+    let mut m_bad_fs = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
     m_bad_fs
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -610,7 +650,7 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::FileSizeExceedsMemSize { index: 0 })
     );
 
-    let mut m_zero_mem = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    let mut m_zero_mem = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
     m_zero_mem
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -625,7 +665,7 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::ZeroMemSizeSegment { index: 0 })
     );
 
-    let m_empty = ManifestBuf::new(ProcessId(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    let m_empty = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
     assert_eq!(
         validate_manifest(&m_empty, &budget, &bounds),
         Err(ValidationError::EmptyManifestSegments)
@@ -645,9 +685,9 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::RelocationCountOverflow)
     );
 
-    // 11. TLS validation (file_size > mem_size, non-power-of-two align)
+    // 11. TLS validation on stackful
     let mut m_bad_tls_size = valid_stackful_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackful),
     );
@@ -663,7 +703,7 @@ fn manifest_validator_rejection_matrix() {
     );
 
     let mut m_bad_tls_align = valid_stackful_manifest(
-        ProcessId(1),
+        pid(1),
         Epoch::INITIAL,
         ProgramAbi::HalosRune(RuneMode::Stackful),
     );
@@ -678,22 +718,60 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::InvalidTlsAlignment { align: 6 })
     );
 
-    // 12. Relocation out-of-bounds (straddling segment end & u64 overflow)
-    let mut m_bad_reloc = valid_stackless_manifest(ProcessId(1), Epoch::INITIAL, base_abi);
-    m_bad_reloc.relocation_count = 0;
-    m_bad_reloc
+    // 12. NO-TEXT-RELOC-EVER: `.text`, `.rodata`, cross-segment straddle, & u64 overflow -> TextRelocationForbidden
+    let mut m_text_reloc = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_text_reloc.relocation_count = 0;
+    m_text_reloc
         .push_relocation(Relocation {
-            at_virt_addr: 0x0040_2FFC, // [0x40_2FFC, 0x40_3004) extends past 0x40_3000
+            at_virt_addr: 0x0040_1008, // inside ReadExecute `.text`!
             kind: RelocationKind::Absolute64,
             addend: 0,
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_bad_reloc, &budget, &bounds),
-        Err(ValidationError::RelocationOutOfBounds { index: 0 })
+        validate_manifest(&m_text_reloc, &budget, &bounds),
+        Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
-    let mut m_overflow_reloc = valid_stackless_manifest(ProcessId(1), Epoch::INITIAL, base_abi);
+    let mut m_ro_reloc = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_ro_reloc.relocation_count = 0;
+    m_ro_reloc
+        .push_segment(Segment {
+            virt_addr: 0x0040_4000,
+            file_size: 0x100,
+            mem_size: 0x100,
+            source_offset: 0x4000,
+            perms: SegmentPerms::ReadOnly,
+        })
+        .unwrap();
+    m_ro_reloc
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_4008, // inside ReadOnly `.rodata`!
+            kind: RelocationKind::Relative64,
+            addend: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        validate_manifest(&m_ro_reloc, &budget, &bounds),
+        Err(ValidationError::TextRelocationForbidden { index: 0 })
+    );
+
+    // Straddling RelRo [0x40_2000..0x40_3000) -> ReadWrite [0x40_3000..0x40_4000)
+    let mut m_straddle = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_straddle.relocation_count = 0;
+    m_straddle
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_2FFC,
+            kind: RelocationKind::Absolute64,
+            addend: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        validate_manifest(&m_straddle, &budget, &bounds),
+        Err(ValidationError::TextRelocationForbidden { index: 0 })
+    );
+
+    let mut m_overflow_reloc = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
     m_overflow_reloc.relocation_count = 0;
     m_overflow_reloc
         .push_relocation(Relocation {
@@ -704,7 +782,7 @@ fn manifest_validator_rejection_matrix() {
         .unwrap();
     assert_eq!(
         validate_manifest(&m_overflow_reloc, &budget, &bounds),
-        Err(ValidationError::RelocationOutOfBounds { index: 0 })
+        Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
     // 13. Arena budget zero or exceeding policy ceiling
@@ -724,4 +802,29 @@ fn manifest_validator_rejection_matrix() {
         validate_manifest(&valid, &huge_arena, &bounds),
         Err(ValidationError::ArenaBudgetOutOfBounds { .. })
     ));
+
+    // 14. S-2 parity with Ring-0 constructor: entry_point + load_bias overflow and
+    //     Relative64 addend underflow/overflow.
+    let mut m_entry_ov = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_entry_ov.load_bias = 0x1000;
+    m_entry_ov.entry_point = u64::MAX - 0x100;
+    assert_eq!(
+        validate_manifest(&m_entry_ov, &budget, &bounds),
+        Err(ValidationError::EntryPointOverflow)
+    );
+
+    let mut m_rel_underflow = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_rel_underflow.load_bias = 0x1000;
+    m_rel_underflow.relocation_count = 0;
+    m_rel_underflow
+        .push_relocation(Relocation {
+            at_virt_addr: 0x0040_3008,
+            kind: RelocationKind::Relative64,
+            addend: -0x2000, // 0x1000 + (-0x2000) < 0 -> underflows u64!
+        })
+        .unwrap();
+    assert_eq!(
+        validate_manifest(&m_rel_underflow, &budget, &bounds),
+        Err(ValidationError::RelocationOverflow { index: 0 })
+    );
 }

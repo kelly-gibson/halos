@@ -1,6 +1,6 @@
-//! HALOS v0.5.0 Normative Rune Bound-Native Host Module (`halos-rune-host`).
+//! HALOS v0.6.0 Normative Rune Bound-Native Host Module (`halos-rune-host`).
 //!
-//! Implements `SENTINEL-SPEC v0.5.0 §4.4` and `EXEC-MODEL-SPEC v0.5.0 §5.6`:
+//! Implements `SENTINEL-SPEC v0.6.0 §4.4` and `EXEC-MODEL-SPEC v0.6.0 §5.6`:
 //! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`.
 //! - Zero external crates (depends solely on `halos-abi`, `halos-cap`, and
 //!   `halos-rune-vm`).
@@ -13,7 +13,7 @@
 
 pub use halos_abi::MAX_CSPACE_SLOTS;
 use halos_abi::{CapSlot, ProcessId, SyscallStatus, TraceRecord};
-use halos_cap::CSpace;
+use halos_cap::{CSpace, CapReclaimer, DomainTable};
 pub use halos_rune_vm::{BOUND_NATIVE_EXPORTS, BoundNativeHost, MAX_CAP_INVOKE_ARGS, bound_native};
 
 /// Invoke a capability held in CSpace `slot` with a **compile-time**
@@ -53,20 +53,24 @@ macro_rules! invoke {
     }};
 }
 
-/// Validate a CSpace slot index against a process's [`CSpace`] before
-/// forwarding a capability invocation.
+/// Validate a CSpace slot index against a process's [`CSpace`] and live
+/// [`DomainTable`] before forwarding a capability invocation.
 ///
-/// Returns `Ok(())` if `slot` is in-bounds and occupied, or the corresponding
-/// [`SyscallStatus`] error code otherwise.
+/// Returns `Ok(())` if `slot` is in-bounds, occupied, and backed by a live
+/// granting domain, or the corresponding [`SyscallStatus`] error code otherwise.
 #[inline]
-pub fn check_cspace_slot(cspace: &CSpace, slot: u32) -> Result<(), SyscallStatus> {
+pub fn check_cspace_slot(
+    cspace: &CSpace,
+    domains: &DomainTable,
+    slot: u32,
+) -> Result<(), SyscallStatus> {
     let cap_slot = CapSlot(slot);
     if !cap_slot.is_valid() {
         return Err(SyscallStatus::InvalidCapability);
     }
-    match cspace.get(cap_slot) {
+    match cspace.get_live(domains, cap_slot) {
         Ok(_) => Ok(()),
-        Err(_) => Err(SyscallStatus::InvalidCapability),
+        Err(err) => Err(err.to_syscall_status()),
     }
 }
 
@@ -74,7 +78,7 @@ pub fn check_cspace_slot(cspace: &CSpace, slot: u32) -> Result<(), SyscallStatus
 pub const MAX_RECORDED_EVENTS: usize = 32;
 
 /// Recorded proposal emitted via `propose_restart` or `propose_teardown`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct RecordedProposal {
     pub target: ProcessId,
     pub reason_hint: u32,
@@ -92,19 +96,19 @@ pub struct RecordedCapInvoke {
 /// Zero-allocation `#![no_std]` [`BoundNativeHost`] implementation for host
 /// tests, doctests, and deterministic replay harnesses.
 ///
-/// Optionally binds a [`CSpace`] to reject empty capability slots with
-/// [`SyscallStatus::InvalidCapability`].
-#[derive(Clone, Debug)]
+/// Optionally binds a `(DomainTable, CSpace)` pair to reject empty or revoked
+/// capability slots with the exact [`SyscallStatus`] code.
+#[derive(Debug)]
 pub struct RecordingHost {
-    restarts: [RecordedProposal; MAX_RECORDED_EVENTS],
+    restarts: [Option<RecordedProposal>; MAX_RECORDED_EVENTS],
     restart_len: usize,
-    teardowns: [RecordedProposal; MAX_RECORDED_EVENTS],
+    teardowns: [Option<RecordedProposal>; MAX_RECORDED_EVENTS],
     teardown_len: usize,
     cap_invokes: [RecordedCapInvoke; MAX_RECORDED_EVENTS],
     cap_invoke_len: usize,
     traces: [TraceRecord; MAX_RECORDED_EVENTS],
     trace_len: usize,
-    cspace: Option<CSpace>,
+    cspace: Option<(DomainTable, CSpace)>,
 }
 
 impl Default for RecordingHost {
@@ -117,15 +121,9 @@ impl RecordingHost {
     /// Create a fresh [`RecordingHost`] without a strict `CSpace` filter.
     pub const fn new() -> Self {
         Self {
-            restarts: [RecordedProposal {
-                target: ProcessId(0),
-                reason_hint: 0,
-            }; MAX_RECORDED_EVENTS],
+            restarts: [None; MAX_RECORDED_EVENTS],
             restart_len: 0,
-            teardowns: [RecordedProposal {
-                target: ProcessId(0),
-                reason_hint: 0,
-            }; MAX_RECORDED_EVENTS],
+            teardowns: [None; MAX_RECORDED_EVENTS],
             teardown_len: 0,
             cap_invokes: [RecordedCapInvoke {
                 slot: 0,
@@ -146,23 +144,50 @@ impl RecordingHost {
         }
     }
 
-    /// Create a [`RecordingHost`] backed by an explicit [`CSpace`] so
-    /// unoccupied capability slots fail with `SyscallStatus::InvalidCapability`.
-    pub const fn with_cspace(cspace: CSpace) -> Self {
-        let mut host = Self::new();
-        host.cspace = Some(cspace);
-        host
+    /// Create a [`RecordingHost`] backed by an explicit `(DomainTable, CSpace)`
+    /// so unoccupied or domain-revoked slots fail with their exact
+    /// [`SyscallStatus`].
+    pub const fn with_cspace(domains: DomainTable, cspace: CSpace) -> Self {
+        Self {
+            restarts: [None; MAX_RECORDED_EVENTS],
+            restart_len: 0,
+            teardowns: [None; MAX_RECORDED_EVENTS],
+            teardown_len: 0,
+            cap_invokes: [RecordedCapInvoke {
+                slot: 0,
+                selector: 0,
+                arg_count: 0,
+                first_arg: 0,
+            }; MAX_RECORDED_EVENTS],
+            cap_invoke_len: 0,
+            traces: [TraceRecord {
+                event_id: 0,
+                level: halos_abi::TraceLevel::Info,
+                arg_count: 0,
+                timestamp: 0,
+                args: [0; 4],
+            }; MAX_RECORDED_EVENTS],
+            trace_len: 0,
+            cspace: Some((domains, cspace)),
+        }
     }
 
-    /// Slice of recorded `propose_restart` calls.
+    /// Deterministically drain any bound `CSpace` via `reclaimer` before drop.
+    pub fn drain_cspace(&mut self, reclaimer: &mut impl CapReclaimer) {
+        if let Some((_, ref mut cspace)) = self.cspace {
+            cspace.drain_all(reclaimer);
+        }
+    }
+
+    /// Slice of recorded `propose_restart` calls (`Some` for `0..len`).
     #[inline]
-    pub fn restarts(&self) -> &[RecordedProposal] {
+    pub fn restarts(&self) -> &[Option<RecordedProposal>] {
         &self.restarts[..self.restart_len]
     }
 
-    /// Slice of recorded `propose_teardown` calls.
+    /// Slice of recorded `propose_teardown` calls (`Some` for `0..len`).
     #[inline]
-    pub fn teardowns(&self) -> &[RecordedProposal] {
+    pub fn teardowns(&self) -> &[Option<RecordedProposal>] {
         &self.teardowns[..self.teardown_len]
     }
 
@@ -182,20 +207,20 @@ impl RecordingHost {
 impl BoundNativeHost for RecordingHost {
     fn propose_restart(&mut self, target: ProcessId, reason_hint: u32) {
         if self.restart_len < MAX_RECORDED_EVENTS {
-            self.restarts[self.restart_len] = RecordedProposal {
+            self.restarts[self.restart_len] = Some(RecordedProposal {
                 target,
                 reason_hint,
-            };
+            });
             self.restart_len += 1;
         }
     }
 
     fn propose_teardown(&mut self, target: ProcessId, reason_hint: u32) {
         if self.teardown_len < MAX_RECORDED_EVENTS {
-            self.teardowns[self.teardown_len] = RecordedProposal {
+            self.teardowns[self.teardown_len] = Some(RecordedProposal {
                 target,
                 reason_hint,
-            };
+            });
             self.teardown_len += 1;
         }
     }
@@ -204,8 +229,8 @@ impl BoundNativeHost for RecordingHost {
         if args.len() > MAX_CAP_INVOKE_ARGS {
             return (0, SyscallStatus::InvalidArgument as u32);
         }
-        if let Some(ref cspace) = self.cspace
-            && let Err(status) = check_cspace_slot(cspace, slot)
+        if let Some((ref domains, ref cspace)) = self.cspace
+            && let Err(status) = check_cspace_slot(cspace, domains, slot)
         {
             return (0, status as u32);
         }
@@ -233,8 +258,49 @@ impl BoundNativeHost for RecordingHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halos_abi::{Epoch, TraceLevel};
-    use halos_cap::{CSpaceEntry, CapAuthority, CapClass, CapSecret};
+    use halos_abi::{
+        DomainId, DomainPolicy, EpRights, Epoch, IoClass, MountRights, PciBdf, TraceClass,
+        TraceLevel, TraceScope, VolumeId,
+    };
+    use halos_cap::{
+        CSpaceSlotEntry, CapError, EndpointTag, KernelCap, OwnedVfsMount, TableMinter,
+        TraceSessionHandle, VfsMountHandle,
+    };
+
+    struct NoopReclaimer;
+
+    impl CapReclaimer for NoopReclaimer {
+        fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
+        fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+        fn reclaim_trace_session(
+            &mut self,
+            _handle: TraceSessionHandle,
+            _scope: TraceScope,
+            _owner_domain: DomainId,
+            _ring_pages_per_cpu: u16,
+            _exclude_owner_domain: bool,
+            _rights: TraceClass,
+        ) {
+        }
+        fn reclaim_vfs_mount(
+            &mut self,
+            _handle: VfsMountHandle,
+            _volume_id: VolumeId,
+            _volume_epoch: Epoch,
+            _rights: MountRights,
+        ) {
+        }
+        fn reclaim_shutdown(&mut self) {}
+        fn clone_vfs_mount(
+            &mut self,
+            handle: VfsMountHandle,
+            volume_id: VolumeId,
+            volume_epoch: Epoch,
+            new_rights: MountRights,
+        ) -> Result<OwnedVfsMount, CapError> {
+            Ok(OwnedVfsMount::new(handle, volume_id, volume_epoch, new_rights))
+        }
+    }
 
     #[test]
     fn bound_native_exports_is_strictly_4_functions() {
@@ -259,21 +325,44 @@ mod tests {
 
     #[test]
     fn bound_native_all_four_functions_and_cspace_validation() {
-        let auth = CapAuthority::new(CapSecret::new([0x3Au8; 32]));
-        let cap = auth.mint_authority(1, Epoch(1), CapClass::ENDPOINT_SEND);
+        let mut domains = DomainTable::new();
+        let dom = domains
+            .create_root(
+                DomainId::new(1).unwrap(),
+                DomainPolicy::SENTINEL_CORE_ROOT,
+            )
+            .unwrap();
+        let ep_minter: TableMinter<EndpointTag> = TableMinter::new();
+        let ep_handle = ep_minter.mint(0, Epoch::INITIAL);
+        let mut reclaimer = NoopReclaimer;
+
         let mut cspace = CSpace::new();
         cspace
-            .insert_at(CapSlot(3), CSpaceEntry::authority(cap))
+            .install_at(
+                &domains,
+                dom,
+                CapSlot(3),
+                CSpaceSlotEntry::new(
+                    dom,
+                    KernelCap::Endpoint {
+                        ep: ep_handle,
+                        rights: EpRights::Send,
+                    },
+                ),
+                &mut reclaimer,
+            )
             .unwrap();
 
-        let mut host = RecordingHost::with_cspace(cspace);
+        let mut host = RecordingHost::with_cspace(domains, cspace);
 
-        bound_native::propose_restart(&mut host, ProcessId(7), 0x1001);
-        bound_native::propose_teardown(&mut host, ProcessId(9), 0x10FF);
+        let p7 = ProcessId::new(7).unwrap();
+        let p9 = ProcessId::new(9).unwrap();
+        bound_native::propose_restart(&mut host, p7, 0x1001);
+        bound_native::propose_teardown(&mut host, p9, 0x10FF);
         let rec = TraceRecord::new(0x5001, TraceLevel::Info, 123, &[1, 2]);
         bound_native::trace(&mut host, &rec);
 
-        // Slot 3 is occupied -> Ok.
+        // Slot 3 is occupied & live -> Ok.
         let (val, st_ok) = invoke!(host, 3, 1, &[42]);
         assert_eq!(val, 42);
         assert_eq!(st_ok, SyscallStatus::Ok as u32);
@@ -283,10 +372,12 @@ mod tests {
         assert_eq!(st_empty, SyscallStatus::InvalidCapability as u32);
 
         assert_eq!(host.restarts().len(), 1);
-        assert_eq!(host.restarts()[0].target, ProcessId(7));
+        assert_eq!(host.restarts()[0].unwrap().target, p7);
         assert_eq!(host.teardowns().len(), 1);
-        assert_eq!(host.teardowns()[0].target, ProcessId(9));
+        assert_eq!(host.teardowns()[0].unwrap().target, p9);
         assert_eq!(host.traces().len(), 1);
         assert_eq!(host.traces()[0].event_id, 0x5001);
+
+        host.drain_cspace(&mut reclaimer);
     }
 }

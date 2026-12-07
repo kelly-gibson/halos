@@ -123,9 +123,9 @@ pub enum DeviceIsolationMode {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct PciMatchRule {
     pub vendor_id: u16,                // e.g., `0x1AF4` (Red Hat / VirtIO)
-    pub device_id: u16,                // e.g., `0x1042` / `0x1001` (virtio-blk)
+    pub device_id: u16,                // e.g., `0x1042` / `0x1001` (virtio-blk); `0` = match by class_code_mask
     pub class_code_mask: u32,          // 24-bit class/subclass/prog-if or `0` for any
-    pub instance_ordinal: u8,          // Deterministic match ordinal (`0` = first BDF in ECAM order)
+    pub instance_ordinal: u8,          // Deterministic match ordinal (`0` = first BDF in ECAM order; resolved via `cap_invoke::FIND_PCI_DEVICE = 0x07`, `QA-008`)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

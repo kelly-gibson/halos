@@ -1,6 +1,6 @@
 [package]
 name = "halos-trace"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Zero-dep, #![no_std], #![forbid(unsafe_code)] HTrace probe providers, 64-byte ProbeEvent codec, lock-free per-CPU seqlock ring, and DTrace-style quantize aggregation table for HALOS v0.5.0"
 

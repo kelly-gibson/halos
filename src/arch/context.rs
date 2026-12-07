@@ -14,13 +14,14 @@ use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, Ordering};
 use halos_abi::{DomainId, Epoch, FRAME_SIZE, FaultKind, FaultNotification, ProcessId, RegionId};
 use halos_ipc::KernelRuntime;
+use halos_kmem::FrameAllocator;
 use halos_mem::SchedulerStack;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
 use crate::arch::apic;
 use crate::arch::gdt::{self, KERNEL_CS_RAW, KERNEL_SS_RAW, USER_CS_RAW, USER_SS_RAW};
 use crate::arch::idt::{self, ArmedExecContext, HardwareFaultRecord};
-use crate::arch::paging::{self, GuardedKernelStack};
+use crate::arch::paging::{self, GuardedKernelStack, X86PageMapper};
 use crate::arch::syscall::{SyscallCalleeSaved, SyscallFrame};
 use crate::kernel::KernelCoordinator;
 use crate::serial::IrqSpinLock;
@@ -485,7 +486,7 @@ extern "C" fn halos_live_slice_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *
     idt::arm_exec_context(ArmedExecContext {
         pid: slice.pid,
         epoch: slice.epoch,
-        domain: slice.domain,
+        domain: Some(slice.domain),
         recover_rip: exit_rip,
         recover_rsp: exit_rsp,
         kernel_cr3: slice.kernel_cr3,
@@ -539,7 +540,9 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
     timer_initial_count: u32,
     max_ticks: u64,
     history_out: &mut [ProcessId],
+    hw: (&mut X86PageMapper, &FrameAllocator),
 ) -> PreemptSummary {
+    let (mapper, frame_alloc) = hw;
     let page = FRAME_SIZE as u64;
     assert!(
         sched_stack.guard_va + page == sched_stack.bottom_va
@@ -547,7 +550,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
             && sched_stack.top_va.is_multiple_of(16),
         "invalid GuardedKernelStack bounds"
     );
-    let sched_desc = sched_stack.as_scheduler_stack(RegionId(0xFFFF_0001));
+    let sched_desc = sched_stack.as_scheduler_stack(RegionId(0xFF01));
     assert_eq!(sched_desc.base, sched_stack.top_va as usize);
     assert_eq!(sched_desc.limit, sched_stack.bottom_va as usize);
     assert_eq!(
@@ -584,6 +587,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
             f.notification.fault,
             f.notification.instruction_pointer,
             f.notification.timestamp,
+            (mapper, frame_alloc),
         );
         return PreemptSummary {
             total_ticks: 0,
@@ -650,6 +654,7 @@ pub fn run_preemptive_round_robin<const MAX_PROCS: usize>(
             f.notification.fault,
             f.notification.instruction_pointer,
             f.notification.timestamp,
+            (mapper, frame_alloc),
         );
     }
 
@@ -684,7 +689,8 @@ extern "C" fn halos_preempt_arm_and_launch(exit_rip: u64, exit_rsp: u64) -> *con
     }
 
     let first_domain = unsafe { (*sess.runtime_ptr).processes().get_live(first.pid, first.epoch) }
-        .map_or(DomainId(0), |p| p.domain);
+        .ok()
+        .map(|p| p.domain);
     idt::arm_exec_context(ArmedExecContext {
         pid: first.pid,
         epoch: first.epoch,
@@ -796,7 +802,8 @@ extern "C" fn halos_timer_irq_dispatch(regs: &mut SavedRegs) {
             let next_domain = rt
                 .processes()
                 .get_live(next_pid, next_epoch)
-                .map_or(DomainId(0), |p| p.domain);
+                .ok()
+                .map(|p| p.domain);
             idt::update_armed_identity(next_pid, next_epoch, next_domain);
             unsafe {
                 fxrstor(&mut next.fpu);

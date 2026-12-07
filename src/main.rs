@@ -62,7 +62,7 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 boot_info.usable_regions().len(),
                 boot_info.total_usable_ram / (1024 * 1024),
                 boot_info.rsdp_paddr,
-                halos_rt::FRAME_SIZE,
+                halos_kmem::FRAME_SIZE,
             );
             let (hw, phys_alloc) = arch::init(&boot_info);
             serial_println!(

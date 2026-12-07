@@ -1,52 +1,60 @@
-//! Syscall invocation convention, operation selectors, capability register-pair
-//! marshalling, and structured trace records.
+//! Syscall invocation convention, unified v0.6.0 `OpSelector` & hex `cap_invoke`
+//! tables, `SyscallStatus` (`0..=13`), `ProcessState` (`0..=8`), 40-byte
+//! `ProcessSnapshotRecord`, canonical 40-byte `RecvMeta`, and `TraceRecord`
+//! (`SENTINEL-SPEC-v0_6_0.md §5.1–§5.2`, `EXEC-MODEL-SPEC §3.1–§3.3`, `QA-000`).
 //!
-//! Implements SENTINEL-SPEC v0.5.0 §4.4 and §5.3.1:
-//! - Operation selector in `RAX`
-//! - Arguments in `RDI`, `RSI`, `RDX`, `R10`, `R8`, `R9` (`R10` substitutes for `RCX`)
-//! - Return value in `RAX`, return status in `RDX`
-//! - `Capability(u128)` marshalled as `(lo, hi)` register pair (`CapPair`)
+//! `CapPair` and `Capability(u128)` are permanently deleted: every capability
+//! argument is a single `CapSlot(u32)` index.
 
-use crate::types::{Capability, DomainId, Epoch, ProcessId};
+use crate::types::{DomainId, Epoch, ProcessId};
 
 /// Operation selector passed in `RAX` across the `syscall` boundary
-/// (SENTINEL §5.3.1).
+/// (`SENTINEL-SPEC §5.2` Table 5.2a, `QA-000`).
 ///
-/// Unprivileged selectors occupy `0x0000..0x00FF`; privileged Sentinel-Core
-/// primitive selectors occupy `0x0100..`.
+/// Unprivileged selectors occupy `0x00..=0x07`; privileged Sentinel-Core
+/// primitive selectors occupy `0x100..=0x109`.
 #[repr(u64)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum OpSelector {
-    // ── Unprivileged application & Rune bound-native operations ──
-    EndpointSend = 0,
-    EndpointRecv = 1,
-    CapInvoke = 2,
-    Trace = 3,
-    Yield = 4,
+    // ── Unprivileged application & Rune bound-native operations (`0x00..=0x07`) ──
+    EndpointSend = 0x00,
+    EndpointRecv = 0x01,
+    CapInvoke = 0x02,
+    Trace = 0x03,
+    Yield = 0x04,
+    PollPark = 0x05,
+    EndpointWait = 0x06,
+    ProcessExit = 0x07,
 
-    // ── Privileged Sentinel-Core primitive operations ──
+    // ── Privileged Sentinel-Core primitive operations (`0x100..=0x109`) ──
     CreateProcess = 0x100,
     ConstructAddressSpace = 0x101,
     ActivateProcess = 0x102,
     SuspendProcess = 0x103,
     DestroyProcess = 0x104,
     RebindCapabilities = 0x105,
-    /// Read-only live process table snapshot for Core recovery reconciliation (`CAP_OBSERVE`).
     QueryProcessTable = 0x106,
-    /// Capture a quiescent stackless process's live `Frame` bytes (`CAP_OBSERVE | CAP_PROC_LIFECYCLE`).
     CaptureFrame = 0x107,
+    ManageDomain = 0x108,
+    CommitTopologyRegion = 0x109,
 }
 
 impl OpSelector {
+    /// Normative alias for [`OpSelector::ProcessExit`] (`SENTINEL-SPEC` Table 5.2a).
+    pub const EXIT: Self = Self::ProcessExit;
+
     /// Decode a raw `RAX` register value into a known [`OpSelector`].
     #[inline]
     pub const fn from_u64(raw: u64) -> Option<Self> {
         match raw {
-            0 => Some(Self::EndpointSend),
-            1 => Some(Self::EndpointRecv),
-            2 => Some(Self::CapInvoke),
-            3 => Some(Self::Trace),
-            4 => Some(Self::Yield),
+            0x00 => Some(Self::EndpointSend),
+            0x01 => Some(Self::EndpointRecv),
+            0x02 => Some(Self::CapInvoke),
+            0x03 => Some(Self::Trace),
+            0x04 => Some(Self::Yield),
+            0x05 => Some(Self::PollPark),
+            0x06 => Some(Self::EndpointWait),
+            0x07 => Some(Self::ProcessExit),
             0x100 => Some(Self::CreateProcess),
             0x101 => Some(Self::ConstructAddressSpace),
             0x102 => Some(Self::ActivateProcess),
@@ -55,103 +63,200 @@ impl OpSelector {
             0x105 => Some(Self::RebindCapabilities),
             0x106 => Some(Self::QueryProcessTable),
             0x107 => Some(Self::CaptureFrame),
+            0x108 => Some(Self::ManageDomain),
+            0x109 => Some(Self::CommitTopologyRegion),
             _ => None,
         }
     }
 
     /// Returns `true` if this selector belongs to the privileged Sentinel-Core
-    /// primitive surface.
+    /// primitive surface (`>= 0x100`).
     #[inline]
     pub const fn is_privileged(self) -> bool {
         (self as u64) >= 0x100
     }
 }
 
-/// Fixed little-endian byte size of one [`ProcessSnapshotRecord`] written by
-/// `OpSelector::QueryProcessTable` (`pid, epoch, domain, state_u32, prio_u32, entry_ep_u64`).
+/// Typed process lifecycle state wire enum emitted by `QueryProcessTable`
+/// (`SENTINEL-SPEC §5.2` Table 5.2d, `QA-000`).
+#[repr(u32)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ProcessState {
+    ShellReserved = 0,
+    Constructed = 1,
+    Runnable = 2,
+    Running = 3,
+    /// Cooperative stackless park via `OpSelector::PollPark`. Sole valid state for `CaptureFrame`.
+    QuiescentAwait = 4,
+    /// Stackful process blocked in `EndpointRecv(Blocking)` or `EndpointWait`.
+    ParkedOnEndpoint = 5,
+    /// Administrative stop via `SuspendProcess`; NOT valid for `CaptureFrame`.
+    Suspended = 6,
+    Faulted = 7,
+    Exited = 8,
+}
+
+impl ProcessState {
+    /// Decode a raw `u32` discriminant (`0..=8`) into a [`ProcessState`].
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::ShellReserved),
+            1 => Some(Self::Constructed),
+            2 => Some(Self::Runnable),
+            3 => Some(Self::Running),
+            4 => Some(Self::QuiescentAwait),
+            5 => Some(Self::ParkedOnEndpoint),
+            6 => Some(Self::Suspended),
+            7 => Some(Self::Faulted),
+            8 => Some(Self::Exited),
+            _ => None,
+        }
+    }
+}
+
+/// Fixed little-endian byte size of one [`ProcessSnapshotRecord`] (`40` bytes).
 pub const PROCESS_SNAPSHOT_WIRE_SIZE: usize = 40;
 
 /// Canonical 40-byte little-endian wire record returned by
-/// `OpSelector::QueryProcessTable` (`SENTINEL §6.3`).
+/// `OpSelector::QueryProcessTable` (`SENTINEL-SPEC §5.2` Table 5.2d).
+#[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct ProcessSnapshotRecord {
     pub pid: ProcessId,
     pub epoch: Epoch,
     pub domain: DomainId,
-    pub state: u32,
+    pub state: ProcessState,
     pub priority: u32,
+    /// `EndpointId.get()` or `0` if none.
     pub entry_endpoint: u64,
 }
 
-/// Sub-selector constants for [`OpSelector::CapInvoke`] (`RSI` register).
-pub mod cap_invoke {
-    /// Return byte length of the boot module authorized by `CapClass::IMAGE_READ`.
-    pub const IMAGE_READ_LEN: u64 = 1;
-    /// Copy a slice of an immutable boot module (`rdx = offset, r10 = dst_ptr, r8 = len`).
-    pub const IMAGE_READ_SLICE: u64 = 2;
-    /// Pop and wire-encode the next `KernelEvent` (`CapClass::OBSERVE`; `rdx = dst_ptr, r10 = cap`).
-    pub const POP_KERNEL_EVENT: u64 = 3;
-    /// Create a domain-scoped or bridged IPC endpoint (`CapClass::SENTINEL_CORE`;
-    /// `rdx = ep_id, r10 = domain_id, r8 = peer_domain_or_zero`).
-    pub const CREATE_ENDPOINT: u64 = 4;
-    /// Mint a `CapClass::IMAGE_READ` cap into a target process's CSpace (`CapClass::SENTINEL_CORE`;
-    /// `rdx = target_pid, r10 = target_epoch, r8 = module_id`).
-    pub const MINT_IMAGE_CAP: u64 = 5;
-    /// Mint an endpoint Send/Recv cap into a target process's CSpace (`CapClass::SENTINEL_CORE`;
-    /// `rdx = target_pid, r10 = ep_id, r8 = perms_bits (1=Send, 2=Recv, 3=Both), r9 = target_epoch`).
-    pub const MINT_ENDPOINT_CAP: u64 = 6;
-    /// Close an IPC endpoint and reclaim any unread Tier-B bulk frames (`CapClass::SENTINEL_CORE`;
-    /// `rdx = ep_id`).
-    pub const CLOSE_ENDPOINT: u64 = 7;
-    /// Look up a BLAKE3-verified boot module ID by exact UTF-8 name (`CapClass::OBSERVE`;
-    /// `rdx = name_ptr, r10 = name_len`).
-    pub const FIND_BOOT_MODULE: u64 = 8;
-    /// Mint a `CSpaceEntry::device_io` capability into a target driver's CSpace
-    /// (`CapClass::SENTINEL_CORE`; `rdx = target_pid, r10 = target_epoch, r8 = device_id, r9 = io_rights_bits`).
-    pub const MINT_DEVICE_IO_CAP: u64 = 9;
-    /// Map a verified PCIe MMIO BAR into the calling driver's isolated Ring-3 CR3
-    /// (`IoClass::MMIO`; `rdx = info_dst_ptr, r10 = info_dst_cap`).
-    pub const IO_MAP_MMIO: u64 = 10;
-    /// Allocate and map a zeroed 4 KiB physical DMA frame into the calling driver's
-    /// isolated Ring-3 CR3 (`IoClass::DMA`; `rdx = out_info_ptr, r10 = out_info_cap, r8 = num_pages`).
-    pub const IO_ALLOC_DMA: u64 = 11;
-    /// Mint a `CSpaceEntry::trace` capability into a target process's CSpace
-    /// (`CapClass::SENTINEL_CORE`; `rdx = target_pid, r10 = target_epoch, r8 = scope_subject, r9 = trace_rights_bits`).
-    pub const MINT_TRACE_CAP: u64 = 12;
-    /// Enable, disable, or query global Ring-0 static HTrace probe providers
-    /// (`TraceClass::CONFIGURE` + `TraceScope::System`; `rdx = new_provider_mask` or `TRACE_CONFIGURE_QUERY`,
-    /// optional `r10 = out_status_ptr, r8 = out_status_cap`; returns active 32-bit mask in `RAX`).
-    pub const TRACE_CONFIGURE: u64 = 13;
-    /// Drain scope-confined 64-byte `ProbeEvent` wire records across online CPUs into Ring 3
-    /// (`TraceClass::READ_RING`; `rdx = dst_ptr, r10 = dst_cap_bytes, r8 = max_events (0 = buffer cap),
-    /// optional r9 = out_missed_ptr`; returns `(missed_clamped_u32 << 32) | events_written_u32` in `RAX`).
-    pub const TRACE_DRAIN: u64 = 14;
+const _: () = assert!(core::mem::size_of::<ProcessSnapshotRecord>() == PROCESS_SNAPSHOT_WIRE_SIZE);
 
-    /// Sentinel `rdx` value for [`TRACE_CONFIGURE`] that queries the active mask without modifying it.
+/// Flags word inside canonical 40-byte [`RecvMeta`] (`SENTINEL-SPEC` Table 5.2e).
+#[repr(transparent)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct RecvFlags(pub u32);
+
+impl RecvFlags {
+    pub const NONE: Self = Self(0);
+    pub const TIER_A_INLINE: Self = Self(1 << 0);
+    pub const TIER_B_BULK: Self = Self(1 << 1);
+    pub const LEASE_ATTACHED: Self = Self(1 << 2);
+
+    const ALL_BITS: u32 = Self::TIER_A_INLINE.0 | Self::TIER_B_BULK.0 | Self::LEASE_ATTACHED.0;
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if (bits & !Self::ALL_BITS) == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Fixed little-endian byte size of [`RecvMeta`] (`40` bytes exact).
+pub const RECV_META_WIRE_SIZE: usize = 40;
+
+/// Sentinel `leased_cap_slot` value in [`RecvMeta`] when no capability/lease
+/// was attached to the received IPC message.
+pub const RECV_NO_LEASED_SLOT: u32 = u32::MAX;
+
+/// Canonical 40-byte kernel-authenticated envelope metadata written on
+/// `OpSelector::EndpointRecv` (`SENTINEL-SPEC` Table 5.2e, `EXEC-MODEL §3.3`,
+/// `VFS-SPEC §5.1`, `QA-000`).
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct RecvMeta {
+    pub sender_pid: ProcessId,
+    pub sender_domain: DomainId,
+    pub sender_epoch: Epoch,
+    pub tag: u32,
+    pub len: u32,
+    pub flags: RecvFlags,
+    pub leased_cap_slot: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RecvMeta>() == RECV_META_WIRE_SIZE);
+
+/// Unified collision-free hex sub-selector constants for [`OpSelector::CapInvoke`]
+/// (`RSI` register; `SENTINEL-SPEC §5.2` Table 5.2b, `QA-000`).
+///
+/// All imperative v0.5.0 `MINT_*_CAP` sub-selectors are permanently retired;
+/// capability installation executes atomically via `SlotOp::Replace(CapGrantSpec)`.
+pub mod cap_invoke {
+    // ── Core / Boot / IPC (`0x01..=0x07`) ──
+    pub const IMAGE_READ_LEN: u64 = 0x01;
+    pub const IMAGE_READ_SLICE: u64 = 0x02;
+    pub const POP_KERNEL_EVENT: u64 = 0x03;
+    pub const CREATE_ENDPOINT: u64 = 0x04;
+    pub const CLOSE_ENDPOINT: u64 = 0x05;
+    pub const FIND_BOOT_MODULE: u64 = 0x06;
+    pub const FIND_PCI_DEVICE: u64 = 0x07;
+
+    // ── Hardware I/O & Mediated `IoQueue` (`0x10..=0x19`) ──
+    pub const IO_MAP_MMIO: u64 = 0x10;
+    pub const IO_ALLOC_DMA: u64 = 0x11;
+    pub const IO_FREE_DMA: u64 = 0x12;
+    pub const IO_BIND_IRQ: u64 = 0x13;
+    pub const IO_ACK_IRQ: u64 = 0x14;
+    pub const IO_RESET_DEVICE: u64 = 0x15;
+    pub const IO_QUEUE_SETUP: u64 = 0x16;
+    pub const IO_QUEUE_SUBMIT: u64 = 0x17;
+    pub const IO_QUEUE_COMPLETE: u64 = 0x18;
+    pub const IO_READ_DEVICE_CFG: u64 = 0x19;
+
+    // ── HTrace Session Control (`0x20..=0x21`) ──
+    pub const TRACE_SESSION_CONFIGURE: u64 = 0x20;
+    pub const TRACE_SESSION_DRAIN: u64 = 0x21;
+
+    // ── Persistent VFS Mount Verification (`0x25`) ──
+    pub const VFS_VERIFY_CLIENT_MOUNT: u64 = 0x25;
+
+    // ── Qualification-Only Controlled Hypervisor Shutdown (`0x30`) ──
+    pub const SYSTEM_SHUTDOWN: u64 = 0x30;
+
+    /// Sentinel `rdx` value for [`TRACE_SESSION_CONFIGURE`] that queries the
+    /// active session mask without modifying it.
     pub const TRACE_CONFIGURE_QUERY: u64 = u64::MAX;
 
-    /// Fixed little-endian byte size of the optional `TraceStatus` record written by [`TRACE_CONFIGURE`].
-    pub const TRACE_STATUS_WIRE_SIZE: usize = 24;
+    /// Fixed little-endian byte size of `TraceSessionStatus` written by
+    /// [`TRACE_SESSION_CONFIGURE`] (`HTRACE-SPEC §4.2`).
+    pub const TRACE_SESSION_STATUS_WIRE_SIZE: usize = 40;
 
-    /// Pack `(events_written, missed_clamped)` into the `RAX` return word for [`TRACE_DRAIN`].
+    /// Pack `(events_written, missed_clamped)` into the `RAX` return word for
+    /// [`TRACE_SESSION_DRAIN`].
     #[inline]
     pub const fn pack_trace_drain_rax(events_written: u32, missed_clamped: u32) -> u64 {
         ((missed_clamped as u64) << 32) | (events_written as u64)
     }
 
-    /// Unpack `(events_written, missed_clamped)` from the `RAX` return word of [`TRACE_DRAIN`].
+    /// Unpack `(events_written, missed_clamped)` from the `RAX` return word of
+    /// [`TRACE_SESSION_DRAIN`].
     #[inline]
     pub const fn unpack_trace_drain_rax(rax: u64) -> (u32, u32) {
         (rax as u32, (rax >> 32) as u32)
     }
 }
 
-/// Receive mode flag for [`OpSelector::EndpointRecv`] (SENTINEL §5.3.1,
-/// EXEC-MODEL §5.5).
-///
-/// The receive primitive is a single selector parameterized by this mode so
-/// `halos-rt` can expose both blocking (stackful) and `Future`-based
-/// (stackless) receives over one syscall trampoline.
+/// Receive mode flag for [`OpSelector::EndpointRecv`] (`SENTINEL-SPEC` Table 5.2a).
 #[repr(u64)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum RecvMode {
@@ -171,7 +276,8 @@ impl RecvMode {
     }
 }
 
-/// Return status code delivered in `RDX` on syscall return (SENTINEL §5.3.1).
+/// Return status code delivered in `RDX` on syscall return (`0..=13`;
+/// `SENTINEL-SPEC §5.2` Table 5.2c, `QA-000`).
 #[repr(u64)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum SyscallStatus {
@@ -186,10 +292,13 @@ pub enum SyscallStatus {
     NotFound = 8,
     AlreadyExists = 9,
     CapacityExceeded = 10,
+    InvalidState = 11,
+    SchemaMismatch = 12,
+    IntegrityError = 13,
 }
 
 impl SyscallStatus {
-    /// Decode a raw `RDX` status word into a [`SyscallStatus`].
+    /// Decode a raw `RDX` status word (`0..=13`) into a [`SyscallStatus`].
     #[inline]
     pub const fn from_u64(raw: u64) -> Option<Self> {
         match raw {
@@ -204,40 +313,18 @@ impl SyscallStatus {
             8 => Some(Self::NotFound),
             9 => Some(Self::AlreadyExists),
             10 => Some(Self::CapacityExceeded),
+            11 => Some(Self::InvalidState),
+            12 => Some(Self::SchemaMismatch),
+            13 => Some(Self::IntegrityError),
             _ => None,
         }
-    }
-}
-
-/// Two-register marshalling layout for a 128-bit [`Capability`] (SENTINEL §5.3.1).
-///
-/// Marshalled low 64 bits first, then high 64 bits, consuming two consecutive
-/// integer argument registers without spilling to memory.
-#[repr(C)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub struct CapPair {
-    pub lo: u64,
-    pub hi: u64,
-}
-
-impl From<Capability> for CapPair {
-    #[inline]
-    fn from(cap: Capability) -> Self {
-        cap.to_reg_pair()
-    }
-}
-
-impl From<CapPair> for Capability {
-    #[inline]
-    fn from(pair: CapPair) -> Self {
-        Capability::from_reg_pair(pair)
     }
 }
 
 /// Maximum number of inline `u64` payload arguments in a [`TraceRecord`].
 pub const MAX_TRACE_ARGS: usize = 4;
 
-/// Severity level for structured audit tracing (SENTINEL §4.4).
+/// Severity level for structured audit tracing (`OpSelector::Trace`).
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub enum TraceLevel {
@@ -264,9 +351,8 @@ impl TraceLevel {
     }
 }
 
-/// Fixed-layout, zero-authority structured trace record emitted via
-/// [`OpSelector::Trace`] and the Rune bound-native `trace` function
-/// (SENTINEL §4.4).
+/// Fixed-layout, zero-authority structured USDT trace record emitted via
+/// [`OpSelector::Trace`].
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
 pub struct TraceRecord {
@@ -279,8 +365,6 @@ pub struct TraceRecord {
 
 impl TraceRecord {
     /// Build a [`TraceRecord`] with up to [`MAX_TRACE_ARGS`] arguments.
-    ///
-    /// Excess arguments beyond [`MAX_TRACE_ARGS`] are truncated.
     pub fn new(event_id: u32, level: TraceLevel, timestamp: u64, src_args: &[u64]) -> Self {
         let mut args = [0u64; MAX_TRACE_ARGS];
         let count = src_args.len().min(MAX_TRACE_ARGS);

@@ -141,9 +141,9 @@ fn capability_rights_attenuation_epoch_rebind_and_revocation() {
 
     let mut svc: VfsService<4, 16, 32, 8, 8, 4> = VfsService::new();
     let reg = RegionId(10);
-    let pid = ProcessId(42);
-    let other_pid = ProcessId(99);
-    svc.create_domain(reg, Epoch(1)).unwrap();
+    let pid = ProcessId::new(42).unwrap();
+    let other_pid = ProcessId::new(99).unwrap();
+    svc.create_domain(reg, Epoch::INITIAL).unwrap();
     svc.grant_mount(pid, CapSlot(0), reg, MountRights::SnapshotAdmin)
         .unwrap();
 
@@ -238,7 +238,7 @@ fn capability_rights_attenuation_epoch_rebind_and_revocation() {
 
     // Bump epoch: all existing slots immediately become stale for ops AND attenuation.
     let ep2 = svc.bump_domain_epoch(reg).unwrap();
-    assert_eq!(ep2, Epoch(2));
+    assert_eq!(ep2, Epoch::new(2).unwrap());
     assert_eq!(
         svc.handle(&VfsRequest::ReadFile {
             caller: pid,
@@ -271,10 +271,16 @@ fn capability_rights_attenuation_epoch_rebind_and_revocation() {
     // Direct MountGrantTable refuses epoch regression.
     let mut table: MountGrantTable<4> = MountGrantTable::new();
     table
-        .grant(pid, CapSlot(0), reg, Epoch(5), MountRights::ReadOnly)
+        .grant(
+            pid,
+            CapSlot(0),
+            reg,
+            Epoch::new(5).unwrap(),
+            MountRights::ReadOnly,
+        )
         .unwrap();
     assert_eq!(
-        table.rebind_epoch(pid, reg, Epoch(4)),
+        table.rebind_epoch(pid, reg, Epoch::new(4).unwrap()),
         Err(StorageError::EpochRegression)
     );
 
@@ -304,11 +310,11 @@ fn cross_domain_isolation_and_zero_cross_domain_dedup() {
     let mut svc: VfsService<2, 8, 32, 2, 4, 2> = VfsService::new();
     let reg_a = RegionId(1);
     let reg_b = RegionId(2);
-    let proc_a = ProcessId(10);
-    let proc_b = ProcessId(20);
+    let proc_a = ProcessId::new(10).unwrap();
+    let proc_b = ProcessId::new(20).unwrap();
 
-    svc.create_domain(reg_a, Epoch(1)).unwrap();
-    svc.create_domain(reg_b, Epoch(1)).unwrap();
+    svc.create_domain(reg_a, Epoch::INITIAL).unwrap();
+    svc.create_domain(reg_b, Epoch::INITIAL).unwrap();
     svc.grant_mount(proc_a, CapSlot(0), reg_a, MountRights::SnapshotAdmin)
         .unwrap();
     svc.grant_mount(proc_b, CapSlot(0), reg_b, MountRights::SnapshotAdmin)
@@ -372,7 +378,7 @@ fn cross_domain_isolation_and_zero_cross_domain_dedup() {
             cap_slot: CapSlot(0),
         }),
         VfsResponse::EpochAdvanced {
-            new_epoch: Epoch(2)
+            new_epoch: Epoch::new(2).unwrap()
         }
     );
     assert_eq!(svc.domain(reg_a).unwrap().live_extents(), 0);
@@ -392,7 +398,7 @@ fn cross_domain_isolation_and_zero_cross_domain_dedup() {
 
 #[test]
 fn dedup_at_full_capacity_atomic_oom_and_cow_rollback() {
-    let mut vol: DomainVolume<32, 2, 4, 2> = DomainVolume::new(RegionId(5), Epoch(1));
+    let mut vol: DomainVolume<32, 2, 4, 2> = DomainVolume::new(RegionId(5), Epoch::INITIAL);
     let blk_a = [0x11; 32];
     let blk_b = [0x22; 32];
     let blk_c = [0x33; 32];
@@ -445,7 +451,7 @@ fn canonical_wire_codec_roundtrip_and_crc_before_tag_dispatch() {
     let mut buf = [0u8; 1024];
 
     let req = VfsRequest::<32>::WriteFile {
-        caller: ProcessId(7),
+        caller: ProcessId::new(7).unwrap(),
         cap_slot: CapSlot(3),
         file_id: FileId(99),
         data: [0x77; 32],

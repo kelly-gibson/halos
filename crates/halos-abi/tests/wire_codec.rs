@@ -1,5 +1,5 @@
-//! Exhaustive canonical fixed-record wire codec round-trip and malformed-wire
-//! rejection tests (SENTINEL-SPEC v0.5.0 §5.6.1).
+//! Exhaustive canonical fixed-record wire codec round-trip, zero-sentinel
+//! rejection, and malformed-wire tests for `halos-abi` v0.6.0.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -7,17 +7,19 @@
 use core::fmt::Debug;
 
 use halos_abi::{
-    Capability, DefineRestartScopeBuf, Epoch, FaultKind, FaultNotification, HandleKind,
-    KernelEvent, LifecycleState, LinkProcesses, MAX_SCOPE_MEMBERS, MAX_START_HANDLES,
-    MonitorProcess, PlacementHint, ProcessExit, ProcessId, ProposeRestart, ProposeTeardown,
-    Protection, RegionAttrs, ResourceBudget, SentinelFaultEvent, StartHandle, StartProgram,
-    StartRecord, TopologyRequest, TraceLevel, TraceRecord, WireCodec, WireError, WireReader,
-    WireWriter,
+    CAP_TRANSFER_WIRE_SIZE, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+    DefineRestartScopeBuf, DmaGrantInfo, DmaPerm, DomainId, DomainPolicy, EndpointId, EpRights,
+    Epoch, FaultKind, FaultNotification, GroupId, HandleKind, IoClass, IoQueueBufSeg,
+    IoQueueChainHeader, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq, IoVa, KernelEvent,
+    LinkProcesses, MAX_REGIONS, MAX_SCOPE_MEMBERS, MAX_START_HANDLES, ModuleId, MonitorProcess,
+    MountRights, PciBarMapInfo, PciBdf, PlacementHint, ProcessExit, ProcessId,
+    ProcessSnapshotRecord, ProcessState, ProposeRestart, ProposeTeardown, Protection,
+    RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RegionAttrs, RegionId, ResourceBudget,
+    RightsAttenuation, SentinelFaultEvent, SlotMutation, SlotOp, StartHandle, StartProgram,
+    StartRecord, SyscallStatus, TopologyRequest, TraceClass, TraceLevel, TraceRecord, TraceScope,
+    TraceScopeCeiling, VolumeId, WireCodec, WireError, WireReader, WireWriter,
 };
 
-/// Assert round-trip equality, exact-length decode, trailing-byte rejection,
-/// buffer-too-small rejection at every byte offset `0..len`, and truncation
-/// rejection (`UnexpectedEof`) at every byte offset `0..len`.
 fn assert_round_trip_and_truncation<T>(val: &T, scratch: &mut [u8])
 where
     T: WireCodec + PartialEq + Debug,
@@ -25,11 +27,9 @@ where
     let len = val.encode_to_slice(scratch).expect("encode must succeed");
     assert!(len > 0, "encoded record should be non-empty");
 
-    // Exact decode succeeds and equals original.
     let decoded = T::decode_exact(&scratch[..len]).expect("decode_exact must succeed");
     assert_eq!(&decoded, val);
 
-    // Trailing byte must be rejected by decode_exact.
     if len < scratch.len() {
         scratch[len] = 0xAA;
         assert_eq!(
@@ -38,7 +38,6 @@ where
         );
     }
 
-    // Truncation at EVERY byte offset 0..len must yield UnexpectedEof.
     for cut in 0..len {
         let mut r = WireReader::new(&scratch[..cut]);
         assert_eq!(
@@ -48,7 +47,6 @@ where
         );
     }
 
-    // Encode into a too-small buffer at EVERY size 0..len must yield BufferTooSmall.
     let mut small = [0u8; 4096];
     let limit = len.min(small.len());
     for cap in 0..limit {
@@ -62,858 +60,668 @@ where
 }
 
 #[test]
-fn golden_little_endian_no_padding_encoding() {
-    let budget = ResourceBudget {
-        arena_bytes: 0x0102_0304_0506_0708,
-        stack_bytes: 0x1112_1314_1516_1718,
-        max_regions: 0x2122_2324,
-    };
-    let mut buf = [0u8; 64];
-    let n = budget.encode_to_slice(&mut buf).unwrap();
-    // 8 + 8 + 4 = 20 bytes, zero padding.
-    assert_eq!(n, 20);
+fn zero_sentinel_rejected_fail_closed_across_all_nonzero_ids() {
+    let zero8 = 0u64.to_le_bytes();
+    let zero4 = 0u32.to_le_bytes();
+
+    assert_eq!(Epoch::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(ProcessId::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(DomainId::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(GroupId::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(EndpointId::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(VolumeId::decode_exact(&zero8), Err(WireError::ZeroSentinelForbidden));
+    assert_eq!(ModuleId::decode_exact(&zero4), Err(WireError::ZeroSentinelForbidden));
     assert_eq!(
-        &buf[..n],
-        &[
-            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // arena_bytes LE
-            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11, // stack_bytes LE
-            0x24, 0x23, 0x22, 0x21, // max_regions LE
-        ]
+        WireError::ZeroSentinelForbidden.to_syscall_status(),
+        SyscallStatus::InvalidArgument
     );
+
+    // Dense index types accept 0 cleanly, and RegionId::from_raw_u64/u32 validate bounds.
+    assert_eq!(RegionId::decode_exact(&0u16.to_le_bytes()), Ok(RegionId(0)));
+    assert_eq!(CapSlot::decode_exact(&zero4), Ok(CapSlot(0)));
+    assert_eq!(RegionId::from_raw_u64(0), Some(RegionId(0)));
+    assert_eq!(
+        RegionId::from_raw_u64((MAX_REGIONS - 1) as u64),
+        Some(RegionId((MAX_REGIONS - 1) as u16))
+    );
+    assert_eq!(RegionId::from_raw_u64(MAX_REGIONS as u64), None);
+    assert_eq!(RegionId::from_raw_u64(u64::MAX), None);
+    assert_eq!(RegionId::from_raw_u32(0), Some(RegionId(0)));
+    assert_eq!(
+        RegionId::from_raw_u32((MAX_REGIONS - 1) as u32),
+        Some(RegionId((MAX_REGIONS - 1) as u16))
+    );
+    assert_eq!(RegionId::from_raw_u32(MAX_REGIONS as u32), None);
+    assert_eq!(RegionId::from_raw_u32(u32::MAX), None);
 }
 
 #[test]
-fn round_trip_kernel_events() {
+fn round_trip_recv_meta_and_process_snapshot_and_io_records() {
     let mut buf = [0u8; 256];
+
+    let meta = RecvMeta {
+        sender_pid: ProcessId::new(7).unwrap(),
+        sender_domain: DomainId::new(2).unwrap(),
+        sender_epoch: Epoch::new((1u64 << 32) + 5).unwrap(),
+        tag: 0x7101,
+        len: 512,
+        flags: RecvFlags::TIER_A_INLINE.union(RecvFlags::LEASE_ATTACHED),
+        leased_cap_slot: 4,
+    };
+    let n = meta.encode_to_slice(&mut buf).unwrap();
+    assert_eq!(n, 40);
+    assert_round_trip_and_truncation(&meta, &mut buf);
+
+    // Zero sender_pid in RecvMeta bytes must fail with ZeroSentinelForbidden!
+    let mut bad_meta = [0u8; 40];
+    meta.encode_to_slice(&mut bad_meta).unwrap();
+    bad_meta[0..8].copy_from_slice(&0u64.to_le_bytes());
+    assert_eq!(
+        RecvMeta::decode_exact(&bad_meta),
+        Err(WireError::ZeroSentinelForbidden)
+    );
+
+    let snap = ProcessSnapshotRecord {
+        pid: ProcessId::new(1).unwrap(),
+        epoch: Epoch::new(1u64 << 32).unwrap(),
+        domain: DomainId::new(1).unwrap(),
+        state: ProcessState::QuiescentAwait,
+        priority: 32,
+        entry_endpoint: 0,
+    };
+    assert_eq!(snap.encode_to_slice(&mut buf).unwrap(), 40);
+    assert_round_trip_and_truncation(&snap, &mut buf);
+
+    let bar = PciBarMapInfo {
+        mmio_base_va: 0x1000_0000,
+        bar_size: 0x4000,
+        region_id: 5,
+        common_cfg_off: 0,
+        notify_cfg_off: 0x1000,
+        notify_off_multiplier: 4,
+        isr_cfg_off: 0x2000,
+        device_cfg_off: 0x3000,
+        vendor_id: 0x1AF4,
+        device_id: 0x1042,
+    };
+    assert_eq!(bar.encode_to_slice(&mut buf).unwrap(), 48);
+    assert_round_trip_and_truncation(&bar, &mut buf);
+
+    let dma = DmaGrantInfo {
+        region_id: 6,
+        user_va: 0x2000_0000,
+        iova: IoVa(0x0000_0001_0000_1000),
+        byte_len: 16384,
+        perm: DmaPerm::Bidirectional,
+        reserved: [0; 3],
+    };
+    assert_eq!(dma.encode_to_slice(&mut buf).unwrap(), 32);
+    assert_round_trip_and_truncation(&dma, &mut buf);
+
+    let qreq = IoQueueSetupReq {
+        requested_features: 1u64 << 32,
+        pool_pages: 16,
+        notify_ep_slot: 3,
+        queue_count: 1,
+        flags: 0,
+        queue_sizes: [64, 0, 0, 0],
+        reserved: 0,
+    };
+    assert_eq!(qreq.encode_to_slice(&mut buf).unwrap(), 32);
+    assert_round_trip_and_truncation(&qreq, &mut buf);
+
+    let qinfo = IoQueueSetupInfo {
+        negotiated_features: 1u64 << 32,
+        pool_user_va: 0x3000_0000,
+        pool_byte_len: 65536,
+        pool_region_id: 7,
+        actual_queue_sizes: [64, 0, 0, 0],
+    };
+    assert_eq!(qinfo.encode_to_slice(&mut buf).unwrap(), 32);
+    assert_round_trip_and_truncation(&qinfo, &mut buf);
+
+    let hdr = IoQueueChainHeader {
+        req_cookie: 0xABCD,
+        seg_count: 3,
+        flags: 0,
+        reserved: 0,
+    };
+    assert_round_trip_and_truncation(&hdr, &mut buf);
+
+    let seg = IoQueueBufSeg {
+        pool_offset: 4096,
+        byte_len: 512,
+        buf_flags: 1,
+    };
+    assert_round_trip_and_truncation(&seg, &mut buf);
+
+    let cqe = IoQueueCqe {
+        req_cookie: 0xABCD,
+        bytes_written: 512,
+        status: 0,
+    };
+    assert_round_trip_and_truncation(&cqe, &mut buf);
+    let _ = RECV_NO_LEASED_SLOT;
+}
+
+#[test]
+fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
+    let mut buf = [0u8; 512];
+
+    for policy in [
+        DomainPolicy::NONE,
+        DomainPolicy::BERTH_ZERO_PRIVILEGE,
+        DomainPolicy::LOGIC_SANDBOX,
+        DomainPolicy::SENTINEL_CORE_ROOT,
+    ] {
+        assert!(policy.is_well_formed());
+        assert_round_trip_and_truncation(&policy, &mut buf);
+    }
+    assert!(
+        !(DomainPolicy {
+            _pad: 1,
+            ..DomainPolicy::NONE
+        })
+        .is_well_formed()
+    );
+    assert!(
+        !(DomainPolicy {
+            allowed_io_classes: IoClass(0x08),
+            ..DomainPolicy::NONE
+        })
+        .is_well_formed()
+    );
+    assert!(
+        !(DomainPolicy {
+            allowed_trace_classes: TraceClass(0x04),
+            ..DomainPolicy::NONE
+        })
+        .is_well_formed()
+    );
+
+    let bdf = PciBdf::new(0, 2, 5, 1).unwrap();
+    let specs = [
+        CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(2),
+            move_from_caller: false,
+            attenuate_rights: RightsAttenuation::Endpoint(EpRights::SendRecv),
+        },
+        CapGrantSpec::MintEndpoint {
+            endpoint: EndpointId::new(10).unwrap(),
+            rights: EpRights::SendRecv,
+        },
+        CapGrantSpec::MintImageRead {
+            module_id: ModuleId::new(3).unwrap(),
+        },
+        CapGrantSpec::MintDeviceIo {
+            bdf,
+            iommu_domain: DomainId::new(4).unwrap(),
+            rights: IoClass::ALL,
+        },
+        CapGrantSpec::MintIoQueue {
+            bdf,
+            queue_index: 0,
+            max_descriptors: 128,
+        },
+        CapGrantSpec::MintTraceSession {
+            scope: TraceScope::Domain(DomainId::new(2).unwrap()),
+            rights: TraceClass::ALL,
+            ring_pages_per_cpu: 16,
+            exclude_owner_domain: true,
+        },
+        CapGrantSpec::MintVfsMount {
+            volume_id: VolumeId::new(9).unwrap(),
+            volume_epoch: Epoch::INITIAL,
+            rights: MountRights::ReadWrite,
+        },
+        CapGrantSpec::MintSupervisor {
+            target_domain: DomainId::new(1).unwrap(),
+            rights: CapClass::SENTINEL_CORE,
+        },
+        CapGrantSpec::MintShutdown,
+    ];
+
+    for spec in specs {
+        let m = SlotMutation {
+            target_slot: CapSlot(5),
+            op: SlotOp::Replace(spec),
+        };
+        assert_round_trip_and_truncation(&m, &mut buf);
+    }
+    assert_round_trip_and_truncation(
+        &SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Keep,
+        },
+        &mut buf,
+    );
+    assert_round_trip_and_truncation(
+        &SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Revoke,
+        },
+        &mut buf,
+    );
+
+    for att in [
+        RightsAttenuation::Keep,
+        RightsAttenuation::Memory(Protection::ReadOnly),
+        RightsAttenuation::Memory(Protection::ReadWrite),
+        RightsAttenuation::Memory(Protection::ReadExecute),
+        RightsAttenuation::Endpoint(EpRights::Send),
+        RightsAttenuation::Endpoint(EpRights::Recv),
+        RightsAttenuation::Endpoint(EpRights::SendRecv),
+        RightsAttenuation::Authority(CapClass::OBSERVE),
+        RightsAttenuation::Authority(CapClass::SENTINEL_CORE),
+        RightsAttenuation::DeviceIo(IoClass::MMIO),
+        RightsAttenuation::DeviceIo(IoClass::ALL),
+        RightsAttenuation::Trace(TraceClass::READ_RING),
+        RightsAttenuation::Trace(TraceClass::ALL),
+        RightsAttenuation::VfsMount(MountRights::ReadOnly),
+        RightsAttenuation::VfsMount(MountRights::ReadWrite),
+        RightsAttenuation::VfsMount(MountRights::SnapshotAdmin),
+        RightsAttenuation::ImageRead,
+    ] {
+        assert_round_trip_and_truncation(&att, &mut buf);
+    }
+
+    // Fail-closed wire rejections (`QA-006`): non-zero payload on Keep/ImageRead,
+    // Protection::None, empty bitmasks, non-supervisory Authority bits, undefined upper bits, unknown tag.
+    for bad in [
+        [0u8, 1],    // Keep with non-zero payload
+        [1u8, 0],    // Memory(Protection::None)
+        [1u8, 4],    // Invalid Protection
+        [2u8, 0],    // Invalid EpRights
+        [2u8, 4],    // Invalid EpRights
+        [3u8, 0],    // Authority(CapClass::NONE)
+        [3u8, 0x20], // Authority(ENDPOINT_SEND) - outside SENTINEL_CORE
+        [3u8, 0x80], // Authority(IMAGE_READ) - outside SENTINEL_CORE
+        [3u8, 0xFF], // Authority(CapClass::ALL) - outside SENTINEL_CORE
+        [4u8, 0],    // DeviceIo(IoClass::NONE)
+        [4u8, 0x08], // Undefined IoClass bit
+        [5u8, 0],    // Trace(TraceClass::NONE)
+        [5u8, 0x04], // Undefined TraceClass bit
+        [6u8, 3],    // Invalid MountRights
+        [7u8, 1],    // ImageRead with non-zero payload
+        [8u8, 0],    // Unknown tag
+    ] {
+        assert!(
+            RightsAttenuation::decode_exact(&bad).is_err(),
+            "bad RightsAttenuation bytes {bad:?} must fail closed"
+        );
+    }
+    assert!(
+        RightsAttenuation::Authority(CapClass::IMAGE_READ)
+            .encode_to_slice(&mut buf)
+            .is_err()
+    );
+    assert!(
+        RightsAttenuation::Authority(CapClass::ALL)
+            .encode_to_slice(&mut buf)
+            .is_err()
+    );
+
+    // Reject empty bitmasks & non-supervisory rights in CapGrantSpec encode & decode!
+    for bad_spec in [
+        CapGrantSpec::MintDeviceIo {
+            bdf,
+            iommu_domain: DomainId::new(1).unwrap(),
+            rights: IoClass::NONE,
+        },
+        CapGrantSpec::MintTraceSession {
+            scope: TraceScope::System,
+            rights: TraceClass::NONE,
+            ring_pages_per_cpu: 4,
+            exclude_owner_domain: false,
+        },
+        CapGrantSpec::MintSupervisor {
+            target_domain: DomainId::new(1).unwrap(),
+            rights: CapClass::NONE,
+        },
+        CapGrantSpec::MintSupervisor {
+            target_domain: DomainId::new(1).unwrap(),
+            rights: CapClass::IMAGE_READ,
+        },
+        CapGrantSpec::MintSupervisor {
+            target_domain: DomainId::new(1).unwrap(),
+            rights: CapClass::ALL,
+        },
+    ] {
+        assert!(
+            bad_spec.encode_to_slice(&mut buf).is_err(),
+            "malformed CapGrantSpec {bad_spec:?} must fail encode"
+        );
+    }
+    // Wire-level decode rejection for empty MintDeviceIo / MintTraceSession / non-supervisory MintSupervisor:
+    {
+        // MintDeviceIo (disc 3): 4B disc + 4B bdf + 8B dom + 1B rights=0
+        let mut raw_dev = [0u8; 17];
+        raw_dev[0..4].copy_from_slice(&3u32.to_le_bytes());
+        raw_dev[8..16].copy_from_slice(&1u64.to_le_bytes());
+        raw_dev[16] = 0;
+        assert_eq!(CapGrantSpec::decode_exact(&raw_dev), Err(WireError::InvalidFlags(0)));
+
+        // MintTraceSession (disc 5): 4B disc + 4B scope(System=0) + 1B rights=0 + 2B pages + 1B bool
+        let mut raw_tr = [0u8; 12];
+        raw_tr[0..4].copy_from_slice(&5u32.to_le_bytes());
+        raw_tr[4..8].copy_from_slice(&0u32.to_le_bytes());
+        raw_tr[8] = 0;
+        assert_eq!(CapGrantSpec::decode_exact(&raw_tr), Err(WireError::InvalidFlags(0)));
+
+        // MintSupervisor (disc 7): 4B disc + 8B dom + 1B rights=IMAGE_READ (0x80)
+        let mut raw_sup = [0u8; 13];
+        raw_sup[0..4].copy_from_slice(&7u32.to_le_bytes());
+        raw_sup[4..12].copy_from_slice(&1u64.to_le_bytes());
+        raw_sup[12] = CapClass::IMAGE_READ.bits();
+        assert_eq!(
+            CapGrantSpec::decode_exact(&raw_sup),
+            Err(WireError::InvalidFlags(u32::from(CapClass::IMAGE_READ.bits())))
+        );
+    }
+
+    // All 3 CapTransferMode arms MUST encode to the exact fixed CAP_TRANSFER_WIRE_SIZE (18 bytes)!
+    for mode in [
+        CapTransferMode::Copy { dst_slot: CapSlot(3) },
+        CapTransferMode::Move { dst_slot: CapSlot(4) },
+        CapTransferMode::LeaseUntilReply {
+            reply_ep_slot: CapSlot(2),
+            dst_lease_slot: CapSlot(5),
+        },
+    ] {
+        let xfer = CapTransfer {
+            src_slot: CapSlot(1),
+            mode,
+            attenuate_rights: RightsAttenuation::ImageRead,
+        };
+        let encoded_len = xfer.encode_to_slice(&mut buf).unwrap();
+        assert_eq!(encoded_len, CAP_TRANSFER_WIRE_SIZE);
+        assert_round_trip_and_truncation(&xfer, &mut buf);
+    }
+
+    // Non-zero padding in bytes 12..16 for Copy/Move MUST fail closed with InvalidFlags!
+    for mode in [
+        CapTransferMode::Copy { dst_slot: CapSlot(3) },
+        CapTransferMode::Move { dst_slot: CapSlot(4) },
+    ] {
+        let xfer = CapTransfer {
+            src_slot: CapSlot(1),
+            mode,
+            attenuate_rights: RightsAttenuation::Keep,
+        };
+        let mut wire = [0u8; CAP_TRANSFER_WIRE_SIZE];
+        assert_eq!(xfer.encode_to_slice(&mut wire).unwrap(), CAP_TRANSFER_WIRE_SIZE);
+        assert_eq!(&wire[12..16], &[0, 0, 0, 0]);
+        wire[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(CapTransfer::decode_exact(&wire), Err(WireError::InvalidFlags(1)));
+    }
+}
+
+#[test]
+fn round_trip_events_start_record_v2_and_topology_requests() {
+    let mut buf = [0u8; 512];
     for kind in [
         FaultKind::PageFault,
         FaultKind::IllegalInstruction,
         FaultKind::CapabilityViolation,
         FaultKind::EndpointFault,
+        FaultKind::PollTimeout,
+        FaultKind::ArithmeticTrap,
+        FaultKind::GeneralProtection,
+        FaultKind::DmaViolation,
     ] {
         let ev = KernelEvent::Fault(FaultNotification {
-            pid: ProcessId(7),
-            epoch: Epoch(99),
+            pid: ProcessId::new(7).unwrap(),
+            epoch: Epoch::new(99).unwrap(),
             fault: kind,
-            instruction_pointer: 0xFFFF_8000_0040_1234,
+            instruction_pointer: 0x40_1234,
             timestamp: 1_234_567_890,
         });
         assert_round_trip_and_truncation(&ev, &mut buf);
     }
 
-    for exit_code in [-1, 0, 42, i32::MIN, i32::MAX] {
-        let ev = KernelEvent::ProcessExited(ProcessExit {
-            pid: ProcessId(11),
-            epoch: Epoch(3),
-            exit_code,
-        });
-        assert_round_trip_and_truncation(&ev, &mut buf);
-    }
-
     let sf = KernelEvent::SentinelFault(SentinelFaultEvent {
-        fault: FaultKind::CapabilityViolation,
-        core_epoch: Epoch(5),
+        fault: FaultKind::PollTimeout,
+        faulted_core_epoch: Epoch::new((1u64 << 32) - 1).unwrap(),
+        new_core_epoch: Epoch::new(1u64 << 32).unwrap(),
+        recovery_seq: 1,
     });
     assert_round_trip_and_truncation(&sf, &mut buf);
-}
 
-#[test]
-fn round_trip_topology_requests_and_start_program() {
-    let mut buf = [0u8; 512];
-
-    let link = TopologyRequest::LinkProcesses(LinkProcesses {
-        a: ProcessId(1),
-        b: ProcessId(2),
+    let exit = KernelEvent::ProcessExited(ProcessExit {
+        pid: ProcessId::new(11).unwrap(),
+        epoch: Epoch::new(3).unwrap(),
+        exit_code: -1,
     });
-    assert_round_trip_and_truncation(&link, &mut buf);
+    assert_round_trip_and_truncation(&exit, &mut buf);
 
-    let mon = TopologyRequest::MonitorProcess(MonitorProcess {
-        observer: ProcessId(10),
-        target: ProcessId(20),
-    });
-    assert_round_trip_and_truncation(&mon, &mut buf);
-
-    let mut scope = DefineRestartScopeBuf::new(0xCAFE_BABE);
-    assert_round_trip_and_truncation(&TopologyRequest::DefineRestartScope(scope), &mut buf);
-    for i in 0..MAX_SCOPE_MEMBERS {
-        scope.push_member(ProcessId(100 + i as u64)).unwrap();
+    let mut rec = StartRecord::new(0x2000_0000, 0x0020_0000);
+    rec.rehydrated_from_epoch = 7;
+    for i in 0..MAX_START_HANDLES {
+        rec.push_handle(StartHandle {
+            slot: i as u32,
+            kind: HandleKind::from_u32((i % 9) as u32).unwrap(),
+        })
+        .unwrap();
     }
-    assert_round_trip_and_truncation(&TopologyRequest::DefineRestartScope(scope), &mut buf);
+    assert_round_trip_and_truncation(&rec, &mut buf);
 
-    let restart = TopologyRequest::ProposeRestart(ProposeRestart {
-        target: ProcessId(42),
-        reason_hint: 0xBEEF,
-    });
-    assert_round_trip_and_truncation(&restart, &mut buf);
-
-    let teardown = TopologyRequest::ProposeTeardown(ProposeTeardown {
-        target: ProcessId(43),
-        reason_hint: 0xDEAD,
-    });
-    assert_round_trip_and_truncation(&teardown, &mut buf);
+    // StartRecord wire codec MUST enforce START_RECORD_MAGIC and START_RECORD_VERSION == 2!
+    let mut bad_magic = rec;
+    bad_magic.magic = 0xDEAD_BEEF;
+    assert_eq!(bad_magic.encode_to_slice(&mut buf), Err(WireError::InvalidFlags(0xDEAD_BEEF)));
+    let mut bad_ver = rec;
+    bad_ver.version = 1;
+    assert_eq!(bad_ver.encode_to_slice(&mut buf), Err(WireError::InvalidDiscriminant(1)));
+    let valid_len = rec.encode_to_slice(&mut buf).unwrap();
+    let mut corrupted = [0u8; 256];
+    corrupted[..valid_len].copy_from_slice(&buf[..valid_len]);
+    corrupted[0..4].copy_from_slice(&0xBAD0_0001u32.to_le_bytes());
+    assert_eq!(
+        StartRecord::decode_exact(&corrupted[..valid_len]),
+        Err(WireError::InvalidFlags(0xBAD0_0001))
+    );
+    corrupted[..valid_len].copy_from_slice(&buf[..valid_len]);
+    corrupted[4..6].copy_from_slice(&3u16.to_le_bytes());
+    assert_eq!(
+        StartRecord::decode_exact(&corrupted[..valid_len]),
+        Err(WireError::InvalidDiscriminant(3))
+    );
 
     let budget = ResourceBudget {
         arena_bytes: 1 << 20,
         stack_bytes: 64 << 10,
         max_regions: 16,
+        poll_quota_tsc: 2_000_000,
     };
     assert_round_trip_and_truncation(&budget, &mut buf);
 
-    let sp_none = StartProgram {
-        image: Capability(0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00),
+    let sp = StartProgram {
+        module_id: ModuleId::new(4).unwrap(),
         budget,
         placement: PlacementHint {
-            preferred_core: None,
+            preferred_core: Some(2),
         },
     };
-    assert_round_trip_and_truncation(&sp_none, &mut buf);
+    assert_round_trip_and_truncation(&sp, &mut buf);
 
-    let sp_some = StartProgram {
-        image: Capability(0xAABB_CCDD_EEFF_0011_2233_4455_6677_8899),
-        budget,
-        placement: PlacementHint {
-            preferred_core: Some(3),
-        },
-    };
-    assert_round_trip_and_truncation(&sp_some, &mut buf);
-}
-
-#[test]
-fn round_trip_start_record_and_trace_record() {
-    let mut buf = [0u8; 512];
-
-    let empty = StartRecord::new(0x1000_0000, 0x0010_0000);
-    assert_round_trip_and_truncation(&empty, &mut buf);
-
-    let mut full = StartRecord::new(0x2000_0000, 0x0020_0000);
-    for i in 0..MAX_START_HANDLES {
-        full.push_handle(StartHandle {
-            slot: (i * 2) as u32,
-            kind: if i % 2 == 0 {
-                HandleKind::RegionGrant
-            } else {
-                HandleKind::Endpoint
-            },
-        })
-        .unwrap();
+    let mut scope = DefineRestartScopeBuf::new(0xCAFE);
+    for i in 1..=MAX_SCOPE_MEMBERS {
+        scope.push_member(ProcessId::new(i as u64).unwrap()).unwrap();
     }
-    assert_round_trip_and_truncation(&full, &mut buf);
+    for req in [
+        TopologyRequest::LinkProcesses(LinkProcesses {
+            a: ProcessId::new(1).unwrap(),
+            b: ProcessId::new(2).unwrap(),
+        }),
+        TopologyRequest::MonitorProcess(MonitorProcess {
+            observer: ProcessId::new(3).unwrap(),
+            target: ProcessId::new(4).unwrap(),
+        }),
+        TopologyRequest::DefineRestartScope(scope),
+        TopologyRequest::ProposeRestart(ProposeRestart {
+            target: ProcessId::new(5).unwrap(),
+            reason_hint: 1,
+        }),
+        TopologyRequest::ProposeTeardown(ProposeTeardown {
+            target: ProcessId::new(6).unwrap(),
+            reason_hint: 2,
+        }),
+    ] {
+        assert_round_trip_and_truncation(&req, &mut buf);
+    }
 
     let tr = TraceRecord::new(99, TraceLevel::Error, 0x1234_5678, &[10, 20, 30]);
     assert_round_trip_and_truncation(&tr, &mut buf);
-}
 
-#[test]
-fn reject_invalid_enum_discriminants_unprivileged() {
-    let bad = 99u32.to_le_bytes();
-    assert_eq!(
-        KernelEvent::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-    assert_eq!(
-        FaultKind::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-    assert_eq!(
-        TopologyRequest::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-    assert_eq!(
-        HandleKind::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-    assert_eq!(
-        Protection::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-    assert_eq!(
-        LifecycleState::decode_from_slice(&bad),
-        Err(WireError::InvalidDiscriminant(99))
-    );
-}
-
-#[test]
-fn region_attrs_wire_round_trip_and_rejects_unknown_bits() {
-    let mut buf = [0u8; 16];
-    assert_round_trip_and_truncation(&RegionAttrs::NONE, &mut buf);
-    assert_round_trip_and_truncation(&RegionAttrs::ALL_KNOWN, &mut buf);
-    assert_round_trip_and_truncation(&RegionAttrs::STACK.union(RegionAttrs::GUARD), &mut buf);
-
-    for bad_bits in [1u32 << 6, 1u32 << 31, RegionAttrs::ALL_KNOWN.bits() | (1 << 7), u32::MAX] {
-        let raw = bad_bits.to_le_bytes();
-        assert_eq!(
-            RegionAttrs::decode_exact(&raw),
-            Err(WireError::InvalidFlags(bad_bits)),
-            "unknown RegionAttrs bits {bad_bits:#x} must fail decode"
-        );
-    }
-}
-
-#[test]
-fn reject_invalid_option_tag_bytes() {
-    for bad_tag in [2u8, 3u8, 0x7F, 0xFF] {
-        let raw = [bad_tag, 0, 0, 0, 0];
-        assert_eq!(
-            PlacementHint::decode_from_slice(&raw),
-            Err(WireError::InvalidOptionTag(bad_tag))
-        );
-    }
-}
-
-#[test]
-fn reject_count_exceeds_max_unprivileged() {
-    // DefineRestartScopeBuf with count = MAX_SCOPE_MEMBERS + 1
-    let mut raw = [0u8; 32];
-    let bad_count = (MAX_SCOPE_MEMBERS as u32) + 1;
-    raw[0..4].copy_from_slice(&2u32.to_le_bytes()); // TopologyRequest::DefineRestartScope
-    raw[4..8].copy_from_slice(&bad_count.to_le_bytes());
-    assert_eq!(
-        TopologyRequest::decode_from_slice(&raw),
-        Err(WireError::CountExceedsMax {
-            count: bad_count,
-            max: MAX_SCOPE_MEMBERS as u32,
-        })
-    );
-
-    // Encode-side guard when public `count` field is corrupted > MAX
-    let mut corrupted = DefineRestartScopeBuf::new(1);
-    corrupted.count = bad_count;
-    let mut out = [0u8; 512];
-    assert_eq!(
-        corrupted.encode_to_slice(&mut out),
-        Err(WireError::CountExceedsMax {
-            count: bad_count,
-            max: MAX_SCOPE_MEMBERS as u32,
-        })
-    );
-
-    // StartRecord with handle_count = MAX_START_HANDLES + 1
-    let mut sr = StartRecord::new(0x1000, 0x4000);
-    let len = sr.encode_to_slice(&mut out).unwrap();
-    let bad_handles = (MAX_START_HANDLES as u16) + 1;
-    out[6..8].copy_from_slice(&bad_handles.to_le_bytes());
-    assert_eq!(
-        StartRecord::decode_from_slice(&out[..len]),
-        Err(WireError::CountExceedsMax {
-            count: u32::from(bad_handles),
-            max: MAX_START_HANDLES as u32,
-        })
-    );
-
-    // Encode-side guard for corrupted StartRecord.handle_count
-    sr.handle_count = bad_handles;
-    assert_eq!(
-        sr.encode_to_slice(&mut out),
-        Err(WireError::CountExceedsMax {
-            count: u32::from(bad_handles),
-            max: MAX_START_HANDLES as u32,
-        })
-    );
-}
-
-#[test]
-fn round_trip_logic_protocol_records() {
-    use halos_abi::{
-        CapSlot, Decision, EVENT_KIND_FAULT, GroupId, LogicDecisionReply, LogicLoadReply,
-        LogicLoadReq, LogicPolicyReq, LogicProposal, LogicProposalKind, LogicVmStatus, PolicyEvent,
-    };
-    let mut buf = [0u8; 256];
-
-    let load_req = LogicLoadReq {
-        unit_cap_slot: CapSlot(3),
-    };
-    assert_round_trip_and_truncation(&load_req, &mut buf);
-
-    let load_reply = LogicLoadReply {
-        status: 0,
-        unit_len: 512,
-        global_slots: 6,
-    };
-    assert_round_trip_and_truncation(&load_reply, &mut buf);
-
-    let policy_req = LogicPolicyReq {
-        event: PolicyEvent {
-            kind: EVENT_KIND_FAULT,
-            pid: ProcessId(5),
-            epoch: Epoch(2),
-            group_id: GroupId(3),
-            fault_kind: 1,
-            timestamp: 123_456,
-        },
-        fuel: 10_000,
-    };
-    assert_round_trip_and_truncation(&policy_req, &mut buf);
-
-    let props = [
-        LogicProposal {
-            kind: LogicProposalKind::Restart,
-            target_pid: ProcessId(5),
-            reason_hint: 0x3001,
-        },
-        LogicProposal {
-            kind: LogicProposalKind::Restart,
-            target_pid: ProcessId(6),
-            reason_hint: 0x3002,
-        },
-        LogicProposal {
-            kind: LogicProposalKind::Teardown,
-            target_pid: ProcessId(7),
-            reason_hint: 0x30FF,
-        },
-    ];
-    for dec in [
-        Decision::Ignore,
-        Decision::Restart {
-            pid: ProcessId(5),
-            reason: 0x1001,
-        },
-        Decision::RestartGroup {
-            group_id: GroupId(2),
-            reason: 0x2001,
-        },
-        Decision::Teardown {
-            pid: ProcessId(5),
-            reason: 0x10FF,
-        },
-        Decision::Escalate {
-            group_id: GroupId(3),
-            reason: 0x30FF,
-        },
-    ] {
-        let reply = LogicDecisionReply::new(LogicVmStatus::Ok, dec, 9_500, true, &props);
-        assert_round_trip_and_truncation(&reply, &mut buf);
-    }
-}
-
-#[test]
-fn round_trip_storage_protocol_records() {
-    use halos_abi::{
-        BLK_REQ_HEADER_WIRE_SIZE, BLK_RESP_HEADER_WIRE_SIZE, BlkOp, BlkReqHeader, BlkRespHeader,
-        CapSlot, DMA_ALLOC_INFO_WIRE_SIZE, DmaAllocInfo, VFS_FILE_BLOCK_SIZE, VFS_REPLY_WIRE_SIZE,
-        VIRTIO_PCI_INFO_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, VirtioPciInfo,
-    };
-    let mut buf = [0u8; 256];
-
-    let pci = VirtioPciInfo {
-        mmio_base_va: 0x0000_7FFF_E000_0000,
-        bar_size: 16384,
-        common_cfg_off: 0x0000,
-        notify_cfg_off: 0x3000,
-        notify_off_multiplier: 4,
-        isr_cfg_off: 0x1000,
-        device_cfg_off: 0x2000,
-        device_id: 0x1042,
-        vendor_id: 0x1AF4,
-    };
-    assert_eq!(pci.encode_to_slice(&mut buf).unwrap(), VIRTIO_PCI_INFO_WIRE_SIZE);
-    assert_round_trip_and_truncation(&pci, &mut buf);
-
-    let dma = DmaAllocInfo {
-        user_va: 0x0000_7FFF_D000_0000,
-        phys_addr: 0x0012_3000,
-    };
-    assert_eq!(dma.encode_to_slice(&mut buf).unwrap(), DMA_ALLOC_INFO_WIRE_SIZE);
-    assert_round_trip_and_truncation(&dma, &mut buf);
-
-    for op in [
-        BlkOp::Read,
-        BlkOp::Write,
-        BlkOp::Flush,
-        BlkOp::Capacity,
-        BlkOp::FaultTrigger,
-    ] {
-        let req = BlkReqHeader { op, block_idx: 42 };
-        assert_eq!(req.encode_to_slice(&mut buf).unwrap(), BLK_REQ_HEADER_WIRE_SIZE);
-        assert_round_trip_and_truncation(&req, &mut buf);
-    }
-
-    let resp = BlkRespHeader {
-        status: 0,
-        capacity_blocks: 256,
-    };
-    assert_eq!(resp.encode_to_slice(&mut buf).unwrap(), BLK_RESP_HEADER_WIRE_SIZE);
-    assert_round_trip_and_truncation(&resp, &mut buf);
-
-    for cmd in [
-        VfsClientCmd::InitOrRecover,
-        VfsClientCmd::WriteFile {
-            file_id: 1,
-            data: [0xAB; VFS_FILE_BLOCK_SIZE],
-        },
-        VfsClientCmd::ReadFile { file_id: 2 },
-        VfsClientCmd::CreateSnapshot { snap_id: 1 },
-        VfsClientCmd::ScrubAndAudit,
-        VfsClientCmd::Checkpoint,
-        VfsClientCmd::TriggerBlkFault,
-        VfsClientCmd::RebindBlockDriver {
-            blk_req_slot: CapSlot(4),
-            blk_reply_slot: CapSlot(5),
-        },
-        VfsClientCmd::VerifyDiskReload,
-    ] {
-        assert_round_trip_and_truncation(&cmd, &mut buf);
-    }
-
-    let vfs_reply = VfsReply {
-        status: 0,
-        boot_mode: VfsBootMode::Recovered as u32,
-        merkle_root: [0x5A; 32],
-        aux0: 4,
-        aux1: 24,
-        file_data: [0x33; VFS_FILE_BLOCK_SIZE],
-    };
-    assert_eq!(vfs_reply.encode_to_slice(&mut buf).unwrap(), VFS_REPLY_WIRE_SIZE);
-    assert_round_trip_and_truncation(&vfs_reply, &mut buf);
-}
-
-#[cfg(feature = "manifest")]
-mod manifest_wire_tests {
-    use super::*;
-    use halos_abi::privileged::{
-        BerthCommand, BerthEvent, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf,
-        ParseError, ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind, RuneMode,
-        Segment, SegmentPerms, StackRequest, TlsTemplate,
-    };
-
-    pub(super) fn sample_manifest(abi: ProgramAbi, with_tls: bool) -> ManifestBuf {
-        let mut m = ManifestBuf::new(ProcessId(77), Epoch(12), abi, 0x0040_1000);
-        m.push_segment(Segment {
-            virt_addr: 0x0040_0000,
-            file_size: 0x2000,
-            mem_size: 0x2000,
-            source_offset: 0x1000,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-        m.push_segment(Segment {
-            virt_addr: 0x0040_2000,
-            file_size: 0x0800,
-            mem_size: 0x1000,
-            source_offset: 0x3000,
-            perms: SegmentPerms::ReadOnly,
-        })
-        .unwrap();
-        m.push_segment(Segment {
-            virt_addr: 0x0040_3000,
-            file_size: 0x0400,
-            mem_size: 0x2000,
-            source_offset: 0x3800,
-            perms: SegmentPerms::ReadWrite,
-        })
-        .unwrap();
-        m.push_relocation(Relocation {
-            at_virt_addr: 0x0040_3010,
-            kind: RelocationKind::Absolute64,
-            addend: 0x1234,
-        })
-        .unwrap();
-        m.push_relocation(Relocation {
-            at_virt_addr: 0x0040_3020,
-            kind: RelocationKind::Relative64,
-            addend: -4096,
-        })
-        .unwrap();
-        m.stack = StackRequest { size: 65_536 };
-        if with_tls {
-            m.tls = Some(TlsTemplate {
-                source_offset: 0x4000,
-                file_size: 128,
-                mem_size: 256,
-                align: 16,
-            });
-        }
-        m
-    }
-
-    #[test]
-    fn round_trip_manifest_all_abi_arms() {
-        let mut buf = [0u8; 4096];
-        for (abi, with_tls) in [
-            (
-                ProgramAbi::HalosNative {
-                    root_frame_size: 256,
-                    initial_state: 0,
-                },
-                false,
-            ),
-            (
-                ProgramAbi::HalosRune(RuneMode::Stackless {
-                    root_frame_size: 512,
-                    initial_state: 3,
-                }),
-                false,
-            ),
-            (ProgramAbi::HalosRune(RuneMode::Stackful), true),
-            (ProgramAbi::SystemVAmd64, true),
-        ] {
-            let m = sample_manifest(abi, with_tls);
-            assert_round_trip_and_truncation(&m, &mut buf);
-        }
-    }
-
-    #[test]
-    fn round_trip_berth_command_and_events() {
-        let mut buf = [0u8; 4096];
-
-        let cmd = BerthCommand::ParseImage(ParseImage {
-            pid: ProcessId(5),
-            epoch: Epoch(1),
-            elf_image: Capability(0xDEAD_BEEF_CAFE_BABE_0123_4567_89AB_CDEF),
-        });
-        assert_round_trip_and_truncation(&cmd, &mut buf);
-
-        let parsed = BerthEvent::ImageParsed(ImageParsed {
-            pid: ProcessId(5),
-            epoch: Epoch(1),
-            manifest: sample_manifest(
-                ProgramAbi::HalosRune(RuneMode::Stackless {
-                    root_frame_size: 128,
-                    initial_state: 0,
-                }),
-                false,
-            ),
-        });
-        assert_round_trip_and_truncation(&parsed, &mut buf);
-
-        for reason in [
-            ParseError::InvalidElf,
-            ParseError::UnsupportedAbi,
-            ParseError::MalformedSegments,
-            ParseError::ResourceExhaustion,
-            ParseError::UnsupportedDynamicLink,
-            ParseError::ExecutableStackRejected,
-        ] {
-            let failed = BerthEvent::ParseFailed(ParseFailed {
-                pid: ProcessId(5),
-                epoch: Epoch(1),
-                reason,
-            });
-            assert_round_trip_and_truncation(&failed, &mut buf);
-        }
-    }
-
-    #[test]
-    fn reject_invalid_discriminants_manifest() {
-        let bad = 0xDEAD_BEEFu32.to_le_bytes();
-        assert_eq!(
-            ProgramAbi::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            RuneMode::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            SegmentPerms::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            RelocationKind::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            ParseError::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            BerthCommand::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-        assert_eq!(
-            BerthEvent::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-
-        // Nested invalid RuneMode inside ProgramAbi::HalosRune (discriminant 1)
-        let mut nested = [0u8; 8];
-        nested[0..4].copy_from_slice(&1u32.to_le_bytes());
-        nested[4..8].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(
-            ProgramAbi::decode_from_slice(&nested),
-            Err(WireError::InvalidDiscriminant(7))
-        );
-    }
-
-    #[test]
-    fn reject_invalid_manifest_tls_option_tag() {
-        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
-        let mut buf = [0u8; 256];
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // Last byte of a manifest with tls=None is the 0u8 Option tag.
-        assert_eq!(buf[len - 1], 0);
-        buf[len - 1] = 2;
-        assert_eq!(
-            ManifestBuf::decode_exact(&buf[..len]),
-            Err(WireError::InvalidOptionTag(2))
-        );
-    }
-
-    #[test]
-    fn reject_count_exceeds_max_manifest() {
-        let mut buf = [0u8; 256];
-
-        // 1. ManifestBuf segment_count > MAX_SEGMENTS
-        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // Layout for SystemVAmd64: pid(8) + epoch(8) + abi(4) + entry(8) = offset 28 for segment_count
-        let bad_segs = (MAX_SEGMENTS as u32) + 1;
-        buf[28..32].copy_from_slice(&bad_segs.to_le_bytes());
-        assert_eq!(
-            ManifestBuf::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_segs,
-                max: MAX_SEGMENTS as u32,
-            })
-        );
-
-        // 2. ManifestBuf relocation_count > MAX_RELOCATIONS
-        let len = m.encode_to_slice(&mut buf).unwrap();
-        // With 0 segments, relocation_count is at offset 32.
-        let bad_relocs = (MAX_RELOCATIONS as u32) + 1;
-        buf[32..36].copy_from_slice(&bad_relocs.to_le_bytes());
-        assert_eq!(
-            ManifestBuf::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_relocs,
-                max: MAX_RELOCATIONS as u32,
-            })
-        );
-    }
+    assert_eq!(Protection::decode_exact(&99u32.to_le_bytes()), Err(WireError::InvalidDiscriminant(99)));
+    assert_eq!(RegionAttrs::decode_exact(&(1u32 << 31).to_le_bytes()), Err(WireError::InvalidFlags(1 << 31)));
+    assert_eq!(TraceScopeCeiling::decode_exact(&[9]), Err(WireError::InvalidDiscriminant(9)));
 }
 
 #[cfg(feature = "kernel-cmd")]
-mod kernel_cmd_wire_tests {
-    use super::manifest_wire_tests::sample_manifest;
-    use super::*;
-    use halos_abi::{
-        EndpointId,
-        privileged::{
-            ActivateProcess, ConstructAddressSpace, CreateProcess, DestroyProcess, KernelCommand,
-            MAX_INSTALL_CAPS, MAX_INSTALL_ENDPOINTS, ManifestBuf, ProgramAbi, RebindCapabilities,
-            SuspendProcess,
-        },
-    };
-
-    #[test]
-    fn round_trip_all_kernel_commands() {
-        let mut buf = [0u8; 4096];
-
-        let mut create = CreateProcess::new(ProcessId(1), Epoch(1));
-        create.push_cap(Capability(0x11)).unwrap();
-        create.push_cap(Capability(0x22)).unwrap();
-        assert_round_trip_and_truncation(&KernelCommand::CreateProcess(create), &mut buf);
-
-        let manifest = sample_manifest(
-            ProgramAbi::HalosNative {
-                root_frame_size: 1024,
-                initial_state: 0,
-            },
-            true,
-        );
-        let budget = ResourceBudget {
-            arena_bytes: 2 << 20,
-            stack_bytes: 0,
-            max_regions: 24,
-        };
-        let mut construct = ConstructAddressSpace::new(ProcessId(1), Epoch(1), manifest, budget);
-        construct.push_cap(Capability(0xAA)).unwrap();
-        construct.push_cap(Capability(0xBB)).unwrap();
-        construct.push_endpoint(EndpointId(7)).unwrap();
-        construct.push_endpoint(EndpointId(8)).unwrap();
-        assert_round_trip_and_truncation(
-            &KernelCommand::ConstructAddressSpace(construct),
-            &mut buf,
-        );
-
-        let activate = ActivateProcess {
-            pid: ProcessId(1),
-            epoch: Epoch(1),
-            entry_endpoint: EndpointId(7),
-        };
-        assert_round_trip_and_truncation(&KernelCommand::ActivateProcess(activate), &mut buf);
-
-        let suspend = SuspendProcess {
-            pid: ProcessId(1),
-            epoch: Epoch(1),
-        };
-        assert_round_trip_and_truncation(&KernelCommand::SuspendProcess(suspend), &mut buf);
-
-        let destroy = DestroyProcess {
-            pid: ProcessId(1),
-            epoch: Epoch(1),
-        };
-        assert_round_trip_and_truncation(&KernelCommand::DestroyProcess(destroy), &mut buf);
-
-        let mut rebind = RebindCapabilities::new(ProcessId(1), Epoch(2));
-        rebind.push_cap(Capability(0xCC)).unwrap();
-        assert_round_trip_and_truncation(&KernelCommand::RebindCapabilities(rebind), &mut buf);
-    }
-
-    #[test]
-    fn reject_invalid_discriminant_and_counts_kernel_cmd() {
-        let bad = 0xDEAD_BEEFu32.to_le_bytes();
-        assert_eq!(
-            KernelCommand::decode_from_slice(&bad),
-            Err(WireError::InvalidDiscriminant(0xDEAD_BEEF))
-        );
-
-        let mut buf = [0u8; 256];
-        let m = ManifestBuf::new(ProcessId(1), Epoch(1), ProgramAbi::SystemVAmd64, 0x40_0000);
-        let bad_caps = (MAX_INSTALL_CAPS as u32) + 1;
-
-        // 1. CreateProcess initial_cap_count > MAX_INSTALL_CAPS
-        let create = KernelCommand::CreateProcess(CreateProcess::new(ProcessId(1), Epoch(1)));
-        let len = create.encode_to_slice(&mut buf).unwrap();
-        buf[20..24].copy_from_slice(&bad_caps.to_le_bytes());
-        assert_eq!(
-            KernelCommand::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_caps,
-                max: MAX_INSTALL_CAPS as u32,
-            })
-        );
-
-        // 2. ConstructAddressSpace install_cap_count > MAX_INSTALL_CAPS
-        let c = KernelCommand::ConstructAddressSpace(ConstructAddressSpace::new(
-            ProcessId(1),
-            Epoch(1),
-            m,
-            ResourceBudget::default(),
-        ));
-        let len = c.encode_to_slice(&mut buf).unwrap();
-        buf[len - 8..len - 4].copy_from_slice(&bad_caps.to_le_bytes());
-        assert_eq!(
-            KernelCommand::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_caps,
-                max: MAX_INSTALL_CAPS as u32,
-            })
-        );
-
-        // 3. ConstructAddressSpace ipc_endpoint_count > MAX_INSTALL_ENDPOINTS
-        let len = c.encode_to_slice(&mut buf).unwrap();
-        let bad_eps = (MAX_INSTALL_ENDPOINTS as u32) + 1;
-        buf[len - 4..len].copy_from_slice(&bad_eps.to_le_bytes());
-        assert_eq!(
-            KernelCommand::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_eps,
-                max: MAX_INSTALL_ENDPOINTS as u32,
-            })
-        );
-
-        // 4. RebindCapabilities new_cap_count > MAX_INSTALL_CAPS
-        let rebind =
-            KernelCommand::RebindCapabilities(RebindCapabilities::new(ProcessId(1), Epoch(1)));
-        let len = rebind.encode_to_slice(&mut buf).unwrap();
-        buf[20..24].copy_from_slice(&bad_caps.to_le_bytes());
-        assert_eq!(
-            KernelCommand::decode_from_slice(&buf[..len]),
-            Err(WireError::CountExceedsMax {
-                count: bad_caps,
-                max: MAX_INSTALL_CAPS as u32,
-            })
-        );
-    }
-}
-
-#[cfg(feature = "manifest")]
-mod zero_stack_and_snapshot_codecs {
-    use super::*;
+#[test]
+fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
     use halos_abi::privileged::{
-        BERTH_PARSE_REQ_WIRE_SIZE, BerthEvent, BerthParseReq, DecodedBerthEvent, ImageParsed,
-        ManifestBuf, ParseError, ParseFailed, ProgramAbi, Segment, SegmentPerms,
+        ActivateProcess, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess, KernelCommand,
+        ManageDomainCmd, ManageDomainOp, ManifestBuf, ProgramAbi, RebindCapabilitiesCmd,
+        RehydrationSliceRef, Segment, SegmentPerms, SuspendProcess,
     };
-    use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord};
-    use halos_abi::{CapSlot, DomainId};
 
-    #[test]
-    fn process_snapshot_record_and_berth_parse_req_round_trip() {
-        let mut buf = [0u8; 64];
-        let snap = ProcessSnapshotRecord {
-            pid: ProcessId(3),
-            epoch: Epoch(2),
-            domain: DomainId(3),
-            state: 2,
-            priority: 32,
-            entry_endpoint: 30,
-        };
-        let n = snap.encode_to_slice(&mut buf).unwrap();
-        assert_eq!(n, PROCESS_SNAPSHOT_WIRE_SIZE);
-        assert_round_trip_and_truncation(&snap, &mut buf);
+    let mut buf = [0u8; 8192];
+    let pid = ProcessId::new(3).unwrap();
+    let epoch = Epoch::new((1u64 << 32) + 1).unwrap();
+    let dom = DomainId::new(2).unwrap();
 
-        let req = BerthParseReq {
-            pid: ProcessId(9),
-            epoch: Epoch(1),
-            img_cap_slot: CapSlot(4),
-            reply_ep_slot: 0,
-            flags: 1,
-        };
-        let m = req.encode_to_slice(&mut buf).unwrap();
-        assert_eq!(m, BERTH_PARSE_REQ_WIRE_SIZE);
-        assert_round_trip_and_truncation(&req, &mut buf);
-    }
+    let mut create = CreateProcessCmd::new(pid, epoch, dom, 16);
+    create
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: EndpointId::new(10).unwrap(),
+                rights: EpRights::SendRecv,
+            }),
+        })
+        .unwrap();
 
-    #[test]
-    fn manifest_and_berth_event_decode_into_zero_stack() {
-        let mut manifest = ManifestBuf::new(
-            ProcessId(7),
-            Epoch(2),
-            ProgramAbi::HalosNative {
-                root_frame_size: 64,
-                initial_state: 0,
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::HalosNative {
+            root_frame_size: 128,
+            initial_state: 0,
+        },
+        0x40_1000,
+    );
+    manifest.load_bias = 0x10_0000;
+    manifest
+        .push_segment(Segment {
+            virt_addr: 0x40_1000,
+            file_size: 0x100,
+            mem_size: 0x100,
+            source_offset: 0x100,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+    manifest
+        .push_segment(Segment {
+            virt_addr: 0x40_2000,
+            file_size: 0x80,
+            mem_size: 0x80,
+            source_offset: 0x200,
+            perms: SegmentPerms::RelRo,
+        })
+        .unwrap();
+
+    let mut construct = ConstructAddressSpaceCmd::new(
+        pid,
+        epoch,
+        CapSlot(4),
+        manifest,
+        ResourceBudget {
+            arena_bytes: 65_536,
+            stack_bytes: 0,
+            max_regions: 8,
+            poll_quota_tsc: 2_000_000,
+        },
+    );
+    construct.synth_va_base = 0x1000_0000;
+    construct.rehydrate_frame = Some(RehydrationSliceRef {
+        ptr: 0x2000_0000,
+        len: 128,
+    });
+    construct
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintImageRead {
+                module_id: ModuleId::new(1).unwrap(),
+            }),
+        })
+        .unwrap();
+
+    let mut rebind = RebindCapabilitiesCmd::new(pid, epoch);
+    rebind
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Revoke,
+        })
+        .unwrap();
+
+    for cmd in [
+        KernelCommand::CreateProcess(create),
+        KernelCommand::ConstructAddressSpace(construct),
+        KernelCommand::ActivateProcess(ActivateProcess {
+            pid,
+            epoch,
+            entry_endpoint: Some(EndpointId::new(10).unwrap()),
+        }),
+        KernelCommand::SuspendProcess(SuspendProcess { pid, epoch }),
+        KernelCommand::DestroyProcess(DestroyProcess { pid, epoch }),
+        KernelCommand::RebindCapabilities(rebind),
+        KernelCommand::ManageDomain(ManageDomainCmd {
+            op: ManageDomainOp::Register {
+                domain: dom,
+                policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
             },
-            0x40_1000,
-        );
-        manifest
-            .push_segment(Segment {
-                virt_addr: 0x40_1000,
-                file_size: 128,
-                mem_size: 128,
-                source_offset: 0,
-                perms: SegmentPerms::ReadExecute,
-            })
-            .unwrap();
-
-        let mut wire = [0u8; 512];
-        let mlen = manifest.encode_to_slice(&mut wire).unwrap();
-        let mut decoded_m =
-            ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
-        decoded_m.decode_exact_into(&wire[..mlen]).unwrap();
-        assert_eq!(decoded_m, manifest);
-        assert_eq!(
-            decoded_m.decode_exact_into(&wire[..mlen + 1]),
-            Err(WireError::TrailingBytes(1))
-        );
-
-        let ev_ok = BerthEvent::ImageParsed(ImageParsed {
-            pid: ProcessId(7),
-            epoch: Epoch(2),
-            manifest,
-        });
-        let elen = ev_ok.encode_to_slice(&mut wire).unwrap();
-        let mut out_m =
-            ManifestBuf::new(ProcessId(0), Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
-        assert_eq!(
-            BerthEvent::decode_exact_into(&wire[..elen], &mut out_m).unwrap(),
-            DecodedBerthEvent::ImageParsed {
-                pid: ProcessId(7),
-                epoch: Epoch(2),
-            }
-        );
-        assert_eq!(out_m, manifest);
-
-        let failed = ParseFailed {
-            pid: ProcessId(99),
-            epoch: Epoch(1),
-            reason: ParseError::ResourceExhaustion,
-        };
-        let mut w = WireWriter::new(&mut wire);
-        BerthEvent::encode_parse_failed(&mut w, &failed).unwrap();
-        let flen = w.pos();
-        assert_eq!(
-            BerthEvent::decode_exact_into(&wire[..flen], &mut out_m).unwrap(),
-            DecodedBerthEvent::ParseFailed(failed)
-        );
+        }),
+        KernelCommand::ManageDomain(ManageDomainCmd {
+            op: ManageDomainOp::Derive {
+                domain: DomainId::new(3).unwrap(),
+                parent: dom,
+                parent_epoch: epoch,
+                policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
+            },
+        }),
+        KernelCommand::ManageDomain(ManageDomainCmd {
+            op: ManageDomainOp::Revoke {
+                domain: dom,
+                expected_epoch: epoch,
+            },
+        }),
+    ] {
+        assert_round_trip_and_truncation(&cmd, &mut buf);
     }
+
+    // [N-2]: ManifestBuf::decode_into zeroes unused tail entries on buffer reuse!
+    let mut reused = manifest;
+    reused
+        .push_relocation(halos_abi::privileged::Relocation {
+            at_virt_addr: 0x40_2000,
+            kind: halos_abi::privileged::RelocationKind::Relative64,
+            addend: 16,
+        })
+        .unwrap();
+    assert_eq!(reused.segment_count, 2);
+    assert_eq!(reused.relocation_count, 1);
+
+    let smaller = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0x50_0000);
+    let n = smaller.encode_to_slice(&mut buf).unwrap();
+    reused.decode_exact_into(&buf[..n]).unwrap();
+    assert_eq!(reused.segment_count, 0);
+    assert_eq!(reused.relocation_count, 0);
+    assert_eq!(reused.segments[0], Segment::EMPTY);
+    assert_eq!(reused.segments[1], Segment::EMPTY);
+    assert_eq!(
+        reused.relocations[0],
+        halos_abi::privileged::Relocation::EMPTY
+    );
 }

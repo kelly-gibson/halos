@@ -8,7 +8,7 @@
 use core::mem::size_of;
 use core::slice;
 
-use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
+use crate::arch::paging::{direct_map_limit, phys_to_virt};
 
 /// Magic value `"xEn3"` in little-endian placed in `HvmStartInfo::magic`.
 pub const HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
@@ -83,7 +83,7 @@ impl PvhBootInfo {
         let end = start_info_phys
             .checked_add(size_of::<HvmStartInfo>() as u64)
             .ok_or(PvhInfoError::OutOfDirectMap(start_info_phys))?;
-        if end > DIRECT_MAP_LIMIT {
+        if end > direct_map_limit() {
             return Err(PvhInfoError::OutOfDirectMap(start_info_phys));
         }
         let ptr = phys_to_virt(start_info_phys) as usize as *const HvmStartInfo;
@@ -118,10 +118,11 @@ impl PvhBootInfo {
     /// returning the byte length INCLUDING the NUL terminator (capped at `max_len`),
     /// or `0` if `paddr` is zero or outside `DIRECT_MAP_LIMIT`.
     pub fn phys_cstr_byte_len(paddr: u64, max_len: usize) -> u64 {
-        if paddr == 0 || paddr >= DIRECT_MAP_LIMIT || max_len == 0 {
+        let dm_limit = direct_map_limit();
+        if paddr == 0 || paddr >= dm_limit || max_len == 0 {
             return 0;
         }
-        let limit = (DIRECT_MAP_LIMIT - paddr).min(max_len as u64) as usize;
+        let limit = (dm_limit - paddr).min(max_len as u64) as usize;
         let base = phys_to_virt(paddr) as usize as *const u8;
         for i in 0..limit {
             let b = unsafe { *base.add(i) };
@@ -144,7 +145,7 @@ impl PvhBootInfo {
         let Some(end) = self.info.memmap_paddr.checked_add(byte_len) else {
             return &[];
         };
-        if end > DIRECT_MAP_LIMIT {
+        if end > direct_map_limit() {
             return &[];
         }
         let ptr = phys_to_virt(self.info.memmap_paddr) as usize as *const HvmMemmapTableEntry;
@@ -162,7 +163,7 @@ impl PvhBootInfo {
         let Some(end) = self.info.modlist_paddr.checked_add(byte_len) else {
             return &[];
         };
-        if end > DIRECT_MAP_LIMIT {
+        if end > direct_map_limit() {
             return &[];
         }
         let ptr = phys_to_virt(self.info.modlist_paddr) as usize as *const HvmModlistEntry;

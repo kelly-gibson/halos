@@ -1,4 +1,4 @@
-//! Authoritative Process Topology Graph (SENTINEL-SPEC v0.5.0 §4.1 & §7).
+//! Authoritative Process Topology Graph (SENTINEL-SPEC v0.6.0 §4.1 & §7).
 //!
 //! Fixed-capacity, zero-allocation, `#![no_std]` graph storing the four core
 //! Sentinel-Core concepts: [`Domain`], [`Group`], [`Node`], and [`Edge`].
@@ -47,21 +47,27 @@ pub struct Domain {
 pub struct Group {
     pub id: GroupId,
     pub domain: DomainId,
-    pub members: [ProcessId; MAX_GROUP_MEMBERS],
+    pub members: [Option<ProcessId>; MAX_GROUP_MEMBERS],
     pub member_count: u32,
 }
 
 impl Group {
-    /// Active member slice.
+    /// Active member slice (`members[..member_count]`).
     #[inline]
-    pub fn members(&self) -> &[ProcessId] {
+    pub fn members(&self) -> &[Option<ProcessId>] {
         let n = (self.member_count as usize).min(MAX_GROUP_MEMBERS);
         &self.members[..n]
     }
 
+    /// Iterate over active [`ProcessId`] members in group order.
+    #[inline]
+    pub fn member_pids(&self) -> impl Iterator<Item = ProcessId> + '_ {
+        self.members().iter().copied().flatten()
+    }
+
     #[inline]
     fn contains(&self, pid: ProcessId) -> bool {
-        self.members().contains(&pid)
+        self.members().contains(&Some(pid))
     }
 }
 
@@ -85,7 +91,8 @@ pub struct Node {
     pub group: Option<GroupId>,
     pub state: LifecycleState,
     pub budget: ResourceBudget,
-    pub entry_endpoint: EndpointId,
+    pub entry_endpoint: Option<EndpointId>,
+    pub priority: u8,
 }
 
 /// Typed relationship between two process nodes (SENTINEL §4.1).
@@ -135,6 +142,10 @@ pub enum TopologyError {
     EpochOverflow,
     /// `DefineRestartScopeBuf.count` exceeded `MAX_SCOPE_MEMBERS`.
     InvalidScopeCount,
+    /// `DefineRestartScopeBuf.scope_id` was zero (`GroupId` is non-zero).
+    InvalidScopeId,
+    /// `DefineRestartScopeBuf.members[..count]` contained a `None` gap.
+    InvalidScopeMember,
     /// Restart scope contained zero members.
     EmptyRestartScope,
     /// Restart scope listed the same `ProcessId` more than once.
@@ -336,7 +347,7 @@ impl Topology {
     }
 
     /// Return the member slice for `gid`.
-    pub fn group_members(&self, gid: GroupId) -> Result<&[ProcessId], TopologyError> {
+    pub fn group_members(&self, gid: GroupId) -> Result<&[Option<ProcessId>], TopologyError> {
         let group = self
             .get_group(gid)
             .ok_or(TopologyError::GroupNotFound(gid))?;
@@ -366,7 +377,7 @@ impl Topology {
     pub fn collect_dependent_closure(
         &self,
         root: ProcessId,
-        out: &mut [ProcessId; MAX_NODES],
+        out: &mut [Option<ProcessId>; MAX_NODES],
     ) -> Result<usize, TopologyError> {
         let root_slot = self
             .node_slot(root)
@@ -387,7 +398,7 @@ impl Topology {
             let Some(cur_node) = self.nodes[cur_slot] else {
                 continue;
             };
-            out[written] = cur_node.pid;
+            out[written] = Some(cur_node.pid);
             written += 1;
 
             for edge in self.edges.iter().flatten() {
@@ -480,7 +491,7 @@ impl Topology {
         self.groups[free] = Some(Group {
             id,
             domain,
-            members: [ProcessId(0); MAX_GROUP_MEMBERS],
+            members: [None; MAX_GROUP_MEMBERS],
             member_count: 0,
         });
         self.group_count += 1;
@@ -494,7 +505,20 @@ impl Topology {
         epoch: Epoch,
         domain: DomainId,
         budget: ResourceBudget,
-        entry_endpoint: EndpointId,
+        entry_endpoint: Option<EndpointId>,
+    ) -> Result<(), TopologyError> {
+        self.create_node_with_priority(pid, epoch, domain, budget, entry_endpoint, 0)
+    }
+
+    /// Insert a new process node with an explicit scheduler priority (`0..64`).
+    pub fn create_node_with_priority(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        domain: DomainId,
+        budget: ResourceBudget,
+        entry_endpoint: Option<EndpointId>,
+        priority: u8,
     ) -> Result<(), TopologyError> {
         if self.domain_slot(domain).is_none() {
             return Err(TopologyError::DomainNotFound(domain));
@@ -515,6 +539,7 @@ impl Topology {
             state: LifecycleState::Loading,
             budget,
             entry_endpoint,
+            priority,
         });
         self.node_count += 1;
         Ok(())
@@ -580,7 +605,7 @@ impl Topology {
         // Commit both sides together.
         if let Some(g) = self.groups[group_idx].as_mut() {
             let pos = g.member_count as usize;
-            g.members[pos] = pid;
+            g.members[pos] = Some(pid);
             g.member_count += 1;
         }
         if let Some(n) = self.nodes[node_idx].as_mut() {
@@ -638,7 +663,7 @@ impl Topology {
         // Validate every member exists and cache their slot indices.
         let member_count = group.member_count as usize;
         let mut member_slots = [0usize; MAX_GROUP_MEMBERS];
-        for (i, &pid) in group.members().iter().enumerate() {
+        for (i, pid) in group.member_pids().enumerate() {
             member_slots[i] = self
                 .node_slot(pid)
                 .ok_or(TopologyError::NodeNotFound(pid))?;
@@ -814,7 +839,7 @@ impl Topology {
             return Err(TopologyError::EmptyRestartScope);
         }
 
-        let gid = GroupId(scope.scope_id);
+        let gid = GroupId::new(scope.scope_id).ok_or(TopologyError::InvalidScopeId)?;
         if self.group_slot(gid).is_some() {
             return Err(TopologyError::DuplicateGroup(gid));
         }
@@ -828,9 +853,10 @@ impl Topology {
         let mut member_node_slots = [0usize; MAX_GROUP_MEMBERS];
         let mut expected_domain: Option<DomainId> = None;
 
-        for (i, &pid) in members.iter().enumerate() {
+        for (i, &opt_pid) in members.iter().enumerate() {
+            let pid = opt_pid.ok_or(TopologyError::InvalidScopeMember)?;
             // Reject duplicates within the request.
-            if members[..i].contains(&pid) {
+            if members[..i].contains(&Some(pid)) {
                 return Err(TopologyError::DuplicateScopeMember(pid));
             }
             let node_idx = self
@@ -856,7 +882,7 @@ impl Topology {
         let domain = expected_domain.ok_or(TopologyError::EmptyRestartScope)?;
 
         // Commit atomically.
-        let mut group_members = [ProcessId(0); MAX_GROUP_MEMBERS];
+        let mut group_members = [None; MAX_GROUP_MEMBERS];
         group_members[..members.len()].copy_from_slice(members);
         self.groups[free_group_slot] = Some(Group {
             id: gid,
@@ -882,7 +908,7 @@ impl Topology {
     pub fn propose_teardown_group(
         &mut self,
         gid: GroupId,
-        out: &mut [(ProcessId, Epoch); MAX_GROUP_MEMBERS],
+        out: &mut [Option<(ProcessId, Epoch)>; MAX_GROUP_MEMBERS],
     ) -> Result<usize, TopologyError> {
         let group = *self
             .get_group(gid)
@@ -890,9 +916,10 @@ impl Topology {
         let count = group.member_count as usize;
 
         let mut member_slots = [0usize; MAX_GROUP_MEMBERS];
-        let mut staged = [(ProcessId(0), Epoch::INITIAL); MAX_GROUP_MEMBERS];
+        let mut staged = [None; MAX_GROUP_MEMBERS];
 
-        for (i, &pid) in group.members().iter().enumerate() {
+        for (i, &opt_pid) in group.members().iter().enumerate() {
+            let pid = opt_pid.ok_or(TopologyError::InvalidScopeMember)?;
             let slot = self
                 .node_slot(pid)
                 .ok_or(TopologyError::NodeNotFound(pid))?;
@@ -904,7 +931,7 @@ impl Topology {
                 });
             }
             member_slots[i] = slot;
-            staged[i] = (node.pid, node.epoch);
+            staged[i] = Some((node.pid, node.epoch));
         }
 
         // Commit all transitions atomically.
@@ -1045,8 +1072,11 @@ impl Topology {
             }
             let members = group.members();
             total_group_members += members.len();
-            for (m_idx, &pid) in members.iter().enumerate() {
-                if members[..m_idx].contains(&pid) {
+            for (m_idx, &opt_pid) in members.iter().enumerate() {
+                let Some(pid) = opt_pid else {
+                    return Err(InvariantViolation::GroupMemberCountOverflow(group.id));
+                };
+                if members[..m_idx].contains(&Some(pid)) {
                     return Err(InvariantViolation::DuplicateGroupMember {
                         group: group.id,
                         pid,
@@ -1181,10 +1211,10 @@ impl Topology {
 
 fn remove_pid_from_group_buf(group: &mut Group, pid: ProcessId) {
     let count = (group.member_count as usize).min(MAX_GROUP_MEMBERS);
-    if let Some(pos) = group.members[..count].iter().position(|&p| p == pid) {
+    if let Some(pos) = group.members[..count].iter().position(|&p| p == Some(pid)) {
         let last = count - 1;
         group.members[pos] = group.members[last];
-        group.members[last] = ProcessId(0);
+        group.members[last] = None;
         group.member_count = last as u32;
     }
 }

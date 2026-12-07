@@ -13,10 +13,10 @@
 
 use core::arch::asm;
 use core::ptr;
-use spin::Once;
+use halos_kmem::OnceInit;
 
 use crate::arch::apic;
-use crate::arch::paging::{DIRECT_MAP_LIMIT, phys_to_virt};
+use crate::arch::paging::{direct_map_limit, phys_to_virt};
 use crate::boot::boot_info::BootInfo;
 
 /// Maximum number of logical CPU cores supported by HALOS SMP tables.
@@ -84,7 +84,7 @@ impl AcpiInfo {
     }
 }
 
-static ACPI_INFO: Once<Option<AcpiInfo>> = Once::new();
+static ACPI_INFO: OnceInit<Option<AcpiInfo>> = OnceInit::new();
 
 #[derive(Copy, Clone, Debug)]
 struct RsdpParsed {
@@ -97,7 +97,7 @@ struct RsdpParsed {
 /// Access the cached [`AcpiInfo`] discovered during [`discover`], if ACPI tables were present.
 #[inline]
 pub fn acpi_info() -> Option<AcpiInfo> {
-    ACPI_INFO.r#try().copied().flatten()
+    ACPI_INFO.get().copied().flatten()
 }
 
 /// Discover and validate ACPI RSDP, XSDT/RSDT, MADT (`APIC`), and optional `DMAR`.
@@ -105,7 +105,7 @@ pub fn acpi_info() -> Option<AcpiInfo> {
 /// Fails gracefully returning `None` on minimal VMs without ACPI tables so the
 /// kernel can fall back to single-core BSP mode using `IA32_APIC_BASE`.
 pub fn discover(boot: &BootInfo) -> Option<AcpiInfo> {
-    *ACPI_INFO.call_once(|| parse_acpi(boot))
+    *ACPI_INFO.init(|| parse_acpi(boot))
 }
 
 /// Return the executing core's initial hardware Local APIC ID.
@@ -139,7 +139,7 @@ fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
         return Some(&[]);
     }
     let end = phys.checked_add(len as u64)?;
-    if end > DIRECT_MAP_LIMIT {
+    if end > direct_map_limit() {
         return None;
     }
     let ptr = phys_to_virt(phys) as usize as *const u8;
@@ -250,7 +250,7 @@ fn find_rsdp(boot: &BootInfo) -> Option<RsdpParsed> {
 
 /// Validate an ACPI SDT header + checksum and return its full byte slice and 4-byte signature.
 fn validate_sdt(phys: u64) -> Option<([u8; 4], &'static [u8])> {
-    if phys == 0 || phys >= DIRECT_MAP_LIMIT {
+    if phys == 0 || phys >= direct_map_limit() {
         return None;
     }
     let hdr = phys_slice(phys, ACPI_SDT_HEADER_LEN)?;
@@ -416,13 +416,13 @@ fn parse_acpi(boot: &BootInfo) -> Option<AcpiInfo> {
 
     let (madt, dmar_phys) = if rsdp.revision >= 2
         && rsdp.xsdt_addr != 0
-        && rsdp.xsdt_addr < DIRECT_MAP_LIMIT
+        && rsdp.xsdt_addr < direct_map_limit()
         && let Some((sig, xsdt)) = validate_sdt(rsdp.xsdt_addr)
         && &sig == b"XSDT"
     {
         scan_root_sdt(xsdt, 8)
     } else if rsdp.rsdt_addr != 0
-        && (rsdp.rsdt_addr as u64) < DIRECT_MAP_LIMIT
+        && (rsdp.rsdt_addr as u64) < direct_map_limit()
         && let Some((sig, rsdt)) = validate_sdt(rsdp.rsdt_addr as u64)
         && &sig == b"RSDT"
     {

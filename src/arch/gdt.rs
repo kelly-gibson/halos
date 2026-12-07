@@ -14,7 +14,7 @@
 //!
 //! Each CPU core `0..MAX_CPUS` owns an independent cacheline-aligned [`PerCpuData`],
 //! [`TaskStateSegment`], and [`GlobalDescriptorTable`] slot, with `IA32_TSC_AUX`
-//! programmed to `core_id` so `RDTSCP` (`active_core_id()` / `halos_rt::frame::core_id()`)
+//! programmed to `core_id` so `RDTSCP` (`active_core_id()` / `crate::arch::core_id()`)
 //! identifies the executing core in O(1) without touching memory.
 
 use core::arch::asm;
@@ -116,10 +116,10 @@ pub struct Selectors {
 }
 
 /// Return the logical core ID of the executing CPU by reading `IA32_TSC_AUX` via `RDTSCP`
-/// (delegating directly to [`halos_rt::frame::core_id`]).
+/// (delegating directly to [`crate::arch::core_id`]).
 #[inline]
 pub fn active_core_id() -> usize {
-    halos_rt::frame::core_id()
+    crate::arch::core_id()
 }
 
 /// Verify `CPUID.(EAX=0x8000_0001):EDX[27]` (`RDTSCP`) is supported before
@@ -267,7 +267,7 @@ unsafe fn init_cpu_slot(
         let mut tsc_aux = Msr::new(0xC000_0103);
         gs_base.write(0);
         kernel_gs_base.write(per_cpu_ptr as u64);
-        // IA32_TSC_AUX = core_id for RDTSCP / RDPID (halos_rt::frame::core_id()).
+        // IA32_TSC_AUX = core_id for RDTSCP / RDPID (crate::arch::core_id() & halos_kmem::core_id()).
         tsc_aux.write(core_id as u64);
     }
 

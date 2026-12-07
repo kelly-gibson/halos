@@ -8,6 +8,9 @@ description = "Unprivileged Ring-3 HALOS persistent CoW Merkle VFS service"
 name = "vfs-svc"
 path = "src/main.rs"
 
+[features]
+fault-injection = ["halos-abi/fault-injection"]
+
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false }
 halos-hash = { path = "../../crates/halos-hash" }

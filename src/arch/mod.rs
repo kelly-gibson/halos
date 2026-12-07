@@ -6,8 +6,8 @@
 //! 3. [`gdt::init`] (SYSCALL-compatible 64-bit GDT + TSS `RSP0`/`IST1` + `KERNEL_GS_BASE` + `TSC_AUX`)
 //! 4. [`idt::init`] (`#PF` + uaccess fixup, `#UD`, `#GP`, `#DF(IST1)`, `#BP`, LAPIC timer `0x20`, IPIs `0x40`/`0x41`, spurious `0xFF`)
 //! 5. [`syscall::init`] (`IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, `IA32_FMASK`)
-//! 6. [`entropy::init_boot_entropy`] (`RDSEED` -> `RDRAND` -> `RDTSC` jitter -> BLAKE3 `CapSecret`)
-//! 7. [`paging::init_phys_memory`] (platform-neutral [`BootInfo`] RAM -> `halos_rt::FrameAllocator`)
+//! 6. [`entropy::init_boot_entropy`] (`RDSEED` -> `RDRAND` -> `RDTSC` jitter -> BLAKE3 boot seed)
+//! 7. [`paging::init_phys_memory`] (platform-neutral [`BootInfo`] RAM -> `halos_kmem::FrameAllocator`)
 //! 8. [`paging::finalize_kernel_page_tables`] (4 KiB strict W^X higher-half PML4 + guard page + pre-allocated `PML4[384]`/`PML4[416]` + drop `PML4[0]`)
 //! 9. [`apic::init`] (legacy 8259 PIC mask + LAPIC MMIO remap + timer divider setup)
 //! 10. [`acpi::discover`] (RSDP -> XSDT/RSDT -> MADT `APIC` + optional `DMAR` discovery)
@@ -31,7 +31,25 @@ use core::arch::asm;
 
 use crate::arch::entropy::EntropySource;
 use crate::boot::boot_info::BootInfo;
-use halos_rt::FrameAllocator;
+use halos_kmem::FrameAllocator;
+
+/// Return the logical core ID of the executing CPU by reading `IA32_TSC_AUX` via `RDTSCP`.
+#[inline]
+pub fn core_id() -> usize {
+    let aux: u32;
+    // SAFETY: `rdtscp` reads `IA32_TSC_AUX` programmed per core during GDT/SMP bring-up
+    // without accessing memory or modifying flags.
+    unsafe {
+        asm!(
+            "rdtscp",
+            out("eax") _,
+            out("edx") _,
+            out("ecx") aux,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    aux as usize
+}
 
 /// RAII guard that saves `RFLAGS.IF`, masks local interrupts (`cli`) without
 /// `nomem` (preventing compiler reordering across the critical section), and

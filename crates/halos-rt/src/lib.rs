@@ -1,27 +1,26 @@
-//! HALOS v0.5.0 Runtime (`halos-rt`).
+//! HALOS v0.6.0 Ring-3 Runtime (`halos-rt`).
 //!
-//! Zero-external-dependency `#![no_std]` runtime crate implementing:
-//! - Lock-free physical [`FrameAllocator`] with sealed phantom tail and
-//!   per-core scan hints (`HALOS-MEMORY-SPEC v0.5.0` §4.2, `ADR-0001`).
+//! Zero-external-dependency `#![no_std]` Ring-3 runtime crate implementing:
 //! - Lock-free provenance-preserving monotonic [`ProcessArena`]
-//!   (`HALOS-MEMORY-SPEC v0.5.0` §4.5, `ADR-0001`).
-//! - Process-local [`ArenaGlobal`] (`GlobalAlloc`) shim and explicit per-region
-//!   [`RegionAlloc`] / [`ArenaAllocator`] (`HALOS-MEMORY-SPEC v0.5.0` §5), with
-//!   optional nightly `core::alloc::Allocator` integration gated behind the
-//!   `allocator-api` feature.
-//! - State-0 [`StartRecord`] parser and arena initialization helpers
-//!   (`HALOS-MEMORY-SPEC v0.5.0` §7, `EXEC-MODEL-SPEC v0.5.0` §4.3).
+//!   (`HALOS-MEMORY-SPEC v0.6.0 §4.5`, `ADR-0001`).
+//! - Out-of-band `u64` bitmap slab [`ArenaRecycler`] with strict pointer
+//!   provenance, partial-slab tail sealing, and unconditional release-mode
+//!   double-free/cross-class/interior-pointer assertions (`ADR-0001 Decision 4`).
+//! - Process-local [`ArenaGlobal`] / [`RecyclerGlobal`] (`GlobalAlloc`) shims
+//!   and explicit per-region [`RegionAlloc`] / [`ArenaAllocator`].
+//! - Safe [`ClaimOnceStatic`] / [`ClaimedStatic`] / [`OnceInit`] / [`align_up`]
+//!   re-exported from `halos-kmem` (`ADR-0001 Decision 5`; Ring 0 NEVER imports
+//!   `halos-rt`).
+//! - State-0 [`StartRecord`] v2 parser and System V `auxv` entry glue.
 //! - Zero-alloc fixed-capacity cooperative single-threaded [`Reactor`] and
-//!   [`EndpointRecvFuture`] over [`EndpointPoller`] (`EXEC-MODEL-SPEC v0.5.0`
-//!   §5.2, §5.5).
+//!   [`EndpointRecvFuture`] over [`EndpointPoller`].
 
 #![cfg_attr(not(test), no_std)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod alloc;
 pub mod arena;
 pub mod entry;
-#[cfg(feature = "kernel-frame-alloc")]
-pub mod frame;
 pub mod note;
 pub mod reactor;
 pub mod recycler;
@@ -29,29 +28,37 @@ pub mod rt_start;
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub mod syscall;
 
-/// Compatibility re-export of shared ABI identifiers from [`halos_abi`].
+/// Compatibility re-export of shared v0.6.0 ABI identifiers from [`halos_abi`].
 pub mod abi {
-    pub use halos_abi::{CapSlot, Capability, EndpointId, Epoch, ProcessId, RegionId};
+    pub use halos_abi::{
+        CapSlot, DomainId, EndpointId, Epoch, GroupId, ModuleId, ProcessId, RegionId, VolumeId,
+    };
 }
 
-// Re-export shared ABI types from `halos-abi`.
+// Re-export shared v0.6.0 ABI types from `halos-abi`.
 pub use halos_abi::{
-    CapSlot, Capability, EndpointId, Epoch, ExecModel, FRAME_SIZE, FrameHeader, FrameRef,
-    HandleKind, MAX_REGIONS, MAX_START_HANDLES, MemoryGrant, OpSelector, PageRange, PhysFrame,
-    ProcessId, Protection, RecvMode, RegionAttrs, RegionId, ResumeContext, START_RECORD_MAGIC,
-    START_RECORD_VERSION, StartHandle, StartRecord, SyscallStatus, TraceClass, TraceScope,
-    VirtAddr,
+    CAP_SLOT_HEAP, CAP_TRANSFER_WIRE_SIZE, CapClass, CapGrantSpec, CapSlot, CapTransfer,
+    CapTransferMode, DomainId,
+    DomainPolicy, EndpointId, EpRights, Epoch, ExecModel, FRAME_SIZE, FrameHeader, FrameRef,
+    GroupId, HandleKind, IoClass, MAX_REGIONS, MAX_START_HANDLES, MemoryGrant, ModuleId,
+    MountRights, OpSelector, PageRange, ProcessId, ProcessSnapshotRecord, ProcessState, Protection,
+    RECV_META_WIRE_SIZE, RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionAttrs,
+    RegionId, ResumeContext, RightsAttenuation, SLOT_SELF_HEAP, START_RECORD_MAGIC,
+    START_RECORD_VERSION,
+    SlotMutation, SlotOp, StartHandle, StartRecord, SyscallStatus, TraceClass, TraceScope,
+    TraceScopeCeiling, VirtAddr, VolumeId,
 };
+
+// Re-export shared no_std synchronization & alignment primitives from `halos-kmem`.
+pub use halos_kmem::{ClaimOnceStatic, ClaimedStatic, OnceInit, align_up};
 
 // Re-export runtime primitives at crate root.
 pub use crate::alloc::{
     ArenaAllocator, ArenaAlreadyInitialized, ArenaGlobal, RegionAlloc, RegionAllocError,
     init_process_arena, process_arena,
 };
-pub use crate::arena::{ProcessArena, align_up};
+pub use crate::arena::ProcessArena;
 pub use crate::entry::{StartRecordError, ValidatedStartRecord, parse_start_record};
-#[cfg(feature = "kernel-frame-alloc")]
-pub use crate::frame::FrameAllocator;
 pub use crate::note::{
     HalosAbiNote, NOTE_ABI_TAG_NATIVE, NOTE_ABI_TAG_RUNE_STACKFUL, NOTE_ABI_TAG_RUNE_STACKLESS,
     NOTE_ABI_TAG_SYSV_AMD64,
@@ -66,14 +73,17 @@ pub use crate::recycler::{
 };
 pub use crate::rt_start::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
-    AT_PAGESZ, SingleThreadStatic, StackfulStartInfo, decode_auxv_handle, encode_auxv_handle,
-    find_handle_nth, parse_stackful_auxv,
+    AT_PAGESZ, StackfulStartInfo, decode_auxv_handle, encode_auxv_handle, find_handle_nth,
+    parse_stackful_auxv,
 };
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub use crate::syscall::{
     IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, read_image_cap,
-    syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke, syscall_cap_invoke5,
-    syscall_capture_frame, syscall_construct_rehydrated, syscall_mint_trace_cap,
+    syscall_activate_process, syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke,
+    syscall_cap_invoke5, syscall_capture_frame, syscall_commit_topology_region,
+    syscall_destroy_process, syscall_endpoint_wait, syscall_exit, syscall_find_pci_device,
+    syscall_poll_park,
     syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv, syscall_send,
-    syscall_trace, syscall_trace_configure, syscall_trace_drain, syscall_yield,
+    syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_trace_drain,
+    syscall_yield,
 };
