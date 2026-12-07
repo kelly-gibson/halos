@@ -27,12 +27,12 @@ use halos_abi::{
     Decision, GroupId, HandleKind, LOGIC_DECISION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG,
     LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicDecisionReply, LogicLoadReply, LogicLoadReq,
     LogicPolicyReq, LogicProposal, LogicProposalKind, LogicVmStatus, MAX_LOGIC_PROPOSALS,
-    ProcessId, TraceLevel, TraceRecord, WireCodec,
+    ProcessId, SyscallStatus, TraceLevel, TraceRecord, WireCodec,
 };
 use halos_rt::{
     ArenaRecycler, ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
     init_process_recycler, parse_stackful_auxv, read_image_cap, syscall_bound_cap_invoke,
-    syscall_bound_trace, syscall_send, syscall_trace, syscall_yield,
+    syscall_bound_trace, syscall_exit, syscall_send, syscall_trace,
 };
 use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
 use halos_rune_vm::{OwnedUnit, UnitError, UnitKind, Vm, VmError};
@@ -220,9 +220,14 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
         let mut host = Ring3LogicHost::new();
 
         loop {
-            let Ok((tag, len)) = endpoint_recv(&poller, logic_cmd_ep, rx_buf).await else {
-                let _ = syscall_yield();
-                continue;
+            let (tag, len) = match endpoint_recv(&poller, logic_cmd_ep, rx_buf).await {
+                Ok(pair) => pair,
+                Err(
+                    SyscallStatus::NotFound
+                    | SyscallStatus::StaleEpoch
+                    | SyscallStatus::InvalidCapability,
+                ) => break,
+                Err(_) => syscall_exit(1),
             };
 
             match tag {
@@ -369,13 +374,10 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
     });
 
     let mut reactor = Reactor::<2>::new();
-    let Ok(task_id) = reactor.spawn(logic_task) else {
+    let Ok(_task_id) = reactor.spawn(logic_task) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    loop {
-        let _ = reactor.run_until_stalled();
-        let _ = syscall_yield();
-        reactor.wake_task(task_id);
-    }
+    let _ = reactor.run();
+    syscall_exit(0);
 }

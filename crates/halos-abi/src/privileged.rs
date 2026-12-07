@@ -308,6 +308,22 @@ impl ManifestBuf {
         Ok(())
     }
 
+    /// Copy all fields from `src` into `self` in-place without materializing
+    /// a ~11 KiB [`ManifestBuf`] value temporary on the caller's stack.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.pid = src.pid;
+        self.epoch = src.epoch;
+        self.abi = src.abi;
+        self.entry_point = src.entry_point;
+        self.load_bias = src.load_bias;
+        self.segment_count = src.segment_count;
+        self.segments.copy_from_slice(&src.segments);
+        self.relocation_count = src.relocation_count;
+        self.relocations.copy_from_slice(&src.relocations);
+        self.stack = src.stack;
+        self.tls = src.tls;
+    }
+
     /// Zero-stack-copy decoder reading a wire-encoded [`ManifestBuf`] directly
     /// into `self` from `r`, zeroing any unused tail slots so reused buffers
     /// never retain stale segments or relocations.

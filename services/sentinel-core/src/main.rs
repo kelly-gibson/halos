@@ -35,9 +35,9 @@ use halos_abi::{
 };
 use halos_rt::{
     ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_activate_process,
-    syscall_cap_invoke, syscall_capture_frame, syscall_destroy_process, syscall_find_pci_device,
-    syscall_privileged, syscall_query_process_table, syscall_recv, syscall_send,
-    syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_yield,
+    syscall_cap_invoke, syscall_capture_frame, syscall_create_endpoint, syscall_destroy_process,
+    syscall_find_pci_device, syscall_privileged, syscall_query_process_table, syscall_recv,
+    syscall_send, syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_yield,
 };
 use halos_sentinel_core::{CorePolicyBounds, Topology, validate_manifest};
 
@@ -411,14 +411,10 @@ impl CoreCtx<'_> {
     }
 
     fn create_bridged_ep(&self, ep_id: EndpointId, owner_domain: DomainId, peer_domain: DomainId) {
-        if let Err(st) = syscall_cap_invoke(
-            self.auth,
-            cap_invoke::CREATE_ENDPOINT,
-            ep_id.get(),
-            owner_domain.get(),
-            peer_domain.get(),
-        ) {
-            abort_step(11, st as u64);
+        match syscall_create_endpoint(self.auth, ep_id, owner_domain, Some(peer_domain), 0) {
+            Ok(created) if created == ep_id => {}
+            Ok(other) => abort_step(11, other.get()),
+            Err(st) => abort_step(11, st as u64),
         }
     }
 

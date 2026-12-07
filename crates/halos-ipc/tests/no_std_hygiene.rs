@@ -213,7 +213,8 @@ fn copy_only_ipc_message_recv_meta_and_syscall_status_mapping() {
     assert_eq!(leased.leased_cap_slot(), Some(CapSlot(5)));
     assert!(leased.is_lease_attached());
 
-    let transferred = msg.with_attached_cap(CapSlot(6), false);
+    let msg2 = IpcMessage::new(pid, dom, epoch, 0x42, &payload).unwrap();
+    let transferred = msg2.with_attached_cap(CapSlot(6), false);
     assert_eq!(transferred.leased_cap_slot(), Some(CapSlot(6)));
     assert!(!transferred.is_lease_attached());
 
@@ -285,6 +286,7 @@ fn kernel_runtime_smoke_works_in_no_std() {
                 pid,
                 epoch: Epoch::INITIAL,
                 domain: dom,
+                priority: Priority::DEFAULT,
                 caller: None,
                 initial_mutations: &mutations,
             },
@@ -315,6 +317,8 @@ fn kernel_runtime_smoke_works_in_no_std() {
             heap_region: Some(RegionId(0)),
             caller: None,
             mutations: &[],
+            mem: (),
+            ctx: (),
         },
         |_, _| Err(CapError::InvalidGrantSpec),
         &mut reclaimer,

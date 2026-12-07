@@ -41,6 +41,35 @@ impl<T> IrqSpinLock<T> {
         }
     }
 
+    /// Attempt to acquire the lock without blocking (`QA-017` rule 1: cross-core
+    /// work-stealing `try_lock` on peer `PerCpu.local_runq`).
+    #[inline]
+    pub fn try_lock(&self) -> Option<IrqSpinGuard<'_, T>> {
+        let rflags: u64;
+        unsafe {
+            asm!("pushfq; pop {}; cli", out(reg) rflags);
+        }
+        let irq_was_enabled = (rflags & (1 << 9)) != 0;
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(IrqSpinGuard {
+                lock: self,
+                irq_was_enabled,
+                _not_send: PhantomData,
+            })
+        } else {
+            if irq_was_enabled {
+                unsafe {
+                    asm!("sti", options(nostack));
+                }
+            }
+            None
+        }
+    }
+
     pub fn lock(&self) -> IrqSpinGuard<'_, T> {
         let rflags: u64;
         unsafe {
@@ -56,6 +85,9 @@ impl<T> IrqSpinLock<T> {
                 break;
             }
             while self.locked.load(Ordering::Relaxed) {
+                // Service any pending cross-core TLB shootdown even with IF=0
+                // so spinning on a lock can never deadlock a shootdown initiator (`QA-017`).
+                crate::arch::tlb::service_pending_if_needed();
                 core::hint::spin_loop();
             }
         }

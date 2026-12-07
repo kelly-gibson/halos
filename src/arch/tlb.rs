@@ -1,23 +1,27 @@
-//! Deadlock-free synchronous cross-core TLB shootdown over Local APIC IPIs.
+//! Deadlock-free synchronous targeted cross-core TLB & PCID shootdowns over Local APIC IPIs.
 //!
-//! Uses vector [`apic::IPI_TLB_SHOOTDOWN_VECTOR`] (`0x40`) for synchronous TLB
-//! invalidation across all online cores, and registers the lightweight
-//! [`apic::IPI_WORK_WAKE_VECTOR`] (`0x41`) handler to wake halted APs.
+//! Uses vector [`apic::IPI_TLB_SHOOTDOWN_VECTOR`] (`0x40`) for synchronous targeted
+//! TLB/PCID invalidation strictly to cores present in `SHOOTDOWN_PENDING_MASK`, and
+//! registers [`apic::IPI_WORK_WAKE_VECTOR`] (`0x41`) to wake halted APs.
+//!
+//! # Local Flush Matrix (`QA-015`)
+//! - `pcide && invpcid`: `INVPCID` type `1` (`SINGLE_CONTEXT`) for targeted PCID flushes,
+//!   or type `3` (`ALL_CONTEXTS_EXCLUDING_GLOBALS`) for full flushes.
+//! - `pcide && !invpcid` (`CR4.PGE` guaranteed enabled): toggle `CR4.PGE` off and back on
+//!   under `IrqSavedGuard` to flush all PCIDs safely on CPUs / 2-core TCG lacking `INVPCID`.
+//! - `!pcide`: reload `CR3` (`mov rax, cr3; mov cr3, rax`).
 //!
 //! # Deadlock Avoidance
-//! Because Ring-0 kernel paths (syscalls, `IrqSpinLock` callers, or BSP boot tests)
-//! may invoke [`shootdown_page`] / [`shootdown_all`] with `RFLAGS.IF == 0`, waiting
-//! blindly on a global spinlock with `IF == 0` would deadlock if two cores initiated
-//! shootdowns simultaneously. Instead, each core tracks its last serviced shootdown
-//! generation in `CORE_LAST_GEN[core_id]`, and any core spinning to acquire
-//! `SHOOTDOWN_LOCK` actively polls [`service_pending_if_needed`] (with local `IF`
-//! masked only around the per-core generation check/ack), making concurrent
-//! multi-core shootdowns 100% deadlock-free and idempotent against late/coalesced IPIs.
+//! Any core spinning to acquire `SHOOTDOWN_LOCK` (even with `RFLAGS.IF == 0`) polls
+//! [`service_pending_if_needed`] on every iteration. Target cores atomically test-and-clear
+//! their own bit in `SHOOTDOWN_PENDING_MASK` under `IrqSavedGuard`, guaranteeing exact-once
+//! acks and zero deadlocks under concurrent multi-core shootdowns.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use x86_64::VirtAddr;
 use x86_64::instructions::tlb as x86_tlb;
-use x86_64::structures::idt::InterruptStackFrame;
+use x86_64::registers::control::Cr4;
 
 use crate::arch::IrqSavedGuard;
 use crate::arch::acpi::MAX_CPUS;
@@ -28,31 +32,114 @@ use crate::arch::smp;
 
 const MODE_PAGE: u8 = 0;
 const MODE_ALL: u8 = 1;
+const MODE_PCID: u8 = 2;
+
+const INVPCID_SINGLE_CONTEXT: u64 = 1;
+const INVPCID_ALL_EXCL_GLOBAL: u64 = 3;
+
+#[repr(C, align(16))]
+struct InvpcidDescriptor {
+    pcid: u64,
+    addr: u64,
+}
 
 static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
-static SHOOTDOWN_GEN: AtomicU64 = AtomicU64::new(0);
+static SHOOTDOWN_PENDING_MASK: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_MODE: AtomicU8 = AtomicU8::new(MODE_ALL);
+static SHOOTDOWN_PCID: AtomicU16 = AtomicU16::new(0);
 static SHOOTDOWN_VA: AtomicU64 = AtomicU64::new(0);
-static SHOOTDOWN_ACKS: AtomicUsize = AtomicUsize::new(0);
+static SHOOTDOWN_IPI_COUNT: AtomicU64 = AtomicU64::new(0);
 static SHOOTDOWN_TOTAL_ACKS: AtomicU64 = AtomicU64::new(0);
-static CORE_LAST_GEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 #[inline]
-fn flush_local(mode: u8, va: u64) {
-    if mode == MODE_PAGE {
-        x86_tlb::flush(VirtAddr::new(va));
-    } else {
-        x86_tlb::flush_all();
+fn invpcid_exec(kind: u64, pcid: u16, addr: u64) {
+    let desc = InvpcidDescriptor {
+        pcid: u64::from(pcid),
+        addr,
+    };
+    // SAFETY: Caller verified `security::invpcid_enabled()`. `desc` is 16-byte aligned
+    // on the stack with a valid architectural `kind` (1 or 3) and 12-bit `pcid`.
+    unsafe {
+        asm!(
+            "invpcid {kind}, [{desc}]",
+            kind = in(reg) kind,
+            desc = in(reg) &desc,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
-/// Synchronize a newly booted AP's `CORE_LAST_GEN` with the current global shootdown
-/// generation before it publishes itself online.
+#[inline]
+fn flush_all_pcids_via_pge_toggle() {
+    let _irq = IrqSavedGuard::new();
+    // SAFETY: `CR4.PGE` is guaranteed active whenever `pcide && !invpcid` (`QA-015`).
+    // Clearing and restoring `CR4.PGE` flushes all TLB entries across all PCIDs.
+    unsafe {
+        let cr4 = security::read_cr4_raw();
+        Cr4::write_raw(cr4 & !security::CR4_PGE);
+        Cr4::write_raw(cr4 | security::CR4_PGE);
+    }
+}
+
+#[inline]
+fn reload_cr3_flush() {
+    // SAFETY: Rewriting the current CR3 with bit 63 clear flushes non-global TLB entries.
+    unsafe {
+        asm!(
+            "mov {tmp}, cr3",
+            "mov cr3, {tmp}",
+            tmp = out(reg) _,
+            options(nostack, preserves_flags),
+        );
+    }
+}
+
+#[inline]
+fn flush_local(mode: u8, pcid: u16, va: u64) {
+    match mode {
+        MODE_PAGE => {
+            x86_tlb::flush(VirtAddr::new(va));
+        }
+        MODE_PCID => {
+            if security::pcide_enabled() {
+                if security::invpcid_enabled() {
+                    invpcid_exec(INVPCID_SINGLE_CONTEXT, pcid, 0);
+                } else {
+                    flush_all_pcids_via_pge_toggle();
+                }
+            } else {
+                reload_cr3_flush();
+            }
+        }
+        _ => {
+            if security::pcide_enabled() {
+                if security::invpcid_enabled() {
+                    invpcid_exec(INVPCID_ALL_EXCL_GLOBAL, 0, 0);
+                } else {
+                    flush_all_pcids_via_pge_toggle();
+                }
+            } else {
+                reload_cr3_flush();
+            }
+        }
+    }
+}
+
+/// Synchronize a newly booted AP before it publishes itself online (clear its bit
+/// in `SHOOTDOWN_PENDING_MASK` if any stale bit was ever set).
 pub fn sync_ap_generation(core_id: usize) {
     if core_id < MAX_CPUS {
-        let current = SHOOTDOWN_GEN.load(Ordering::Acquire);
-        CORE_LAST_GEN[core_id].store(current, Ordering::Relaxed);
+        SHOOTDOWN_PENDING_MASK.fetch_and(!(1u64 << core_id), Ordering::Release);
     }
+}
+
+/// Total number of cross-core TLB shootdown IPI batches initiated since boot.
+///
+/// Telemetry counter used to prove `0` IPIs during `ConstructAddressSpace`
+/// (`X86StagingRoot`) and `<= 1` IPI batch on `DestroyProcess` / `unmap_published_range`.
+#[inline]
+pub fn shootdown_ipi_count() -> u64 {
+    SHOOTDOWN_IPI_COUNT.load(Ordering::Acquire)
 }
 
 /// Total remote-core TLB shootdown acknowledgments observed since boot (diagnostic counter).
@@ -61,45 +148,59 @@ pub fn total_shootdown_acks() -> u64 {
     SHOOTDOWN_TOTAL_ACKS.load(Ordering::Acquire)
 }
 
-/// Service any pending cross-core TLB shootdown request targeting this core if it
-/// has not yet been serviced for the current generation.
+/// Service any pending cross-core TLB shootdown request targeting this core.
 ///
 /// Safe to invoke both from the `0x40` IPI handler and inline while spinning with
 /// `IF == 0` (e.g., waiting on `SHOOTDOWN_LOCK` or an SMP join barrier).
 pub fn service_pending_if_needed() {
-    let current_gen = SHOOTDOWN_GEN.load(Ordering::Acquire);
-    if current_gen == 0 {
+    // Fast-path before reading RDTSCP/IA32_TSC_AUX: safe even during early boot
+    // (before `gdt::init`) and zero-overhead when no shootdown is in flight.
+    let pending = SHOOTDOWN_PENDING_MASK.load(Ordering::Acquire);
+    if pending == 0 {
         return;
     }
     let core = gdt::active_core_id();
-    if core >= MAX_CPUS || CORE_LAST_GEN[core].load(Ordering::Relaxed) >= current_gen {
+    if core >= MAX_CPUS || core >= 64 {
+        return;
+    }
+    let bit = 1u64 << core;
+    if (pending & bit) == 0 {
         return;
     }
 
-    // Mask local IRQs across the check-flush-ack sequence so an asynchronous
-    // 0x40 IPI on the same core cannot double-ack the same generation.
+    // Mask local IRQs across check-flush-clear so an asynchronous 0x40 IPI on the
+    // same core cannot double-ack the same shootdown bit.
     let _irq = IrqSavedGuard::new();
-    let gen_now = SHOOTDOWN_GEN.load(Ordering::Acquire);
-    if gen_now != 0 && CORE_LAST_GEN[core].load(Ordering::Relaxed) < gen_now {
-        let mode = SHOOTDOWN_MODE.load(Ordering::Acquire);
-        let va = SHOOTDOWN_VA.load(Ordering::Acquire);
-        flush_local(mode, va);
-        CORE_LAST_GEN[core].store(gen_now, Ordering::Relaxed);
+    if (SHOOTDOWN_PENDING_MASK.load(Ordering::Acquire) & bit) != 0 {
+        let mode = SHOOTDOWN_MODE.load(Ordering::Relaxed);
+        let pcid = SHOOTDOWN_PCID.load(Ordering::Relaxed);
+        let va = SHOOTDOWN_VA.load(Ordering::Relaxed);
+        flush_local(mode, pcid, va);
         SHOOTDOWN_TOTAL_ACKS.fetch_add(1, Ordering::Relaxed);
-        SHOOTDOWN_ACKS.fetch_add(1, Ordering::Release);
+        SHOOTDOWN_PENDING_MASK.fetch_and(!bit, Ordering::Release);
     }
 }
 
-fn execute_shootdown(mode: u8, va: u64) {
-    // Local flush ALWAYS runs on the calling core.
-    flush_local(mode, va);
+/// Execute a synchronous targeted TLB shootdown strictly to `target_mask & online_cpu_mask()`.
+///
+/// - If `local_bit` is in `target_mask`, flushes locally.
+/// - If `remote_mask == 0`, fires **0 IPIs** and returns immediately without acquiring `SHOOTDOWN_LOCK`.
+/// - Otherwise sends **1 batched targeted shootdown** strictly to the APIC IDs in `remote_mask`,
+///   incrementing [`shootdown_ipi_count`] by 1 and spinning until all target bits clear.
+fn execute_targeted_shootdown(mode: u8, pcid: u16, va: u64, target_mask: u64) {
+    let my_core = gdt::active_core_id();
+    let local_bit = if my_core < 64 { 1u64 << my_core } else { 0 };
+    if (target_mask & local_bit) != 0 {
+        flush_local(mode, pcid, va);
+    }
 
-    if smp::online_cpu_count() <= 1 {
+    let remote_mask = target_mask & smp::online_cpu_mask() & !local_bit;
+    if remote_mask == 0 {
         return;
     }
 
     // Acquire SHOOTDOWN_LOCK without deadlocking even if called with IF == 0:
-    // service any in-flight shootdown from another core on every spin iteration.
+    // service any in-flight shootdown targeting this core on every spin iteration.
     let _irq = loop {
         service_pending_if_needed();
         let irq = IrqSavedGuard::new();
@@ -113,26 +214,37 @@ fn execute_shootdown(mode: u8, va: u64) {
         core::hint::spin_loop();
     };
 
-    let online = smp::online_cpu_count();
-    if online > 1 {
-        let my_core = gdt::active_core_id();
-        let mut next_gen = SHOOTDOWN_GEN.load(Ordering::Relaxed).wrapping_add(1);
-        if next_gen == 0 {
-            next_gen = 1;
+    // Recompute against live online_cpu_mask under lock.
+    let mut dispatch_mask = target_mask & smp::online_cpu_mask() & !local_bit;
+    // Strip any bit whose APIC ID is somehow unrecorded (defensive; every online core has one).
+    let mut verified_mask = 0u64;
+    let mut scan = dispatch_mask;
+    while scan != 0 {
+        let cid = scan.trailing_zeros() as usize;
+        scan &= scan - 1;
+        if gdt::apic_id_for_core(cid).is_some() {
+            verified_mask |= 1u64 << cid;
         }
-        if my_core < MAX_CPUS {
-            CORE_LAST_GEN[my_core].store(next_gen, Ordering::Relaxed);
-        }
+    }
+    dispatch_mask = verified_mask;
 
+    if dispatch_mask != 0 {
         SHOOTDOWN_MODE.store(mode, Ordering::Relaxed);
+        SHOOTDOWN_PCID.store(pcid, Ordering::Relaxed);
         SHOOTDOWN_VA.store(va, Ordering::Relaxed);
-        SHOOTDOWN_ACKS.store(0, Ordering::Relaxed);
-        SHOOTDOWN_GEN.store(next_gen, Ordering::Release);
+        SHOOTDOWN_PENDING_MASK.store(dispatch_mask, Ordering::Release);
+        SHOOTDOWN_IPI_COUNT.fetch_add(1, Ordering::Release);
 
-        apic::send_ipi_all_excluding_self(apic::IPI_TLB_SHOOTDOWN_VECTOR);
+        let mut iter = dispatch_mask;
+        while iter != 0 {
+            let cid = iter.trailing_zeros() as usize;
+            iter &= iter - 1;
+            if let Some(apic_id) = gdt::apic_id_for_core(cid) {
+                apic::send_fixed_ipi(apic_id, apic::IPI_TLB_SHOOTDOWN_VECTOR);
+            }
+        }
 
-        let expected = online - 1;
-        while SHOOTDOWN_ACKS.load(Ordering::Acquire) < expected {
+        while SHOOTDOWN_PENDING_MASK.load(Ordering::Acquire) != 0 {
             core::hint::spin_loop();
         }
     }
@@ -140,33 +252,26 @@ fn execute_shootdown(mode: u8, va: u64) {
     SHOOTDOWN_LOCK.store(false, Ordering::Release);
 }
 
+/// Synchronously shoot down a published address-space `pcid` strictly across
+/// `ever_loaded_cpus`:
+/// - **0 local flushes and 0 IPIs** when `ever_loaded_cpus == 0`!
+/// - Local flush iff `local_cpu` is in `ever_loaded_cpus`.
+/// - **At most 1 targeted IPI batch** strictly to `ever_loaded_cpus \ {local_cpu}`.
+pub fn shootdown_pcid_targeted(pcid: u16, ever_loaded_cpus: u64) {
+    if ever_loaded_cpus == 0 {
+        return;
+    }
+    execute_targeted_shootdown(MODE_PCID, pcid, 0, ever_loaded_cpus);
+}
+
 /// Synchronously invalidate a single virtual page `va` across the local core
 /// and every other online CPU core.
 pub fn shootdown_page(va: u64) {
-    execute_shootdown(MODE_PAGE, va);
+    execute_targeted_shootdown(MODE_PAGE, 0, va, smp::online_cpu_mask());
 }
 
-/// Synchronously flush the entire non-global TLB (CR3 reload) across the local
-/// core and every other online CPU core.
+/// Synchronously flush the entire non-global TLB across the local core
+/// and every other online CPU core.
 pub fn shootdown_all() {
-    execute_shootdown(MODE_ALL, 0);
-}
-
-/// IDT handler for [`apic::IPI_TLB_SHOOTDOWN_VECTOR`] (`0x40`).
-pub extern "x86-interrupt" fn tlb_shootdown_ipi_handler(stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    service_pending_if_needed();
-    apic::eoi();
-    if (stack_frame.code_segment.0 & 0x3) == 3 {
-        security::mds_clear_buffers();
-    }
-}
-
-/// IDT handler for [`apic::IPI_WORK_WAKE_VECTOR`] (`0x41`).
-pub extern "x86-interrupt" fn work_wake_ipi_handler(stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    apic::eoi();
-    if (stack_frame.code_segment.0 & 0x3) == 3 {
-        security::mds_clear_buffers();
-    }
+    execute_targeted_shootdown(MODE_ALL, 0, 0, smp::online_cpu_mask());
 }

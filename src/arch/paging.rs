@@ -20,14 +20,14 @@
 use core::arch::asm;
 use core::mem::{align_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
 
-use halos_abi::{FRAME_SIZE, Protection, USER_SPACE_VA_LIMIT, VirtAddr};
+use halos_abi::{FRAME_SIZE, PageRange, Protection, USER_SPACE_VA_LIMIT, VirtAddr};
 use halos_kmem::{
     FRAME_LIST_END, FrameAllocator, FrameMeta, FrameState, OnceInit, OwnedFrameChain,
     OwnedPhysFrame, PhysFrameId,
 };
-use halos_mem::{MemError, PageMapper, USER_VA_MIN};
+use halos_mem::{CacheMode, MemError, PageMapper, USER_VA_MIN};
 use x86_64::PhysAddr;
 use x86_64::VirtAddr as X86VirtAddr;
 use x86_64::instructions::tlb;
@@ -262,14 +262,37 @@ pub fn boot_cr3_phys() -> u64 {
     BOOT_CR3_PHYS.load(Ordering::Acquire)
 }
 
-/// Physical address of the hardware PML4 currently loaded in `CR3`.
+/// Read the raw 64-bit `CR3` register (including PCID bits `[11:0]` when `CR4.PCIDE = 1`).
 #[inline]
-pub fn active_cr3_phys() -> u64 {
-    let (frame, _flags) = Cr3::read();
-    frame.start_address().as_u64()
+pub fn read_cr3_raw() -> u64 {
+    let val: u64;
+    // SAFETY: Reading CR3 in Ring 0 has no memory side effects.
+    unsafe {
+        asm!("mov {}, cr3", out(reg) val, options(nomem, nostack, preserves_flags));
+    }
+    val
 }
 
-/// Load a 4 KiB-aligned PML4 physical address directly into `CR3`.
+/// Write a raw 64-bit value directly to `CR3` (caller is responsible for valid
+/// alignment, PCID `[11:0]`, and bit 63 `NOFLUSH` iff `CR4.PCIDE = 1`).
+///
+/// # Safety
+/// `cr3_val` must reference a valid 4-level PML4 mapping the executing higher-half kernel,
+/// and bit 63 (`NOFLUSH`) / non-zero bits `[11:0]` (`PCID`) may only be set when `CR4.PCIDE = 1`.
+#[inline]
+pub unsafe fn write_cr3_raw(cr3_val: u64) {
+    unsafe {
+        asm!("mov cr3, {}", in(reg) cr3_val, options(nostack, preserves_flags));
+    }
+}
+
+/// Physical address of the hardware PML4 currently loaded in `CR3` (masks off PCID `[11:0]`).
+#[inline]
+pub fn active_cr3_phys() -> u64 {
+    read_cr3_raw() & 0x000F_FFFF_FFFF_F000
+}
+
+/// Load a 4 KiB-aligned PML4 physical address directly into `CR3` with PCID 0 and `NOFLUSH = 0`.
 ///
 /// # Safety
 /// `cr3_phys` must point to a valid 4-level PML4 mapping the executing higher-half kernel.
@@ -280,30 +303,63 @@ pub unsafe fn write_cr3_phys(cr3_phys: u64) {
         0,
         "CR3 physical address must be 4 KiB-aligned with PCID/NOFLUSH bits clear"
     );
-    let frame = X86PhysFrame::containing_address(PhysAddr::new(cr3_phys));
     unsafe {
-        Cr3::write(frame, Cr3Flags::empty());
+        write_cr3_raw(cr3_phys);
     }
 }
 
-/// Convert a [`Protection`] enum into exact x86_64 user leaf PTE flags (structural W^X).
+/// Switch `CR3` back to the master kernel PML4 (`PCID = 0`), setting `NOFLUSH = 1`
+/// when `CR4.PCIDE` is active so kernel higher-half TLB entries stay hot.
 ///
-/// Rejects `Protection::None` fail-closed so `GUARD` pages are never mapped `PRESENT`.
+/// # Safety
+/// `master_pml4_phys` must be the valid finalized master kernel PML4 physical address.
 #[inline]
-pub const fn prot_to_x86_flags(prot: Protection) -> Result<PageTableFlags, MemError> {
-    match prot {
-        Protection::None => Err(MemError::InvalidProtection),
-        Protection::ReadOnly => Ok(PageTableFlags::PRESENT
+pub unsafe fn write_cr3_kernel(master_pml4_phys: u64) {
+    assert_eq!(
+        master_pml4_phys & 0x8000_0000_0000_0FFF,
+        0,
+        "master PML4 physical address must be 4 KiB-aligned"
+    );
+    let val = if crate::arch::security::pcide_enabled() {
+        master_pml4_phys | (1u64 << 63)
+    } else {
+        master_pml4_phys
+    };
+    unsafe {
+        write_cr3_raw(val);
+    }
+}
+
+/// Convert a [`Protection`] + [`CacheMode`] pair into exact x86_64 user leaf PTE flags
+/// (structural W^X). Rejects `Protection::None` fail-closed so `GUARD` pages are never `PRESENT`.
+#[inline]
+pub const fn prot_cache_to_x86_flags(
+    prot: Protection,
+    cache: CacheMode,
+) -> Result<PageTableFlags, MemError> {
+    let base = match prot {
+        Protection::None => return Err(MemError::InvalidProtection),
+        Protection::ReadOnly => PageTableFlags::PRESENT
             .union(PageTableFlags::USER_ACCESSIBLE)
-            .union(PageTableFlags::NO_EXECUTE)),
-        Protection::ReadWrite => Ok(PageTableFlags::PRESENT
+            .union(PageTableFlags::NO_EXECUTE),
+        Protection::ReadWrite => PageTableFlags::PRESENT
             .union(PageTableFlags::WRITABLE)
             .union(PageTableFlags::USER_ACCESSIBLE)
-            .union(PageTableFlags::NO_EXECUTE)),
-        Protection::ReadExecute => {
-            Ok(PageTableFlags::PRESENT.union(PageTableFlags::USER_ACCESSIBLE))
-        }
+            .union(PageTableFlags::NO_EXECUTE),
+        Protection::ReadExecute => PageTableFlags::PRESENT.union(PageTableFlags::USER_ACCESSIBLE),
+    };
+    match cache {
+        CacheMode::WriteBack => Ok(base),
+        CacheMode::StrongUncacheable => Ok(base
+            .union(PageTableFlags::NO_CACHE)
+            .union(PageTableFlags::WRITE_THROUGH)),
     }
+}
+
+/// Convert a [`Protection`] enum into exact x86_64 user leaf PTE flags (`CacheMode::WriteBack`).
+#[inline]
+pub const fn prot_to_x86_flags(prot: Protection) -> Result<PageTableFlags, MemError> {
+    prot_cache_to_x86_flags(prot, CacheMode::WriteBack)
 }
 
 /// Decode x86_64 leaf PTE flags back into [`Protection`], rejecting any W+X state.
@@ -1025,26 +1081,193 @@ pub fn lookup_kernel_pte(va: u64) -> Option<(u64, PageTableFlags)> {
     Some((e1.addr().as_u64(), e1.flags()))
 }
 
-/// Hardware x86_64 4-level page-table root owning a linear 4 KiB PML4 frame plus
-/// an unbounded intrusive [`OwnedFrameChain`] of intermediate PDPT/PD/PT frames
-/// (`FrameState::PageTable`, lifting the legacy `MAX_PT_FRAMES = 64` ceiling).
-#[derive(Debug)]
-pub struct X86PageTableRoot {
-    pml4_frame: OwnedPhysFrame,
-    pt_chain: OwnedFrameChain,
+/// 4096-bit live PCID occupancy bitmap (`QA-015`).
+///
+/// Bit `0` (`PCID_IN_USE[0] & 1`) is permanently reserved `1` for the kernel's
+/// `master_pml4` (`PCID = 0`). User `X86PublishedRoot`s dynamically claim bits
+/// `1..=4095` via [`alloc_pcid`] and release them in [`release_pcid`] strictly
+/// AFTER `destroy_published_root`'s synchronous `ever_loaded_cpus` shootdown barrier.
+const fn init_pcid_bitmap() -> [AtomicU64; 64] {
+    let mut arr = [const { AtomicU64::new(0) }; 64];
+    arr[0] = AtomicU64::new(1);
+    arr
 }
 
-impl X86PageTableRoot {
+static PCID_IN_USE: [AtomicU64; 64] = init_pcid_bitmap();
+static PCID_CURSOR: AtomicU16 = AtomicU16::new(1);
+static PCID_GEN: AtomicU64 = AtomicU64::new(1);
+
+const MAX_USER_PCID: u16 = 4095;
+
+/// Allocate a live, globally unique user PCID (`1..=4095`) and its monotonic
+/// `pcid_gen`, wrapping past `4095` by bumping `PCID_GEN` (`QA-015`).
+fn alloc_pcid() -> Option<(u16, u64)> {
+    let start = PCID_CURSOR.load(Ordering::Relaxed).clamp(1, MAX_USER_PCID);
+    let mut cand = start;
+    for _ in 0..MAX_USER_PCID {
+        let word = (cand as usize) / 64;
+        let bit = 1u64 << ((cand as usize) % 64);
+        let prev = PCID_IN_USE[word].fetch_or(bit, Ordering::Acquire);
+        if (prev & bit) == 0 {
+            let next = if cand >= MAX_USER_PCID {
+                PCID_GEN.fetch_add(1, Ordering::AcqRel);
+                1
+            } else {
+                cand + 1
+            };
+            PCID_CURSOR.store(next, Ordering::Relaxed);
+            let pcid_gen = PCID_GEN.load(Ordering::Acquire);
+            return Some((cand, pcid_gen));
+        }
+        cand = if cand >= MAX_USER_PCID { 1 } else { cand + 1 };
+    }
+    None
+}
+
+/// Release a previously allocated user PCID (`1..=4095`) strictly AFTER its
+/// synchronous cross-core shootdown barrier has completed (`QA-015`).
+fn release_pcid(pcid: u16) {
+    assert!(
+        (1..=MAX_USER_PCID).contains(&pcid),
+        "attempted to release reserved/invalid PCID {pcid}"
+    );
+    let word = (pcid as usize) / 64;
+    let bit = 1u64 << ((pcid as usize) % 64);
+    let prev = PCID_IN_USE[word].fetch_and(!bit, Ordering::Release);
+    assert!(
+        (prev & bit) != 0,
+        "double release of PCID {pcid}"
+    );
+}
+
+/// Unpublished Ring-0 x86_64 4-level page-table root used strictly during
+/// `ConstructAddressSpace` (**0 `CR3` loads, 0 `INVLPG`, 0 IPIs**; `QA-011`).
+#[derive(Debug)]
+pub struct X86StagingRoot {
+    pml4_frame: OwnedPhysFrame,
+    pt_head: OwnedFrameChain,
+    pt_frame_count: u32,
+}
+
+impl X86StagingRoot {
+    /// Physical address of the unpublished PML4 frame.
+    #[inline]
+    pub const fn pml4_phys(&self) -> u64 {
+        self.pml4_frame.phys_addr()
+    }
+
+    /// Total page-table frames owned by this staging root (PML4 + all intermediate PDPT/PD/PT).
+    #[inline]
+    pub const fn pt_frame_count(&self) -> u32 {
+        self.pt_frame_count
+    }
+
+    /// Number of intermediate page-table frames (PDPT + PD + PT) owned by this staging root.
+    #[inline]
+    pub const fn intermediate_frame_count(&self) -> usize {
+        self.pt_head.len() as usize
+    }
+}
+
+/// Published Ring-0 x86_64 4-level page-table root carrying its live `(pcid, pcid_gen)`,
+/// `ever_loaded_cpus` / `active_cpus` bitmasks, and owned page-table frames (`QA-011`, `QA-015`).
+#[derive(Debug)]
+pub struct X86PublishedRoot {
+    pcid: u16,
+    pcid_gen: u64,
+    ever_loaded_cpus: AtomicU64,
+    active_cpus: AtomicU64,
+    pml4_frame: OwnedPhysFrame,
+    pt_head: OwnedFrameChain,
+    pt_frame_count: u32,
+}
+
+impl X86PublishedRoot {
     /// Physical address of the hardware PML4 frame suitable for writing into `CR3`.
     #[inline]
     pub const fn pml4_phys(&self) -> u64 {
         self.pml4_frame.phys_addr()
     }
 
+    /// Live user PCID (`1..=4095`) allocated for this published address space.
+    #[inline]
+    pub const fn pcid(&self) -> u16 {
+        self.pcid
+    }
+
+    /// Monotonic PCID generation assigned at `publish_root` time.
+    #[inline]
+    pub const fn pcid_gen(&self) -> u64 {
+        self.pcid_gen
+    }
+
+    /// Bitmask of logical cores that have ever loaded this root into `CR3`.
+    #[inline]
+    pub fn ever_loaded_cpus(&self) -> u64 {
+        self.ever_loaded_cpus.load(Ordering::Acquire)
+    }
+
+    /// Bitmask of logical cores currently executing with this root loaded in `CR3`.
+    #[inline]
+    pub fn active_cpus(&self) -> u64 {
+        self.active_cpus.load(Ordering::Acquire)
+    }
+
+    /// Total page-table frames owned by this root (PML4 + all intermediate PDPT/PD/PT).
+    #[inline]
+    pub const fn pt_frame_count(&self) -> u32 {
+        self.pt_frame_count
+    }
+
     /// Number of intermediate page-table frames (PDPT + PD + PT) owned by this root.
     #[inline]
     pub const fn intermediate_frame_count(&self) -> usize {
-        self.pt_chain.len() as usize
+        self.pt_head.len() as usize
+    }
+
+    /// Activate this published root in hardware `CR3` on logical core `core_id` (`QA-015`).
+    ///
+    /// Strictly `SeqCst`-sets `active_cpus` and `ever_loaded_cpus` BEFORE writing `CR3`.
+    /// When `CR4.PCIDE` is active, uses `NOFLUSH = 0` on the core's first entry into this
+    /// root (`(prev_ever & bit) == 0`) to guarantee zero stale PCID TLB entries, and
+    /// `NOFLUSH = 1` on all subsequent switches on that core.
+    ///
+    /// # Safety
+    /// Caller must be executing on logical core `core_id` and must pair every enter with
+    /// [`Self::leave_published_root`] before this root can be destroyed.
+    #[inline]
+    pub unsafe fn enter_published_root(&self, core_id: usize) {
+        assert!(core_id < 64, "core_id {core_id} out of 64-bit CPU mask bounds");
+        let bit = 1u64 << core_id;
+        self.active_cpus.fetch_or(bit, Ordering::SeqCst);
+        let prev_ever = self.ever_loaded_cpus.fetch_or(bit, Ordering::SeqCst);
+        let first_entry_on_core = (prev_ever & bit) == 0;
+        let cr3_val = if crate::arch::security::pcide_enabled() {
+            let noflush = if first_entry_on_core { 0 } else { 1u64 << 63 };
+            self.pml4_phys() | u64::from(self.pcid) | noflush
+        } else {
+            self.pml4_phys()
+        };
+        unsafe {
+            write_cr3_raw(cr3_val);
+        }
+    }
+
+    /// Deactivate this published root on logical core `core_id` by switching `CR3` back
+    /// to `master_pml4` BEFORE `Release`-clearing `active_cpus` (`QA-011`, `QA-015`).
+    ///
+    /// # Safety
+    /// Caller must be executing on logical core `core_id`.
+    #[inline]
+    pub unsafe fn leave_published_root(&self, core_id: usize) {
+        assert!(core_id < 64, "core_id {core_id} out of 64-bit CPU mask bounds");
+        let master = boot_cr3_phys();
+        assert!(master != 0, "master kernel PML4 must be initialized");
+        unsafe {
+            write_cr3_kernel(master);
+        }
+        self.active_cpus
+            .fetch_and(!(1u64 << core_id), Ordering::Release);
     }
 }
 
@@ -1105,10 +1328,11 @@ impl X86PageMapper {
     }
 
     /// Walk or allocate an intermediate user page-table level, prepending new
-    /// frames into `root.pt_chain` with zero fixed frame cap.
-    fn get_or_create_next_table(
+    /// frames into `pt_head` and incrementing `pt_frame_count`.
+    fn get_or_create_next_table_raw(
         &self,
-        root: &mut X86PageTableRoot,
+        pt_head: &mut OwnedFrameChain,
+        pt_frame_count: &mut u32,
         table_phys: u64,
         index: usize,
     ) -> Result<u64, MemError> {
@@ -1117,8 +1341,8 @@ impl X86PageMapper {
         if entry.is_unused() {
             let child_frame = self.alloc_zeroed_table_frame()?;
             let child_phys = child_frame.phys_addr();
-            self.frame_alloc
-                .link_frame_chain(&mut root.pt_chain, child_frame, 0);
+            self.frame_alloc.link_frame_chain(pt_head, child_frame, 0);
+            *pt_frame_count = pt_frame_count.saturating_add(1);
             entry.set_addr(
                 PhysAddr::new(child_phys),
                 PageTableFlags::PRESENT
@@ -1135,12 +1359,9 @@ impl X86PageMapper {
     }
 
     /// Read-only walk to the leaf PT physical address + P1 index, if all levels exist.
-    fn walk_to_leaf_pt(
-        root: &X86PageTableRoot,
-        virt: VirtAddr,
-    ) -> Result<Option<(u64, usize)>, MemError> {
+    fn walk_to_leaf_pt_raw(pml4_phys: u64, virt: VirtAddr) -> Result<Option<(u64, usize)>, MemError> {
         let (p4, p3, p2, p1) = Self::table_indices(virt)?;
-        let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(root.pml4_phys()) };
+        let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(pml4_phys) };
         let e4 = &pml4[p4];
         if e4.is_unused() || e4.flags().contains(PageTableFlags::HUGE_PAGE) {
             return Ok(None);
@@ -1158,161 +1379,8 @@ impl X86PageMapper {
         Ok(Some((e2.addr().as_u64(), p1)))
     }
 
-    /// Map a 4 KiB physical PCIe/MMIO BAR page into a Ring-3 process's isolated
-    /// `X86PageTableRoot` with strong-uncacheable user flags:
-    /// `PRESENT | WRITABLE | USER_ACCESSIBLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH`.
-    ///
-    /// Device MMIO physical addresses lie outside RAM `FrameAllocator` bounds and
-    /// MUST be unmapped via [`Self::unmap_user_mmio_page`] (never freed to `FrameAllocator`).
-    pub fn map_user_mmio_page(
-        &mut self,
-        root: &mut X86PageTableRoot,
-        virt: VirtAddr,
-        phys_addr: u64,
-    ) -> Result<(), MemError> {
-        if !phys_addr.is_multiple_of(FRAME_SIZE as u64) {
-            return Err(MemError::UnalignedAddress(virt));
-        }
-        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
-        let pdpt_phys = self.get_or_create_next_table(root, root.pml4_phys(), p4)?;
-        let pd_phys = self.get_or_create_next_table(root, pdpt_phys, p3)?;
-        let pt_phys = self.get_or_create_next_table(root, pd_phys, p2)?;
-
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
-        if !pt[p1].is_unused() {
-            return Err(MemError::AlreadyMapped(virt));
-        }
-
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::USER_ACCESSIBLE
-            | PageTableFlags::NO_EXECUTE
-            | PageTableFlags::NO_CACHE
-            | PageTableFlags::WRITE_THROUGH;
-        pt[p1].set_addr(PhysAddr::new(phys_addr), flags);
-        if active_cr3_phys() == root.pml4_phys() {
-            tlb::flush(X86VirtAddr::new(virt.0 as u64));
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn shootdown_root_page(root: &X86PageTableRoot, virt: VirtAddr) {
-        if crate::arch::smp::online_cpu_count() > 1 || active_cr3_phys() == root.pml4_phys() {
-            crate::arch::tlb::shootdown_page(virt.0 as u64);
-        }
-    }
-
-    /// Unmap a user MMIO BAR page from `root` with synchronous cross-core TLB
-    /// shootdown, without returning a `PhysFrameId` (device BARs are never RAM frames).
-    pub fn unmap_user_mmio_page(
-        &mut self,
-        root: &mut X86PageTableRoot,
-        virt: VirtAddr,
-    ) -> Result<bool, MemError> {
-        let Some((pt_phys, p1)) = Self::walk_to_leaf_pt(root, virt)? else {
-            return Ok(false);
-        };
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
-        if pt[p1].is_unused() {
-            return Ok(false);
-        }
-        pt[p1].set_unused();
-        Self::shootdown_root_page(root, virt);
-        Ok(true)
-    }
-}
-
-impl PageMapper for X86PageMapper {
-    type Root = X86PageTableRoot;
-
-    fn create_root(&mut self) -> Result<Self::Root, MemError> {
-        let pml4_frame = self.alloc_zeroed_table_frame()?;
-        let pml4_phys = pml4_frame.phys_addr();
-
-        let master_phys = boot_cr3_phys();
-        assert!(
-            master_phys != 0,
-            "master kernel PML4 must be initialized before create_root"
-        );
-        let master_pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(master_phys) };
-        let new_pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pml4_phys) };
-        // Clone ONLY higher-half supervisor kernel entries PML4[256..512];
-        // PML4[0..256] stay 100% empty for Ring-3 user space.
-        for idx in 256..512 {
-            new_pml4[idx] = master_pml4[idx].clone();
-        }
-
-        Ok(X86PageTableRoot {
-            pml4_frame,
-            pt_chain: OwnedFrameChain::empty(FrameState::PageTable),
-        })
-    }
-
-    fn destroy_root(&mut self, root: Self::Root) {
-        assert_ne!(
-            active_cr3_phys(),
-            root.pml4_phys(),
-            "cannot destroy active CR3"
-        );
-        // Synchronously shoot down any stale paging-structure / TLB entries across
-        // all online cores BEFORE freeing intermediate PT frames and the PML4 frame.
-        crate::arch::tlb::shootdown_all();
-        // Free every intermediate PDPT/PD/PT frame in O(N) via intrusive FrameMeta chain.
-        self.frame_alloc
-            .free_frame_chain(root.pt_chain, FrameState::PageTable);
-        // Free the PML4 frame itself.
-        self.frame_alloc
-            .free_frame(root.pml4_frame, FrameState::PageTable);
-    }
-
-    fn map_page(
-        &mut self,
-        root: &mut Self::Root,
-        virt: VirtAddr,
-        frame: PhysFrameId,
-        prot: Protection,
-    ) -> Result<(), MemError> {
-        let flags = prot_to_x86_flags(prot)?;
-        let frame_phys = self.validate_frame(frame)?;
-        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
-
-        let pdpt_phys = self.get_or_create_next_table(root, root.pml4_phys(), p4)?;
-        let pd_phys = self.get_or_create_next_table(root, pdpt_phys, p3)?;
-        let pt_phys = self.get_or_create_next_table(root, pd_phys, p2)?;
-
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
-        if !pt[p1].is_unused() {
-            return Err(MemError::AlreadyMapped(virt));
-        }
-
-        pt[p1].set_addr(PhysAddr::new(frame_phys), flags);
-        if active_cr3_phys() == root.pml4_phys() {
-            tlb::flush(X86VirtAddr::new(virt.0 as u64));
-        }
-        Ok(())
-    }
-
-    fn unmap_page(
-        &mut self,
-        root: &mut Self::Root,
-        virt: VirtAddr,
-    ) -> Result<Option<PhysFrameId>, MemError> {
-        let Some((pt_phys, p1)) = Self::walk_to_leaf_pt(root, virt)? else {
-            return Ok(None);
-        };
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
-        if pt[p1].is_unused() {
-            return Ok(None);
-        }
-        let prev_phys = pt[p1].addr().as_u64();
-        pt[p1].set_unused();
-        Self::shootdown_root_page(root, virt);
-        Ok(Some(PhysFrameId(prev_phys / (FRAME_SIZE as u64))))
-    }
-
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
-        let (pt_phys, p1) = Self::walk_to_leaf_pt(root, virt).ok()??;
+    fn lookup_raw(pml4_phys: u64, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+        let (pt_phys, p1) = Self::walk_to_leaf_pt_raw(pml4_phys, virt).ok()??;
         let pt = unsafe { &*phys_to_const_ptr::<PageTable>(pt_phys) };
         let entry = &pt[p1];
         if entry.is_unused() {
@@ -1323,6 +1391,343 @@ impl PageMapper for X86PageMapper {
             PhysFrameId(entry.addr().as_u64() / (FRAME_SIZE as u64)),
             prot,
         ))
+    }
+
+    fn pt_frames_needed_raw(pml4_phys: u64, virt: VirtAddr) -> u32 {
+        let Ok((p4, p3, p2, _p1)) = Self::table_indices(virt) else {
+            return 0;
+        };
+        let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(pml4_phys) };
+        let e4 = &pml4[p4];
+        if e4.is_unused() {
+            return 3;
+        }
+        if e4.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return 0;
+        }
+        let pdpt = unsafe { &*phys_to_const_ptr::<PageTable>(e4.addr().as_u64()) };
+        let e3 = &pdpt[p3];
+        if e3.is_unused() {
+            return 2;
+        }
+        if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+            return 0;
+        }
+        let pd = unsafe { &*phys_to_const_ptr::<PageTable>(e3.addr().as_u64()) };
+        let e2 = &pd[p2];
+        if e2.is_unused() {
+            return 1;
+        }
+        0
+    }
+
+    /// Map a 4 KiB physical PCIe/MMIO BAR page into a published Ring-3 address space
+    /// with strong-uncacheable user flags (`NOT PRESENT -> PRESENT`, **0 IPIs**).
+    ///
+    /// Device MMIO physical addresses lie outside RAM `FrameAllocator` bounds and
+    /// are unmapped cleanly via [`PageMapper::unmap_published_range`] (never freed to `FrameAllocator`).
+    pub fn map_user_mmio_page(
+        &mut self,
+        root: &mut X86PublishedRoot,
+        virt: VirtAddr,
+        phys_addr: u64,
+    ) -> Result<(), MemError> {
+        if !phys_addr.is_multiple_of(FRAME_SIZE as u64) {
+            return Err(MemError::UnalignedAddress(virt));
+        }
+        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
+        let pml4_phys = root.pml4_phys();
+        let pdpt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pml4_phys,
+            p4,
+        )?;
+        let pd_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pdpt_phys,
+            p3,
+        )?;
+        let pt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pd_phys,
+            p2,
+        )?;
+
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        if !pt[p1].is_unused() {
+            return Err(MemError::AlreadyMapped(virt));
+        }
+
+        let flags = prot_cache_to_x86_flags(Protection::ReadWrite, CacheMode::StrongUncacheable)?;
+        pt[p1].set_addr(PhysAddr::new(phys_addr), flags);
+        fence(Ordering::Release);
+        Ok(())
+    }
+    /// Clear leaf PTEs for `range` in `root` WITHOUT firing a TLB shootdown IPI,
+    /// returning `Some((pcid, ever_loaded_cpus))` if any PTE was cleared so the caller
+    /// can execute `tlb::shootdown_pcid_targeted(pcid, ever)` strictly OUTSIDE
+    /// `KERNEL_STATE` (`SIMPLIFY-1` / `QA-017`).
+    pub fn unmap_published_range_deferred(
+        &mut self,
+        root: &mut X86PublishedRoot,
+        range: PageRange,
+    ) -> Result<Option<(u16, u64)>, MemError> {
+        let page_count = range.page_count();
+        if page_count == 0 {
+            return Ok(None);
+        }
+        let start = range.start.as_usize();
+        let end = range.end().as_usize();
+        if start < USER_VA_MIN || end > USER_SPACE_VA_LIMIT {
+            return Err(MemError::InvalidVirtualAddress(start as u64));
+        }
+
+        let mut unmapped = 0u32;
+        for i in 0..page_count {
+            let va = VirtAddr(start + i * FRAME_SIZE);
+            if let Some((pt_phys, p1)) = Self::walk_to_leaf_pt_raw(root.pml4_phys(), va)? {
+                let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+                if !pt[p1].is_unused() {
+                    pt[p1].set_unused();
+                    unmapped = unmapped.saturating_add(1);
+                }
+            }
+        }
+
+        if unmapped > 0 {
+            let ever = root.ever_loaded_cpus.load(Ordering::Acquire);
+            Ok(Some((root.pcid, ever)))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl PageMapper for X86PageMapper {
+    type StagingRoot = X86StagingRoot;
+    type PublishedRoot = X86PublishedRoot;
+
+    fn create_staging_root(&mut self) -> Result<Self::StagingRoot, MemError> {
+        let pml4_frame = self.alloc_zeroed_table_frame()?;
+        let pml4_phys = pml4_frame.phys_addr();
+
+        let master_phys = boot_cr3_phys();
+        assert!(
+            master_phys != 0,
+            "master kernel PML4 must be initialized before create_staging_root"
+        );
+        let master_pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(master_phys) };
+        let new_pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pml4_phys) };
+        // Clone ONLY higher-half supervisor kernel entries PML4[256..512]
+        // (PML4[384] MMIO & PML4[416] KSTACK PDPTs are already pre-populated in master_pml4);
+        // PML4[0..256] stay 100% empty for Ring-3 user space.
+        for idx in 256..512 {
+            new_pml4[idx] = master_pml4[idx].clone();
+        }
+
+        Ok(X86StagingRoot {
+            pml4_frame,
+            pt_head: OwnedFrameChain::empty(FrameState::PageTable),
+            pt_frame_count: 1,
+        })
+    }
+
+    fn map_staging_page(
+        &mut self,
+        root: &mut Self::StagingRoot,
+        virt: VirtAddr,
+        frame: PhysFrameId,
+        prot: Protection,
+        cache: CacheMode,
+    ) -> Result<(), MemError> {
+        let flags = prot_cache_to_x86_flags(prot, cache)?;
+        let frame_phys = self.validate_frame(frame)?;
+        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
+        let pml4_phys = root.pml4_phys();
+
+        let pdpt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pml4_phys,
+            p4,
+        )?;
+        let pd_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pdpt_phys,
+            p3,
+        )?;
+        let pt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pd_phys,
+            p2,
+        )?;
+
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        if !pt[p1].is_unused() {
+            return Err(MemError::AlreadyMapped(virt));
+        }
+
+        // Unpublished staging root: 0 INVLPG, 0 IPIs!
+        pt[p1].set_addr(PhysAddr::new(frame_phys), flags);
+        Ok(())
+    }
+
+    fn lookup_staging(
+        &self,
+        root: &Self::StagingRoot,
+        virt: VirtAddr,
+    ) -> Option<(PhysFrameId, Protection)> {
+        Self::lookup_raw(root.pml4_phys(), virt)
+    }
+
+    fn destroy_staging_root(&mut self, root: Self::StagingRoot) {
+        // Unpublished staging root was NEVER loaded into any CR3: 0 INVLPG, 0 IPIs!
+        self.frame_alloc
+            .free_frame_chain(root.pt_head, FrameState::PageTable);
+        self.frame_alloc
+            .free_frame(root.pml4_frame, FrameState::PageTable);
+    }
+
+    fn publish_root(
+        &mut self,
+        staging: Self::StagingRoot,
+    ) -> Result<Self::PublishedRoot, (MemError, Self::StagingRoot)> {
+        // Guarantee all prior PHYS_MAP_BASE payload and PTE writes are globally visible
+        // before any CPU core can load this root into CR3.
+        fence(Ordering::Release);
+
+        let Some((pcid, pcid_gen)) = alloc_pcid() else {
+            return Err((MemError::MapperCapacityExceeded, staging));
+        };
+
+        Ok(X86PublishedRoot {
+            pcid,
+            pcid_gen,
+            ever_loaded_cpus: AtomicU64::new(0),
+            active_cpus: AtomicU64::new(0),
+            pml4_frame: staging.pml4_frame,
+            pt_head: staging.pt_head,
+            pt_frame_count: staging.pt_frame_count,
+        })
+    }
+
+    fn map_published_page(
+        &mut self,
+        root: &mut Self::PublishedRoot,
+        virt: VirtAddr,
+        frame: PhysFrameId,
+        prot: Protection,
+        cache: CacheMode,
+    ) -> Result<(), MemError> {
+        let flags = prot_cache_to_x86_flags(prot, cache)?;
+        let frame_phys = self.validate_frame(frame)?;
+        let (p4, p3, p2, p1) = Self::table_indices(virt)?;
+        let pml4_phys = root.pml4_phys();
+
+        let pdpt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pml4_phys,
+            p4,
+        )?;
+        let pd_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pdpt_phys,
+            p3,
+        )?;
+        let pt_phys = self.get_or_create_next_table_raw(
+            &mut root.pt_head,
+            &mut root.pt_frame_count,
+            pd_phys,
+            p2,
+        )?;
+
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        if !pt[p1].is_unused() {
+            return Err(MemError::AlreadyMapped(virt));
+        }
+
+        // NOT PRESENT -> PRESENT transition requires 0 shootdown IPIs on x86_64.
+        pt[p1].set_addr(PhysAddr::new(frame_phys), flags);
+        fence(Ordering::Release);
+        Ok(())
+    }
+
+    fn unmap_published_range(
+        &mut self,
+        root: &mut Self::PublishedRoot,
+        range: PageRange,
+    ) -> Result<u32, MemError> {
+        let page_count = range.page_count();
+        if page_count == 0 {
+            return Ok(0);
+        }
+        let start = range.start.as_usize();
+        let end = range.end().as_usize();
+        if start < USER_VA_MIN || end > USER_SPACE_VA_LIMIT {
+            return Err(MemError::InvalidVirtualAddress(start as u64));
+        }
+
+        let mut unmapped = 0u32;
+        for i in 0..page_count {
+            let va = VirtAddr(start + i * FRAME_SIZE);
+            if let Some((pt_phys, p1)) = Self::walk_to_leaf_pt_raw(root.pml4_phys(), va)? {
+                let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+                if !pt[p1].is_unused() {
+                    pt[p1].set_unused();
+                    unmapped = unmapped.saturating_add(1);
+                }
+            }
+        }
+
+        if unmapped > 0 {
+            let ever = root.ever_loaded_cpus.load(Ordering::Acquire);
+            crate::arch::tlb::shootdown_pcid_targeted(root.pcid, ever);
+        }
+        Ok(unmapped)
+    }
+
+    fn lookup_published(
+        &self,
+        root: &Self::PublishedRoot,
+        virt: VirtAddr,
+    ) -> Option<(PhysFrameId, Protection)> {
+        Self::lookup_raw(root.pml4_phys(), virt)
+    }
+
+    fn destroy_published_root(&mut self, root: Self::PublishedRoot) {
+        assert_eq!(
+            root.active_cpus.load(Ordering::Acquire),
+            0,
+            "cannot destroy X86PublishedRoot while active on any CPU (active_cpus={:#x})",
+            root.active_cpus.load(Ordering::Acquire)
+        );
+        assert_ne!(
+            active_cr3_phys(),
+            root.pml4_phys(),
+            "cannot destroy active CR3"
+        );
+
+        // At most 1 batched targeted shootdown strictly to ever_loaded_cpus \ {local_cpu}
+        // (and 0 flushes / 0 IPIs if ever_loaded_cpus == 0!).
+        let ever = root.ever_loaded_cpus.load(Ordering::Acquire);
+        crate::arch::tlb::shootdown_pcid_targeted(root.pcid, ever);
+
+        // Free intermediate PDPT/PD/PT frames + PML4 frame strictly BEFORE releasing PCID
+        // and before caller frees UserRam frames back to FrameAllocator.
+        self.frame_alloc
+            .free_frame_chain(root.pt_head, FrameState::PageTable);
+        self.frame_alloc
+            .free_frame(root.pml4_frame, FrameState::PageTable);
+
+        // Release PCID strictly AFTER synchronous shootdown barrier completes (`QA-015`).
+        release_pcid(root.pcid);
     }
 
     fn write_frame(
@@ -1383,36 +1788,58 @@ impl PageMapper for X86PageMapper {
         Ok(())
     }
 
-    #[inline]
-    fn root_frame_count(&self, root: &Self::Root) -> u32 {
-        1u32.saturating_add(root.intermediate_frame_count() as u32)
+    fn copy_frame_to_frame(
+        &mut self,
+        src: PhysFrameId,
+        src_off: usize,
+        dst: PhysFrameId,
+        dst_off: usize,
+        len: usize,
+    ) -> Result<(), MemError> {
+        let src_phys = self.validate_frame(src)?;
+        let dst_phys = self.validate_frame(dst)?;
+        let src_end = src_off
+            .checked_add(len)
+            .ok_or(MemError::FrameOffsetOutOfBounds)?;
+        let dst_end = dst_off
+            .checked_add(len)
+            .ok_or(MemError::FrameOffsetOutOfBounds)?;
+        if src_end > FRAME_SIZE || dst_end > FRAME_SIZE {
+            return Err(MemError::FrameOffsetOutOfBounds);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        // Direct PHYS_MAP_BASE copy: 0 CR3 switches, 0 STAC/CLAC!
+        unsafe {
+            let src_ptr = phys_to_const_ptr::<u8>(src_phys + src_off as u64);
+            let dst_ptr = phys_to_mut_ptr::<u8>(dst_phys + dst_off as u64);
+            if src == dst {
+                ptr::copy(src_ptr, dst_ptr, len);
+            } else {
+                ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
+            }
+        }
+        Ok(())
     }
 
-    fn pt_frames_for_page(&self, root: &Self::Root, virt: VirtAddr) -> u32 {
-        let Ok((p4, p3, p2, _p1)) = Self::table_indices(virt) else {
-            return 0;
-        };
-        let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(root.pml4_phys()) };
-        let e4 = &pml4[p4];
-        if e4.is_unused() {
-            return 3;
-        }
-        if e4.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return 0;
-        }
-        let pdpt = unsafe { &*phys_to_const_ptr::<PageTable>(e4.addr().as_u64()) };
-        let e3 = &pdpt[p3];
-        if e3.is_unused() {
-            return 2;
-        }
-        if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
-            return 0;
-        }
-        let pd = unsafe { &*phys_to_const_ptr::<PageTable>(e3.addr().as_u64()) };
-        let e2 = &pd[p2];
-        if e2.is_unused() {
-            return 1;
-        }
-        0
+    #[inline]
+    fn staging_root_frame_count(&self, root: &Self::StagingRoot) -> u32 {
+        root.pt_frame_count
+    }
+
+    #[inline]
+    fn pt_frames_for_staging_page(&self, root: &Self::StagingRoot, virt: VirtAddr) -> u32 {
+        Self::pt_frames_needed_raw(root.pml4_phys(), virt)
+    }
+
+    #[inline]
+    fn published_root_frame_count(&self, root: &Self::PublishedRoot) -> u32 {
+        root.pt_frame_count
+    }
+
+    #[inline]
+    fn pt_frames_for_published_page(&self, root: &Self::PublishedRoot, virt: VirtAddr) -> u32 {
+        Self::pt_frames_needed_raw(root.pml4_phys(), virt)
     }
 }

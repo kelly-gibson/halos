@@ -1,39 +1,32 @@
-//! x86_64 Interrupt Descriptor Table (IDT) and hardware fault-to-`FaultNotification` bridge.
+//! Unified x86_64 Interrupt Descriptor Table (IDT) with CPL-aware `SWAPGS`,
+//! canonical [`TrapFrame`] dispatch, and zero single-core `ARMED_CTX` / `LAST_FAULT`
+//! globals (`HALOS-DESIGN-OVERVIEW §3.2`, `ARCH-QA-LOG QA-017`).
 //!
-//! Implements `SENTINEL-SPEC v0.5.0 §6.2–§6.3`:
-//! - `#PF` (Page Fault, vector 14)       -> `FaultKind::PageFault` (records CR2)
-//! - `#UD` (Invalid Opcode, vector 6)    -> `FaultKind::IllegalInstruction`
-//! - `#GP` (General Protection, vec 13)  -> `FaultKind::CapabilityViolation`
-//! - `#DF` (Double Fault, vector 8)      -> dedicated IST1 stack, fatal panic
-//!
-//! When an active process execution context is armed via [`arm_exec_context`],
-//! any hardware exception immediately stops the offending context, emits an
-//! exact-once [`FaultNotification`] into the registered kernel fault sink
-//! (and directly into [`halos_ipc::KernelRuntime`] when attached), restores the
-//! boot `CR3`, and redirects `IRETQ` cleanly to the kernel's Ring-0 recovery
-//! landing pad.
+//! Every exception, LAPIC timer (`0x20`), TLB shootdown IPI (`0x40`), and work-wake
+//! IPI (`0x41`) pushes the exact 176-byte [`TrapFrame`], tests `(saved_cs & 3) == 3`
+//! before executing `swapgs` on both entry and exit, and routes through
+//! [`halos_trap_entry`]. `#DF` (vector 8) runs on each CPU's dedicated `IST1` stack.
 
-use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use halos_abi::{DomainId, Epoch, FaultKind, FaultNotification, ProcessId};
+use core::arch::{asm, global_asm};
+use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
+use halos_abi::{FaultKind, FaultNotification};
 use lazy_static::lazy_static;
 use x86_64::VirtAddr;
-use x86_64::registers::control::{Cr2, Cr3, Cr3Flags};
-use x86_64::registers::rflags::RFlags;
-use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, PageFaultErrorCode};
-use x86_64::structures::paging::PhysFrame as X86PhysFrame;
-use x86_64::PhysAddr;
+use x86_64::registers::control::Cr2;
+use x86_64::structures::idt::{Entry, HandlerFunc, InterruptDescriptorTable};
 
 use crate::arch::apic;
-use crate::arch::context;
-use crate::arch::gdt::{DOUBLE_FAULT_IST_INDEX, KERNEL_CS_RAW, KERNEL_SS_RAW};
-use crate::arch::security;
+use crate::arch::context::{
+    FORBIDDEN_USER_RFLAGS_MASK, TRAP_VECTOR_SYSCALL, TrapFrame, USER_PREEMPT_RFLAGS,
+};
+use crate::arch::gdt::DOUBLE_FAULT_IST_INDEX;
+use crate::arch::percpu;
 use crate::arch::tlb;
-use crate::arch::uaccess;
-use crate::serial::{IrqSpinLock, serial_panic_write};
+use crate::serial::serial_panic_write;
 use crate::{QemuExitCode, exit_qemu};
 
-/// Last hardware fault observed by the IDT bridge, including x86_64 diagnostic metadata.
+/// Diagnostic hardware fault record captured when Ring 3 triggers an architectural exception.
 #[derive(Copy, Clone, Debug)]
 pub struct HardwareFaultRecord {
     pub notification: FaultNotification,
@@ -42,30 +35,9 @@ pub struct HardwareFaultRecord {
     pub from_ring3: bool,
 }
 
-/// Armed execution context for the currently running process on this core.
-#[derive(Copy, Clone, Debug)]
-pub struct ArmedExecContext {
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub domain: Option<DomainId>,
-    /// Ring-0 recovery RIP to redirect `IRETQ` to on fault (stops offending process immediately).
-    pub recover_rip: u64,
-    /// Ring-0 recovery RSP paired with `recover_rip`.
-    pub recover_rsp: u64,
-    /// Boot/kernel PML4 physical address to restore into `CR3` before returning to Ring-0 recovery.
-    pub kernel_cr3: u64,
-}
-
 static BREAKPOINT_HITS: AtomicU64 = AtomicU64::new(0);
-static FAULT_CAPTURED: AtomicBool = AtomicBool::new(false);
-static ARMED_CTX: IrqSpinLock<Option<ArmedExecContext>> = IrqSpinLock::new(None);
-static LAST_FAULT: IrqSpinLock<Option<HardwareFaultRecord>> = IrqSpinLock::new(None);
 
-/// Optional sink hook invoked inside the fault bridge to forward directly into `KernelRuntime`.
-type FaultSinkFn = fn(FaultNotification);
-static FAULT_SINK: IrqSpinLock<Option<FaultSinkFn>> = IrqSpinLock::new(None);
-
-/// Read the hardware timestamp counter (`RDTSC`) for `FaultNotification::timestamp`.
+/// Read the hardware timestamp counter (`RDTSC`).
 #[inline]
 pub fn read_tsc() -> u64 {
     let lo: u32;
@@ -81,94 +53,10 @@ pub fn read_tsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Register a callback invoked synchronously when a hardware fault produces a [`FaultNotification`].
-pub fn set_fault_sink(sink: Option<FaultSinkFn>) {
-    *FAULT_SINK.lock() = sink;
-}
-
-/// Arm the active process execution context before entering Ring 3 (or running a fault-monitored routine).
-pub fn arm_exec_context(ctx: ArmedExecContext) {
-    FAULT_CAPTURED.store(false, Ordering::Release);
-    *LAST_FAULT.lock() = None;
-    *ARMED_CTX.lock() = Some(ctx);
-}
-
-/// Disarm the active process execution context (e.g., on normal exit).
-pub fn disarm_exec_context() {
-    *ARMED_CTX.lock() = None;
-}
-
-/// Update `(pid, epoch, domain)` on the currently armed execution context during a preemptive switch.
-#[inline]
-pub fn update_armed_identity(pid: ProcessId, epoch: Epoch, domain: Option<DomainId>) {
-    if let Some(ctx) = ARMED_CTX.lock().as_mut() {
-        ctx.pid = pid;
-        ctx.epoch = epoch;
-        ctx.domain = domain;
-    }
-}
-
-/// Take the last captured [`HardwareFaultRecord`], if a hardware exception fired while armed.
-pub fn take_last_fault() -> Option<HardwareFaultRecord> {
-    if !FAULT_CAPTURED.swap(false, Ordering::AcqRel) {
-        return None;
-    }
-    LAST_FAULT.lock().take()
-}
-
 /// Returns how many `#BP` breakpoint traps have fired since boot.
+#[inline]
 pub fn breakpoint_hits() -> u64 {
     BREAKPOINT_HITS.load(Ordering::Acquire)
-}
-
-lazy_static! {
-    static ref IDT: InterruptDescriptorTable = {
-        let mut idt = InterruptDescriptorTable::new();
-        idt.divide_error.set_handler_fn(divide_error_handler);
-        idt.breakpoint.set_handler_fn(breakpoint_handler);
-        idt.overflow.set_handler_fn(overflow_handler);
-        idt.bound_range_exceeded
-            .set_handler_fn(bound_range_exceeded_handler);
-        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler);
-        idt.device_not_available
-            .set_handler_fn(device_not_available_handler);
-        idt.segment_not_present
-            .set_handler_fn(segment_not_present_handler);
-        idt.stack_segment_fault
-            .set_handler_fn(stack_segment_fault_handler);
-        idt.general_protection_fault
-            .set_handler_fn(general_protection_handler);
-        idt.page_fault.set_handler_fn(page_fault_handler);
-        idt.x87_floating_point
-            .set_handler_fn(x87_floating_point_handler);
-        idt.alignment_check
-            .set_handler_fn(alignment_check_handler);
-        idt.simd_floating_point
-            .set_handler_fn(simd_floating_point_handler);
-        unsafe {
-            idt.double_fault
-                .set_handler_fn(double_fault_handler)
-                .set_stack_index(DOUBLE_FAULT_IST_INDEX);
-            idt[apic::TIMER_IRQ_VECTOR]
-                .set_handler_addr(VirtAddr::new(context::timer_irq_entry_addr()));
-            idt[apic::SPURIOUS_IRQ_VECTOR]
-                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
-            idt[apic::LEGACY_PIC1_SPURIOUS_VECTOR]
-                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
-            idt[apic::LEGACY_PIC2_SPURIOUS_VECTOR]
-                .set_handler_addr(VirtAddr::new(context::spurious_irq_entry_addr()));
-            idt[apic::IPI_TLB_SHOOTDOWN_VECTOR]
-                .set_handler_fn(tlb::tlb_shootdown_ipi_handler);
-            idt[apic::IPI_WORK_WAKE_VECTOR]
-                .set_handler_fn(tlb::work_wake_ipi_handler);
-        }
-        idt
-    };
-}
-
-/// Load the HALOS x86_64 IDT. Must be called after `gdt::init()`.
-pub fn init() {
-    IDT.load();
 }
 
 fn fatal_halt(args: core::fmt::Arguments) -> ! {
@@ -180,244 +68,383 @@ fn fatal_halt(args: core::fmt::Arguments) -> ! {
     }
 }
 
-/// Common hardware fault-to-`FaultNotification` dispatcher.
-///
-/// Strictly gates on `CPL == 3` BEFORE touching `ARMED_CTX` so unhandled Ring-0
-/// faults panic cleanly rather than corrupting `SWAPGS` or locks. If an
-/// [`ArmedExecContext`] is present, consumes it atomically (exact-once stop
-/// semantics), restores `CR3 = ctx.kernel_cr3` and stops the LAPIC timer BEFORE
-/// invoking any registered sink, records [`HardwareFaultRecord`], and rewrites
-/// `stack_frame` to return to Ring-0 `(recover_rip, recover_rsp)`.
-///
-/// Returns `true` if handled & recovered, or `false` if this is an unhandled kernel fault.
-fn dispatch_hardware_fault(
-    stack_frame: &mut InterruptStackFrame,
-    kind: FaultKind,
-    cr2: u64,
-    error_code: u64,
-) -> bool {
-    if (stack_frame.code_segment.0 & 0x3) != 3 {
-        return false;
+/// Map an x86_64 exception vector (`0..32`) to its HALOS [`FaultKind`] and short diagnostic tag.
+#[inline]
+fn exception_kind_and_tag(vector: u64) -> (FaultKind, &'static str) {
+    match vector {
+        0 => (FaultKind::IllegalInstruction, "#DE"),
+        1 => (FaultKind::CapabilityViolation, "#DB"),
+        2 => (FaultKind::CapabilityViolation, "NMI"),
+        3 => (FaultKind::IllegalInstruction, "#BP"),
+        4 => (FaultKind::IllegalInstruction, "#OF"),
+        5 => (FaultKind::IllegalInstruction, "#BR"),
+        6 => (FaultKind::IllegalInstruction, "#UD"),
+        7 => (FaultKind::IllegalInstruction, "#NM"),
+        10 => (FaultKind::CapabilityViolation, "#TS"),
+        11 => (FaultKind::CapabilityViolation, "#NP"),
+        12 => (FaultKind::CapabilityViolation, "#SS"),
+        13 => (FaultKind::CapabilityViolation, "#GP"),
+        14 => (FaultKind::PageFault, "#PF"),
+        16 => (FaultKind::IllegalInstruction, "#MF"),
+        17 => (FaultKind::CapabilityViolation, "#AC"),
+        18 => (FaultKind::CapabilityViolation, "#MC"),
+        19 => (FaultKind::IllegalInstruction, "#XM"),
+        20 => (FaultKind::CapabilityViolation, "#VE"),
+        21 => (FaultKind::CapabilityViolation, "#CP"),
+        28 => (FaultKind::CapabilityViolation, "#HV"),
+        29 => (FaultKind::CapabilityViolation, "#VC"),
+        30 => (FaultKind::CapabilityViolation, "#SX"),
+        _ => (FaultKind::CapabilityViolation, "#EXC"),
     }
+}
 
-    let ctx = match ARMED_CTX.lock().take() {
-        Some(c) => c,
-        None => return false,
-    };
+/// Unified Rust trap entry point invoked by BOTH `_halos_syscall_entry` (`vector == 0x100`)
+/// and EVERY IDT vector (`0..=0xFF`, excluding `#DF` and spurious IRQs).
+///
+/// Preconditions guaranteed by assembly entry:
+/// - `IF = 0` (interrupt gate or `SYSCALL` `IA32_FMASK`), `DF = 0` (`cld`), `AC = 0` (`clac` / `FMASK`).
+/// - `IA32_GS_BASE == &PER_CPU[core_id]` (via CPL-aware `SWAPGS`).
+/// - `tf` is 16-byte aligned and matches `TrapFrame` (`176` bytes).
+#[unsafe(no_mangle)]
+pub extern "C" fn halos_trap_entry(tf: &mut TrapFrame) {
+    let cpu = percpu::current();
 
-    // Restore kernel boot page table and stop LAPIC timer BEFORE invoking sink(notification).
-    if ctx.kernel_cr3 != 0 {
-        let frame = X86PhysFrame::containing_address(PhysAddr::new(ctx.kernel_cr3));
-        unsafe {
-            Cr3::write(frame, Cr3Flags::empty());
+    match tf.vector {
+        TRAP_VECTOR_SYSCALL => {
+            crate::arch::syscall::record_syscall();
+            crate::kernel::scheduler::handle_syscall_trap(cpu, tf);
         }
-    }
-    apic::stop_timer();
-
-    let rip = stack_frame.instruction_pointer.as_u64();
-    let ts = read_tsc();
-    let notification = FaultNotification {
-        pid: ctx.pid,
-        epoch: ctx.epoch,
-        fault: kind,
-        instruction_pointer: rip,
-        timestamp: ts,
-    };
-
-    if crate::kernel::htrace::is_provider_enabled(halos_trace::ProbeProvider::FAULT) {
-        let mut evt = halos_trace::ProbeEvent::new_optional(
-            halos_trace::ProbeProvider::FAULT,
-            halos_trace::probe_id::FAULT_RING3,
-            Some(ctx.pid),
-            ctx.domain,
-            [kind as u64, rip, cr2, error_code],
-        );
-        evt.timestamp_tsc = ts;
-        crate::kernel::htrace::emit_probe(evt);
-    }
-
-    *LAST_FAULT.lock() = Some(HardwareFaultRecord {
-        notification,
-        cr2,
-        error_code,
-        from_ring3: true,
-    });
-    FAULT_CAPTURED.store(true, Ordering::Release);
-
-    let sink = *FAULT_SINK.lock();
-    if let Some(sink) = sink {
-        sink(notification);
-    }
-
-    // Redirect IRETQ back to Ring-0 recovery landing pad with clean flags (IF=0).
-    unsafe {
-        let mut frame = stack_frame.as_mut();
-        frame.update(|val| {
-            val.instruction_pointer = VirtAddr::new(ctx.recover_rip);
-            val.code_segment = x86_64::structures::gdt::SegmentSelector(KERNEL_CS_RAW);
-            val.cpu_flags = RFlags::from_bits_truncate(0x0002);
-            val.stack_pointer = VirtAddr::new(ctx.recover_rsp);
-            val.stack_segment = x86_64::structures::gdt::SegmentSelector(KERNEL_SS_RAW);
-        });
-    }
-    true
-}
-
-fn dispatch_or_fatal(
-    stack_frame: &mut InterruptStackFrame,
-    kind: FaultKind,
-    error_code: u64,
-    tag: &str,
-) {
-    if dispatch_hardware_fault(stack_frame, kind, 0, error_code) {
-        return;
-    }
-    fatal_halt(format_args!(
-        "[FATAL {}] Unhandled exception (err={:#x}) at RIP={:#x}\n{:#?}\n",
-        tag,
-        error_code,
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame
-    ));
-}
-
-extern "x86-interrupt" fn breakpoint_handler(_stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    BREAKPOINT_HITS.fetch_add(1, Ordering::AcqRel);
-}
-
-extern "x86-interrupt" fn divide_error_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#DE");
-}
-
-extern "x86-interrupt" fn overflow_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#OF");
-}
-
-extern "x86-interrupt" fn bound_range_exceeded_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#BR");
-}
-
-extern "x86-interrupt" fn invalid_opcode_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#UD");
-}
-
-extern "x86-interrupt" fn device_not_available_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#NM");
-}
-
-extern "x86-interrupt" fn x87_floating_point_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#MF");
-}
-
-extern "x86-interrupt" fn simd_floating_point_handler(mut stack_frame: InterruptStackFrame) {
-    security::clac_on_entry();
-    dispatch_or_fatal(&mut stack_frame, FaultKind::IllegalInstruction, 0, "#XM");
-}
-
-extern "x86-interrupt" fn segment_not_present_handler(
-    mut stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    security::clac_on_entry();
-    dispatch_or_fatal(
-        &mut stack_frame,
-        FaultKind::CapabilityViolation,
-        error_code,
-        "#NP",
-    );
-}
-
-extern "x86-interrupt" fn stack_segment_fault_handler(
-    mut stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    security::clac_on_entry();
-    dispatch_or_fatal(
-        &mut stack_frame,
-        FaultKind::CapabilityViolation,
-        error_code,
-        "#SS",
-    );
-}
-
-extern "x86-interrupt" fn general_protection_handler(
-    mut stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    security::clac_on_entry();
-    dispatch_or_fatal(
-        &mut stack_frame,
-        FaultKind::CapabilityViolation,
-        error_code,
-        "#GP",
-    );
-}
-
-extern "x86-interrupt" fn alignment_check_handler(
-    mut stack_frame: InterruptStackFrame,
-    error_code: u64,
-) {
-    security::clac_on_entry();
-    dispatch_or_fatal(
-        &mut stack_frame,
-        FaultKind::CapabilityViolation,
-        error_code,
-        "#AC",
-    );
-}
-
-extern "x86-interrupt" fn page_fault_handler(
-    mut stack_frame: InterruptStackFrame,
-    error_code: PageFaultErrorCode,
-) {
-    security::clac_on_entry();
-    let cr2 = Cr2::read_raw();
-    // Ring-0 uaccess #PF fixup table check: strictly requires CPL=0, CR2 within
-    // canonical user range [USER_VA_MIN, USER_SPACE_VA_LIMIT), and non-instruction-fetch.
-    if (stack_frame.code_segment.0 & 0x3) == 0
-        && (halos_mem::USER_VA_MIN as u64..halos_abi::USER_SPACE_VA_LIMIT as u64).contains(&cr2)
-        && !error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH)
-    {
-        let fault_rip = stack_frame.instruction_pointer.as_u64();
-        if let Some(fixup_rip) = uaccess::lookup_fixup(fault_rip) {
-            unsafe {
-                let mut frame = stack_frame.as_mut();
-                frame.update(|val| {
-                    val.instruction_pointer = VirtAddr::new(fixup_rip);
-                    // Defense-in-depth SMAP discipline: clear RFLAGS.AC on the saved frame
-                    // before IRETQ (and `_halos_uaccess_fixup` also executes `clac`).
-                    val.cpu_flags.remove(RFlags::ALIGNMENT_CHECK);
-                });
+        v if v == apic::IPI_TLB_SHOOTDOWN_VECTOR as u64 => {
+            tlb::service_pending_if_needed();
+            apic::eoi();
+        }
+        v if v == apic::IPI_WORK_WAKE_VECTOR as u64 => {
+            apic::eoi();
+            // If a Ring-3 process was interrupted and another core requested eviction
+            // (`pending_teardown` or scheduler stop), preempt immediately (`QA-017` rule 2)!
+            if tf.is_from_ring3() && cpu.resched_pending.swap(false, Ordering::AcqRel) {
+                crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
             }
-            return;
+        }
+        v if v == apic::TIMER_IRQ_VECTOR as u64 => {
+            apic::eoi();
+            if tf.is_from_ring3() {
+                crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
+            }
+        }
+        3 => {
+            if tf.is_from_ring3() {
+                crate::kernel::scheduler::handle_ring3_exception_trap(
+                    cpu,
+                    tf,
+                    FaultKind::IllegalInstruction,
+                    0,
+                    tf.error_code,
+                );
+            }
+            // `#BP` Breakpoint trap (used by IDT self-test from CPL=0).
+            BREAKPOINT_HITS.fetch_add(1, Ordering::AcqRel);
+        }
+        8 => {
+            fatal_halt(format_args!(
+                "[FATAL #DF] Double Fault on core {} (err={:#x}, RIP={:#x}, CS={:#x}, RSP={:#x})\n",
+                cpu.core_id, tf.error_code, tf.rip, tf.cs, tf.rsp
+            ));
+        }
+        v => {
+            let (kind, tag) = exception_kind_and_tag(v);
+            let cr2 = if v == 14 { Cr2::read_raw() } else { 0 };
+            if tf.is_from_ring3() {
+                crate::kernel::scheduler::handle_ring3_exception_trap(
+                    cpu,
+                    tf,
+                    kind,
+                    cr2,
+                    tf.error_code,
+                );
+            }
+            fatal_halt(format_args!(
+                "[FATAL {}] Unhandled Ring-0 exception on core {} (vec={}, err={:#x}, CR2={:#x}, RIP={:#x}, CS={:#x}, RSP={:#x})\n",
+                tag, cpu.core_id, v, tf.error_code, cr2, tf.rip, tf.cs, tf.rsp
+            ));
         }
     }
-    if dispatch_hardware_fault(&mut stack_frame, FaultKind::PageFault, cr2, error_code.bits()) {
-        return;
+
+    // Scrub forbidden Ring-3 RFLAGS (TF, AC, NT, IOPL, RF, VM) and enforce canonical
+    // `IF | 0x2` on EVERY trap exit back to CPL=3 (`Audit A-1.3`).
+    if tf.is_from_ring3() {
+        tf.rflags = (tf.rflags & !FORBIDDEN_USER_RFLAGS_MASK) | USER_PREEMPT_RFLAGS;
     }
-    fatal_halt(format_args!(
-        "[FATAL #PF] Unhandled Page Fault at CR2={:#x}, err={:?}, RIP={:#x}\n{:#?}\n",
-        cr2,
-        error_code,
-        stack_frame.instruction_pointer.as_u64(),
-        stack_frame
-    ));
 }
 
-extern "x86-interrupt" fn double_fault_handler(
-    stack_frame: InterruptStackFrame,
-    error_code: u64,
-) -> ! {
-    security::clac_on_entry();
-    fatal_halt(format_args!(
-        "[FATAL #DF] Double Fault (err={:#x})\n{:#?}\n",
-        error_code, stack_frame
-    ));
+const _: () = assert!(
+    size_of::<InterruptDescriptorTable>() == 256 * size_of::<Entry<HandlerFunc>>(),
+    "IDT layout must be 256 contiguous 16-byte descriptors"
+);
+
+unsafe extern "C" {
+    fn _halos_isr_0();
+    fn _halos_isr_1();
+    fn _halos_isr_2();
+    fn _halos_isr_3();
+    fn _halos_isr_4();
+    fn _halos_isr_5();
+    fn _halos_isr_6();
+    fn _halos_isr_7();
+    fn _halos_isr_8();
+    fn _halos_isr_9();
+    fn _halos_isr_10();
+    fn _halos_isr_11();
+    fn _halos_isr_12();
+    fn _halos_isr_13();
+    fn _halos_isr_14();
+    fn _halos_isr_15();
+    fn _halos_isr_16();
+    fn _halos_isr_17();
+    fn _halos_isr_18();
+    fn _halos_isr_19();
+    fn _halos_isr_20();
+    fn _halos_isr_21();
+    fn _halos_isr_22();
+    fn _halos_isr_23();
+    fn _halos_isr_24();
+    fn _halos_isr_25();
+    fn _halos_isr_26();
+    fn _halos_isr_27();
+    fn _halos_isr_28();
+    fn _halos_isr_29();
+    fn _halos_isr_30();
+    fn _halos_isr_31();
+    fn _halos_isr_0x20();
+    fn _halos_isr_0x40();
+    fn _halos_isr_0x41();
+    fn _halos_spurious_irq_entry();
 }
+
+#[inline]
+fn fn_addr(f: unsafe extern "C" fn()) -> VirtAddr {
+    VirtAddr::new(f as *const () as usize as u64)
+}
+
+/// Populate a reserved architectural exception slot (`0..32`) that `x86_64::InterruptDescriptorTable`
+/// keeps private, ensuring every vector `0..32` has a valid `PRESENT = 1` gate (`Audit A-1.3`).
+unsafe fn set_reserved_exception_gate(
+    idt: &mut InterruptDescriptorTable,
+    vector: usize,
+    handler: unsafe extern "C" fn(),
+) {
+    assert!(vector < 32, "reserved exception vector must be in 0..32");
+    let entries = (&raw mut *idt).cast::<Entry<HandlerFunc>>();
+    unsafe {
+        (*entries.add(vector)).set_handler_addr(fn_addr(handler));
+    }
+}
+
+lazy_static! {
+    static ref IDT: InterruptDescriptorTable = {
+        let mut idt = InterruptDescriptorTable::new();
+        unsafe {
+            idt.divide_error.set_handler_addr(fn_addr(_halos_isr_0));
+            idt.debug.set_handler_addr(fn_addr(_halos_isr_1));
+            idt.non_maskable_interrupt
+                .set_handler_addr(fn_addr(_halos_isr_2));
+            idt.breakpoint.set_handler_addr(fn_addr(_halos_isr_3));
+            idt.overflow.set_handler_addr(fn_addr(_halos_isr_4));
+            idt.bound_range_exceeded
+                .set_handler_addr(fn_addr(_halos_isr_5));
+            idt.invalid_opcode.set_handler_addr(fn_addr(_halos_isr_6));
+            idt.device_not_available
+                .set_handler_addr(fn_addr(_halos_isr_7));
+            idt.double_fault
+                .set_handler_addr(fn_addr(_halos_isr_8))
+                .set_stack_index(DOUBLE_FAULT_IST_INDEX);
+            set_reserved_exception_gate(&mut idt, 9, _halos_isr_9);
+            idt.invalid_tss.set_handler_addr(fn_addr(_halos_isr_10));
+            idt.segment_not_present
+                .set_handler_addr(fn_addr(_halos_isr_11));
+            idt.stack_segment_fault
+                .set_handler_addr(fn_addr(_halos_isr_12));
+            idt.general_protection_fault
+                .set_handler_addr(fn_addr(_halos_isr_13));
+            idt.page_fault.set_handler_addr(fn_addr(_halos_isr_14));
+            set_reserved_exception_gate(&mut idt, 15, _halos_isr_15);
+            idt.x87_floating_point
+                .set_handler_addr(fn_addr(_halos_isr_16));
+            idt.alignment_check.set_handler_addr(fn_addr(_halos_isr_17));
+            idt.machine_check.set_handler_addr(fn_addr(_halos_isr_18));
+            idt.simd_floating_point
+                .set_handler_addr(fn_addr(_halos_isr_19));
+            idt.virtualization.set_handler_addr(fn_addr(_halos_isr_20));
+            idt.cp_protection_exception
+                .set_handler_addr(fn_addr(_halos_isr_21));
+            set_reserved_exception_gate(&mut idt, 22, _halos_isr_22);
+            set_reserved_exception_gate(&mut idt, 23, _halos_isr_23);
+            set_reserved_exception_gate(&mut idt, 24, _halos_isr_24);
+            set_reserved_exception_gate(&mut idt, 25, _halos_isr_25);
+            set_reserved_exception_gate(&mut idt, 26, _halos_isr_26);
+            set_reserved_exception_gate(&mut idt, 27, _halos_isr_27);
+            idt.hv_injection_exception
+                .set_handler_addr(fn_addr(_halos_isr_28));
+            idt.vmm_communication_exception
+                .set_handler_addr(fn_addr(_halos_isr_29));
+            idt.security_exception
+                .set_handler_addr(fn_addr(_halos_isr_30));
+            set_reserved_exception_gate(&mut idt, 31, _halos_isr_31);
+
+            idt[apic::TIMER_IRQ_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x20));
+            idt[apic::IPI_TLB_SHOOTDOWN_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x40));
+            idt[apic::IPI_WORK_WAKE_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x41));
+            idt[apic::SPURIOUS_IRQ_VECTOR].set_handler_addr(fn_addr(_halos_spurious_irq_entry));
+            idt[apic::LEGACY_PIC1_SPURIOUS_VECTOR]
+                .set_handler_addr(fn_addr(_halos_spurious_irq_entry));
+            idt[apic::LEGACY_PIC2_SPURIOUS_VECTOR]
+                .set_handler_addr(fn_addr(_halos_spurious_irq_entry));
+        }
+        idt
+    };
+}
+
+/// Load the shared HALOS x86_64 IDT on the calling CPU. Must be called after `gdt::init()` / `gdt::init_ap()`.
+pub fn init() {
+    IDT.load();
+}
+
+global_asm!(
+    r#"
+.section .text
+
+.macro HALOS_ISR_NOERR vec, name
+.global \name
+.balign 16
+\name:
+    push 0
+    push \vec
+    jmp _halos_idt_common
+.endm
+
+.macro HALOS_ISR_ERR vec, name
+.global \name
+.balign 16
+\name:
+    push \vec
+    jmp _halos_idt_common
+.endm
+
+HALOS_ISR_NOERR 0,    _halos_isr_0
+HALOS_ISR_NOERR 1,    _halos_isr_1
+HALOS_ISR_NOERR 2,    _halos_isr_2
+HALOS_ISR_NOERR 3,    _halos_isr_3
+HALOS_ISR_NOERR 4,    _halos_isr_4
+HALOS_ISR_NOERR 5,    _halos_isr_5
+HALOS_ISR_NOERR 6,    _halos_isr_6
+HALOS_ISR_NOERR 7,    _halos_isr_7
+HALOS_ISR_ERR   8,    _halos_isr_8
+HALOS_ISR_NOERR 9,    _halos_isr_9
+HALOS_ISR_ERR   10,   _halos_isr_10
+HALOS_ISR_ERR   11,   _halos_isr_11
+HALOS_ISR_ERR   12,   _halos_isr_12
+HALOS_ISR_ERR   13,   _halos_isr_13
+HALOS_ISR_ERR   14,   _halos_isr_14
+HALOS_ISR_NOERR 15,   _halos_isr_15
+HALOS_ISR_NOERR 16,   _halos_isr_16
+HALOS_ISR_ERR   17,   _halos_isr_17
+HALOS_ISR_NOERR 18,   _halos_isr_18
+HALOS_ISR_NOERR 19,   _halos_isr_19
+HALOS_ISR_NOERR 20,   _halos_isr_20
+HALOS_ISR_ERR   21,   _halos_isr_21
+HALOS_ISR_NOERR 22,   _halos_isr_22
+HALOS_ISR_NOERR 23,   _halos_isr_23
+HALOS_ISR_NOERR 24,   _halos_isr_24
+HALOS_ISR_NOERR 25,   _halos_isr_25
+HALOS_ISR_NOERR 26,   _halos_isr_26
+HALOS_ISR_NOERR 27,   _halos_isr_27
+HALOS_ISR_NOERR 28,   _halos_isr_28
+HALOS_ISR_ERR   29,   _halos_isr_29
+HALOS_ISR_ERR   30,   _halos_isr_30
+HALOS_ISR_NOERR 31,   _halos_isr_31
+HALOS_ISR_NOERR 0x20, _halos_isr_0x20
+HALOS_ISR_NOERR 0x40, _halos_isr_0x40
+HALOS_ISR_NOERR 0x41, _halos_isr_0x41
+
+/*
+ * _halos_idt_common:
+ * Unified IDT entry pushing 15 GPRs above [vector, error_code, rip, cs, rflags, rsp, ss]
+ * to form a 16-byte-aligned 176-byte TrapFrame, executing CPL-aware SWAPGS on entry
+ * and exit (`QA-017` rule 3).
+ */
+.balign 16
+_halos_idt_common:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    cld
+    cmp qword ptr [rip + HALOS_SMAP_ENABLED], 0
+    je 1f
+    clac
+1:
+    /* Test (TrapFrame.cs & 3) == 3 before SWAPGS on entry */
+    test qword ptr [rsp + 0x90], 3
+    jz 2f
+    swapgs
+2:
+    mov rdi, rsp
+    call halos_trap_entry
+
+.global _halos_trap_exit
+.balign 16
+_halos_trap_exit:
+    /* Test (TrapFrame.cs & 3) == 3 before RFLAGS scrub + MDS VERW + SWAPGS on exit */
+    test qword ptr [rsp + 0x90], 3
+    jz 4f
+    /* Strip TF, IOPL, NT, RF, VM, AC (0x77100) and enforce IF | 0x2 (0x0202) (`Audit A-1.3`) */
+    and qword ptr [rsp + 0x98], -0x77101
+    or  qword ptr [rsp + 0x98], 0x0202
+    cmp qword ptr [rip + HALOS_MD_CLEAR_ENABLED], 0
+    je 3f
+    verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]
+3:
+    swapgs
+4:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
+
+/*
+ * _halos_spurious_irq_entry (0xFF, 0x37, 0x3F):
+ * Per Intel SDM Vol. 3A §10.9, spurious interrupts MUST NOT send EOI.
+ * Executes zero Ring-0 memory loads/stores (never touches kernel data or secrets),
+ * so an MDS VERW buffer clear is unnecessary before IRETQ (`NIT-1`).
+ */
+.global _halos_spurious_irq_entry
+.balign 16
+_halos_spurious_irq_entry:
+    iretq
+"#
+);

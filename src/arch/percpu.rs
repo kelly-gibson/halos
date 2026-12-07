@@ -1,0 +1,363 @@
+//! Per-CPU `gs:`-indexed kernel state (`PerCpu`), lock-free per-CPU
+//! [`SyscallScratchArena`] (replacing all 7 v0.5.0 global scratch spinlocks),
+//! and per-CPU 64-priority O(1) [`BitmapRunQueue`] (`HALOS-DESIGN-OVERVIEW §3.1`,
+//! `ARCH-QA-LOG QA-017`).
+//!
+//! # `GS.base` / `SWAPGS` Invariant (`QA-017` rule 3)
+//! - While executing in **Ring 0 (`CPL = 0`)**:
+//!   `IA32_GS_BASE = &PER_CPU[core_id]` (`gs:0x00 == self_ptr`),
+//!   `IA32_KERNEL_GS_BASE = 0` (user GS).
+//! - While executing in **Ring 3 (`CPL = 3`)**:
+//!   `IA32_GS_BASE = 0` (user GS),
+//!   `IA32_KERNEL_GS_BASE = &PER_CPU[core_id]`.
+//!
+//! `SYSCALL` enters unconditionally from CPL=3 and runs `swapgs`; IDT stubs
+//! check `(saved_cs & 3) == 3` before `swapgs` on entry and CPL=0-returning exit;
+//! `return_to_ring3` runs `swapgs` + canonical `iretq`.
+
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::mem::offset_of;
+use core::ops::{Deref, DerefMut};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
+
+use halos_abi::privileged::{ManifestBuf, ProgramAbi};
+use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord};
+use halos_abi::{DomainId, Epoch, ProcessId};
+use halos_ipc::{BitmapRunQueue, MAX_PROCESSES};
+use halos_trace::PROBE_EVENT_WIRE_SIZE;
+
+use crate::arch::acpi::MAX_CPUS;
+use crate::arch::context::SavedRegs;
+use crate::serial::IrqSpinLock;
+
+/// Size of the per-CPU privileged syscall wire command staging buffer (16 KiB).
+pub const WIRE_SCRATCH_BYTES: usize = 16_384;
+
+/// Size of the per-CPU stackless continuation frame capture/rehydration buffer (16 KiB).
+pub const FRAME_SCRATCH_BYTES: usize = 16_384;
+
+/// Number of `ProbeEvent` records staged per `TRACE_SESSION_DRAIN` copy chunk (64 * 64 B = 4 KiB).
+pub const DRAIN_CHUNK_EVENTS: usize = 64;
+
+const PLACEHOLDER_PID: ProcessId = match ProcessId::new(1) {
+    Some(p) => p,
+    None => unreachable!(),
+};
+
+/// Lock-free per-CPU syscall staging arena (`PerCpu.scratch`), replacing all 7
+/// v0.5.0 global scratch spinlocks (`SYSCALL_*_SCRATCH`, `DRAIN_WIRE_SCRATCH`).
+///
+/// Borrowed **exclusively** inside synchronous non-preemptible Ring-0 syscall
+/// decode/encode blocks (`IF = 0`), guarded by [`PerCpu::scratch_in_use`] and
+/// dropped strictly before yielding, parking, or re-entering the scheduler.
+/// ISR and IPI handlers MUST NEVER borrow `SyscallScratchArena`.
+#[repr(C, align(64))]
+pub struct SyscallScratchArena {
+    pub wire: [u8; WIRE_SCRATCH_BYTES],
+    pub manifest: ManifestBuf,
+    pub snaps: [Option<ProcessSnapshotRecord>; MAX_PROCESSES],
+    pub snap_wire: [u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE],
+    pub frame: [u8; FRAME_SCRATCH_BYTES],
+    pub drain_wire: [u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE],
+}
+
+impl SyscallScratchArena {
+    pub const fn new() -> Self {
+        Self {
+            wire: [0u8; WIRE_SCRATCH_BYTES],
+            manifest: ManifestBuf::new(
+                PLACEHOLDER_PID,
+                Epoch::INITIAL,
+                ProgramAbi::SystemVAmd64,
+                0,
+            ),
+            snaps: [None; MAX_PROCESSES],
+            snap_wire: [0u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE],
+            frame: [0u8; FRAME_SCRATCH_BYTES],
+            drain_wire: [0u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE],
+        }
+    }
+}
+
+impl Default for SyscallScratchArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cacheline-aligned per-CPU kernel state anchored at `IA32_GS_BASE` in Ring 0.
+///
+/// Assembly-fixed ABI header offsets (`const _` asserted below):
+/// - `gs:0x00`: `self_ptr: *mut PerCpu`
+/// - `gs:0x08`: `kernel_rsp: u64` (unified Ring-0 trap/syscall stack top == `TSS.RSP0`)
+/// - `gs:0x10`: `user_rsp_scratch: u64` (temporary `SYSCALL` user RSP save slot)
+/// - `gs:0x18`: `core_id: u32` (dense logical CPU index `0..MAX_CPUS`)
+/// - `gs:0x1C`: `lapic_id: u32` (hardware Local APIC ID)
+#[repr(C, align(64))]
+pub struct PerCpu {
+    pub self_ptr: *mut PerCpu,
+    pub kernel_rsp: u64,
+    pub user_rsp_scratch: u64,
+    pub core_id: u32,
+    pub lapic_id: u32,
+    pub current_pid: AtomicU64,
+    pub current_epoch: AtomicU64,
+    pub current_domain: AtomicU64,
+    pub resched_pending: AtomicBool,
+    pub in_scheduler: AtomicBool,
+    pub sched_caller_rsp: AtomicU64,
+    pub dispatch_count: AtomicU64,
+    pub idle_ticks: AtomicU64,
+    pub local_runq: IrqSpinLock<BitmapRunQueue>,
+    scratch_in_use: AtomicBool,
+    staging_regs: UnsafeCell<SavedRegs>,
+    pub scratch: UnsafeCell<SyscallScratchArena>,
+}
+
+// SAFETY:
+// - `self_ptr`, `kernel_rsp`, `core_id`, `lapic_id` are initialized once by CPU `core_id`
+//   (or updated on BSP before APs run) with `SeqCst` barriers.
+// - `user_rsp_scratch` and `scratch` are accessed strictly by owning CPU `core_id` with `IF = 0`
+//   and non-reentrancy enforced by `scratch_in_use`.
+// - All cross-core fields (`current_*`, `resched_pending`, `in_scheduler`, `dispatch_count`,
+//   `idle_ticks`, `local_runq`) are atomics or `IrqSpinLock`-protected.
+unsafe impl Sync for PerCpu {}
+unsafe impl Send for PerCpu {}
+
+const _: () = {
+    assert!(offset_of!(PerCpu, self_ptr) == 0x00);
+    assert!(offset_of!(PerCpu, kernel_rsp) == 0x08);
+    assert!(offset_of!(PerCpu, user_rsp_scratch) == 0x10);
+    assert!(offset_of!(PerCpu, core_id) == 0x18);
+    assert!(offset_of!(PerCpu, lapic_id) == 0x1C);
+};
+
+impl PerCpu {
+    const fn new_zeroed() -> Self {
+        Self {
+            self_ptr: ptr::null_mut(),
+            kernel_rsp: 0,
+            user_rsp_scratch: 0,
+            core_id: 0,
+            lapic_id: 0,
+            current_pid: AtomicU64::new(0),
+            current_epoch: AtomicU64::new(0),
+            current_domain: AtomicU64::new(0),
+            resched_pending: AtomicBool::new(false),
+            in_scheduler: AtomicBool::new(false),
+            sched_caller_rsp: AtomicU64::new(0),
+            dispatch_count: AtomicU64::new(0),
+            idle_ticks: AtomicU64::new(0),
+            local_runq: IrqSpinLock::new(BitmapRunQueue::new()),
+            scratch_in_use: AtomicBool::new(false),
+            staging_regs: UnsafeCell::new(SavedRegs::new_user(0, 0)),
+            scratch: UnsafeCell::new(SyscallScratchArena::new()),
+        }
+    }
+
+    /// Currently executing Ring-3 `(ProcessId, Epoch, Option<DomainId>)` on this CPU.
+    #[inline]
+    pub fn current_proc(&self) -> Option<(ProcessId, Epoch, Option<DomainId>)> {
+        let pid = ProcessId::new(self.current_pid.load(Ordering::Acquire))?;
+        let epoch = Epoch::new(self.current_epoch.load(Ordering::Acquire))?;
+        let domain = DomainId::new(self.current_domain.load(Ordering::Acquire));
+        Some((pid, epoch, domain))
+    }
+
+    /// Record the Ring-3 process now active on this CPU.
+    #[inline]
+    pub fn set_current_proc(&self, pid: ProcessId, epoch: Epoch, domain: Option<DomainId>) {
+        self.current_pid.store(pid.get(), Ordering::Release);
+        self.current_epoch.store(epoch.get(), Ordering::Release);
+        self.current_domain
+            .store(domain.map_or(0, DomainId::get), Ordering::Release);
+    }
+
+    /// Clear the active Ring-3 process identity on this CPU (CPU is now idle/scheduling).
+    #[inline]
+    pub fn clear_current_proc(&self) {
+        self.current_pid.store(0, Ordering::Release);
+        self.current_epoch.store(0, Ordering::Release);
+        self.current_domain.store(0, Ordering::Release);
+    }
+
+    /// Copy `regs` into this CPU's static `.bss` `staging_regs` slot (disjoint from
+    /// `kernel_rsp`) right before `_halos_return_to_ring3` resets `RSP = kernel_rsp`.
+    #[inline]
+    pub fn stage_regs_for_iret(&self, regs: &SavedRegs) -> *const SavedRegs {
+        assert!(
+            !x86_64::instructions::interrupts::are_enabled(),
+            "stage_regs_for_iret requires IF=0"
+        );
+        // SAFETY: Accessed strictly by local CPU with IF=0 right before IRETQ.
+        unsafe {
+            self.staging_regs.get().write(*regs);
+            self.staging_regs.get() as *const SavedRegs
+        }
+    }
+
+    /// Exclusively borrow this CPU's lock-free [`SyscallScratchArena`].
+    ///
+    /// Asserts unconditionally (in both debug and release builds) that local
+    /// interrupts are disabled (`IF = 0`) and that no nested borrow is active
+    /// on this CPU (`QA-017` / Carbon Trap 2).
+    #[inline]
+    pub fn borrow_scratch(&self) -> SyscallScratchGuard<'_> {
+        assert!(
+            !x86_64::instructions::interrupts::are_enabled(),
+            "PerCpu::borrow_scratch requires IF=0 (non-preemptible syscall context)"
+        );
+        assert!(
+            !self.scratch_in_use.swap(true, Ordering::Acquire),
+            "re-entrant borrow of PerCpu.scratch on core {}",
+            self.core_id
+        );
+        SyscallScratchGuard { cpu: self }
+    }
+}
+
+/// RAII non-reentrant guard over the executing CPU's [`SyscallScratchArena`].
+pub struct SyscallScratchGuard<'a> {
+    cpu: &'a PerCpu,
+}
+
+impl Deref for SyscallScratchGuard<'_> {
+    type Target = SyscallScratchArena;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: Exclusive borrow on local CPU with IF=0 enforced by `scratch_in_use`.
+        unsafe { &*self.cpu.scratch.get() }
+    }
+}
+
+impl DerefMut for SyscallScratchGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: Exclusive borrow on local CPU with IF=0 enforced by `scratch_in_use`.
+        unsafe { &mut *self.cpu.scratch.get() }
+    }
+}
+
+impl Drop for SyscallScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cpu.scratch_in_use.store(false, Ordering::Release);
+    }
+}
+
+/// Static `.bss` per-CPU table (`MAX_CPUS = 16`, ~720 KiB total `.bss`, 0 heap allocations).
+static PER_CPU_TABLE: [PerCpu; MAX_CPUS] = [const { PerCpu::new_zeroed() }; MAX_CPUS];
+
+/// Initialize slot `core_id` in `PER_CPU_TABLE` and return its raw address for
+/// programming `IA32_GS_BASE` (`gdt::init_cpu_slot`).
+///
+/// # Safety
+/// Must be called at most once per `core_id` during CPU bring-up on CPU `core_id`.
+pub unsafe fn init_slot(core_id: usize, lapic_id: u32, kernel_rsp: u64) -> *mut PerCpu {
+    assert!(core_id < MAX_CPUS, "core_id {core_id} exceeds MAX_CPUS");
+    assert!(
+        kernel_rsp != 0 && kernel_rsp.is_multiple_of(16),
+        "PerCpu kernel_rsp must be non-zero and 16-byte aligned"
+    );
+    let slot_ptr = (&raw const PER_CPU_TABLE[core_id]) as *mut PerCpu;
+    unsafe {
+        ptr::addr_of_mut!((*slot_ptr).self_ptr).write(slot_ptr);
+        ptr::addr_of_mut!((*slot_ptr).kernel_rsp).write(kernel_rsp);
+        ptr::addr_of_mut!((*slot_ptr).user_rsp_scratch).write(0);
+        ptr::addr_of_mut!((*slot_ptr).core_id).write(core_id as u32);
+        ptr::addr_of_mut!((*slot_ptr).lapic_id).write(lapic_id);
+    }
+    compiler_fence(Ordering::SeqCst);
+    slot_ptr
+}
+
+/// Update BSP (`core_id = 0`) `lapic_id` once LAPIC MMIO is mapped.
+pub fn set_bsp_lapic_id(lapic_id: u32) {
+    let slot_ptr = (&raw const PER_CPU_TABLE[0]) as *mut PerCpu;
+    unsafe {
+        ptr::addr_of_mut!((*slot_ptr).lapic_id).write(lapic_id);
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Update BSP (`core_id = 0`) `kernel_rsp` to a guard-bounded higher-half stack
+/// once `finalize_kernel_page_tables` has run (before SMP bring-up).
+///
+/// # Safety
+/// Must be called on BSP with interrupts disabled and no active Ring-3 execution.
+pub unsafe fn set_bsp_kernel_rsp(kernel_rsp: u64) {
+    assert!(
+        kernel_rsp != 0 && kernel_rsp.is_multiple_of(16),
+        "BSP kernel_rsp must be 16-byte aligned"
+    );
+    let slot_ptr = (&raw const PER_CPU_TABLE[0]) as *mut PerCpu;
+    unsafe {
+        ptr::addr_of_mut!((*slot_ptr).kernel_rsp).write(kernel_rsp);
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
+/// Fast $O(1)$ read of `&'static PerCpu` for the executing CPU via `gs:0x00` (`self_ptr`).
+///
+/// Requires `gdt::init()` (on BSP) or `gdt::init_ap()` (on AP) to have initialized
+/// `IA32_GS_BASE = &PER_CPU_TABLE[core_id]`.
+#[inline]
+pub fn current() -> &'static PerCpu {
+    let ptr: *const PerCpu;
+    // SAFETY: Ring 0 maintains `IA32_GS_BASE = &PER_CPU_TABLE[core_id]` with
+    // `self_ptr` at offset `0x00` (`QA-017` rule 3).
+    unsafe {
+        asm!(
+            "mov {}, gs:[0]",
+            out(reg) ptr,
+            options(nostack, preserves_flags, readonly),
+        );
+        debug_assert!(!ptr.is_null(), "PerCpu::current() read null gs:[0]");
+        &*ptr
+    }
+}
+
+/// Direct lookup of `&'static PerCpu` for logical core `core_id` (`0..MAX_CPUS`).
+#[inline]
+pub fn by_id(core_id: usize) -> &'static PerCpu {
+    assert!(core_id < MAX_CPUS, "core_id {core_id} exceeds MAX_CPUS");
+    &PER_CPU_TABLE[core_id]
+}
+
+/// Return the number of Ring-3 process dispatches executed on logical CPU `core_id`.
+#[inline]
+pub fn dispatch_count(core_id: usize) -> u64 {
+    if core_id >= MAX_CPUS {
+        return 0;
+    }
+    PER_CPU_TABLE[core_id].dispatch_count.load(Ordering::Acquire)
+}
+
+/// Return the number of idle `hlt` cycles observed on logical CPU `core_id`.
+#[inline]
+pub fn idle_ticks(core_id: usize) -> u64 {
+    if core_id >= MAX_CPUS {
+        return 0;
+    }
+    PER_CPU_TABLE[core_id].idle_ticks.load(Ordering::Acquire)
+}
+
+/// Zero all per-CPU dispatch/idle counters (used at the start of a fresh qualification
+/// or SMP contention test to prove true multi-core execution during that window).
+pub fn reset_counters() {
+    for cpu in &PER_CPU_TABLE {
+        cpu.dispatch_count.store(0, Ordering::Release);
+        cpu.idle_ticks.store(0, Ordering::Release);
+    }
+}
+
+/// Drain all per-CPU `local_runq` queues cleanly (used by test reset helpers).
+pub fn clear_all_run_queues() {
+    for cpu in &PER_CPU_TABLE {
+        let mut rq = cpu.local_runq.lock();
+        while rq.dequeue().is_some() {}
+    }
+}

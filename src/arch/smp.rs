@@ -15,7 +15,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::{offset_of, size_of};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use halos_abi::FRAME_SIZE;
 use halos_kmem::{FrameAllocator, FrameState, OwnedPhysFrame};
 use x86_64::PhysAddr;
@@ -23,6 +23,7 @@ use x86_64::structures::paging::{PageTable, PageTableFlags};
 
 use crate::arch::acpi::{AcpiInfo, MAX_CPUS};
 use crate::arch::{apic, context, gdt, idt, paging, security, syscall, tlb};
+use crate::serial::IrqSpinLock;
 
 /// Physical base address where the 16->32->64 AP trampoline is copied (`0x8000`).
 pub const AP_TRAMPOLINE_PHYS: u64 = 0x8000;
@@ -35,10 +36,9 @@ const AP_MAILBOX_PHYS: u64 = 0x8F00;
 const MAX_TRAMPOLINE_BYTES: usize = 0x0800; // <= 2 KiB
 
 /// Per-AP guard-bounded stack sizes (in 4 KiB pages, each with an unmapped guard page below).
-const AP_BOOT_STACK_PAGES: usize = 8; // 32 KiB
-const AP_RSP0_STACK_PAGES: usize = 4; // 16 KiB
-const AP_DF_STACK_PAGES: usize = 4; // 16 KiB
-const AP_SYSCALL_STACK_PAGES: usize = 4; // 16 KiB
+const AP_BOOT_STACK_PAGES: usize = 8; // 32 KiB (boot / idle / run_on_all_aps)
+const AP_KERNEL_STACK_PAGES: usize = 32; // 128 KiB (unified PerCpu.kernel_rsp == TSS.RSP0)
+const AP_DF_STACK_PAGES: usize = 4; // 16 KiB (dedicated #DF IST1, distinct from kernel_rsp)
 
 /// Summary of SMP hardware bring-up.
 #[derive(Copy, Clone, Debug)]
@@ -71,30 +71,29 @@ const _: () = {
 };
 
 struct ApStackTops {
-    rsp0_top: AtomicU64,
+    kernel_rsp_top: AtomicU64,
     df_top: AtomicU64,
-    syscall_top: AtomicU64,
 }
 
 impl ApStackTops {
     const fn empty() -> Self {
         Self {
-            rsp0_top: AtomicU64::new(0),
+            kernel_rsp_top: AtomicU64::new(0),
             df_top: AtomicU64::new(0),
-            syscall_top: AtomicU64::new(0),
         }
     }
 }
 
 static AP_STACKS: [ApStackTops; MAX_CPUS] = [const { ApStackTops::empty() }; MAX_CPUS];
 static AP_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static ONLINE_CPU_MASK: AtomicU64 = AtomicU64::new(1);
 static ONLINE_CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
 static DISCOVERED_CPU_COUNT: AtomicUsize = AtomicUsize::new(1);
 static SMP_BOOT_WINDOW_OPEN: AtomicBool = AtomicBool::new(false);
 
-// Parallel work dispatch barrier state for `run_on_all_aps`.
+// Parallel work dispatch barrier state for `run_on_all_aps` (typed `Option<fn(usize)>`, zero `transmute`).
 static WORK_BUSY: AtomicBool = AtomicBool::new(false);
-static WORK_FN_PTR: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
+static WORK_FN: IrqSpinLock<Option<fn(usize)>> = IrqSpinLock::new(None);
 static WORK_GEN: AtomicU64 = AtomicU64::new(0);
 static WORK_DONE: AtomicUsize = AtomicUsize::new(0);
 
@@ -107,6 +106,12 @@ unsafe extern "C" {
 #[inline]
 pub fn online_cpu_count() -> usize {
     ONLINE_CPU_COUNT.load(Ordering::Acquire)
+}
+
+/// Bitmask of logical CPU cores currently online (bit `i` set iff core `i` is online).
+#[inline]
+pub fn online_cpu_mask() -> u64 {
+    ONLINE_CPU_MASK.load(Ordering::Acquire)
 }
 
 /// Total number of CPU cores discovered from ACPI MADT (`1` if ACPI unavailable).
@@ -201,6 +206,7 @@ impl TempApBootTables {
 /// single-core BSP mode with zero allocations.
 pub fn init(acpi_info: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> SmpInfo {
     AP_ONLINE[0].store(true, Ordering::Release);
+    ONLINE_CPU_MASK.store(1, Ordering::Release);
     ONLINE_CPU_COUNT.store(1, Ordering::Release);
 
     let Some(acpi) = acpi_info else {
@@ -242,20 +248,16 @@ pub fn init(acpi_info: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -
     let mut boot_stack_tops = [0u64; MAX_CPUS];
     for core_id in 1..cpu_count {
         let boot_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_BOOT_STACK_PAGES);
-        let rsp0_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_RSP0_STACK_PAGES);
+        let kernel_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_KERNEL_STACK_PAGES);
         let df_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_DF_STACK_PAGES);
-        let syscall_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_SYSCALL_STACK_PAGES);
 
         boot_stack_tops[core_id] = boot_stack.top_va;
         AP_STACKS[core_id]
-            .rsp0_top
-            .store(rsp0_stack.top_va, Ordering::Relaxed);
+            .kernel_rsp_top
+            .store(kernel_stack.top_va, Ordering::Relaxed);
         AP_STACKS[core_id]
             .df_top
             .store(df_stack.top_va, Ordering::Relaxed);
-        AP_STACKS[core_id]
-            .syscall_top
-            .store(syscall_stack.top_va, Ordering::Relaxed);
     }
 
     let master_cr3_phys = paging::boot_cr3_phys();
@@ -372,7 +374,7 @@ pub fn run_on_all_aps(work: fn(usize)) {
     }
 
     WORK_DONE.store(0, Ordering::Relaxed);
-    WORK_FN_PTR.store(work as *mut (), Ordering::Relaxed);
+    *WORK_FN.lock() = Some(work);
     let next_gen = WORK_GEN.load(Ordering::Relaxed).wrapping_add(1);
     WORK_GEN.store(next_gen, Ordering::Release);
 
@@ -403,15 +405,15 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
     let cid = core_id as usize;
     assert!(cid > 0 && cid < MAX_CPUS, "invalid AP core_id {}", cid);
 
-    let rsp0_top = AP_STACKS[cid].rsp0_top.load(Ordering::Acquire);
+    let kernel_rsp_top = AP_STACKS[cid].kernel_rsp_top.load(Ordering::Acquire);
     let df_top = AP_STACKS[cid].df_top.load(Ordering::Acquire);
-    let syscall_top = AP_STACKS[cid].syscall_top.load(Ordering::Acquire);
 
     // 2. Per-AP hardware initialization: FPU/SSE, CPU security hardening (SMEP/SMAP/UMIP/PGE/PCIDE),
-    //    GDT/TSS/MSRs (IA32_TSC_AUX = cid), shared IDT, SYSCALL/SYSRETQ MSRs, and Local APIC.
+    //    GDT/TSS/PerCpu/MSRs (IA32_GS_BASE = &PER_CPU[cid], IA32_TSC_AUX = cid),
+    //    shared IDT, SYSCALL MSRs, and Local APIC.
     context::init_fpu();
     let _ap_sec = security::init_ap();
-    let sel = unsafe { gdt::init_ap(cid, apic_id as u32, rsp0_top, df_top, syscall_top) };
+    let sel = unsafe { gdt::init_ap(cid, apic_id as u32, kernel_rsp_top, df_top) };
     idt::init();
     syscall::init(sel);
     let hw_apic_id = apic::enable_ap_lapic();
@@ -419,6 +421,11 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
         hw_apic_id, apic_id as u32,
         "AP {} hardware LAPIC ID mismatch",
         cid
+    );
+    assert_eq!(
+        crate::arch::percpu::current().core_id as usize,
+        cid,
+        "AP PerCpu gs:0x00 self_ptr/core_id mismatch"
     );
 
     // 3. Verify ADR-0001 Release/Acquire visibility of FrameAllocator and core_id().
@@ -451,15 +458,27 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
             }
         }
     }
+    ONLINE_CPU_MASK.fetch_or(1u64 << cid, Ordering::Release);
     ONLINE_CPU_COUNT.fetch_add(1, Ordering::Release);
     AP_ONLINE[cid].store(true, Ordering::Release);
 
-    // 6. Enter lost-wakeup-free idle/work loop (responds immediately to IPI 0x40 & 0x41).
+    // 6. Enter lost-wakeup-free SMP scheduler / work loop (responds immediately to IPI 0x40 & 0x41).
     //    `cli` / `sti; hlt` / `sti` deliberately omit `nomem` so LLVM CANNOT hoist
-    //    `WORK_GEN.load(Acquire)` above `cli` (`[MF-5]`).
+    //    atomic loads above `cli`.
     loop {
+        if crate::kernel::scheduler::is_smp_scheduler_active() {
+            crate::kernel::scheduler::ap_join_smp_scheduler();
+            continue;
+        }
+
         unsafe {
             asm!("cli", options(nostack, preserves_flags));
+        }
+        if crate::kernel::scheduler::is_smp_scheduler_active() {
+            unsafe {
+                asm!("sti", options(nostack, preserves_flags));
+            }
+            continue;
         }
         let current_gen = WORK_GEN.load(Ordering::Acquire);
         if current_gen == seen_gen {
@@ -475,10 +494,8 @@ extern "C" fn ap_rust_entry(core_id: u64, apic_id: u64, master_cr3_phys: u64) ->
         }
         seen_gen = current_gen;
 
-        let fn_ptr = WORK_FN_PTR.load(Ordering::Acquire);
-        if !fn_ptr.is_null() {
-            // SAFETY: BSP stored a valid `fn(usize)` pointer before incrementing WORK_GEN.
-            let work: fn(usize) = unsafe { core::mem::transmute::<*const (), fn(usize)>(fn_ptr) };
+        let work_opt = *WORK_FN.lock();
+        if let Some(work) = work_opt {
             work(cid);
         }
         WORK_DONE.fetch_add(1, Ordering::Release);

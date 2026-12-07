@@ -11,7 +11,7 @@ use core::arch::asm;
 
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
-    CAP_TRANSFER_WIRE_SIZE, CapSlot, CapTransfer, EndpointId, Epoch, OpSelector, PciBdf,
+    CAP_TRANSFER_WIRE_SIZE, CapSlot, CapTransfer, DomainId, EndpointId, Epoch, OpSelector, PciBdf,
     ProcessId, RECV_META_WIRE_SIZE, RecvMeta, RecvMode, SyscallStatus, TraceRecord, WireCodec,
 };
 
@@ -99,17 +99,24 @@ pub fn syscall_send(
 }
 
 /// Receive an IPC message from CSpace `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
-/// returning the kernel-authenticated 40-byte [`RecvMeta`] envelope (decoded safely
-/// via [`WireCodec::decode_exact`] without `transmute`).
+/// decoding the kernel-stamped 40-byte [`RecvMeta`] envelope via
+/// [`WireCodec::decode_exact`] on BOTH `SyscallStatus::Ok` AND
+/// `SyscallStatus::CapacityExceeded` (so callers can read `meta.len` to resize
+/// and retry without losing the queued head message; `QA-013`).
+///
+/// Always resets `*out_meta = None` before trapping and stores `Some(meta)`
+/// whenever Ring 0 stamped a valid envelope.
 ///
 /// Register layout:
 /// `RDI=ep_slot, RSI=buf_ptr, RDX=buf_cap, R10=mode, R8=meta_out_ptr, R9=0`.
 #[inline]
-pub fn syscall_recv(
+pub fn syscall_recv_with_meta(
     slot: CapSlot,
     mode: RecvMode,
     buf: &mut [u8],
+    out_meta: &mut Option<RecvMeta>,
 ) -> Result<RecvMeta, SyscallStatus> {
+    *out_meta = None;
     let mut meta_buf = [0u8; RECV_META_WIRE_SIZE];
     let (_ret, status) = syscall_raw(
         OpSelector::EndpointRecv,
@@ -120,10 +127,40 @@ pub fn syscall_recv(
         meta_buf.as_mut_ptr().expose_provenance() as u64,
         0,
     );
-    if status != SyscallStatus::Ok {
-        return Err(status);
+    match status {
+        SyscallStatus::Ok => {
+            let meta =
+                RecvMeta::decode_exact(&meta_buf).map_err(|_| SyscallStatus::IntegrityError)?;
+            *out_meta = Some(meta);
+            Ok(meta)
+        }
+        SyscallStatus::CapacityExceeded => {
+            if let Ok(meta) = RecvMeta::decode_exact(&meta_buf) {
+                *out_meta = Some(meta);
+            }
+            Err(SyscallStatus::CapacityExceeded)
+        }
+        err => Err(err),
     }
-    RecvMeta::decode_exact(&meta_buf).map_err(|_| SyscallStatus::IntegrityError)
+}
+
+/// Receive an IPC message from CSpace `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
+/// returning the kernel-authenticated 40-byte [`RecvMeta`] envelope (decoded safely
+/// via [`WireCodec::decode_exact`] without `transmute`).
+///
+/// Callers needing `RecvMeta.len` on [`SyscallStatus::CapacityExceeded`] to
+/// resize and retry should use [`syscall_recv_with_meta`].
+///
+/// Register layout:
+/// `RDI=ep_slot, RSI=buf_ptr, RDX=buf_cap, R10=mode, R8=meta_out_ptr, R9=0`.
+#[inline]
+pub fn syscall_recv(
+    slot: CapSlot,
+    mode: RecvMode,
+    buf: &mut [u8],
+) -> Result<RecvMeta, SyscallStatus> {
+    let mut _ignored_meta = None;
+    syscall_recv_with_meta(slot, mode, buf, &mut _ignored_meta)
 }
 
 /// Invoke a scoped capability in CSpace `slot` (`OpSelector::CapInvoke`, Table 5.2b)
@@ -164,6 +201,31 @@ pub fn syscall_cap_invoke(
     arg4: u64,
 ) -> Result<u64, SyscallStatus> {
     syscall_cap_invoke5(slot, sub_sel, arg2, arg3, arg4, 0)
+}
+
+/// Create an IPC endpoint (`cap_invoke::CREATE_ENDPOINT = 0x04`, `SENTINEL-SPEC` Table 5.2b).
+///
+/// Register layout:
+/// `RDI=auth_slot, RSI=0x04, RDX=ep_id, R10=owner_domain, R8=peer_domain_or_0, R9=bulk_quota`
+/// (`bulk_quota == 0` selects `DEFAULT_ENDPOINT_BULK_QUOTA`). Returns the created [`EndpointId`]
+/// in `RAX`.
+#[inline]
+pub fn syscall_create_endpoint(
+    auth_slot: CapSlot,
+    ep_id: EndpointId,
+    owner_domain: DomainId,
+    peer_domain: Option<DomainId>,
+    bulk_quota: u32,
+) -> Result<EndpointId, SyscallStatus> {
+    let raw = syscall_cap_invoke5(
+        auth_slot,
+        cap_invoke::CREATE_ENDPOINT,
+        ep_id.get(),
+        owner_domain.get(),
+        peer_domain.map_or(0, DomainId::get),
+        bulk_quota as u64,
+    )?;
+    EndpointId::new(raw).ok_or(SyscallStatus::IntegrityError)
 }
 
 /// Discover a hardware PCIe function's canonical [`PciBdf`] (`cap_invoke::FIND_PCI_DEVICE`, `QA-008`).
@@ -592,5 +654,10 @@ impl EndpointPoller for SyscallEndpointPoller {
             Err(SyscallStatus::WouldBlock) => RecvOutcome::WouldBlock,
             Err(status) => RecvOutcome::Error(status),
         }
+    }
+
+    #[inline]
+    fn register_waker(&self, slot: CapSlot, waker: &core::task::Waker) {
+        crate::reactor::record_watched_endpoint(slot, waker);
     }
 }

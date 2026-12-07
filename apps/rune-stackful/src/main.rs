@@ -17,11 +17,13 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
-use halos_abi::{CapSlot, HandleKind, ProcessId, RecvMode, TraceLevel, TraceRecord};
+use halos_abi::{
+    CapSlot, HandleKind, ProcessId, RecvMode, SyscallStatus, TraceLevel, TraceRecord,
+};
 use halos_rt::{
     ArenaRecycler, ClaimOnceStatic, find_handle_nth, init_process_recycler, parse_stackful_auxv,
-    read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace, syscall_recv, syscall_send,
-    syscall_trace, syscall_yield,
+    read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace, syscall_exit, syscall_recv,
+    syscall_send, syscall_trace, syscall_yield,
 };
 use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
 use halos_rune_vm::{Unit, UnitKind, Vm};
@@ -135,9 +137,17 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
     let vm = VM_SLOT.claim_or_abort().into_mut();
 
     loop {
-        let Ok(meta) = syscall_recv(entry_ep, RecvMode::Blocking, rx_buf) else {
-            let _ = syscall_yield();
-            continue;
+        let meta = match syscall_recv(entry_ep, RecvMode::Blocking, rx_buf) {
+            Ok(m) => m,
+            Err(
+                SyscallStatus::NotFound
+                | SyscallStatus::StaleEpoch
+                | SyscallStatus::InvalidCapability,
+            ) => syscall_exit(0),
+            Err(_) => {
+                let _ = syscall_yield();
+                continue;
+            }
         };
         let len = meta.len as usize;
         if meta.tag != RUNE_SF_RUN_TAG || len < 4 {

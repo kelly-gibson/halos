@@ -28,10 +28,11 @@ use halos_cap::{
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, PhysFrameId};
 use halos_mem::{
-    ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
-    ProcessMemoryTable, Region, SoftwarePageMapper, USER_SPACE_VA_LIMIT, construct_address_space,
-    construct_address_space_with_rehydration, decode_auxv_handle, encode_frame_header_bytes,
-    read_frame_header, read_start_record, read_virt_bytes, write_virt_bytes,
+    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
+    Region, SoftwarePageMapper, StacklessPollStackSpec, USER_SPACE_VA_LIMIT,
+    construct_address_space, construct_address_space_with_rehydration, decode_auxv_handle,
+    encode_frame_header_bytes, read_frame_header, read_start_record, read_virt_bytes,
+    reclaim_published_memory, write_virt_bytes,
 };
 
 struct TestReclaimer;
@@ -100,22 +101,20 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> WxAuditMapper<MAX_FRAME
 impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
     for WxAuditMapper<MAX_FRAMES, MAX_MAPPINGS>
 {
-    type Root = <SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS> as PageMapper>::Root;
+    type StagingRoot = <SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS> as PageMapper>::StagingRoot;
+    type PublishedRoot = <SoftwarePageMapper<MAX_FRAMES, MAX_MAPPINGS> as PageMapper>::PublishedRoot;
 
-    fn create_root(&mut self) -> Result<Self::Root, MemError> {
-        self.inner.create_root()
+    fn create_staging_root(&mut self) -> Result<Self::StagingRoot, MemError> {
+        self.inner.create_staging_root()
     }
 
-    fn destroy_root(&mut self, root: Self::Root) {
-        self.inner.destroy_root(root);
-    }
-
-    fn map_page(
+    fn map_staging_page(
         &mut self,
-        root: &mut Self::Root,
+        root: &mut Self::StagingRoot,
         virt: VirtAddr,
         frame: PhysFrameId,
         prot: Protection,
+        cache: CacheMode,
     ) -> Result<(), MemError> {
         self.map_calls += 1;
         if prot.permits_write()
@@ -123,19 +122,58 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         {
             self.saw_rw_on_non_rw_va = true;
         }
-        self.inner.map_page(root, virt, frame, prot)
+        self.inner.map_staging_page(root, virt, frame, prot, cache)
     }
 
-    fn unmap_page(
-        &mut self,
-        root: &mut Self::Root,
+    fn lookup_staging(
+        &self,
+        root: &Self::StagingRoot,
         virt: VirtAddr,
-    ) -> Result<Option<PhysFrameId>, MemError> {
-        self.inner.unmap_page(root, virt)
+    ) -> Option<(PhysFrameId, Protection)> {
+        self.inner.lookup_staging(root, virt)
     }
 
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
-        self.inner.lookup(root, virt)
+    fn destroy_staging_root(&mut self, root: Self::StagingRoot) {
+        self.inner.destroy_staging_root(root);
+    }
+
+    fn publish_root(
+        &mut self,
+        staging: Self::StagingRoot,
+    ) -> Result<Self::PublishedRoot, (MemError, Self::StagingRoot)> {
+        self.inner.publish_root(staging)
+    }
+
+    fn map_published_page(
+        &mut self,
+        root: &mut Self::PublishedRoot,
+        virt: VirtAddr,
+        frame: PhysFrameId,
+        prot: Protection,
+        cache: CacheMode,
+    ) -> Result<(), MemError> {
+        self.inner
+            .map_published_page(root, virt, frame, prot, cache)
+    }
+
+    fn unmap_published_range(
+        &mut self,
+        root: &mut Self::PublishedRoot,
+        range: PageRange,
+    ) -> Result<u32, MemError> {
+        self.inner.unmap_published_range(root, range)
+    }
+
+    fn lookup_published(
+        &self,
+        root: &Self::PublishedRoot,
+        virt: VirtAddr,
+    ) -> Option<(PhysFrameId, Protection)> {
+        self.inner.lookup_published(root, virt)
+    }
+
+    fn destroy_published_root(&mut self, root: Self::PublishedRoot) {
+        self.inner.destroy_published_root(root);
     }
 
     fn write_frame(
@@ -158,6 +196,22 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         out: &mut [u8],
     ) -> Result<(), MemError> {
         self.inner.read_frame(frame, offset, out)
+    }
+
+    fn staging_root_frame_count(&self, root: &Self::StagingRoot) -> u32 {
+        self.inner.staging_root_frame_count(root)
+    }
+
+    fn pt_frames_for_staging_page(&self, root: &Self::StagingRoot, virt: VirtAddr) -> u32 {
+        self.inner.pt_frames_for_staging_page(root, virt)
+    }
+
+    fn published_root_frame_count(&self, root: &Self::PublishedRoot) -> u32 {
+        self.inner.published_root_frame_count(root)
+    }
+
+    fn pt_frames_for_published_page(&self, root: &Self::PublishedRoot, virt: VirtAddr) -> u32 {
+        self.inner.pt_frames_for_published_page(root, virt)
     }
 }
 
@@ -334,7 +388,6 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     mapper.forbid_writable_at(0x0040_3000);
     mapper.forbid_writable_at(0x0040_4000);
 
-    let mut table = ProcessMemoryTable::<_, 4>::new();
     let p = pid(10);
     // Exercise 64-bit Epoch beyond 2^32 (no 32-bit truncation!).
     let e = epoch((1u64 << 32) + 5);
@@ -380,6 +433,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     let mut services = ConstructServices {
@@ -390,15 +444,15 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     };
     let mut cspace = CSpace::new();
 
-    let resume = construct_address_space(
+    let pm = construct_address_space(
         &req,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
         |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
     .expect("stackless RelRo construction succeeds");
+    let resume = pm.resume;
 
     // Zero-Writable-Instant W^X proof!
     assert!(
@@ -410,14 +464,13 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     assert_eq!(alloc.free_frame_count(), 32 - 8);
     assert_eq!(services.mapper.map_calls, 8, "each page mapped exactly once");
 
-    let pm = table.get(p, e).unwrap();
     assert_eq!(pm.region_count(), 5);
 
     // Final PTE protections strictly match W^X (RelRo -> ReadOnly!).
     assert_eq!(
         services
             .mapper
-            .lookup(&pm.space.root, VirtAddr(0x0040_1000))
+            .lookup_published(&pm.space.root, VirtAddr(0x0040_1000))
             .unwrap()
             .1,
         Protection::ReadExecute
@@ -425,7 +478,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     assert_eq!(
         services
             .mapper
-            .lookup(&pm.space.root, VirtAddr(0x0040_2000))
+            .lookup_published(&pm.space.root, VirtAddr(0x0040_2000))
             .unwrap()
             .1,
         Protection::ReadOnly
@@ -433,7 +486,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     assert_eq!(
         services
             .mapper
-            .lookup(&pm.space.root, VirtAddr(0x0040_3000))
+            .lookup_published(&pm.space.root, VirtAddr(0x0040_3000))
             .unwrap()
             .1,
         Protection::ReadOnly
@@ -441,7 +494,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     assert_eq!(
         services
             .mapper
-            .lookup(&pm.space.root, VirtAddr(0x0040_4000))
+            .lookup_published(&pm.space.root, VirtAddr(0x0040_4000))
             .unwrap()
             .1,
         Protection::ReadOnly
@@ -496,13 +549,10 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     assert!(matches!(resume, ResumeContext::Stackless { .. }));
 
     // Destroy reclaims all 8 frames cleanly!
-    let next_e = table
-        .destroy_process(p, e, services.mapper, &alloc, services.domains)
-        .expect("destroy succeeds");
-    assert_eq!(next_e, e.checked_next().unwrap());
+    reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
     assert_eq!(alloc.free_frame_count(), 32);
     assert_eq!(services.mapper.inner.active_roots(), 0);
-    assert_eq!(services.mapper.inner.leaked_mappings_on_destroy(), 0);
+    assert_eq!(services.mapper.inner.staging_shootdowns(), 0);
     cspace.drain_all(services.reclaimer);
 }
 
@@ -522,7 +572,6 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
     mapper.fill_all_frames(0xAB);
 
-    let mut table = ProcessMemoryTable::<_, 4>::new();
     let p = pid(20);
     let e = Epoch::INITIAL;
 
@@ -577,6 +626,7 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     let mut services = ConstructServices {
@@ -587,26 +637,28 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     };
     let mut cspace = CSpace::new();
 
-    let resume = construct_address_space(
+    let mut pm = construct_address_space(
         &req,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
         |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
     .expect("stackful construction succeeds");
+    let resume = pm.resume;
 
     // 1 (.text) + 0 (GUARD!) + 2 (STACK) + 1 (TLS) + 1 (HEAP) = 5 frames.
     assert_eq!(alloc.free_frame_count(), 32 - 5);
 
-    let pm = table.get_mut(p, e).unwrap();
     // GUARD region MUST have Protection::None + RegionBacking::Guard and zero PTE!
     let guard = pm.guard_region().expect("GUARD region exists");
     assert_eq!(guard.prot, Protection::None);
     assert_eq!(guard.backing, RegionBacking::Guard);
     assert_eq!(guard.owned_frame_count(), 0);
-    assert_eq!(services.mapper.lookup(&pm.space.root, guard.pages.start), None);
+    assert_eq!(
+        services.mapper.lookup_published(&pm.space.root, guard.pages.start),
+        None
+    );
 
     // Validating memory cap on GUARD fails with GuardRegionAccess!
     assert_eq!(
@@ -660,7 +712,13 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     let topo_range = PageRange::new(topo_va, FRAME_SIZE).unwrap();
     services
         .mapper
-        .map_page(&mut pm.space.root, topo_va, topo_fid, Protection::ReadWrite)
+        .map_published_page(
+            &mut pm.space.root,
+            topo_va,
+            topo_fid,
+            Protection::ReadWrite,
+            CacheMode::WriteBack,
+        )
         .unwrap();
     pm.attach_region(Region::new_topology_state(
         RegionId(0),
@@ -673,9 +731,7 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     // Free count is now 32 - 6 (5 process frames + 1 permanent KernelStatic frame).
     assert_eq!(alloc.free_frame_count(), 32 - 6);
 
-    table
-        .destroy_process(p, e, services.mapper, &alloc, services.domains)
-        .expect("destroy unmaps TopologyState without freeing KernelStatic frame");
+    reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
 
     // 5 process frames reclaimed; 1 KernelStatic frame preserved untouched!
     assert_eq!(alloc.free_frame_count(), 32 - 1);
@@ -683,7 +739,7 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
         alloc.frame_meta(topo_fid).unwrap().state(),
         Some(FrameState::KernelStatic)
     );
-    assert_eq!(services.mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(services.mapper.staging_shootdowns(), 0);
     cspace.drain_all(services.reclaimer);
 }
 
@@ -704,7 +760,6 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
     let ep_minter = TableMinter::<EndpointTag>::new();
     let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
     let mut cspace = CSpace::new();
 
     let p = pid(30);
@@ -750,12 +805,14 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     assert_eq!(
-        construct_address_space(&req1, &mut table, &mut services, &mut cspace, None, |spec, _| {
+        construct_address_space(&req1, &mut services, &mut cspace, None, |spec, _| {
             resolve_test_grant(spec, root_dom, &ep_minter)
-        }),
-        Err(MemError::TextRelocationForbidden { index: 3 })
+        })
+        .err(),
+        Some(MemError::TextRelocationForbidden { index: 3 })
     );
 
     // 2. Relative64 targeting .rodata -> TextRelocationForbidden
@@ -771,10 +828,11 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
         ..req1
     };
     assert_eq!(
-        construct_address_space(&req2, &mut table, &mut services, &mut cspace, None, |spec, _| {
+        construct_address_space(&req2, &mut services, &mut cspace, None, |spec, _| {
             resolve_test_grant(spec, root_dom, &ep_minter)
-        }),
-        Err(MemError::TextRelocationForbidden { index: 3 })
+        })
+        .err(),
+        Some(MemError::TextRelocationForbidden { index: 3 })
     );
 
     // 3. Straddling RelRo segment end `[0x0040_40FC, 0x0040_4104)` -> TextRelocationForbidden
@@ -790,10 +848,11 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
         ..req1
     };
     assert_eq!(
-        construct_address_space(&req3, &mut table, &mut services, &mut cspace, None, |spec, _| {
+        construct_address_space(&req3, &mut services, &mut cspace, None, |spec, _| {
             resolve_test_grant(spec, root_dom, &ep_minter)
-        }),
-        Err(MemError::TextRelocationForbidden { index: 3 })
+        })
+        .err(),
+        Some(MemError::TextRelocationForbidden { index: 3 })
     );
 
     // 4. Byzantine attempt to install CONSTRUCT authority into BERTH_ZERO_PRIVILEGE domain!
@@ -812,18 +871,18 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
     };
     let err = construct_address_space(
         &req_byz,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
         |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
-    .unwrap_err();
+    .err()
+    .unwrap();
     assert_eq!(err, MemError::Cap(CapError::DomainCeilingExceeded));
     assert_eq!(err.to_syscall_status(), SyscallStatus::PermissionDenied);
     assert_eq!(alloc.free_frame_count(), 32, "0 leaked frames on Byzantine rollback");
     assert_eq!(services.mapper.active_roots(), 0);
-    assert_eq!(services.mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(services.mapper.staging_shootdowns(), 0);
     assert!(cspace.is_empty());
 }
 
@@ -840,7 +899,6 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
         .unwrap();
     let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<128, 128>::new();
-    let mut table = ProcessMemoryTable::<_, 2>::new();
     let mut cspace = CSpace::new();
 
     let p = pid(40);
@@ -895,6 +953,7 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // 1. OOM at 75 frames (< 81 needed): stages >64 frames via OwnedFrameChain and rolls back 100%!
@@ -908,18 +967,17 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
     assert_eq!(
         construct_address_space(
             &req,
-            &mut table,
             &mut services_oom,
             &mut cspace,
             None,
             |_, _| Err(CapError::InvalidGrantSpec)
-        ),
-        Err(MemError::OutOfFrames)
+        )
+        .err(),
+        Some(MemError::OutOfFrames)
     );
     assert_eq!(alloc_oom.free_frame_count(), 75, "0 leaks after >64 frame OOM rollback");
     assert_eq!(services_oom.mapper.active_roots(), 0);
-    assert_eq!(services_oom.mapper.leaked_mappings_on_destroy(), 0);
-    assert_eq!(table.live_count(), 0);
+    assert_eq!(services_oom.mapper.staging_shootdowns(), 0);
     assert!(cspace.is_empty());
 
     // 2. Exact 81 frames: succeeds and destroys cleanly with 0 leaks!
@@ -930,9 +988,8 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
         domains: &mut domains,
         reclaimer: &mut reclaimer,
     };
-    construct_address_space(
+    let pm_ok = construct_address_space(
         &req,
-        &mut table,
         &mut services_ok,
         &mut cspace,
         None,
@@ -941,11 +998,9 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
     .expect("81-frame construction succeeds without fixed staging cap");
     assert_eq!(alloc_ok.free_frame_count(), 0);
 
-    table
-        .destroy_process(p, e, services_ok.mapper, &alloc_ok, services_ok.domains)
-        .unwrap();
+    reclaim_published_memory(pm_ok, services_ok.mapper, &alloc_ok, services_ok.domains);
     assert_eq!(alloc_ok.free_frame_count(), 81);
-    assert_eq!(services_ok.mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(services_ok.mapper.staging_shootdowns(), 0);
     cspace.drain_all(services_ok.reclaimer);
 }
 
@@ -962,7 +1017,6 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         .unwrap();
     let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
 
     let p = pid(50);
     let e1 = Epoch::INITIAL;
@@ -993,6 +1047,7 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1002,20 +1057,19 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     };
     let mut cspace1 = CSpace::new();
 
-    let ResumeContext::Stackless { frame: f1 } = construct_address_space(
+    let pm1 = construct_address_space(
         &req1,
-        &mut table,
         &mut services,
         &mut cspace1,
         None,
         |_, _| Err(CapError::InvalidGrantSpec),
     )
-    .unwrap() else {
+    .unwrap();
+    let ResumeContext::Stackless { frame: f1 } = pm1.resume else {
         panic!("expected Stackless");
     };
 
     // Check cross-page Relative64 relocation inside biased RelRo: B + A = 0x10000 + 0x401010!
-    let pm1 = table.get(p, e1).unwrap();
     let mut cross_val = [0u8; 8];
     read_virt_bytes(
         services.mapper,
@@ -1052,9 +1106,8 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     let n = pm1.capture_frame(services.mapper, &mut captured).unwrap();
     assert_eq!(n, 128);
 
-    let e2 = table
-        .destroy_process(p, e1, services.mapper, &alloc, services.domains)
-        .unwrap();
+    reclaim_published_memory(pm1, services.mapper, &alloc, services.domains);
+    let e2 = e1.checked_next().unwrap();
     cspace1.drain_all(services.reclaimer);
 
     let (mut manifest2, _) = build_relro_stackless_fixture(p, e2, abi);
@@ -1068,20 +1121,19 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         ..req1
     };
     let mut cspace2 = CSpace::new();
-    let ResumeContext::Stackless { frame: f2 } = construct_address_space_with_rehydration(
+    let pm2 = construct_address_space_with_rehydration(
         &req2,
         Some(&captured),
-        &mut table,
         &mut services,
         &mut cspace2,
         None,
         |_, _| Err(CapError::InvalidGrantSpec),
     )
-    .expect("rehydration succeeds") else {
+    .expect("rehydration succeeds");
+    let ResumeContext::Stackless { frame: f2 } = pm2.resume else {
         panic!("expected Stackless");
     };
 
-    let pm2 = table.get(p, e2).unwrap();
     let sr2 = read_start_record(services.mapper, &pm2.space.root, pm2.heap_range.start).unwrap();
     assert_eq!(sr2.rehydrated_from_epoch, e1.get());
 
@@ -1101,9 +1153,7 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     .unwrap();
     assert_eq!(&payload2, b"CONTINUATION-OK!");
 
-    table
-        .destroy_process(p, e2, services.mapper, &alloc, services.domains)
-        .unwrap();
+    reclaim_published_memory(pm2, services.mapper, &alloc, services.domains);
     assert_eq!(alloc.free_frame_count(), 32);
     cspace2.drain_all(services.reclaimer);
 }
@@ -1121,7 +1171,6 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         .unwrap();
     let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<32, 64>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
 
     let p = pid(61);
     let e = Epoch::INITIAL;
@@ -1151,6 +1200,7 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1159,12 +1209,11 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         reclaimer: &mut reclaimer,
     };
     let mut cspace = CSpace::new();
-    construct_address_space(&req, &mut table, &mut services, &mut cspace, None, |_, _| {
+    let mut pm = construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
         Err(CapError::InvalidGrantSpec)
     })
     .unwrap();
 
-    let pm = table.get_mut(p, e).unwrap();
     assert_eq!(pm.max_regions(), 6);
     assert_eq!(pm.region_count(), 5);
     let free_after_construct = alloc.free_frame_count();
@@ -1179,7 +1228,13 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         alloc.link_frame_chain(&mut chain, f, p.get() as u32);
         services
             .mapper
-            .map_page(&mut pm.space.root, range.start, fid, Protection::ReadWrite)
+            .map_published_page(
+                &mut pm.space.root,
+                range.start,
+                fid,
+                Protection::ReadWrite,
+                CacheMode::WriteBack,
+            )
             .unwrap();
         let reg = Region::new_dma_pinned(
             RegionId(0),
@@ -1228,16 +1283,16 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         assert_eq!(pm.region_count(), 5);
         assert_eq!(pm.space.mapped_count(), 5);
         assert!(pm.find_region(rid).is_none());
-        let _ = services.mapper.unmap_page(&mut pm.space.root, detached.pages.start);
+        let _ = services
+            .mapper
+            .unmap_published_range(&mut pm.space.root, detached.pages);
         let mut c = detached.take_frames().expect("detached chain present");
         alloc.transition_frame_chain_state(&mut c, FrameState::DmaPinned, FrameState::UserRam);
         alloc.free_frame_chain(c, FrameState::UserRam);
         assert_eq!(alloc.free_frame_count(), free_after_construct);
     }
 
-    table
-        .destroy_process(p, e, services.mapper, &alloc, services.domains)
-        .unwrap();
+    reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
     assert_eq!(alloc.free_frame_count(), 32);
     assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 0);
     cspace.drain_all(services.reclaimer);
@@ -1245,25 +1300,30 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
 
 /// Lightweight `#![no_std]` mapper for large-frame budget tests (`> 512` frames)
 /// without putting a multi-MiB frame byte backing array on the test thread stack.
-struct BudgetTestRoot {
+struct BudgetTestStagingRoot {
     mapped: usize,
     first_heap_va: Option<VirtAddr>,
     first_heap_frame: Option<PhysFrameId>,
     text_va: Option<VirtAddr>,
 }
 
+struct BudgetTestPublishedRoot {
+    _mapped: usize,
+}
+
 struct BudgetTestMapper {
     active_roots: usize,
-    leaked_mappings: usize,
+    staging_shootdowns: usize,
     pt_per_root: u32,
 }
 
 impl PageMapper for BudgetTestMapper {
-    type Root = BudgetTestRoot;
+    type StagingRoot = BudgetTestStagingRoot;
+    type PublishedRoot = BudgetTestPublishedRoot;
 
-    fn create_root(&mut self) -> Result<Self::Root, MemError> {
+    fn create_staging_root(&mut self) -> Result<Self::StagingRoot, MemError> {
         self.active_roots += 1;
-        Ok(BudgetTestRoot {
+        Ok(BudgetTestStagingRoot {
             mapped: 0,
             first_heap_va: None,
             first_heap_frame: None,
@@ -1271,17 +1331,13 @@ impl PageMapper for BudgetTestMapper {
         })
     }
 
-    fn destroy_root(&mut self, root: Self::Root) {
-        self.leaked_mappings += root.mapped;
-        self.active_roots = self.active_roots.saturating_sub(1);
-    }
-
-    fn map_page(
+    fn map_staging_page(
         &mut self,
-        root: &mut Self::Root,
+        root: &mut Self::StagingRoot,
         virt: VirtAddr,
         frame: PhysFrameId,
         prot: Protection,
+        _cache: CacheMode,
     ) -> Result<(), MemError> {
         if prot == Protection::None {
             return Err(MemError::InvalidProtection);
@@ -1296,18 +1352,11 @@ impl PageMapper for BudgetTestMapper {
         Ok(())
     }
 
-    fn unmap_page(
-        &mut self,
-        root: &mut Self::Root,
-        _virt: VirtAddr,
-    ) -> Result<Option<PhysFrameId>, MemError> {
-        if root.mapped > 0 {
-            root.mapped -= 1;
-        }
-        Ok(None)
-    }
-
-    fn lookup(&self, root: &Self::Root, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+    fn lookup_staging(
+        &self,
+        root: &Self::StagingRoot,
+        virt: VirtAddr,
+    ) -> Option<(PhysFrameId, Protection)> {
         if root.first_heap_va == Some(virt) {
             return Some((root.first_heap_frame?, Protection::ReadWrite));
         }
@@ -1315,6 +1364,53 @@ impl PageMapper for BudgetTestMapper {
             return Some((PhysFrameId(0), Protection::ReadExecute));
         }
         Some((PhysFrameId(0), Protection::ReadWrite))
+    }
+
+    fn destroy_staging_root(&mut self, _root: Self::StagingRoot) {
+        self.active_roots = self.active_roots.saturating_sub(1);
+    }
+
+    fn publish_root(
+        &mut self,
+        staging: Self::StagingRoot,
+    ) -> Result<Self::PublishedRoot, (MemError, Self::StagingRoot)> {
+        Ok(BudgetTestPublishedRoot {
+            _mapped: staging.mapped,
+        })
+    }
+
+    fn map_published_page(
+        &mut self,
+        _root: &mut Self::PublishedRoot,
+        _virt: VirtAddr,
+        _frame: PhysFrameId,
+        prot: Protection,
+        _cache: CacheMode,
+    ) -> Result<(), MemError> {
+        if prot == Protection::None {
+            return Err(MemError::InvalidProtection);
+        }
+        Ok(())
+    }
+
+    fn unmap_published_range(
+        &mut self,
+        _root: &mut Self::PublishedRoot,
+        _range: PageRange,
+    ) -> Result<u32, MemError> {
+        Ok(0)
+    }
+
+    fn lookup_published(
+        &self,
+        _root: &Self::PublishedRoot,
+        _virt: VirtAddr,
+    ) -> Option<(PhysFrameId, Protection)> {
+        Some((PhysFrameId(0), Protection::ReadWrite))
+    }
+
+    fn destroy_published_root(&mut self, _root: Self::PublishedRoot) {
+        self.active_roots = self.active_roots.saturating_sub(1);
     }
 
     fn write_frame(
@@ -1346,8 +1442,20 @@ impl PageMapper for BudgetTestMapper {
         Ok(())
     }
 
-    fn root_frame_count(&self, _root: &Self::Root) -> u32 {
+    fn staging_root_frame_count(&self, _root: &Self::StagingRoot) -> u32 {
         self.pt_per_root
+    }
+
+    fn pt_frames_for_staging_page(&self, _root: &Self::StagingRoot, _virt: VirtAddr) -> u32 {
+        0
+    }
+
+    fn published_root_frame_count(&self, _root: &Self::PublishedRoot) -> u32 {
+        self.pt_per_root
+    }
+
+    fn pt_frames_for_published_page(&self, _root: &Self::PublishedRoot, _virt: VirtAddr) -> u32 {
+        0
     }
 }
 
@@ -1374,10 +1482,9 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
     let mut reclaimer = TestReclaimer;
     let mut mapper = BudgetTestMapper {
         active_roots: 0,
-        leaked_mappings: 0,
+        staging_shootdowns: 0,
         pt_per_root: 1,
     };
-    let mut table = ProcessMemoryTable::<_, 4>::new();
     let mut cspace = CSpace::new();
 
     let p = pid(62);
@@ -1423,6 +1530,7 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1432,19 +1540,19 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
     };
     let err = construct_address_space(
         &req_over,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
         |_, _| Err(CapError::InvalidGrantSpec),
     )
-    .unwrap_err();
+    .err()
+    .unwrap();
     assert_eq!(err, MemError::Cap(CapError::MemoryBudgetExceeded));
     assert_eq!(err.to_syscall_status(), halos_abi::SyscallStatus::OutOfMemory);
     assert_eq!(alloc.free_frame_count(), 600, "0 leaked frames on budget rejection");
     assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 0);
     assert_eq!(services.mapper.active_roots, 0);
-    assert_eq!(services.mapper.leaked_mappings, 0);
+    assert_eq!(services.mapper.staging_shootdowns, 0);
     assert!(cspace.is_empty());
 
     // Exact fit: 510 frames arena + 1 frame .text + 1 root PT frame = 512 frames <= 512 -> succeeds!
@@ -1458,20 +1566,18 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
         budget: exact_budget,
         ..req_over
     };
-    construct_address_space(&req_ok, &mut table, &mut services, &mut cspace, None, |_, _| {
+    let pm_ok = construct_address_space(&req_ok, &mut services, &mut cspace, None, |_, _| {
         Err(CapError::InvalidGrantSpec)
     })
     .expect("exact 512 frames (511 RAM + 1 PT) fits BERTH_ZERO_PRIVILEGE");
     assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 512);
     assert_eq!(alloc.free_frame_count(), 600 - 511);
 
-    table
-        .destroy_process(p, e, services.mapper, &alloc, services.domains)
-        .unwrap();
+    reclaim_published_memory(pm_ok, services.mapper, &alloc, services.domains);
     assert_eq!(services.domains.used_memory_frames(berth_dom).unwrap(), 0);
     assert_eq!(alloc.free_frame_count(), 600);
     assert_eq!(services.mapper.active_roots, 0);
-    assert_eq!(services.mapper.leaked_mappings, 0);
+    assert_eq!(services.mapper.staging_shootdowns, 0);
     cspace.drain_all(services.reclaimer);
 }
 
@@ -1492,7 +1598,6 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
     let ep_minter = TableMinter::<EndpointTag>::new();
     let mut reclaimer = TestReclaimer;
     let mut mapper = SoftwarePageMapper::<16, 32>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
 
     // Caller holds a movable Endpoint capability in slot 3.
     let mut caller_cspace = CSpace::new();
@@ -1551,6 +1656,7 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // Case 1: OOM during memory staging -> NEITHER caller_cspace NOR target_cspace (incl. slot 0) mutated!
@@ -1564,13 +1670,13 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
     assert_eq!(
         construct_address_space(
             &req,
-            &mut table,
             &mut services,
             &mut target_cspace,
             Some(&mut caller_cspace),
             |_, _| Err(CapError::InvalidGrantSpec),
-        ),
-        Err(MemError::OutOfFrames)
+        )
+        .err(),
+        Some(MemError::OutOfFrames)
     );
     assert!(target_cspace.is_empty(), "target_cspace (incl. CapSlot(0)) must stay untouched on OOM");
     assert!(
@@ -1597,16 +1703,209 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
     assert_eq!(
         construct_address_space(
             &req_revoked,
-            &mut table,
             &mut services,
             &mut target_cspace,
             Some(&mut caller_cspace),
             |_, _| Err(CapError::InvalidGrantSpec),
-        ),
-        Err(MemError::Cap(CapError::DomainRevoked))
+        )
+        .err(),
+        Some(MemError::Cap(CapError::DomainRevoked))
     );
     assert!(target_cspace.is_empty());
     assert!(caller_cspace.get_live(services.domains, CapSlot(3)).is_ok());
 
     caller_cspace.drain_all(services.reclaimer);
+}
+
+#[test]
+fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable() {
+    use halos_abi::RightsAttenuation;
+    use halos_cap::OwnedDeviceGrant;
+    use halos_mem::AddressSpace;
+
+    #[derive(Default)]
+    struct DeviceCountingReclaimer {
+        reclaimed_devices: usize,
+    }
+    impl CapReclaimer for DeviceCountingReclaimer {
+        fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+            self.reclaimed_devices += 1;
+        }
+        fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+        fn reclaim_trace_session(
+            &mut self,
+            _handle: TraceSessionHandle,
+            _scope: TraceScope,
+            _owner_domain: DomainId,
+            _ring_pages_per_cpu: u16,
+            _exclude_owner_domain: bool,
+            _rights: TraceClass,
+        ) {
+        }
+        fn reclaim_vfs_mount(
+            &mut self,
+            _handle: VfsMountHandle,
+            _volume_id: VolumeId,
+            _volume_epoch: Epoch,
+            _rights: MountRights,
+        ) {
+        }
+        fn reclaim_shutdown(&mut self) {}
+        fn clone_vfs_mount(
+            &mut self,
+            _handle: VfsMountHandle,
+            _volume_id: VolumeId,
+            _volume_epoch: Epoch,
+            _new_rights: MountRights,
+        ) -> Result<OwnedVfsMount, CapError> {
+            Err(CapError::InvalidGrantSpec)
+        }
+    }
+
+    static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+    static META: [FrameMeta; 16] = [const { FrameMeta::free() }; 16];
+    static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+
+    let alloc = make_allocator(&BITMAP, &META, &HINTS, 16);
+    let mut domains = DomainTable::new();
+    let root_dom = domains
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let child_dom = domains
+        .create_child(root_dom, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let mut reclaimer = DeviceCountingReclaimer::default();
+    let mut mapper: SoftwarePageMapper<16, 16> = SoftwarePageMapper::new();
+
+    // Linear AddressSpace::new returns `(MemError, R)` intact on invalid bounds!
+    let linear_root = mapper.create_staging_root().unwrap();
+    let (bounds_err, returned_root) = AddressSpace::new(linear_root, 0, FRAME_SIZE).unwrap_err();
+    assert_eq!(bounds_err, MemError::InvalidAddressSpaceBounds);
+    mapper.destroy_staging_root(returned_root);
+    assert_eq!(mapper.active_roots(), 0);
+
+    // Caller holds a linear DeviceIo grant in CapSlot(3) that will be MOVED to target CapSlot(2).
+    let bdf = PciBdf::new(0, 2, 0, 0).unwrap();
+    let mut caller_cspace = CSpace::new();
+    caller_cspace
+        .install_at(
+            &domains,
+            root_dom,
+            CapSlot(3),
+            CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::DeviceIo {
+                    grant: OwnedDeviceGrant::new(bdf, dom(2)),
+                    rights: IoClass::MMIO,
+                },
+            ),
+            &mut reclaimer,
+        )
+        .unwrap();
+
+    let p = pid(9);
+    let e = epoch(1);
+    let image = [0x90u8; 64];
+    let mut manifest = ManifestBuf::new(
+        p,
+        e,
+        ProgramAbi::HalosNative {
+            root_frame_size: 128,
+            initial_state: 0,
+        },
+        0x0040_1000,
+    );
+    manifest
+        .push_segment(Segment {
+            virt_addr: 0x0040_1000,
+            file_size: 64,
+            mem_size: 64,
+            source_offset: 0,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .unwrap();
+
+    let muts = [SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(3),
+            move_from_caller: true,
+            attenuate_rights: RightsAttenuation::Keep,
+        }),
+    }];
+    let req = ConstructRequest {
+        pid: p,
+        epoch: e,
+        target_domain: child_dom,
+        grant_domain: root_dom,
+        manifest: &manifest,
+        budget: ResourceBudget {
+            arena_bytes: (2 * FRAME_SIZE) as u64,
+            stack_bytes: 0,
+            max_regions: MAX_REGIONS as u32,
+            poll_quota_tsc: 0,
+        },
+        image_bytes: &image,
+        install_mutations: &muts,
+        allow_systemv_amd64: false,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
+    };
+
+    // Inject publish_root failure: must rollback staging (0 IPIs, 0 frame leaks) AND
+    // leave caller_cspace[3] intact + target_cspace[0] empty so construction is retryable!
+    mapper.fail_next_publish();
+    let mut target_cspace = CSpace::new();
+    let mut services = ConstructServices {
+        mapper: &mut mapper,
+        frame_alloc: &alloc,
+        domains: &mut domains,
+        reclaimer: &mut reclaimer,
+    };
+    assert_eq!(
+        construct_address_space(
+            &req,
+            &mut services,
+            &mut target_cspace,
+            Some(&mut caller_cspace),
+            |_, _| Err(CapError::InvalidGrantSpec),
+        )
+        .err(),
+        Some(MemError::MapperCapacityExceeded)
+    );
+    assert!(
+        target_cspace.get_raw(CAP_SLOT_HEAP).is_err() && target_cspace.is_empty(),
+        "target_cspace[CapSlot(0)] MUST stay empty on publish_root failure"
+    );
+    assert!(
+        caller_cspace.get_live(services.domains, CapSlot(3)).is_ok(),
+        "caller_cspace moved linear DeviceIo cap MUST stay intact on publish_root failure"
+    );
+    assert_eq!(services.reclaimer.reclaimed_devices, 0);
+    assert_eq!(alloc.free_frame_count(), 16);
+    assert_eq!(services.domains.used_memory_frames(child_dom).unwrap(), 0);
+    assert_eq!(services.mapper.active_roots(), 0);
+    assert_eq!(services.mapper.published_shootdowns(), 0);
+
+    // Retry immediately with the exact same request & CSpaces -> succeeds cleanly!
+    let pm = construct_address_space(
+        &req,
+        &mut services,
+        &mut target_cspace,
+        Some(&mut caller_cspace),
+        |_, _| Err(CapError::InvalidGrantSpec),
+    )
+    .expect("retry after publish_root failure MUST succeed");
+    assert!(target_cspace.get_raw(CAP_SLOT_HEAP).is_ok());
+    assert!(target_cspace.get_raw(CapSlot(2)).is_ok());
+    assert!(caller_cspace.get_raw(CapSlot(3)).is_err());
+
+    reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
+    target_cspace.drain_all(services.reclaimer);
+    caller_cspace.drain_all(services.reclaimer);
+    assert_eq!(services.reclaimer.reclaimed_devices, 1);
+    assert_eq!(alloc.free_frame_count(), 16);
 }

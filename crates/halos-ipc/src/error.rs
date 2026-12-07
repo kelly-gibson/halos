@@ -2,6 +2,7 @@
 
 use halos_abi::{EndpointId, ProcessId, SyscallStatus};
 use halos_cap::CapError;
+use halos_mem::MemError;
 
 /// Errors returned by kernel IPC, endpoint management, domain/process lifecycle,
 /// and scheduler operations.
@@ -9,6 +10,8 @@ use halos_cap::CapError;
 pub enum IpcError {
     /// Underlying capability, `CSpace`, or `DomainTable` error.
     Cap(CapError),
+    /// Underlying memory or `ValidatedUserSlice` copy error.
+    Mem(MemError),
     /// Referenced endpoint does not exist in the [`crate::EndpointTable`].
     EndpointNotFound,
     /// An open endpoint with the same [`EndpointId`] already exists.
@@ -19,8 +22,12 @@ pub enum IpcError {
     EndpointTableFull,
     /// Endpoint copy-only ring mailbox has reached [`crate::ENDPOINT_QUEUE_CAP`].
     MailboxFull,
-    /// Message payload exceeds [`crate::MAX_MSG_BYTES`].
+    /// Message payload exceeds [`crate::MAX_BULK_BYTES`] (or [`crate::MAX_MSG_BYTES`] on inline-only send).
     MessageTooLarge,
+    /// Per-endpoint Tier-B bulk frame quota exceeded (`QA-013`).
+    BulkQuotaExceeded,
+    /// Physical `FrameAllocator` exhausted while staging a Tier-B bulk payload.
+    OutOfFrames,
     /// Global waiter table has reached [`crate::MAX_WAITERS`].
     WaitQueueFull,
     /// Process is already parked on an endpoint wait queue.
@@ -32,7 +39,7 @@ pub enum IpcError {
     ProcessNotFound,
     /// A live process with the same [`ProcessId`] already exists.
     ProcessAlreadyExists,
-    /// Process table has reached [`crate::MAX_PROCESSES`] live processes.
+    /// Process table has reached [`crate::MAX_PROCESSES`] live processes or PID exceeds slot range.
     ProcessTableFull,
     /// Scheduler run queue has reached [`crate::MAX_PROCESSES`].
     RunQueueFull,
@@ -49,12 +56,21 @@ pub enum IpcError {
     EventQueueFull,
     /// Fixed-capacity ABI bundle or domain quota exceeded its bound.
     CapacityExceeded,
+    /// Invalid scalar argument (e.g. `ep_slot_mask == 0` in `EndpointWait`).
+    InvalidArgument,
 }
 
 impl From<CapError> for IpcError {
     #[inline]
     fn from(err: CapError) -> Self {
         Self::Cap(err)
+    }
+}
+
+impl From<MemError> for IpcError {
+    #[inline]
+    fn from(err: MemError) -> Self {
+        Self::Mem(err)
     }
 }
 
@@ -65,19 +81,24 @@ impl IpcError {
     pub const fn to_syscall_status(self) -> SyscallStatus {
         match self {
             Self::Cap(err) => err.to_syscall_status(),
-            Self::EndpointNotFound | Self::ProcessNotFound => SyscallStatus::NotFound,
+            Self::Mem(err) => err.to_syscall_status(),
+            Self::EndpointNotFound | Self::EndpointClosed | Self::ProcessNotFound => {
+                SyscallStatus::NotFound
+            }
             Self::EndpointAlreadyExists | Self::ProcessAlreadyExists => {
                 SyscallStatus::AlreadyExists
             }
             Self::CrossDomainDenied => SyscallStatus::PermissionDenied,
             Self::StaleEpoch => SyscallStatus::StaleEpoch,
             Self::InvalidStateTransition | Self::AlreadyFaulted => SyscallStatus::InvalidState,
-            Self::EndpointClosed
-            | Self::MessageTooLarge
+            Self::OutOfFrames => SyscallStatus::OutOfMemory,
+            Self::MessageTooLarge
             | Self::AlreadyParked
-            | Self::ExecModelMismatch => SyscallStatus::InvalidArgument,
+            | Self::ExecModelMismatch
+            | Self::InvalidArgument => SyscallStatus::InvalidArgument,
             Self::EndpointTableFull
             | Self::MailboxFull
+            | Self::BulkQuotaExceeded
             | Self::WaitQueueFull
             | Self::ProcessTableFull
             | Self::RunQueueFull
@@ -98,18 +119,16 @@ pub enum InvariantError {
     EndpointHandleMismatch(EndpointId),
     /// Open endpoint references a revoked or non-live domain handle.
     EndpointDomainNotLive(EndpointId),
+    /// Endpoint cached `bulk_frames_held` disagrees with queued `TierBBulk` payloads.
+    EndpointBulkFrameDrift(EndpointId),
     /// Live process handle does not match its slot index or epoch.
     ProcessHandleMismatch(ProcessId),
     /// Live process references a revoked or non-live domain handle.
     ProcessDomainNotLive(ProcessId),
-    /// Cached live process count diverges from occupied non-destroyed slots.
+    /// Cached live process count diverges from occupied non-empty slots.
     LiveProcessCountDrift,
     /// Process state does not match its `ExecModel` / `ResumeContext` metadata.
     InvalidProcessMetadata(ProcessId),
-    /// A destroyed, faulted, or exited process still holds capabilities in its `CSpace`.
-    InactiveProcessHasCaps(ProcessId),
-    /// A faulted process is missing its recorded `FaultNotification`.
-    FaultedProcessMissingRecord(ProcessId),
     /// An active endpoint waiter references a non-existent endpoint.
     WaiterEndpointNotFound(EndpointId),
     /// An active endpoint waiter references a closed endpoint.
@@ -118,11 +137,11 @@ pub enum InvariantError {
     WaiterEndpointHandleMismatch(ProcessId),
     /// An endpoint has queued messages while waiters are simultaneously parked.
     MailboxNonEmptyWithWaiters(EndpointId),
-    /// An active endpoint waiter references a missing or destroyed process.
+    /// An active endpoint waiter references a missing or non-live process.
     WaiterProcessMissing(ProcessId),
     /// An active endpoint waiter's epoch disagrees with the live process epoch.
     WaiterEpochMismatch(ProcessId),
-    /// An active endpoint waiter's process is not in `ParkedOnEndpoint(ep)`.
+    /// An active endpoint waiter's process is not in `ParkedRecv` for that endpoint.
     WaiterStateMismatch(ProcessId),
     /// An active endpoint waiter's priority disagrees with the live process priority.
     WaiterPriorityMismatch(ProcessId),
@@ -132,23 +151,23 @@ pub enum InvariantError {
     WaiterCountDrift,
     /// Per-endpoint cached waiter count diverges from actual waiter entries.
     EndpointWaiterCountDrift(EndpointId),
-    /// A `ParkedOnEndpoint` process is missing from its endpoint's wait queue.
+    /// A `ParkedRecv` process is missing from its endpoint's wait queue.
     ParkedProcessMissingFromWaitQueue(ProcessId),
     /// Run-queue bitmap bit disagrees with priority queue head/tail presence.
     RunQueueBitmapMismatch(u8),
     /// Run-queue intrusive doubly-linked list has corrupt links, priority, or cycle.
     RunQueueLinkCorrupt(u8),
-    /// A run-queue entry references a missing or destroyed process slot.
+    /// A run-queue entry references a missing or non-live process slot.
     RunQueueSlotMissing(usize),
     /// A run-queue entry's priority disagrees with the live process priority.
     RunQueuePriorityMismatch(ProcessId),
-    /// A run-queue entry's process is not in `ProcessState::Runnable`.
+    /// A run-queue entry's process is not in `Runnable`.
     RunQueueStateMismatch(ProcessId),
     /// Run-queue length diverges from occupied run-queue slots.
     RunQueueCountDrift,
     /// A `Runnable` process is missing from the scheduler run queue.
     RunnableProcessMissingFromRunQueue(ProcessId),
-    /// A closed endpoint still retains queued messages or waiters.
+    /// A closed endpoint still retains queued messages, bulk frames, or waiters.
     ClosedEndpointHasMessages(EndpointId),
     /// Kernel event ring buffer internal state is inconsistent.
     EventQueueCorrupt,

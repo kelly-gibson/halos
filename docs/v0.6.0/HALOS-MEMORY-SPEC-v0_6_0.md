@@ -281,7 +281,9 @@ impl StagingRoot {
     pub fn seal_read_only(&mut self, range: PageRange) -> Result<(), MemError>;
 
     /// Issue a `Release` memory fence (guaranteeing all PTE and `PHYS_MAP_BASE` payload writes
-    /// are globally visible before any CPU can load `pml4_phys`) and transition to `PublishedRoot`.
+    /// are globally visible before any CPU can load `pml4_phys`) and transition to `PublishedRoot`
+    /// (`PageMapper::publish_root` returns `Result<PublishedRoot, (MemError, StagingRoot)>` so
+    /// linear rollback never leaks frames; `ARCH-QA-LOG QA-011`).
     pub fn publish(self, pcid: Pcid) -> PublishedRoot;
 }
 
@@ -296,8 +298,8 @@ pub struct PublishedRoot {
 
 **TLB & Shootdown Protocol:**
 1. **Construction (`StagingRoot`):** Executes **0 `INVLPG` instructions and 0 IPIs**.
-2. **Context Switch (`CR3` Enter/Exit):** When CPU $c$ loads `PublishedRoot`, it sets bit $c$ in `active_cpus` (`SeqCst`) and `ever_loaded_cpus`. If CPU $c$'s per-CPU PCID generation table matches `PublishedRoot.pcid.generation`, it loads `CR3` with `NOFLUSH` (`bit 63 = 1`); otherwise it loads `CR3` with `NOFLUSH = 0` to flush stale PCID translations locally. On switching away, CPU $c$ clears bit $c$ in `active_cpus` (`Release`).
-3. **Runtime Device Mapping (`IO_MAP_MMIO`, `IO_ALLOC_DMA`):** Appends a `Region` (`MmioBar` or `DmaPinned`) at a fresh previously-unmapped monotonic VA (`x86_64` architectures never cache negative TLB entries requiring shootdown on `NOT PRESENT → PRESENT`). Unmapping or tearing down `PublishedRoot` asserts `active_cpus.is_empty()` and sends **at most 1 batched `INVPCID` shootdown IPI strictly to `ever_loaded_cpus \ {local_cpu}`**, then walks `pt_head` once to return all intermediate `PageTable` frames and `pml4_frame` to `FrameAllocator`.
+2. **Context Switch (`CR3` Enter/Exit & `PCID_IN_USE` Live Bitmap, `QA-015`):** Active 12-bit hardware PCIDs (`1..=4095`; `0` reserved for `master_pml4`) are tracked in an atomic `PCID_IN_USE` bitmap and released strictly *after* `destroy_published_root`'s shootdown barrier completes, preventing wraparound collisions with long-lived daemons. `CR4.PCIDE` is enabled iff `CPUID.PCIDE && (CPUID.INVPCID || CPUID.PGE)` across BSP and all APs. When CPU $c$ loads `PublishedRoot`, it sets bit $c$ in `active_cpus` (`SeqCst`) and `prev_ever = ever_loaded_cpus.fetch_or(1 << c, SeqCst)` **before** writing `CR3`: when `CR4.PCIDE == 1`, it loads `CR3` with `NOFLUSH = 0` on first entry on CPU $c$ (`(prev_ever & (1 << c)) == 0`) and `NOFLUSH = 1` (`bit 63 = 1`) on all subsequent entries (when `CR4.PCIDE == 0`, `bit 63` is kept `0`). On switching away, CPU $c$ switches `CR3` first and then clears bit $c$ in `active_cpus` (`Release`). Targeted shootdowns use `INVPCID(SINGLE_CONTEXT, pcid)` when `INVPCID` is present, toggle `CR4.PGE` when `PCIDE && !INVPCID`, and reload `CR3` when `!PCIDE`.
+3. **Runtime Device Mapping & Single-Barrier Bulk Teardown (`QA-011`):** `IO_MAP_MMIO` / `IO_ALLOC_DMA` append a `Region` (`MmioBar` or `DmaPinned`) at a fresh previously-unmapped monotonic VA (`x86_64` never caches negative TLB entries on `NOT PRESENT → PRESENT`). Full process teardown (`reclaim_published_memory`) calls `destroy_published_root` **first** without per-page unmap loops: it unconditionally `assert!`s `active_cpus.is_empty()`, sends **at most 1 batched `INVPCID` shootdown IPI strictly to `ever_loaded_cpus \ {local_cpu}`** (plus local `INVPCID` if `local_cpu` is in `ever_loaded_cpus`; `0` flushes and `0` IPIs if `ever_loaded_cpus == 0`), walks `pt_head` + `pml4_frame` once to return `PageTable` frames to `FrameAllocator`, and **only after** the shootdown barrier completes frees leaf `RegionBacking::Ram` (and unpinned `DmaPinned` / `IoQueuePool`) `OwnedFrameChain`s.
 
 ### 4.4 Regions, `Protection::None`, `SegmentPerms::ReadOnlyAfterReloc`, & `RegionBacking`
 
@@ -429,28 +431,51 @@ HALOS has zero demand paging: every readable/writable user buffer is backed by p
 ```rust
 pub const MAX_VALIDATED_SLICE_PAGES: usize = 20; // Covers 64 KiB Tier-B IPC + page straddle
 
-/// Proof that a contiguous user virtual byte slice `[va, va + len)` lies entirely within
-/// `RegionBacking::Ram` (or local `CorePollStack` during synchronous syscalls) with required rights,
-/// pre-resolved to direct-mapped `PHYS_MAP_BASE` page chunks.
+/// Safe, provenance-free physical-frame chunk descriptor (`ARCH-QA-LOG QA-013`).
+/// Translated to `PHYS_MAP_BASE + frame.0 * 4096 + offset` inside `X86PageMapper`,
+/// keeping `halos-mem` and `halos-ipc` 100% `#![forbid(unsafe_code)]` and Miri-clean.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct PhysSliceChunk {
+    pub frame: PhysFrameId,
+    pub offset: u16,
+    pub len: u16,
+}
+
+/// Proof that a contiguous user virtual byte slice `[va, va + len)` lies entirely within a single
+/// `RegionBacking::Ram` region (or local `CorePollStack` during synchronous syscalls) with required rights,
+/// pre-resolved to direct-mapped `PHYS_MAP_BASE` physical frame chunks.
 pub struct ValidatedUserSlice<'space> {
+    va: u64,
     total_len: usize,
     chunk_count: u8,
-    chunks: [(*const u8, usize); MAX_VALIDATED_SLICE_PAGES], // Pointers into `PHYS_MAP_BASE`!
+    chunks: [PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES],
     _borrow: PhantomData<&'space ProcessMemory<PublishedRoot>>,
 }
 
 pub struct ValidatedUserSliceMut<'space> {
+    va: u64,
     total_len: usize,
     chunk_count: u8,
-    chunks: [(*mut u8, usize); MAX_VALIDATED_SLICE_PAGES],   // Pointers into `PHYS_MAP_BASE`!
-    _borrow: PhantomData<&'space mut ProcessMemory<PublishedRoot>>,
+    chunks: [PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES],
+    _borrow: PhantomData<&'space ProcessMemory<PublishedRoot>>,
+}
+
+/// Lifetime-free writable slice descriptor stored exclusively inside `ProcessSlotState::ParkedRecv`
+/// while `(owner_pid, owner_epoch)`'s `ProcessMemory` remains pinned in its `ProcessTable` slot (`QA-013`).
+pub struct ParkedUserSliceMut {
+    owner_pid: ProcessId,
+    owner_epoch: NonZeroEpoch,
+    va: u64,
+    total_len: usize,
+    chunk_count: u8,
+    chunks: [PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES],
 }
 ```
 
-**Resolution & Copy Guarantees:**
-1. **Structural MMIO & Guard Exclusion:** `resolve_slice` locates the containing `Region` in `ProcessMemory.regions` (`O(MAX_REGIONS)` bounded scan or binary search) and requires **`matches!(region.backing, RegionBacking::Ram { .. })`** (plus `prot.permits_read()` / `prot.permits_write()`). Passing a `RegionBacking::MmioBar`, `RegionBacking::Guard`, or `RegionBacking::DmaPinned` address fails immediately with `SyscallStatus::InvalidArgument` without magic VA constants or PCIe side effects.
+**Resolution & Copy Guarantees (`ARCH-QA-LOG QA-013`):**
+1. **Single-Region `Ram` Containment & Structural MMIO/Guard Exclusion:** For `len > 0` (`<= 65_536`), `validate_slice` / `validate_slice_mut` require `[va, va + len)` (`< USER_SPACE_VA_LIMIT`) to lie **wholly within a single `Region`** in `ProcessMemory.regions` whose `backing == RegionBacking::Ram` and whose `prot` permits read/write, resolving every covered 4 KiB page via `lookup_published`. Cross-region straddles, unmapped holes, `Guard`, `MmioBar`, `DmaPinned`, `IoQueuePool`, and `TopologyState` fail immediately with `SyscallStatus::InvalidArgument`. For `len == 0`, validation succeeds cleanly with `chunk_count = 0` provided `va < USER_SPACE_VA_LIMIT` and `va` does not lie inside any `MmioBar` or `Guard` region. Multi-output syscalls (`EndpointRecv`, `TRACE_SESSION_DRAIN`) validate both output slices against `&'space ProcessMemory` and reject `a.overlaps(&b)` (`InvalidArgument`).
 2. **Synchronous Stackless Poll-Stack Allowance:** When resolving a **non-parked, synchronous** syscall buffer for the currently executing process on `cpu` while `cpu.current` is `RunningMode::StacklessPolling`, a slice lying wholly within `[CORE_POLL_STACK_VA, CORE_POLL_STACK_TOP_VA)` resolves directly to `cpu.poll_stack.stack_frames[0..4]` in `PHYS_MAP_BASE`. Parked slices (`ParkedRecv`) structurally reject `CORE_POLL_STACK_VA` because stackless processes cannot enter `ParkedRecv`.
-3. **Zero-`CR3`-Switch Direct-Map Copy:** `copy_to_kernel`, `copy_from_kernel`, and direct sender-to-receiver `copy_user_to_user` iterate `chunks[..chunk_count]` using optimized word/cache-line `core::ptr::copy_nonoverlapping` through `PHYS_MAP_BASE` (`PML4[256..384]`), requiring **zero `CR3` switches, zero TLB flushes, and zero `SMAP` `STAC`/`CLAC` windows**.
+3. **Zero-`CR3`-Switch Direct-Map Copy:** `copy_to_kernel`, `copy_from_kernel`, and direct sender-to-receiver `copy_user_to_user` iterate `chunks[..chunk_count]` via `PageMapper::{read_frame, write_frame, copy_frame_to_frame}` (`ptr::copy_nonoverlapping` over `PHYS_MAP_BASE` on x86_64), requiring **zero `CR3` switches, zero TLB flushes, zero bounce buffers, and zero `SMAP` `STAC`/`CLAC` windows**.
 
 ### 4.6 Ring-3 Allocators (`halos-rt`): `ProcessArena` & Bitmap-Slab `ArenaRecycler`
 

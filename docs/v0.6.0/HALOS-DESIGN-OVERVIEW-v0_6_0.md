@@ -110,7 +110,7 @@ In v0.6.0, **capabilities never cross the Ring-0/Ring-3 boundary as values**:
 
 ### 3.1 `gs:`-Indexed `PerCpu` State & Zero-Lock Syscall Scratch
 
-During SMP bring-up, the BSP and every Application Processor (AP) initialize an independent `#[repr(C, align(64))] PerCpu` structure bound to `IA32_KERNEL_GS_BASE` (swapped into `GS.base` via `SWAPGS` on Ring-3 → Ring-0 transitions):
+During SMP bring-up (`CPL=0`), the BSP and every Application Processor (AP) initialize an independent `#[repr(C, align(64))] PerCpu` structure in `IA32_GS_BASE` (`IA32_KERNEL_GS_BASE = 0`), swapped with user `GS.base` via `SWAPGS` on `return_to_ring3` (`swapgs; iretq`), `SYSCALL` entry, and `(saved_cs & 3) == 3` IDT transitions (`ARCH-QA-LOG QA-017`):
 
 ```rust
 #[repr(C, align(64))]
@@ -138,9 +138,9 @@ Exiting to Ring 3 always passes through `return_to_ring3(cpu: &mut PerCpu, tf: &
 
 ### 3.3 Deterministic 64-Priority $O(1)$ Scheduler
 
-HALOS v0.6.0 uses a deterministic **64-priority $O(1)$ FIFO/round-robin scheduler** (`Priority(0..=63)`, `63` highest):
+HALOS v0.6.0 uses a deterministic **64-priority $O(1)$ FIFO/round-robin scheduler** (`Priority(0..=63)`, `0` highest, `32` default, `63` lowest — matching `SENTINEL-SPEC` and `halos-ipc`):
 
-- Selection is two instructions (`summary_bitmap.leading_zeros()`), with zero virtual-runtime floating/fixed-point drift and zero burst heuristics.
+- Selection is two instructions (`summary_bitmap.trailing_zeros()`), with zero virtual-runtime floating/fixed-point drift and zero burst heuristics. Work-stealing (`BitmapRunQueue::steal()`) likewise steals from the highest-priority non-empty level (`trailing_zeros()`) to prevent cross-core priority inversion.
 - **Stackful processes** run preemptively under a per-CPU LAPIC time-slice quantum (default `2 ms`), rotating to the tail of their priority FIFO on slice expiry.
 - **Stackless processes** execute bounded cooperative poll steps under a hardware LAPIC one-shot deadline (`MAX_POLL_SLICE_US`, default `500 µs`). While a stackless process is actively polling on CPU $c$, CPU $c$ services brief Ring-0 IRQs/IPIs in place without switching to another Ring-3 process; if the poll step fails to unwind via `OpSelector::PollPark` before `poll_deadline_tsc`, CPU $c$ faults the process with `FaultKind::PollTimeout` (`EXEC-MODEL-SPEC-v0_6_0.md §4.4`).
 

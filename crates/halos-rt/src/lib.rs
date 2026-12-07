@@ -65,7 +65,7 @@ pub use crate::note::{
 };
 pub use crate::reactor::{
     EndpointPoller, EndpointRecvFuture, Reactor, ReactorError, RecvOutcome, TaskId, endpoint_recv,
-    endpoint_recv_blocking,
+    endpoint_recv_blocking, record_watched_endpoint,
 };
 pub use crate::recycler::{
     ArenaRecycler, MAX_CLASS_SIZE, MIN_CLASS_SIZE, NUM_SIZE_CLASSES, RecyclerGlobal, SIZE_CLASSES,
@@ -81,9 +81,11 @@ pub use crate::syscall::{
     IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, read_image_cap,
     syscall_activate_process, syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke,
     syscall_cap_invoke5, syscall_capture_frame, syscall_commit_topology_region,
-    syscall_destroy_process, syscall_endpoint_wait, syscall_exit, syscall_find_pci_device,
+    syscall_create_endpoint, syscall_destroy_process, syscall_endpoint_wait, syscall_exit,
+    syscall_find_pci_device,
     syscall_poll_park,
-    syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv, syscall_send,
+    syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
+    syscall_recv_with_meta, syscall_send,
     syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_trace_drain,
     syscall_yield,
 };

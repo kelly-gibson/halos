@@ -18,8 +18,8 @@ use halos_abi::{
     TraceLevel, TraceRecord, WireCodec, WireWriter,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_recv,
-    syscall_send, syscall_trace, syscall_yield,
+    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_exit,
+    syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
 
 halos_rt::halos_note_stackful!();
@@ -86,9 +86,17 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
 
     let mut req_buf = [0u8; 64];
     loop {
-        let Ok(meta) = syscall_recv(cmd_ep, RecvMode::Blocking, &mut req_buf) else {
-            let _ = syscall_yield();
-            continue;
+        let meta = match syscall_recv(cmd_ep, RecvMode::Blocking, &mut req_buf) {
+            Ok(m) => m,
+            Err(
+                SyscallStatus::NotFound
+                | SyscallStatus::StaleEpoch
+                | SyscallStatus::InvalidCapability,
+            ) => syscall_exit(0),
+            Err(_) => {
+                let _ = syscall_yield();
+                continue;
+            }
         };
         let len = meta.len as usize;
         if meta.tag != BERTH_PARSE_REQ_TAG {

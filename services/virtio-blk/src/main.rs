@@ -19,12 +19,12 @@ use halos_abi::syscall::cap_invoke;
 use halos_abi::{
     BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
     BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm,
-    HandleKind, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, RecvMode, TraceLevel, TraceRecord,
-    WireCodec,
+    HandleKind, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, RecvMode, SyscallStatus, TraceLevel,
+    TraceRecord, WireCodec,
 };
 use halos_rt::{
     ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_cap_invoke5,
-    syscall_recv, syscall_send, syscall_trace, syscall_yield,
+    syscall_exit, syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
 
 halos_rt::halos_note_stackful!();
@@ -558,9 +558,17 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
     let resp_buf = RESP_BUF.claim_or_abort().into_mut();
 
     loop {
-        let Ok(meta) = syscall_recv(req_ep, RecvMode::Blocking, req_buf) else {
-            let _ = syscall_yield();
-            continue;
+        let meta = match syscall_recv(req_ep, RecvMode::Blocking, req_buf) {
+            Ok(m) => m,
+            Err(
+                SyscallStatus::NotFound
+                | SyscallStatus::StaleEpoch
+                | SyscallStatus::InvalidCapability,
+            ) => syscall_exit(0),
+            Err(_) => {
+                let _ = syscall_yield();
+                continue;
+            }
         };
         let tag = meta.tag;
         let len = meta.len as usize;

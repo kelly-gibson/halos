@@ -14,8 +14,8 @@ use halos_cap::{
     TraceSessionHandle, VfsMountHandle,
 };
 use halos_ipc::{
-    CommitConstructedSpec, CreateProcessShellSpec, KernelRuntime, NUM_PRIORITIES, Priority,
-    SendRequest,
+    CommitConstructedSpec, CreateProcessShellSpec, FaultReport, KernelRuntime, NUM_PRIORITIES,
+    Priority, SendRequest, WaitTimeout,
 };
 
 static TRACKING: AtomicBool = AtomicBool::new(false);
@@ -100,10 +100,6 @@ fn hot_path_operations_zero_allocations() {
 
         let p1 = ProcessId::new(1).unwrap();
         let p2 = ProcessId::new(2).unwrap();
-        let frame = FrameRef {
-            region: RegionId(1),
-            offset: 0,
-        };
         let recv_muts = [SlotMutation {
             target_slot: CapSlot(1),
             op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
@@ -116,6 +112,7 @@ fn hot_path_operations_zero_allocations() {
                 pid: p1,
                 epoch: Epoch::INITIAL,
                 domain: dom,
+                priority: Priority::DEFAULT,
                 caller: None,
                 initial_mutations: &recv_muts,
             },
@@ -135,11 +132,17 @@ fn hot_path_operations_zero_allocations() {
             CommitConstructedSpec {
                 pid: p1,
                 epoch: Epoch::INITIAL,
-                exec: ExecModel::Stackless { frame },
-                resume: ResumeContext::Stackless { frame },
+                exec: ExecModel::Stackful { stack: RegionId(1) },
+                resume: ResumeContext::Stackful {
+                    stack: RegionId(1),
+                    entry_ip: 0x3000,
+                    entry_sp: 0x7000,
+                },
                 heap_region: Some(RegionId(0)),
                 caller: None,
                 mutations: &[],
+                mem: (),
+                ctx: (),
             },
             |_, _| Err(CapError::InvalidGrantSpec),
             &mut reclaimer,
@@ -150,10 +153,13 @@ fn hot_path_operations_zero_allocations() {
         rt.set_priority(p1, Epoch::INITIAL, Priority::new(5).unwrap())
             .unwrap();
         let (d1, e1, _, proactive) = rt.dispatch_next().unwrap();
-        assert_eq!((d1, e1, proactive), (p1, Epoch::INITIAL, true));
+        assert_eq!((d1, e1, proactive), (p1, Epoch::INITIAL, false));
         rt.yield_running(p1, Epoch::INITIAL).unwrap();
         let (d1b, e1b, _, proactive_b) = rt.dispatch_next().unwrap();
         assert_eq!((d1b, e1b, proactive_b), (p1, Epoch::INITIAL, false));
+        let _ = rt
+            .endpoint_wait(p1, Epoch::INITIAL, 1u64 << 1, WaitTimeout::NonBlockingProbe)
+            .unwrap();
         rt.park_on_recv(p1, Epoch::INITIAL, CapSlot(1), RecvMode::Blocking, &mut reclaimer)
             .unwrap();
 
@@ -169,6 +175,7 @@ fn hot_path_operations_zero_allocations() {
                 pid: p2,
                 epoch: Epoch::INITIAL,
                 domain: dom,
+                priority: Priority::DEFAULT,
                 caller: None,
                 initial_mutations: &send_muts,
             },
@@ -197,6 +204,8 @@ fn hot_path_operations_zero_allocations() {
                 heap_region: Some(RegionId(0)),
                 caller: None,
                 mutations: &[],
+                mem: (),
+                ctx: (),
             },
             |_, _| Err(CapError::InvalidGrantSpec),
             &mut reclaimer,
@@ -245,11 +254,13 @@ fn hot_path_operations_zero_allocations() {
         assert_eq!(rt.snapshot_abi_records(&mut recs), 2);
 
         rt.report_fault(
-            p1,
-            Epoch::INITIAL,
-            FaultKind::PageFault,
-            0x1234,
-            42,
+            FaultReport {
+                pid: p1,
+                epoch: Epoch::INITIAL,
+                fault_kind: FaultKind::PageFault,
+                ip: 0x1234,
+                timestamp: 42,
+            },
             &mut reclaimer,
         )
         .unwrap();
@@ -313,7 +324,7 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
             let ep_idx = ((rng >> 40) as usize) % NUM_EPS;
             let ep = EndpointId::new(ep_idx as u64 + 1).unwrap();
             let prio = Priority::new(((rng >> 24) as usize % NUM_PRIORITIES) as u8).unwrap();
-            let op = (rng >> 32) % 14;
+            let op = (rng >> 32) % 16;
 
             let cur_ep_dom = dom_handles[ep_dom_idx[ep_idx]].unwrap();
 
@@ -344,6 +355,7 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                                     pid,
                                     epoch: Epoch::new(next_ep).unwrap(),
                                     domain: cur_ep_dom,
+                                    priority: Priority::DEFAULT,
                                     caller: None,
                                     initial_mutations: &muts,
                                 },
@@ -382,6 +394,8 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                                     heap_region: Some(RegionId(0)),
                                     caller: None,
                                     mutations: &[],
+                                    mem: (),
+                                    ctx: (),
                                 },
                                 |_, _| Err(CapError::InvalidGrantSpec),
                                 &mut reclaimer,
@@ -401,6 +415,8 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                                     heap_region: Some(RegionId(0)),
                                     caller: None,
                                     mutations: &[],
+                                    mem: (),
+                                    ctx: (),
                                 },
                                 |_, _| Err(CapError::InvalidGrantSpec),
                                 &mut reclaimer,
@@ -465,11 +481,13 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                     if let Some(cur_epoch) = Epoch::new(pid_epoch[pid_idx])
                         && rt
                             .report_fault(
-                                pid,
-                                cur_epoch,
-                                FaultKind::PageFault,
-                                0x1000 + step,
-                                step,
+                                FaultReport {
+                                    pid,
+                                    epoch: cur_epoch,
+                                    fault_kind: FaultKind::PageFault,
+                                    ip: 0x1000 + step,
+                                    timestamp: step,
+                                },
                                 &mut reclaimer,
                             )
                             .is_ok()
@@ -491,6 +509,21 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                             Epoch::new(ep_epoch[ep_idx]).unwrap(),
                         );
                     }
+                }
+                13 => {
+                    if let Some(cur_epoch) = Epoch::new(pid_epoch[pid_idx]) {
+                        let timeout = match rng & 3 {
+                            0 => WaitTimeout::NonBlockingProbe,
+                            1 => WaitTimeout::Finite {
+                                deadline_tsc: step + 16,
+                            },
+                            _ => WaitTimeout::Infinite,
+                        };
+                        let _ = rt.endpoint_wait(pid, cur_epoch, 1u64 << 2, timeout);
+                    }
+                }
+                14 => {
+                    let _ = rt.tick_deadlines(step);
                 }
                 _ => {
                     if let Some(cur_epoch) = Epoch::new(pid_epoch[pid_idx]) {

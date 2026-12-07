@@ -86,6 +86,12 @@ def check_common(text, label):
         sys.exit(f"FAIL ({label}): missing MILESTONE M4 ALL 3 EXIT GATES PASSED")
     if "leaked_frames=0" not in text:
         sys.exit(f"FAIL ({label}): leaked_frames != 0")
+    m_disp = re.search(r"cpu_dispatches=\[(\d+),(\d+),(\d+),(\d+)\],\s*online_cpus=(\d+)", text)
+    if not m_disp:
+        sys.exit(f"FAIL ({label}): missing cpu_dispatches=[...] summary")
+    counts = [int(m_disp.group(i)) for i in range(1, 5)]
+    if expected_smp >= 2 and sum(counts[1:]) == 0:
+        sys.exit(f"FAIL ({label}): 0 AP dispatches in {expected_smp}-core boot (cpu_dispatches={counts})")
 
 check_common(log1, "Boot 1")
 check_common(log2, "Boot 2")

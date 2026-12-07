@@ -68,6 +68,8 @@ version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-cap",
+ "halos-kmem",
+ "halos-mem",
 ]
 
 [[package]]

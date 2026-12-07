@@ -14,8 +14,8 @@ use halos_cap::{
     MAX_DOMAINS, OwnedDeviceGrant, OwnedVfsMount, TableMinter, TraceSessionHandle, VfsMountHandle,
 };
 use halos_ipc::{
-    CommitConstructedSpec, CreateProcessShellSpec, ENDPOINT_QUEUE_CAP, IpcError, KernelRuntime,
-    Priority, ProcessState, RecvOutcome, SendOutcome, SendRequest,
+    CommitConstructedSpec, CreateProcessShellSpec, ENDPOINT_QUEUE_CAP, FaultReport, IpcError,
+    KernelRuntime, Priority, ProcessState, RecvOutcome, SendOutcome, SendRequest,
 };
 
 #[derive(Default, Debug)]
@@ -97,6 +97,7 @@ fn spawn_stackful(
             pid: p,
             epoch,
             domain,
+            priority: Priority::DEFAULT,
             caller: None,
             initial_mutations: mutations,
         },
@@ -117,6 +118,8 @@ fn spawn_stackful(
             heap_region: Some(RegionId(0)),
             caller: None,
             mutations: &[],
+            mem: (),
+            ctx: (),
         },
         |_, _| Err(CapError::InvalidGrantSpec),
         reclaimer,
@@ -261,7 +264,7 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
         },
         attenuate_rights: RightsAttenuation::ImageRead,
     };
-    let send_res = rt
+    let (send_res, _) = rt
         .send_message(
             pid(1),
             ep(1),
@@ -333,8 +336,9 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
                 cap_transfer: Some(redelegate),
             },
             &mut reclaimer,
-        ),
-        Err(IpcError::Cap(CapError::LeaseCannotDelegate))
+        )
+        .unwrap_err(),
+        IpcError::Cap(CapError::LeaseCannotDelegate)
     );
     // Lease must still be intact after failed re-delegation attempt, and Core still parked!
     assert!(rt
@@ -344,7 +348,7 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
         .is_ok());
 
     // Berth sends legitimate reply on reply_ep -> lease in slot 4 auto-revoked immediately!
-    let reply_out = rt
+    let (reply_out, _) = rt
         .send_message(
             pid(2),
             ep(1),
@@ -380,7 +384,7 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
     assert_eq!(p_core3, pid(1));
     let _ = rt.take_delivered_message(pid(1), ep(1)).unwrap().unwrap();
 
-    let rendezvous_out = rt
+    let (rendezvous_out, _) = rt
         .send_message(
             pid(1),
             ep(1),
@@ -394,10 +398,16 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
         )
         .unwrap();
     match rendezvous_out {
-        SendOutcome::DeliveredToWaiter { woken_pid, msg, .. } => {
+        SendOutcome::DeliveredToWaiter { woken_pid, .. } => {
             assert_eq!(woken_pid, pid(2));
-            assert_eq!(msg.leased_cap_slot(), Some(CapSlot(4)));
-            assert!(msg.is_lease_attached());
+            let delivered = rt
+                .processes()
+                .get(pid(2))
+                .unwrap()
+                .delivered_message()
+                .expect("woken receiver holds delivered message");
+            assert_eq!(delivered.leased_cap_slot(), Some(CapSlot(4)));
+            assert!(delivered.is_lease_attached());
         }
         other => panic!("expected DeliveredToWaiter, got {other:?}"),
     }
@@ -407,17 +417,26 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
         .validate_image_read(rt.domains(), CapSlot(4))
         .is_ok());
 
-    // Berth faults before replying -> CSpace drained immediately, lease gone!
+    // Berth faults before replying -> LiveProcBody + CSpace dropped immediately, lease gone!
     rt.report_fault(
-        pid(2),
-        ep(1),
-        FaultKind::PageFault,
-        0xDEAD_BEEF,
-        999,
+        FaultReport {
+            pid: pid(2),
+            epoch: ep(1),
+            fault_kind: FaultKind::PageFault,
+            ip: 0xDEAD_BEEF,
+            timestamp: 999,
+        },
         &mut reclaimer,
     )
     .unwrap();
-    assert!(rt.cspace(pid(2), ep(1)).unwrap().is_empty());
+    assert_eq!(
+        rt.processes().get(pid(2)).unwrap().summary_state(),
+        ProcessState::Faulted
+    );
+    assert_eq!(
+        rt.cspace(pid(2), ep(1)).unwrap_err(),
+        IpcError::InvalidStateTransition
+    );
     assert!(matches!(
         rt.pop_kernel_event(),
         Some(KernelEvent::Fault(f)) if f.pid == pid(2) && f.fault == FaultKind::PageFault
@@ -614,7 +633,7 @@ fn byzantine_berth_ceiling_enforced_both_rendezvous_and_queued_with_zero_leaks()
     assert_eq!(err3, IpcError::Cap(CapError::DomainCeilingExceeded));
     // Berth MUST still be parked; Core's slot 3 MUST still be intact!
     assert_eq!(
-        rt.processes().get(pid(2)).unwrap().state,
+        rt.processes().get(pid(2)).unwrap().summary_state(),
         ProcessState::ParkedOnEndpoint(bridge_ep)
     );
     assert!(rt.cspace(pid(1), ep(1)).unwrap().get_raw(CapSlot(3)).is_ok());
@@ -784,7 +803,8 @@ fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() 
     let mut revoked = [None; MAX_DOMAINS];
     assert_eq!(
         rt.revoke_domain_subtree(sub_dom, &mut revoked, &mut reclaimer)
-            .unwrap(),
+            .unwrap()
+            .0,
         1
     );
 
@@ -1060,8 +1080,9 @@ fn rebind_capabilities_protects_slot0_heap_and_64bit_epoch_wraparound() {
                 cap_transfer: None,
             },
             &mut reclaimer,
-        ),
-        Err(IpcError::StaleEpoch)
+        )
+        .unwrap_err(),
+        IpcError::StaleEpoch
     );
     // Sending via slot 3 (h_new, epoch 2^32 + 1) succeeds!
     assert_eq!(
@@ -1075,8 +1096,10 @@ fn rebind_capabilities_protects_slot0_heap_and_64bit_epoch_wraparound() {
                 cap_transfer: None,
             },
             &mut reclaimer,
-        ),
-        Ok(SendOutcome::Enqueued { queued_len: 1 })
+        )
+        .unwrap()
+        .0,
+        SendOutcome::Enqueued { queued_len: 1 }
     );
 
     assert_eq!(rt.verify_invariants(), Ok(()));
@@ -1103,6 +1126,7 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
             pid: pid(1),
             epoch: ep(1),
             domain: dom,
+            priority: Priority::DEFAULT,
             caller: None,
             initial_mutations: &[],
         },
@@ -1119,6 +1143,8 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
             heap_region: Some(RegionId(0)),
             caller: None,
             mutations: &[],
+            mem: (),
+            ctx: (),
         },
         |_, _| Err(CapError::InvalidGrantSpec),
         &mut reclaimer,
@@ -1153,7 +1179,7 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
     // Stackless PollPark transitions Running -> QuiescentAwait.
     rt.poll_park(pid(1), ep(1)).unwrap();
     assert_eq!(
-        rt.processes().get(pid(1)).unwrap().state,
+        rt.processes().get(pid(1)).unwrap().summary_state(),
         ProcessState::QuiescentAwait
     );
 
@@ -1219,7 +1245,8 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
                 },
                 &mut reclaimer,
             )
-                .unwrap(),
+            .unwrap()
+            .0,
             SendOutcome::Enqueued { queued_len: i + 1 }
         );
     }
@@ -1234,8 +1261,9 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
                 cap_transfer: None,
             },
             &mut reclaimer,
-        ),
-        Err(IpcError::MailboxFull)
+        )
+        .unwrap_err(),
+        IpcError::MailboxFull
     );
     let RecvOutcome::Message(first_msg) = rt
         .park_on_recv(pid(1), ep(1), CapSlot(1), RecvMode::NonBlocking, &mut reclaimer)
@@ -1366,7 +1394,7 @@ fn domain_subtree_revocation_cascades_and_invalidates_delegated_caps_in_survivin
 
     // Revoke mid_dom subtree (revokes mid_dom + leaf_dom, leaves root_dom alive).
     let mut revoked = [None; MAX_DOMAINS];
-    let count = rt
+    let (count, _) = rt
         .revoke_domain_subtree(mid_dom, &mut revoked, &mut reclaimer)
         .unwrap();
     assert_eq!(count, 2);
@@ -1378,7 +1406,7 @@ fn domain_subtree_revocation_cascades_and_invalidates_delegated_caps_in_survivin
     assert!(rt.processes().get(pid(2)).is_none());
     assert!(rt.processes().get(pid(3)).is_none());
     assert_eq!(
-        rt.processes().get(pid(1)).unwrap().state,
+        rt.processes().get(pid(1)).unwrap().summary_state(),
         ProcessState::Runnable
     );
 
@@ -1397,8 +1425,9 @@ fn domain_subtree_revocation_cascades_and_invalidates_delegated_caps_in_survivin
                 cap_transfer: None,
             },
             &mut reclaimer,
-        ),
-        Err(IpcError::Cap(CapError::DomainRevoked))
+        )
+        .unwrap_err(),
+        IpcError::Cap(CapError::DomainRevoked)
     );
     // Meanwhile slot 1 (minted by surviving root_dom) continues working!
     assert_eq!(
@@ -1412,8 +1441,10 @@ fn domain_subtree_revocation_cascades_and_invalidates_delegated_caps_in_survivin
                 cap_transfer: None,
             },
             &mut reclaimer,
-        ),
-        Ok(SendOutcome::Enqueued { queued_len: 1 })
+        )
+        .unwrap()
+        .0,
+        SendOutcome::Enqueued { queued_len: 1 }
     );
 
     assert_eq!(rt.verify_invariants(), Ok(()));

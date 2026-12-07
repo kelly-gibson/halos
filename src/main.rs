@@ -1,6 +1,5 @@
 #![no_std]
 #![no_main]
-#![feature(abi_x86_interrupt)]
 #![feature(custom_test_frameworks)]
 #![test_runner(crate::test_runner)]
 #![reexport_test_harness_main = "test_main"]
@@ -75,12 +74,13 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 hw.total_phys_frames,
             );
             serial_println!(
-                "Security OK (SMEP={} SMAP={} UMIP={} PGE={} PCIDE={} MD_CLEAR={})",
+                "Security OK (SMEP={} SMAP={} UMIP={} PGE={} PCIDE={} INVPCID={} MD_CLEAR={})",
                 hw.security.smep,
                 hw.security.smap,
                 hw.security.umip,
                 hw.security.pge,
                 hw.security.pcide,
+                hw.security.invpcid,
                 hw.security.md_clear,
             );
             serial_println!(

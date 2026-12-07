@@ -23,12 +23,13 @@ use halos_cap::{
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, OwnedFrameChain, PhysFrameId};
 use halos_mem::{
-    AddressSpace, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, FRAME_HEADER_BYTES,
-    MemError, PageMapper, ProcessMemoryTable, Region, START_RECORD_BYTES, SoftwarePageMapper,
-    USER_SPACE_VA_LIMIT, USER_VA_LIMIT, USER_VA_MIN, construct_address_space, decode_auxv_handle,
-    decode_frame_header_bytes, decode_start_record_bytes, encode_auxv_handle,
-    encode_frame_header_bytes, encode_start_record_bytes, read_virt_bytes,
-    synthesized_region_count, write_virt_bytes,
+    AddressSpace, CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE,
+    FRAME_HEADER_BYTES, MemError, PageMapper, Region, START_RECORD_BYTES,
+    SoftwarePageMapper, StacklessPollStackSpec, USER_SPACE_VA_LIMIT, USER_VA_LIMIT, USER_VA_MIN,
+    construct_address_space, decode_auxv_handle, decode_frame_header_bytes,
+    decode_start_record_bytes, encode_auxv_handle, encode_frame_header_bytes,
+    encode_start_record_bytes, read_virt_bytes, synthesized_region_count,
+    write_staging_virt_bytes, write_virt_bytes,
 };
 
 struct NoopReclaimer;
@@ -177,61 +178,73 @@ fn start_record_v2_frame_header_and_auxv_handle_roundtrip() {
 #[test]
 fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_copy() {
     let mut mapper = SoftwarePageMapper::<8, 8>::new();
-    let mut root = mapper.create_root().expect("create root");
-    assert_eq!(mapper.active_roots(), 1);
+    let mut staging = mapper.create_staging_root().expect("create staging root");
+    assert_eq!(mapper.active_staging_roots(), 1);
+    assert_eq!(mapper.active_published_roots(), 0);
+    assert_eq!(mapper.staging_shootdowns(), 0);
 
     // Protection::None MUST be rejected (guards remain strictly NOT PRESENT).
     assert_eq!(
-        mapper.map_page(&mut root, VirtAddr(0x2000), PhysFrameId(0), Protection::None),
+        mapper.map_staging_page(
+            &mut staging,
+            VirtAddr(0x2000),
+            PhysFrameId(0),
+            Protection::None,
+            CacheMode::WriteBack
+        ),
         Err(MemError::InvalidProtection)
     );
     // Unaligned VA rejected.
     assert_eq!(
-        mapper.map_page(
-            &mut root,
+        mapper.map_staging_page(
+            &mut staging,
             VirtAddr(0x1001),
             PhysFrameId(0),
-            Protection::ReadWrite
+            Protection::ReadWrite,
+            CacheMode::WriteBack
         ),
         Err(MemError::UnalignedAddress(VirtAddr(0x1001)))
     );
     // Out-of-bounds physical frame rejected.
     assert_eq!(
-        mapper.map_page(
-            &mut root,
+        mapper.map_staging_page(
+            &mut staging,
             VirtAddr(0x2000),
             PhysFrameId(8),
-            Protection::ReadWrite
+            Protection::ReadWrite,
+            CacheMode::WriteBack
         ),
         Err(MemError::InvalidFrame(PhysFrameId(8)))
     );
 
     mapper
-        .map_page(
-            &mut root,
+        .map_staging_page(
+            &mut staging,
             VirtAddr(0x2000),
             PhysFrameId(0),
             Protection::ReadWrite,
+            CacheMode::WriteBack,
         )
         .unwrap();
     // Duplicate mapping rejected.
     assert_eq!(
-        mapper.map_page(
-            &mut root,
+        mapper.map_staging_page(
+            &mut staging,
             VirtAddr(0x2000),
             PhysFrameId(1),
-            Protection::ReadOnly
+            Protection::ReadOnly,
+            CacheMode::WriteBack,
         ),
         Err(MemError::AlreadyMapped(VirtAddr(0x2000)))
     );
 
-    // Two-phase write straddling unmapped page 0x3000 fails WITHOUT modifying 0x2000.
+    // Two-phase staging write straddling unmapped page 0x3000 fails WITHOUT modifying 0x2000.
     mapper
         .write_frame(PhysFrameId(0), FRAME_SIZE - 4, &[0xAA, 0xBB, 0xCC, 0xDD])
         .unwrap();
     let payload = [1u8, 2, 3, 4, 5, 6, 7, 8];
     assert_eq!(
-        write_virt_bytes(&mut mapper, &root, 0x2FFC, &payload),
+        write_staging_virt_bytes(&mut mapper, &staging, 0x2FFC, &payload),
         Err(MemError::UnmappedAddress(VirtAddr(0x3000)))
     );
     let mut verify = [0u8; 4];
@@ -240,51 +253,63 @@ fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_
         .unwrap();
     assert_eq!(verify, [0xAA, 0xBB, 0xCC, 0xDD]);
 
-    // Map 0x3000 ReadWrite -> cross-page write succeeds.
+    // Map 0x3000 ReadWrite & 0x4000 ReadExecute -> publish -> verify published read/write.
     mapper
-        .map_page(
-            &mut root,
+        .map_staging_page(
+            &mut staging,
             VirtAddr(0x3000),
             PhysFrameId(1),
             Protection::ReadWrite,
+            CacheMode::WriteBack,
         )
         .unwrap();
+    mapper
+        .map_staging_page(
+            &mut staging,
+            VirtAddr(0x4000),
+            PhysFrameId(2),
+            Protection::ReadExecute,
+            CacheMode::WriteBack,
+        )
+        .unwrap();
+    assert_eq!(mapper.staging_shootdowns(), 0);
+    assert_eq!(mapper.published_shootdowns(), 0);
+
+    let mut root = mapper.publish_root(staging).expect("publish root");
+    assert_eq!(mapper.active_staging_roots(), 0);
+    assert_eq!(mapper.active_published_roots(), 1);
+    assert!(root.pcid() >= 1 && root.pcid() <= 4095);
+
     write_virt_bytes(&mut mapper, &root, 0x2FFC, &payload).unwrap();
     let mut out = [0u8; 8];
     read_virt_bytes(&mapper, &root, 0x2FFC, &mut out).unwrap();
     assert_eq!(out, payload);
 
-    // Map 0x4000 directly as ReadExecute -> writes rejected immediately.
-    mapper
-        .map_page(
-            &mut root,
-            VirtAddr(0x4000),
-            PhysFrameId(2),
-            Protection::ReadExecute,
-        )
-        .unwrap();
     assert_eq!(
         write_virt_bytes(&mut mapper, &root, 0x4000, &[0x90]),
         Err(MemError::WriteToNonWritablePage(VirtAddr(0x4000)))
     );
 
-    // Unmap all and destroy root with zero leaked mappings.
+    // Runtime unmap_published_range unmaps range in 1 batch.
     assert_eq!(
-        mapper.unmap_page(&mut root, VirtAddr(0x2000)).unwrap(),
-        Some(PhysFrameId(0))
+        mapper
+            .unmap_published_range(
+                &mut root,
+                PageRange::new(VirtAddr(0x2000), 2 * FRAME_SIZE).unwrap()
+            )
+            .unwrap(),
+        2
     );
-    assert_eq!(
-        mapper.unmap_page(&mut root, VirtAddr(0x3000)).unwrap(),
-        Some(PhysFrameId(1))
-    );
-    assert_eq!(
-        mapper.unmap_page(&mut root, VirtAddr(0x4000)).unwrap(),
-        Some(PhysFrameId(2))
-    );
-    mapper.destroy_root(root);
+    assert_eq!(mapper.lookup_published(&root, VirtAddr(0x2000)), None);
+    assert_eq!(mapper.lookup_published(&root, VirtAddr(0x3000)), None);
+    assert!(mapper.lookup_published(&root, VirtAddr(0x4000)).is_some());
+
+    // Destroy published root cleanly (never loaded on any CPU -> 0 IPIs).
+    mapper.destroy_published_root(root);
     assert_eq!(mapper.active_roots(), 0);
-    assert_eq!(mapper.destroyed_roots(), 1);
-    assert_eq!(mapper.leaked_mappings_on_destroy(), 0);
+    assert_eq!(mapper.destroyed_published_roots(), 1);
+    assert_eq!(mapper.staging_shootdowns(), 0);
+    assert_eq!(mapper.published_shootdowns(), 0);
 }
 
 #[test]
@@ -377,7 +402,6 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         .unwrap();
     let mut reclaimer = NoopReclaimer;
     let mut mapper = SoftwarePageMapper::<16, 16>::new();
-    let mut table = ProcessMemoryTable::<_, 4>::new();
     let mut cspace = CSpace::new();
 
     let image = [0x90u8; 256];
@@ -432,12 +456,14 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         synth_va_limit: USER_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     assert_eq!(
-        construct_address_space(&req, &mut table, &mut services, &mut cspace, None, |_, _| {
+        construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
             Err(CapError::InvalidGrantSpec)
-        }),
-        Err(MemError::ManifestIdentityMismatch)
+        })
+        .unwrap_err(),
+        MemError::ManifestIdentityMismatch
     );
 
     // 2. PT_TLS on stackless ABI -> TlsForbiddenInStackless (InvalidArgument)
@@ -463,7 +489,6 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     };
     let err = construct_address_space(
         &req_tls,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
@@ -497,7 +522,6 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     };
     let err_text = construct_address_space(
         &req_text,
-        &mut table,
         &mut services,
         &mut cspace,
         None,
@@ -526,13 +550,13 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     assert_eq!(
         construct_address_space(
             &req_bias,
-            &mut table,
             &mut services,
             &mut cspace,
             None,
             |_, _| Err(CapError::InvalidGrantSpec)
-        ),
-        Err(MemError::UnalignedAddress(VirtAddr(0x123)))
+        )
+        .unwrap_err(),
+        MemError::UnalignedAddress(VirtAddr(0x123))
     );
 
     // 5. Dormant SystemVAmd64 rejected unless explicitly enabled
@@ -554,19 +578,18 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     assert_eq!(
         construct_address_space(
             &req_sysv,
-            &mut table,
             &mut services,
             &mut cspace,
             None,
             |_, _| Err(CapError::InvalidGrantSpec)
-        ),
-        Err(MemError::UnsupportedAbi)
+        )
+        .unwrap_err(),
+        MemError::UnsupportedAbi
     );
 
     // Zero frames or roots leaked across all pre-check rejections!
     assert_eq!(alloc.free_frame_count(), 16);
     assert_eq!(services.mapper.active_roots(), 0);
-    assert_eq!(table.live_count(), 0);
     assert!(cspace.is_empty());
     assert_eq!(CapSlot(0).index(), 0);
 }

@@ -1,5 +1,5 @@
-//! Minimal `#![no_std]` cooperative single-threaded reactor (EXEC-MODEL-SPEC
-//! v0.5.0 §5.2 & §5.5).
+//! Minimal `#![no_std]` cooperative single-threaded reactor
+//! (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 //!
 //! Zero heap allocation (`no_std`, no `alloc`, no `std`, no crossbeam).
 //! Tasks are pinned stackless `Future`s stored by pinned mutable reference in
@@ -32,6 +32,14 @@ static WAKE_BANK_USED: AtomicU64 = AtomicU64::new(0);
 /// Fallback wake flag used only when all `WAKE_BANK_COUNT` banks are occupied.
 static WAKE_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
+/// Per-bank accumulator capturing `ep_slot_mask` bits registered via
+/// [`record_watched_endpoint`] during a single synchronous `Future::poll`.
+static POLL_WATCH_ACCUM: [AtomicU64; WAKE_BANK_COUNT] =
+    [const { AtomicU64::new(0) }; WAKE_BANK_COUNT];
+
+/// Fallback endpoint-watch accumulator when a reactor runs on `OVERFLOW_BANK`.
+static POLL_WATCH_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+
 /// Claim an unused wake bank from `WAKE_BANK_USED`, or return `OVERFLOW_BANK`.
 fn claim_wake_bank() -> u8 {
     let mut word = WAKE_BANK_USED.load(Ordering::Relaxed);
@@ -45,6 +53,7 @@ fn claim_wake_bank() -> u8 {
         ) {
             Ok(_) => {
                 WAKE_BANKS[bit as usize].store(0, Ordering::Release);
+                POLL_WATCH_ACCUM[bit as usize].store(0, Ordering::Release);
                 return bit as u8;
             }
             Err(observed) => word = observed,
@@ -57,6 +66,7 @@ fn claim_wake_bank() -> u8 {
 fn release_wake_bank(bank: u8) {
     if (bank as usize) < WAKE_BANK_COUNT {
         WAKE_BANKS[bank as usize].store(0, Ordering::Relaxed);
+        POLL_WATCH_ACCUM[bank as usize].store(0, Ordering::Relaxed);
         WAKE_BANK_USED.fetch_and(!(1u64 << bank), Ordering::Release);
     }
 }
@@ -102,8 +112,28 @@ fn make_waker(bank: u8, slot: usize) -> Waker {
     unsafe { Waker::from_raw(raw) }
 }
 
-/// Result of a single receive attempt on an IPC endpoint (SENTINEL §5.3.1,
-/// EXEC-MODEL §5.5).
+/// Record that the currently polled [`Reactor`] task owning `waker` is awaiting
+/// readiness on CSpace endpoint `slot` (`0..64`), enabling zero-spin blocking
+/// via `OpSelector::EndpointWait` (`EXEC-MODEL-SPEC §3.2`).
+///
+/// Safe no-op if `slot.0 >= 64` or if `waker` did not originate from a
+/// [`Reactor`].
+#[inline]
+pub fn record_watched_endpoint(slot: CapSlot, waker: &Waker) {
+    if slot.0 >= 64 || !core::ptr::eq(waker.vtable(), &WAKER_VTABLE) {
+        return;
+    }
+    let bit = 1u64 << slot.0;
+    let bank = waker.data().addr() >> 8;
+    if bank < WAKE_BANK_COUNT {
+        POLL_WATCH_ACCUM[bank].fetch_or(bit, Ordering::Release);
+    } else {
+        POLL_WATCH_OVERFLOW.fetch_or(bit, Ordering::Release);
+    }
+}
+
+/// Result of a single receive attempt on an IPC endpoint (`SENTINEL-SPEC §5.2`,
+/// `EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum RecvOutcome {
     /// A message with IPC `tag` and `len` payload bytes was written into the caller's buffer.
@@ -115,7 +145,7 @@ pub enum RecvOutcome {
     Error(SyscallStatus),
 }
 
-/// Abstract IPC endpoint receive substrate (EXEC-MODEL §5.5).
+/// Abstract IPC endpoint receive substrate (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 ///
 /// Production builds implement this over the `OpSelector::EndpointRecv`
 /// syscall trampoline; host tests implement it with an in-memory queue so
@@ -138,7 +168,7 @@ pub trait EndpointPoller {
 }
 
 /// Blocking receive helper for stackful programs over the shared
-/// [`EndpointPoller`] trampoline (EXEC-MODEL §5.5).
+/// [`EndpointPoller`] trampoline (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 ///
 /// On success returns `Ok((tag, bytes_copied))`.
 #[inline]
@@ -155,7 +185,7 @@ pub fn endpoint_recv_blocking<P: EndpointPoller + ?Sized>(
 }
 
 /// Stackless [`Future`] that receives a single message from an IPC endpoint
-/// using [`RecvMode::NonBlocking`] polls (EXEC-MODEL §5.5).
+/// using [`RecvMode::NonBlocking`] polls (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 ///
 /// On [`RecvOutcome::WouldBlock`], it registers the task's [`Waker`] via
 /// [`EndpointPoller::register_waker`] and yields [`Poll::Pending`].
@@ -190,7 +220,7 @@ impl<P: EndpointPoller + ?Sized> Future for EndpointRecvFuture<'_, '_, P> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        debug_assert!(
+        assert!(
             !this.completed,
             "EndpointRecvFuture polled after completion"
         );
@@ -216,7 +246,7 @@ impl<P: EndpointPoller + ?Sized> Future for EndpointRecvFuture<'_, '_, P> {
 }
 
 /// Construct an [`EndpointRecvFuture`] for stackless `.await` usage
-/// (EXEC-MODEL §5.5).
+/// (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 #[inline]
 pub fn endpoint_recv<'p, 'b, P: EndpointPoller + ?Sized>(
     poller: &'p P,
@@ -239,14 +269,15 @@ pub enum ReactorError {
 }
 
 /// Zero-allocation, fixed-capacity cooperative single-threaded executor
-/// (EXEC-MODEL §5.2).
+/// (`EXEC-MODEL-SPEC-v0_6_0.md §3.2`).
 ///
 /// Holds up to `MAX_TASKS` pinned futures without heap allocation. Newly
 /// spawned tasks are marked ready immediately so the first poll executes their
-/// proactive state-0 work until their first suspension point (EXEC-MODEL §4.3).
+/// proactive state-0 work until their first suspension point (`EXEC-MODEL-SPEC-v0_6_0.md §4.1`).
 pub struct Reactor<'a, const MAX_TASKS: usize> {
     slots: [Option<Pin<&'a mut (dyn Future<Output = ()> + 'a)>>; MAX_TASKS],
     ready: [bool; MAX_TASKS],
+    watched_eps: [u64; MAX_TASKS],
     bank: u8,
 }
 
@@ -262,6 +293,7 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
         Self {
             slots: [const { None }; MAX_TASKS],
             ready: [false; MAX_TASKS],
+            watched_eps: [0; MAX_TASKS],
             bank: claim_wake_bank(),
         }
     }
@@ -269,7 +301,7 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
     /// Spawn a pinned stackless future into the first free slot.
     ///
     /// Marks the task ready immediately for its proactive initial poll
-    /// (EXEC-MODEL §4.3). Returns [`ReactorError::CapacityExceeded`] if all
+    /// (`EXEC-MODEL-SPEC-v0_6_0.md §4.1`). Returns [`ReactorError::CapacityExceeded`] if all
     /// `MAX_TASKS` slots are occupied.
     pub fn spawn(
         &mut self,
@@ -279,6 +311,7 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
             if self.slots[i].is_none() {
                 self.slots[i] = Some(future);
                 self.ready[i] = true;
+                self.watched_eps[i] = 0;
                 return Ok(TaskId(i));
             }
         }
@@ -299,10 +332,132 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
         if id.0 < MAX_TASKS && self.slots[id.0].is_some() {
             self.slots[id.0] = None;
             self.ready[id.0] = false;
+            self.watched_eps[id.0] = 0;
             true
         } else {
             false
         }
+    }
+
+    /// Union of all CSpace endpoint slot bits (`0..64`) currently awaited by
+    /// active tasks in this reactor (`EXEC-MODEL-SPEC §3.2`).
+    #[inline]
+    pub fn watched_ep_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for i in 0..MAX_TASKS {
+            if self.slots[i].is_some() {
+                mask |= self.watched_eps[i];
+            }
+        }
+        mask
+    }
+
+    /// Watched CSpace endpoint slot bitmask for a specific task slot.
+    #[inline]
+    pub fn task_watched_ep_mask(&self, id: TaskId) -> u64 {
+        if id.0 < MAX_TASKS && self.slots[id.0].is_some() {
+            self.watched_eps[id.0]
+        } else {
+            0
+        }
+    }
+
+    /// Wake strictly those active tasks whose watched endpoint bitmask
+    /// intersects `ready_mask`, returning the number of tasks marked ready.
+    pub fn wake_ready_endpoints(&mut self, ready_mask: u64) -> usize {
+        if ready_mask == 0 {
+            return 0;
+        }
+        let mut woken = 0usize;
+        for i in 0..MAX_TASKS {
+            if self.slots[i].is_some() && (self.watched_eps[i] & ready_mask) != 0 {
+                self.ready[i] = true;
+                woken += 1;
+            }
+        }
+        woken
+    }
+
+    /// Block via `wait_fn(watched_ep_mask, timeout_ns)` until at least one
+    /// watched endpoint becomes ready (or `timeout_ns` expires), waking ONLY
+    /// tasks watching the returned ready bits (`EXEC-MODEL-SPEC §3.2`).
+    ///
+    /// - If any task is already ready (or no task is watching an endpoint),
+    ///   returns `Ok(0)` immediately without invoking `wait_fn`.
+    /// - Maps `Err(SyscallStatus::WouldBlock)` (non-blocking probe or timeout
+    ///   expiry) cleanly to `Ok(0)`.
+    pub fn wait_for_ready_with<F>(
+        &mut self,
+        timeout_ns: u64,
+        wait_fn: F,
+    ) -> Result<usize, SyscallStatus>
+    where
+        F: FnOnce(u64, u64) -> Result<u64, SyscallStatus>,
+    {
+        if self.has_ready_tasks() {
+            return Ok(0);
+        }
+        let mask = self.watched_ep_mask();
+        if mask == 0 {
+            return Ok(0);
+        }
+        match wait_fn(mask, timeout_ns) {
+            Ok(ready_mask) => Ok(self.wake_ready_endpoints(ready_mask)),
+            Err(SyscallStatus::WouldBlock) => Ok(0),
+            Err(status) => Err(status),
+        }
+    }
+
+    /// Block in Ring 0 via `OpSelector::EndpointWait (0x06)` until at least one
+    /// watched endpoint becomes ready or `timeout_ns` expires (`u64::MAX` =
+    /// infinite), waking ONLY tasks whose watched endpoint bits are set in the
+    /// returned readiness mask (zero `syscall_yield()` busy-spin loops!).
+    #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
+    #[inline]
+    pub fn wait_for_ready(&mut self, timeout_ns: u64) -> Result<usize, SyscallStatus> {
+        self.wait_for_ready_with(timeout_ns, crate::syscall::syscall_endpoint_wait)
+    }
+
+    /// Drive all spawned tasks to completion using `wait_fn(ep_slot_mask, timeout_ns)`
+    /// whenever the ready queue drains (zero `syscall_yield()` busy-spin loops;
+    /// `EXEC-MODEL-SPEC-v0_6_0.md §3.2`, `QA-014`).
+    ///
+    /// Returns the total number of task polls executed, propagates any
+    /// `Err(status)` returned by `wait_fn` (including `SyscallStatus::WouldBlock`)
+    /// immediately without spinning, and returns `Err(SyscallStatus::InvalidState)`
+    /// if tasks remain alive with an empty `watched_ep_mask` or if `wait_fn`
+    /// returns zero matching ready bits.
+    pub fn run_with<F>(&mut self, mut wait_fn: F) -> Result<usize, SyscallStatus>
+    where
+        F: FnMut(u64, u64) -> Result<u64, SyscallStatus>,
+    {
+        let mut total = 0usize;
+        loop {
+            total += self.run_until_stalled();
+            if self.is_idle() {
+                return Ok(total);
+            }
+            if self.has_ready_tasks() {
+                continue;
+            }
+            let mask = self.watched_ep_mask();
+            if mask == 0 {
+                return Err(SyscallStatus::InvalidState);
+            }
+            let ready_mask = wait_fn(mask, u64::MAX)?;
+            let woken = self.wake_ready_endpoints(ready_mask);
+            if woken == 0 && !self.has_ready_tasks() {
+                return Err(SyscallStatus::InvalidState);
+            }
+        }
+    }
+
+    /// Drive all spawned tasks to completion using blocking Ring-0
+    /// `OpSelector::EndpointWait (0x06)` (`EXEC-MODEL-SPEC §3.2`, `QA-014`).
+    #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
+    #[inline]
+    pub fn run(&mut self) -> Result<usize, SyscallStatus> {
+        self.run_with(crate::syscall::syscall_endpoint_wait)
     }
 
     /// Number of currently live (incomplete) tasks in this reactor.
@@ -367,20 +522,37 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
             if !self.ready[i] {
                 continue;
             }
-            // Clear readiness before polling so a synchronous self-wake inside
-            // `Future::poll` is retained for the next pass.
+            // Clear readiness and prior endpoint watch mask before polling so a
+            // synchronous self-wake or fresh endpoint registration is captured cleanly.
             self.ready[i] = false;
+            self.watched_eps[i] = 0;
 
             let Some(fut) = self.slots[i].as_mut() else {
                 continue;
             };
 
+            let bank = self.bank as usize;
+            if bank < WAKE_BANK_COUNT {
+                POLL_WATCH_ACCUM[bank].store(0, Ordering::Relaxed);
+            } else {
+                POLL_WATCH_OVERFLOW.store(0, Ordering::Relaxed);
+            }
+
             let waker = make_waker(self.bank, i);
             let mut cx = Context::from_waker(&waker);
             polled += 1;
-            if fut.as_mut().poll(&mut cx).is_ready() {
+            let poll_res = fut.as_mut().poll(&mut cx);
+            let watched = if bank < WAKE_BANK_COUNT {
+                POLL_WATCH_ACCUM[bank].swap(0, Ordering::Acquire)
+            } else {
+                POLL_WATCH_OVERFLOW.swap(0, Ordering::Acquire)
+            };
+            if poll_res.is_ready() {
                 self.slots[i] = None;
                 self.ready[i] = false;
+                self.watched_eps[i] = 0;
+            } else {
+                self.watched_eps[i] = watched;
             }
         }
 
@@ -691,5 +863,414 @@ mod tests {
         let waker = captured.borrow_mut().take().expect("waker captured");
         waker.wake_by_ref();
         waker.wake();
+    }
+
+    #[test]
+    fn reactor_multi_endpoint_watch_bitmask_and_targeted_wait_for_ready() {
+        /// Mock poller matching `SyscallEndpointPoller::register_waker` behavior:
+        /// records watched endpoint slots into `Reactor` without waking eagerly.
+        struct WaitBitmaskHub<const SLOTS: usize> {
+            queues: [MockMsgQueue; SLOTS],
+            polls: [Cell<usize>; SLOTS],
+        }
+
+        impl<const SLOTS: usize> WaitBitmaskHub<SLOTS> {
+            fn new() -> Self {
+                Self {
+                    queues: [const { RefCell::new(VecDeque::new()) }; SLOTS],
+                    polls: [const { Cell::new(0) }; SLOTS],
+                }
+            }
+
+            fn push(&self, slot: CapSlot, tag: u32, payload: &[u8]) {
+                self.queues[slot.0 as usize]
+                    .borrow_mut()
+                    .push_back((tag, payload.to_vec()));
+            }
+        }
+
+        impl<const SLOTS: usize> EndpointPoller for WaitBitmaskHub<SLOTS> {
+            fn endpoint_recv(&self, slot: CapSlot, _mode: RecvMode, buf: &mut [u8]) -> RecvOutcome {
+                let idx = slot.0 as usize;
+                self.polls[idx].set(self.polls[idx].get() + 1);
+                if let Some((tag, msg)) = self.queues[idx].borrow_mut().pop_front() {
+                    let n = msg.len().min(buf.len());
+                    buf[..n].copy_from_slice(&msg[..n]);
+                    RecvOutcome::Received { tag, len: n }
+                } else {
+                    RecvOutcome::WouldBlock
+                }
+            }
+
+            fn register_waker(&self, slot: CapSlot, waker: &Waker) {
+                record_watched_endpoint(slot, waker);
+            }
+        }
+
+        let hub = WaitBitmaskHub::<8>::new();
+        let ep_a = CapSlot(1);
+        let ep_b = CapSlot(5);
+        let ep_c = CapSlot(6);
+        let a_done = Cell::new(false);
+        let b_done = Cell::new(false);
+        let c_done = Cell::new(false);
+
+        let task_a = pin!(async {
+            let mut buf = [0u8; 8];
+            let (tag, n) = endpoint_recv(&hub, ep_a, &mut buf).await.unwrap();
+            assert_eq!(tag, 10);
+            assert_eq!(&buf[..n], b"aaa");
+            a_done.set(true);
+        });
+        let task_b = pin!(async {
+            let mut buf = [0u8; 8];
+            let (tag, n) = endpoint_recv(&hub, ep_b, &mut buf).await.unwrap();
+            assert_eq!(tag, 20);
+            assert_eq!(&buf[..n], b"bbb");
+            b_done.set(true);
+        });
+        // Multi-endpoint task: registers BOTH ep_b and ep_c in a single poll.
+        struct DualWaitFut<'a>(&'a WaitBitmaskHub<8>, CapSlot, CapSlot, &'a Cell<bool>);
+        impl Future for DualWaitFut<'_> {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                let mut buf = [0u8; 8];
+                if let RecvOutcome::Received { tag, .. } =
+                    self.0.endpoint_recv(self.2, RecvMode::NonBlocking, &mut buf)
+                {
+                    assert_eq!(tag, 30);
+                    self.3.set(true);
+                    return Poll::Ready(());
+                }
+                self.0.register_waker(self.1, cx.waker());
+                self.0.register_waker(self.2, cx.waker());
+                Poll::Pending
+            }
+        }
+        let task_c = pin!(DualWaitFut(&hub, ep_b, ep_c, &c_done));
+
+        let mut reactor = Reactor::<4>::new();
+        let id_a = reactor.spawn(task_a).unwrap();
+        let id_b = reactor.spawn(task_b).unwrap();
+        let id_c = reactor.spawn(task_c).unwrap();
+
+        // While tasks are already ready, wait_for_ready_with MUST NOT invoke wait_fn.
+        let called = Cell::new(false);
+        assert_eq!(
+            reactor
+                .wait_for_ready_with(u64::MAX, |_, _| {
+                    called.set(true);
+                    Ok(0)
+                })
+                .unwrap(),
+            0
+        );
+        assert!(!called.get());
+
+        // Initial proactive polls park all 3 tasks and record exact watch bits.
+        assert_eq!(reactor.run_until_stalled(), 3);
+        assert_eq!(reactor.task_watched_ep_mask(id_a), 1u64 << ep_a.0);
+        assert_eq!(reactor.task_watched_ep_mask(id_b), 1u64 << ep_b.0);
+        assert_eq!(
+            reactor.task_watched_ep_mask(id_c),
+            (1u64 << ep_b.0) | (1u64 << ep_c.0)
+        );
+        assert_eq!(
+            reactor.watched_ep_mask(),
+            (1u64 << ep_a.0) | (1u64 << ep_b.0) | (1u64 << ep_c.0)
+        );
+
+        // Timeout (`WouldBlock`) returns Ok(0) and wakes 0 tasks.
+        let timeout_res = reactor
+            .wait_for_ready_with(1_000, |mask, timeout| {
+                assert_eq!(mask, (1u64 << 1) | (1u64 << 5) | (1u64 << 6));
+                assert_eq!(timeout, 1_000);
+                Err(SyscallStatus::WouldBlock)
+            })
+            .unwrap();
+        assert_eq!(timeout_res, 0);
+        assert_eq!(reactor.run_until_stalled(), 0);
+
+        // Deliver ONLY on ep_b: wakes task_b and task_c, NOT task_a!
+        hub.push(ep_b, 20, b"bbb");
+        let woken = reactor
+            .wait_for_ready_with(u64::MAX, |mask, timeout| {
+                assert_eq!(mask, (1u64 << 1) | (1u64 << 5) | (1u64 << 6));
+                assert_eq!(timeout, u64::MAX);
+                Ok(1u64 << ep_b.0)
+            })
+            .unwrap();
+        assert_eq!(woken, 2);
+        assert_eq!(reactor.run_until_stalled(), 2);
+        assert!(!a_done.get());
+        assert!(b_done.get());
+        assert!(!c_done.get());
+        assert_eq!(hub.polls[ep_a.0 as usize].get(), 1, "task_a must NOT be polled");
+
+        // Now deliver on ep_a and ep_c simultaneously.
+        hub.push(ep_a, 10, b"aaa");
+        hub.push(ep_c, 30, b"ccc");
+        let woken2 = reactor
+            .wait_for_ready_with(u64::MAX, |mask, _| {
+                assert_eq!(mask, (1u64 << 1) | (1u64 << 5) | (1u64 << 6));
+                Ok((1u64 << ep_a.0) | (1u64 << ep_c.0))
+            })
+            .unwrap();
+        assert_eq!(woken2, 2);
+        assert_eq!(reactor.run_until_stalled(), 2);
+        assert!(a_done.get());
+        assert!(c_done.get());
+        assert!(reactor.is_idle());
+        assert_eq!(reactor.watched_ep_mask(), 0);
+
+        // Empty watched mask MUST NOT invoke wait_fn (would pass ep_slot_mask == 0).
+        let empty_called = Cell::new(false);
+        assert_eq!(
+            reactor
+                .wait_for_ready_with(u64::MAX, |_, _| {
+                    empty_called.set(true);
+                    Err(SyscallStatus::InvalidArgument)
+                })
+                .unwrap(),
+            0
+        );
+        assert!(!empty_called.get());
+    }
+
+    #[test]
+    fn reactor_run_with_drives_tasks_via_endpoint_wait_until_idle() {
+        struct ScriptedHub {
+            queues: [MockMsgQueue; 4],
+        }
+        impl ScriptedHub {
+            fn new() -> Self {
+                Self {
+                    queues: [const { RefCell::new(VecDeque::new()) }; 4],
+                }
+            }
+            fn push(&self, slot: CapSlot, tag: u32, payload: &[u8]) {
+                self.queues[slot.0 as usize]
+                    .borrow_mut()
+                    .push_back((tag, payload.to_vec()));
+            }
+        }
+        impl EndpointPoller for ScriptedHub {
+            fn endpoint_recv(&self, slot: CapSlot, _mode: RecvMode, buf: &mut [u8]) -> RecvOutcome {
+                if let Some((tag, msg)) = self.queues[slot.0 as usize].borrow_mut().pop_front() {
+                    let n = msg.len().min(buf.len());
+                    buf[..n].copy_from_slice(&msg[..n]);
+                    RecvOutcome::Received { tag, len: n }
+                } else {
+                    RecvOutcome::WouldBlock
+                }
+            }
+            fn register_waker(&self, slot: CapSlot, waker: &Waker) {
+                record_watched_endpoint(slot, waker);
+            }
+        }
+
+        let hub = ScriptedHub::new();
+        let done = Cell::new(0u32);
+        let t1 = pin!(async {
+            let mut buf = [0u8; 8];
+            let (tag, n) = endpoint_recv(&hub, CapSlot(1), &mut buf).await.unwrap();
+            assert_eq!(tag, 1);
+            assert_eq!(&buf[..n], b"one");
+            done.set(done.get() + 1);
+        });
+        let t2 = pin!(async {
+            let mut buf = [0u8; 8];
+            let (tag, n) = endpoint_recv(&hub, CapSlot(2), &mut buf).await.unwrap();
+            assert_eq!(tag, 2);
+            assert_eq!(&buf[..n], b"two");
+            done.set(done.get() + 1);
+        });
+
+        let mut reactor = Reactor::<4>::new();
+        reactor.spawn(t1).unwrap();
+        reactor.spawn(t2).unwrap();
+
+        let mut wait_round = 0usize;
+        let polls = reactor
+            .run_with(|mask, timeout| {
+                assert_eq!(timeout, u64::MAX);
+                wait_round += 1;
+                match wait_round {
+                    1 => {
+                        assert_eq!(mask, (1u64 << 1) | (1u64 << 2));
+                        hub.push(CapSlot(2), 2, b"two");
+                        Ok(1u64 << 2)
+                    }
+                    2 => {
+                        assert_eq!(mask, 1u64 << 1);
+                        hub.push(CapSlot(1), 1, b"one");
+                        Ok(1u64 << 1)
+                    }
+                    _ => unreachable!("unexpected extra wait round"),
+                }
+            })
+            .unwrap();
+        assert_eq!(polls, 4);
+        assert_eq!(wait_round, 2);
+        assert_eq!(done.get(), 2);
+        assert!(reactor.is_idle());
+    }
+
+    #[test]
+    fn record_watched_endpoint_ignores_invalid_slots_and_foreign_wakers() {
+        let foreign_waker = Waker::noop();
+        record_watched_endpoint(CapSlot(3), foreign_waker);
+
+        let waker = make_waker(0, 0);
+        // Slot >= 64 must be safely ignored without shift overflow.
+        record_watched_endpoint(CapSlot(64), &waker);
+        record_watched_endpoint(CapSlot(u32::MAX), &waker);
+    }
+
+    #[test]
+    fn reactor_run_with_exits_immediately_on_would_block_or_unmatched_ready_bits() {
+        struct EmptyWatchHub;
+        impl EndpointPoller for EmptyWatchHub {
+            fn endpoint_recv(
+                &self,
+                _slot: CapSlot,
+                _mode: RecvMode,
+                _buf: &mut [u8],
+            ) -> RecvOutcome {
+                RecvOutcome::WouldBlock
+            }
+            fn register_waker(&self, slot: CapSlot, waker: &Waker) {
+                record_watched_endpoint(slot, waker);
+            }
+        }
+
+        let hub = EmptyWatchHub;
+
+        // Case 1: wait_fn returns Err(WouldBlock) -> exits immediately after 1 call without spinning!
+        {
+            let task = pin!(async {
+                let mut buf = [0u8; 8];
+                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+            });
+            let mut reactor = Reactor::<2>::new();
+            reactor.spawn(task).unwrap();
+            let mut calls = 0usize;
+            let res = reactor.run_with(|mask, timeout| {
+                calls += 1;
+                assert_eq!(mask, 1u64 << 3);
+                assert_eq!(timeout, u64::MAX);
+                Err(SyscallStatus::WouldBlock)
+            });
+            assert_eq!(res, Err(SyscallStatus::WouldBlock));
+            assert_eq!(calls, 1);
+        }
+
+        // Case 2: wait_fn returns Ok(0) -> exits immediately with Err(InvalidState) after 1 call!
+        {
+            let task = pin!(async {
+                let mut buf = [0u8; 8];
+                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+            });
+            let mut reactor = Reactor::<2>::new();
+            reactor.spawn(task).unwrap();
+            let mut calls = 0usize;
+            let res = reactor.run_with(|mask, _| {
+                calls += 1;
+                assert_eq!(mask, 1u64 << 3);
+                Ok(0)
+            });
+            assert_eq!(res, Err(SyscallStatus::InvalidState));
+            assert_eq!(calls, 1);
+        }
+
+        // Case 3: wait_fn returns Ok(non-matching bit) -> exits immediately with Err(InvalidState)!
+        {
+            let task = pin!(async {
+                let mut buf = [0u8; 8];
+                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+            });
+            let mut reactor = Reactor::<2>::new();
+            reactor.spawn(task).unwrap();
+            let mut calls = 0usize;
+            let res = reactor.run_with(|mask, _| {
+                calls += 1;
+                assert_eq!(mask, 1u64 << 3);
+                Ok(1u64 << 7)
+            });
+            assert_eq!(res, Err(SyscallStatus::InvalidState));
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn reactor_peer_closed_not_found_terminates_cleanly_in_one_poll_without_spinning() {
+        struct PeerClosedHub {
+            closed: Cell<bool>,
+            polls: Cell<usize>,
+        }
+        impl EndpointPoller for PeerClosedHub {
+            fn endpoint_recv(&self, _slot: CapSlot, _mode: RecvMode, _buf: &mut [u8]) -> RecvOutcome {
+                self.polls.set(self.polls.get() + 1);
+                if self.closed.get() {
+                    RecvOutcome::Error(SyscallStatus::NotFound)
+                } else {
+                    RecvOutcome::WouldBlock
+                }
+            }
+            fn register_waker(&self, slot: CapSlot, waker: &Waker) {
+                record_watched_endpoint(slot, waker);
+            }
+        }
+
+        let hub = PeerClosedHub {
+            closed: Cell::new(false),
+            polls: Cell::new(0),
+        };
+        let ep = CapSlot(1);
+        let exited_cleanly = Cell::new(false);
+
+        let task = pin!(async {
+            let mut buf = [0u8; 16];
+            loop {
+                match endpoint_recv(&hub, ep, &mut buf).await {
+                    Ok(_) => {}
+                    Err(
+                        SyscallStatus::NotFound
+                        | SyscallStatus::StaleEpoch
+                        | SyscallStatus::InvalidCapability,
+                    ) => break,
+                    Err(other) => panic!("unexpected endpoint_recv error: {:?}", other),
+                }
+            }
+            exited_cleanly.set(true);
+        });
+
+        let mut reactor = Reactor::<2>::new();
+        reactor.spawn(task).unwrap();
+
+        let mut wait_calls = 0usize;
+        let total_polls = reactor
+            .run_with(|mask, timeout| {
+                wait_calls += 1;
+                assert_eq!(
+                    wait_calls, 1,
+                    "reactor must not re-enter EndpointWait after PeerClosed -> NotFound"
+                );
+                assert_eq!(mask, 1u64 << ep.0);
+                assert_eq!(timeout, u64::MAX);
+                hub.closed.set(true);
+                Ok(1u64 << ep.0)
+            })
+            .unwrap();
+
+        assert_eq!(wait_calls, 1);
+        assert_eq!(
+            total_polls, 2,
+            "1 initial park poll + 1 PeerClosed termination poll"
+        );
+        assert_eq!(hub.polls.get(), 2);
+        assert!(exited_cleanly.get());
+        assert!(reactor.is_idle());
+        assert_eq!(reactor.watched_ep_mask(), 0);
     }
 }

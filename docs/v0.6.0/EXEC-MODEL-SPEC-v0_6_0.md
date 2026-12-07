@@ -65,6 +65,36 @@ pub enum RunningMode {
     },
 }
 
+/// Factored live execution phase (`ARCH-QA-LOG QA-016`): transitions between live phases
+/// mutate `phase` in place with zero stack moves of the ~10 KiB `LiveProcBody`.
+pub enum LivePhase {
+    Constructed,
+    Runnable,
+    Running {
+        core: CoreId,
+        mode: RunningMode,
+    },
+    /// Stackless process unwound via `OpSelector::PollPark`; `CorePollStack` scrubbed & unmapped.
+    /// The SOLE phase in which `OpSelector::CaptureFrame` is permitted.
+    QuiescentAwait {
+        wait_ep_mask: u64,
+    },
+    ParkedRecv {
+        ep: EndpointHandle,
+        cap_slot: CapSlot,
+        dst_payload: ParkedUserSliceMut, // Zero-`transmute` parked descriptor (`QA-013`)
+        dst_meta: ParkedUserSliceMut,
+    },
+    ParkedWaitSet {
+        wait_ep_mask: u64,
+        deadline_tsc: Option<u64>,
+    },
+    /// Administratively paused; `OpSelector::CaptureFrame` is STRUCTURALLY REJECTED here.
+    Suspended {
+        was_quiescent: bool,
+    },
+}
+
 pub enum ProcessSlotState {
     Empty { next_epoch: NonZeroEpoch },
     ShellReserved {
@@ -74,34 +104,9 @@ pub enum ProcessSlotState {
         domain: DomainHandle,
         cspace: CSpace,
     },
-    Constructed(LiveProcBody),
-    Runnable(LiveProcBody),
-    Running {
+    Live {
         body: LiveProcBody,
-        core: CoreId,
-        mode: RunningMode,
-    },
-    /// Stackless process unwound via `OpSelector::PollPark`; `CorePollStack` scrubbed & unmapped.
-    /// The SOLE state in which `OpSelector::CaptureFrame` is permitted.
-    QuiescentAwait {
-        body: LiveProcBody,
-        wait_ep_mask: u64,
-    },
-    ParkedRecv {
-        body: LiveProcBody,
-        ep: EndpointHandle,
-        dst_payload: ValidatedUserSliceMut<'static>,
-        dst_meta: ValidatedUserSliceMut<'static>,
-    },
-    ParkedWaitSet {
-        body: LiveProcBody,
-        wait_ep_mask: u64,
-        deadline_tsc: Option<u64>,
-    },
-    /// Administratively paused; `OpSelector::CaptureFrame` is STRUCTURALLY REJECTED here.
-    Suspended {
-        body: LiveProcBody,
-        was_quiescent: bool,
+        phase: LivePhase,
     },
     /// LiveProcBody has ALREADY been dropped (DMA unmapped, frames freed); retains diagnostic record
     /// until Sentinel-Core acknowledges via `DestroyProcess(pid, epoch)`.
@@ -227,9 +232,9 @@ Every HALOS v0.6.0 binary embeds a `.note.halos` `PT_NOTE` section (`owner = b"H
 
 To eliminate 100% CPU `syscall_yield()` polling loops in `halos-rt`'s `Reactor` and multi-endpoint system daemons:
 
-1. **Upfront Capability Verification:** `EndpointWait(ep_slot_mask, timeout_ns)` rejects `ep_slot_mask == 0` with `SyscallStatus::InvalidArgument`. For every set bit $s \in \{0..63\}$ in `ep_slot_mask`, the kernel verifies that `caller.cspace[CapSlot(s)]` holds `KernelCap::Endpoint` with `EndpointRights::RECV` and a live `grant_domain` (`SyscallStatus::InvalidCapability` otherwise).
-2. **Immediate Readiness Return:** If one or more endpoints in `ep_slot_mask` have queued messages or have been closed (`PeerClosed`), `EndpointWait` immediately returns `RAX = ready_mask` (`RDX = SyscallStatus::Ok`) without blocking.
-3. **Zero-CPU Kernel Park:** If `ready_mask == 0` and `timeout_ns > 0`, a stackful caller transitions to `ProcessSlotState::ParkedWaitSet { body, wait_ep_mask: ep_slot_mask, deadline_tsc }`. Whenever `EndpointSend` or `CLOSE_ENDPOINT` touches an endpoint, the kernel wakes any `ParkedWaitSet` or `QuiescentAwait` waiter watching that endpoint, computing `ready_mask` in $O(1)$.
+1. **Upfront Capability & Flavour Verification (`ARCH-QA-LOG QA-014`):** `EndpointWait(ep_slot_mask, timeout_ns)` rejects `ep_slot_mask == 0` with `SyscallStatus::InvalidArgument` and rejects `timeout_ns > 0` (`WaitTimeout::Finite | WaitTimeout::Infinite`) upfront if the caller is stackless (`SyscallStatus::InvalidState`). For **every** set bit $s \in \{0..63\}$ in `ep_slot_mask`, the kernel verifies upfront that `caller.cspace[CapSlot(s)]` holds `KernelCap::Endpoint` with `EpRights::Recv` (`SyscallStatus::InvalidCapability` otherwise), that `grant_domain` is live (`SyscallStatus::StaleEpoch` otherwise), and that any live endpoint passes cross-domain access policy (`SyscallStatus::PermissionDenied` otherwise).
+2. **Immediate Readiness Return (`PeerClosed` Included):** Every validated bit $s$ whose endpoint has queued messages (`!is_mailbox_empty()`) **or** has been closed/recycled in `EndpointTable` (`!slot.open || slot.handle != ep_handle`, `PeerClosed`) sets bit $s$ in `ready_mask`. If `ready_mask != 0`, `EndpointWait` immediately returns `RAX = ready_mask` (`RDX = SyscallStatus::Ok`) without blocking.
+3. **Non-Blocking Probe vs. Zero-CPU Kernel Park:** If `ready_mask == 0` and `timeout_ns == 0` (`WaitTimeout::NonBlockingProbe`), `EndpointWait` returns `(RAX = 0, RDX = SyscallStatus::WouldBlock)`. If `ready_mask == 0` and `timeout_ns > 0`, a stackful caller transitions atomically in the same critical section to `ProcessSlotState::ParkedWaitSet { body, wait_ep_mask: ep_slot_mask, deadline_tsc }`. Whenever `EndpointSend`, `CLOSE_ENDPOINT`, domain teardown, or slot rebind touches an endpoint (or `tick_deadlines(now_tsc)` expires `deadline_tsc`, returning `WouldBlock`), the kernel wakes affected `ParkedWaitSet` / `QuiescentAwait` waiters via `WokenWaiters`.
 4. **`halos-rt` `Reactor` Integration:** `SyscallEndpointPoller::register_waker(slot, task_id)` sets bit `slot.0` in the reactor's watched mask; when the local runnable task queue drains, `Reactor::run` invokes `EndpointWait(watched_mask, u64::MAX)` and wakes strictly the tasks corresponding to set bits in `ready_mask`.
 
 ### 3.3 Kernel-Authenticated Sender Credentials (`RecvMeta`)
@@ -289,8 +294,10 @@ pub enum OwnedIpcPayload {
 ```
 
 **Transfer Mechanics:**
-1. **Direct Rendezvous Fast Path (0 Allocations, 0 `CR3` Switches):** If a stackful receiver is already in `ParkedRecv` on `ep` with `dst_payload.len() >= payload_len`, `EndpointSend` copies directly from the sender's `ValidatedUserSlice` to the receiver's `ValidatedUserSliceMut` through `PHYS_MAP_BASE`, writes `RecvMeta` to `dst_meta`, and moves the receiver to `Runnable` — allocating **zero `OwnedPhysFrame`s** even for a 64 KiB Tier-B transfer!
-2. **Queued Path:** Otherwise, `0..=512 B` copies into `OwnedIpcPayload::TierAInline`, and `513..=65536 B` claims `div_ceil(len, 4096)` `OwnedPhysFrame`s (`FrameState::IpcBulk`, bounded per endpoint queue depth) populated via `PHYS_MAP_BASE`. On `EndpointRecv` (or `CLOSE_ENDPOINT` / process teardown), `Drop` on `TierBBulk` returns every `OwnedPhysFrame` to `FrameAllocator` automatically.
+1. **Direct Rendezvous Fast Path (0 Allocations, 0 `CR3` Switches, `QA-013`):** If a stackful receiver is already in `ParkedRecv` on `ep`:
+   - When `dst_payload.len() >= payload_len`: `EndpointSend` validates & runs `transfer_cap` upfront (`QA-007`), copies directly from the sender's `ValidatedUserSlice` to the receiver's `ParkedUserSliceMut` through `PHYS_MAP_BASE` (`PageMapper::copy_frame_to_frame`), writes `RecvMeta` to `dst_meta`, and moves the receiver to `Runnable` (`RAX = payload_len, RDX = Ok`) — allocating **zero `OwnedPhysFrame`s** even for a 64 KiB Tier-B transfer!
+   - When `dst_payload.len() < payload_len`: `EndpointSend` enqueues the intact message + staged `Option<InFlightCapTransfer>` onto `ep`'s mailbox, writes `RecvMeta` (`len = payload_len`, `leased_cap_slot = u32::MAX`, `LEASE_ATTACHED` cleared) to `dst_meta`, and wakes the receiver with `(RAX = 0, RDX = SyscallStatus::CapacityExceeded)` so it retries `EndpointRecv` with a `>= payload_len` buffer.
+2. **Queued Path & Armed Reclamation (`QA-013`):** Otherwise, `0..=512 B` copies into `OwnedIpcPayload::TierAInline`, and `513..=65536 B` claims `div_ceil(len, 4096)` `OwnedPhysFrame`s (`FrameState::IpcBulk`, bounded by per-endpoint bulk quota) populated via `PHYS_MAP_BASE` with an armed release-mode `Drop` guard (`assert!(!self.armed)`), disarmed and returned to `FrameAllocator` via `OwnedIpcPayload::reclaim` on `EndpointRecv`, HoL discard, `CLOSE_ENDPOINT`, or domain/process teardown.
 
 ---
 

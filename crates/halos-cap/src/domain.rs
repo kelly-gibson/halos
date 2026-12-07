@@ -80,6 +80,13 @@ impl DomainTable {
         }
     }
 
+    /// Reset all domain slots to empty in-place (zero stack allocation; for test resets).
+    pub fn reset_in_place(&mut self) {
+        self.slots.fill(DomainSlot::EMPTY);
+        self.count = 0;
+        self.next_epoch = NonZeroEpoch::INITIAL;
+    }
+
     /// Static domain slot capacity (`MAX_DOMAINS = 64`).
     #[inline]
     pub const fn capacity() -> usize {

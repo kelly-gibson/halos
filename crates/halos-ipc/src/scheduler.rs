@@ -1,31 +1,37 @@
-//! Kernel `ProcessTable`, live `DomainTable`, deterministic O(1)
-//! `BitmapRunQueue` scheduler, stackless proactive state-0 poll + `PollPark`
+//! Single-root `ProcessSlotState<Mem, Ctx>` `ProcessTable`, live `DomainTable`,
+//! deterministic O(1) `BitmapRunQueue` scheduler, blocking multi-endpoint
+//! `EndpointWait (0x06)` + `WokenWaiters`, Two-Tier IPC (`512 B` Tier-A + RAII
+//! `64 KiB` Tier-B + zero-alloc direct rendezvous), stackless `PollPark`
 //! (`QuiescentAwait`), atomic `SlotMutation` capability rebinding, automatic
 //! `LeaseUntilReply` revocation, exact-once `KernelEvent` queue, and
 //! bidirectional cross-table invariant auditor
-//! (`SENTINEL-SPEC-v0_6_0.md §3, §5`, `HALOS-MEMORY-SPEC-v0_6_0.md §5`,
-//! `ARCH-QA-LOG QA-003, QA-004, QA-006, QA-007`).
+//! (`EXEC-MODEL-SPEC-v0_6_0.md §1, §3`, `SENTINEL-SPEC-v0_6_0.md §3, §5`,
+//! `HALOS-MEMORY-SPEC-v0_6_0.md §5, §7`, `ARCH-QA-LOG QA-007, QA-013, QA-014`).
 
 use halos_abi::{
-    CAP_SLOT_HEAP, CapGrantSpec, CapSlot, CapTransferMode, DomainId, DomainPolicy,
+    CAP_SLOT_HEAP, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainId, DomainPolicy,
     EndpointId, EpRights, Epoch, ExecModel, FaultKind, FaultNotification, KernelEvent, ProcessExit,
-    ProcessId, ProcessSnapshotRecord, RecvMode, RegionId, ResumeContext, SlotMutation, TraceLevel,
-    TraceRecord,
+    ProcessId, ProcessSnapshotRecord, RECV_META_WIRE_SIZE, RECV_NO_LEASED_SLOT, RecvMeta, RecvMode,
+    RegionId, ResumeContext, SlotMutation, SlotOp, TraceLevel, TraceRecord, VirtAddr, WireCodec,
 };
 use halos_cap::{
     CSpace, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, DomainTable, EndpointHandle,
-    InFlightCapTransfer, MAX_DOMAINS, ProcessHandle, ProcessTag, TableMinter, transfer_cap,
+    InFlightCapTransfer, KernelCap, MAX_DOMAINS, ProcessHandle, ProcessTag, TableMinter,
+    transfer_cap,
 };
+use halos_kmem::FrameAllocator;
+use halos_mem::{PageMapper, ParkedUserSliceMut, ProcessMemory, copy_user_to_user};
 
 use crate::audit::AuditRing;
 use crate::endpoint::{
-    EndpointTable, EvictedWaiters, IpcCaller, IpcMessage, MAX_ENDPOINTS, RecvOutcome, SendOutcome,
-    SendRequest,
+    DEFAULT_ENDPOINT_BULK_QUOTA, EndpointTable, EvictedWaiters, IpcCaller, IpcMessage,
+    MAX_BULK_BYTES, MAX_ENDPOINTS, MAX_MSG_BYTES, OwnedIpcPayload, OwnedSendRequest, RecvOutcome,
+    SendOutcome, SendRequest,
 };
 use crate::error::{InvariantError, IpcError};
 
 /// System upper bound on concurrently live processes in [`ProcessTable`] and
-/// [`BitmapRunQueue`].
+/// [`BitmapRunQueue`] (`ProcessId(1..=64)` maps $O(1)$ to slot `0..64`).
 pub const MAX_PROCESSES: usize = 64;
 
 /// Number of fixed scheduler priority levels (`0` = highest, `63` = lowest).
@@ -34,28 +40,6 @@ pub const NUM_PRIORITIES: usize = 64;
 /// Power-of-two capacity of the kernel's overwriting [`AuditRing`] of
 /// [`TraceRecord`] entries (`SENTINEL §4.4, §8`).
 pub const KERNEL_AUDIT_CAP: usize = 64;
-
-/// Typed parameter bundle for [`KernelRuntime::create_process_shell`] (`QA-010`).
-#[derive(Copy, Clone, Debug)]
-pub struct CreateProcessShellSpec<'a> {
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub domain: DomainHandle,
-    pub caller: Option<(ProcessId, Epoch)>,
-    pub initial_mutations: &'a [SlotMutation],
-}
-
-/// Typed parameter bundle for [`KernelRuntime::commit_constructed`] (`QA-010`).
-#[derive(Copy, Clone, Debug)]
-pub struct CommitConstructedSpec<'a> {
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub exec: ExecModel,
-    pub resume: ResumeContext,
-    pub heap_region: Option<RegionId>,
-    pub caller: Option<(ProcessId, Epoch)>,
-    pub mutations: &'a [SlotMutation],
-}
 
 /// Power-of-two capacity of Sentinel-Core's exact-once [`KernelEvent`] queue
 /// (`SENTINEL §6.3`).
@@ -76,8 +60,7 @@ const _: () = assert!(
 
 const KERNEL_EVENT_QUEUE_MASK: usize = KERNEL_EVENT_QUEUE_CAP - 1;
 
-/// Structured audit event IDs emitted by [`KernelRuntime`] into its
-/// [`AuditRing`].
+/// Structured audit event IDs emitted by [`KernelRuntime`] into its [`AuditRing`].
 pub mod trace_event {
     pub const PROCESS_SHELL_CREATED: u32 = 1;
     pub const PROCESS_CONSTRUCTED: u32 = 2;
@@ -98,26 +81,20 @@ pub mod trace_event {
     pub const PROCESS_QUIESCENT: u32 = 17;
     pub const PROCESS_EXITED: u32 = 18;
     pub const DOMAIN_REVOKED: u32 = 19;
+    pub const PROCESS_WAITSET_PARKED: u32 = 20;
+    pub const PROCESS_WAITSET_WOKEN: u32 = 21;
 }
 
 /// Fixed scheduler priority level (`0` = highest, `63` = lowest).
-///
-/// Out-of-range levels (`>= NUM_PRIORITIES`) are structurally unrepresentable
-/// via [`Priority::new`]. Ordering matches urgency: `HIGHEST < DEFAULT < LOWEST`.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct Priority(u8);
 
 impl Priority {
-    /// Highest scheduling priority (`0`).
     pub const HIGHEST: Self = Self(0);
-    /// Default scheduling priority (`32`).
     pub const DEFAULT: Self = Self(32);
-    /// Lowest scheduling priority (`63`).
     pub const LOWEST: Self = Self(63);
 
-    /// Construct a valid [`Priority`] in `0..64`, returning `None` for any
-    /// out-of-range level.
     #[inline]
     pub const fn new(level: u8) -> Option<Self> {
         if (level as usize) < NUM_PRIORITIES {
@@ -127,13 +104,11 @@ impl Priority {
         }
     }
 
-    /// Raw priority level in `0..64`.
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self.0
     }
 
-    /// Array index in `0..NUM_PRIORITIES`.
     #[inline]
     pub const fn as_index(self) -> usize {
         self.0 as usize
@@ -147,37 +122,240 @@ impl Default for Priority {
     }
 }
 
-/// Kernel execution & lifecycle state of a process in [`ProcessTable`].
+/// Process slot role separating `SupervisorCore` from workers (`EXEC-MODEL §1`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SlotRole {
+    SupervisorCore,
+    #[default]
+    Worker,
+}
+
+/// Execution mode while a process is actively running on a CPU core (`EXEC-MODEL §1`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum RunningMode {
+    StackfulPreemptible { slice_deadline_tsc: u64 },
+    StacklessPolling { poll_deadline_tsc: u64 },
+}
+
+/// Typed memory-reclamation hook invoked whenever a `LiveProcBody<Mem, Ctx>`
+/// is deterministically dropped (`HALOS-MEMORY §7`, `QA-013` rule 5).
+pub trait MemReclaimer<Mem> {
+    fn reclaim_mem(&mut self, mem: Mem, domains: &mut DomainTable);
+}
+
+/// Zero-cost [`MemReclaimer`] for `Mem = ()` (unit-tested / memory-less runtimes).
+#[derive(Copy, Clone, Default, Debug)]
+pub struct NoopMemReclaimer;
+
+impl MemReclaimer<()> for NoopMemReclaimer {
+    #[inline]
+    fn reclaim_mem(&mut self, _mem: (), _domains: &mut DomainTable) {}
+}
+
+/// Bundled linear reclamation hooks passed to lifecycle/IPC teardown paths
+/// (zero `too_many_arguments` suppressions; `QA-010`, `QA-013`).
+pub struct KernelReclaimers<'a, R: CapReclaimer, M> {
+    pub cap: &'a mut R,
+    pub mem: &'a mut M,
+    pub frames: Option<&'a FrameAllocator>,
+}
+
+/// Typed, sentinel-free timeout specification for `OpSelector::EndpointWait (0x06)`
+/// (`ARCH-QA-LOG QA-014` rule 2).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum WaitTimeout {
+    /// `timeout_ns == 0`: non-blocking readiness probe (allowed for stackless & stackful).
+    NonBlockingProbe,
+    /// `0 < timeout_ns < u64::MAX`: park until endpoint ready or `now_tsc >= deadline_tsc`.
+    Finite { deadline_tsc: u64 },
+    /// `timeout_ns == u64::MAX`: park indefinitely until endpoint ready.
+    Infinite,
+}
+
+/// Result of `OpSelector::EndpointWait (0x06)` (`QA-014` rule 2).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum EndpointWaitOutcome {
+    /// One or more watched endpoints had queued messages or were `PeerClosed`.
+    Ready(u64),
+    /// `WaitTimeout::NonBlockingProbe` found zero ready endpoints (`SyscallStatus::WouldBlock`).
+    WouldBlock,
+    /// Caller was atomically transitioned into `ProcessSlotState::ParkedWaitSet`.
+    Parked,
+}
+
+/// Exact wakeup reason stamped onto a woken process so Ring 0 populates its
+/// return `(RAX, RDX)` registers cleanly (`QA-013`, `QA-014`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum WakeReason {
+    /// `EndpointRecv` direct rendezvous delivered `bytes_len` bytes (`Ok`).
+    RecvDelivered { bytes_len: u32 },
+    /// `EndpointRecv` parked buffer was smaller than incoming message (`CapacityExceeded`);
+    /// message + `InFlightCapTransfer` remain intact at queue head and `RecvMeta.len`
+    /// was stamped with `required_len` (`QA-013` rule 4).
+    RecvCapacityExceeded { required_len: u32 },
+    /// `EndpointRecv` target endpoint closed while parked (`NotFound`).
+    RecvEndpointClosed,
+    /// `EndpointRecv` watched capability slot was mutated/revoked by `RebindCapabilities` (`InvalidCapability`).
+    RecvSlotRevoked,
+    /// `EndpointRecv` watched capability's delegating `grant_domain` was revoked (`StaleEpoch`).
+    RecvDomainRevoked,
+    /// `EndpointWait (0x06)` woke with non-zero readiness bitmask (`Ok`).
+    EndpointWaitReady { ready_mask: u64 },
+    /// `EndpointWait (0x06)` finite deadline expired (`WouldBlock`).
+    EndpointWaitTimedOut,
+    /// `QuiescentAwait` (`PollPark`) woke with non-zero readiness bitmask (`Ok`).
+    QuiescentReady { ready_mask: u64 },
+}
+
+/// One woken process record returned to Ring 0 for per-CPU run-queue enqueue
+/// and targeted `IPI_WORK_WAKE_VECTOR` dispatch (`QA-014` rule 3).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct WokenProcess {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub priority: Priority,
+    pub reason: WakeReason,
+}
+
+/// Zero-allocation fixed-capacity list of processes woken by an IPC, teardown,
+/// rebind, or timer-deadline operation (`QA-014` rule 3).
+#[derive(Copy, Clone, Debug)]
+pub struct WokenWaiters {
+    entries: [Option<WokenProcess>; MAX_PROCESSES],
+    len: usize,
+}
+
+impl Default for WokenWaiters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WokenWaiters {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            entries: [None; MAX_PROCESSES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn get(&self, index: usize) -> Option<WokenProcess> {
+        if index < self.len {
+            self.entries[index]
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = WokenProcess> + '_ {
+        self.entries[..self.len].iter().filter_map(|e| *e)
+    }
+
+    #[inline]
+    pub fn push(&mut self, woken: WokenProcess) {
+        if self.len < MAX_PROCESSES {
+            self.entries[self.len] = Some(woken);
+            self.len += 1;
+        }
+    }
+}
+
+impl PartialEq for WokenWaiters {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.entries[..self.len] == other.entries[..other.len]
+    }
+}
+
+impl Eq for WokenWaiters {}
+
+/// Parked receive descriptor embedded directly inside `ProcessSlotState::ParkedRecv`
+/// (eliminating v0.5.0's `LiveKernelSession.parked_recvs` sidecar; `QA-013`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ParkedRecvDesc {
+    pub ep: EndpointHandle,
+    pub ep_id: EndpointId,
+    pub cap_slot: CapSlot,
+    pub dst_cap: usize,
+    pub dst_payload: Option<ParkedUserSliceMut>,
+    pub dst_meta: Option<ParkedUserSliceMut>,
+}
+
+/// Request parameters for `KernelRuntime::park_on_recv_desc` (`QA-010`, `QA-013`).
+#[derive(Copy, Clone, Debug)]
+pub struct ParkRecvRequest {
+    pub slot: CapSlot,
+    pub mode: RecvMode,
+    pub dst_cap: usize,
+    pub dst_payload: Option<ParkedUserSliceMut>,
+    pub dst_meta: Option<ParkedUserSliceMut>,
+}
+
+/// Typed parameter bundle for [`KernelRuntime::create_process_shell`] (`QA-010`, `SIMPLIFY-2`).
+#[derive(Copy, Clone, Debug)]
+pub struct CreateProcessShellSpec<'a> {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub domain: DomainHandle,
+    pub priority: Priority,
+    pub caller: Option<(ProcessId, Epoch)>,
+    pub initial_mutations: &'a [SlotMutation],
+}
+
+/// Typed parameter bundle for [`KernelRuntime::commit_constructed`] (`QA-010`, `QA-013`).
+#[derive(Debug)]
+pub struct CommitConstructedSpec<'a, Mem = (), Ctx = ()> {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub exec: ExecModel,
+    pub resume: ResumeContext,
+    pub heap_region: Option<RegionId>,
+    pub caller: Option<(ProcessId, Epoch)>,
+    pub mutations: &'a [SlotMutation],
+    pub mem: Mem,
+    pub ctx: Ctx,
+}
+
+/// Typed parameter bundle for [`KernelRuntime::report_fault`] (`QA-010`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct FaultReport {
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub fault_kind: FaultKind,
+    pub ip: u64,
+    pub timestamp: u64,
+}
+
+/// Summary lifecycle state projected from [`ProcessSlotState`] for snapshots
+/// and ergonomic test assertions.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum ProcessState {
-    /// `(pid, epoch)` reserved via `CreateProcess`; no address space yet.
     ShellReserved,
-    /// `ConstructAddressSpace` committed; ready for `ActivateProcess`.
     Constructed,
-    /// Admitted to the scheduler [`BitmapRunQueue`] waiting for dispatch.
     Runnable,
-    /// Currently executing on a CPU core (single execution context per process).
     Running,
-    /// Cooperatively parked stackless process via `OpSelector::PollPark`
-    /// (sole valid state for `OpSelector::CaptureFrame`).
     QuiescentAwait,
-    /// Blocked in `endpoint_recv(Blocking)` on the named [`EndpointId`].
     ParkedOnEndpoint(EndpointId),
-    /// Explicitly suspended via `SuspendProcess`; not runnable or parked.
+    ParkedWaitSet,
     Suspended,
-    /// Hardware or capability fault detected; permanently halted with `CSpace`
-    /// drained and metadata preserved for Sentinel-Core inspection (`SENTINEL §6.3`).
     Faulted,
-    /// Cleanly exited via `OpSelector::ProcessExit`; `CSpace` drained and
-    /// awaiting `DestroyProcess` reclamation.
     Exited,
-    /// Torn down via `DestroyProcess`; `CSpace` cleared and slot eligible for
-    /// strictly newer [`Epoch`] reuse.
     Destroyed,
 }
 
 impl ProcessState {
-    /// Returns `true` if the process is live (not [`ProcessState::Destroyed`]).
     #[inline]
     pub const fn is_live(self) -> bool {
         !matches!(self, Self::Destroyed)
@@ -193,7 +371,9 @@ impl ProcessState {
             Self::Runnable => Some(halos_abi::ProcessState::Runnable),
             Self::Running => Some(halos_abi::ProcessState::Running),
             Self::QuiescentAwait => Some(halos_abi::ProcessState::QuiescentAwait),
-            Self::ParkedOnEndpoint(_) => Some(halos_abi::ProcessState::ParkedOnEndpoint),
+            Self::ParkedOnEndpoint(_) | Self::ParkedWaitSet => {
+                Some(halos_abi::ProcessState::ParkedOnEndpoint)
+            }
             Self::Suspended => Some(halos_abi::ProcessState::Suspended),
             Self::Faulted => Some(halos_abi::ProcessState::Faulted),
             Self::Exited => Some(halos_abi::ProcessState::Exited),
@@ -215,8 +395,6 @@ pub struct ProcessSnapshot {
 }
 
 impl ProcessSnapshot {
-    /// Convert this live snapshot into the canonical 40-byte wire
-    /// [`ProcessSnapshotRecord`] (`SENTINEL-SPEC v0.6.0` Table 5.2d).
     #[inline]
     pub const fn to_abi_record(self) -> Option<ProcessSnapshotRecord> {
         let Some(state) = self.state.to_abi_state() else {
@@ -237,62 +415,375 @@ impl ProcessSnapshot {
     }
 }
 
-/// Per-process kernel control block stored inside [`ProcessTable`].
+/// Single-root live process ownership body carried by every constructed/active
+/// [`ProcessSlotState`] variant (`EXEC-MODEL §1`, `HALOS-MEMORY §7`, `QA-013`).
 ///
-/// Intentionally non-`Clone` because `cspace: CSpace` may contain armed linear
-/// RAII grants (`QA-004`).
+/// Transitioning out of any `LiveProcBody`-owning state into `Faulted`, `Exited`,
+/// or `Empty` deterministically reclaims `cspace`, `delivered_msg`, and `mem`
+/// in one place — zero parallel tables!
 #[derive(Debug)]
-pub struct ProcessEntry {
+pub struct LiveProcBody<Mem = (), Ctx = ()> {
     pub pid: ProcessId,
     pub handle: ProcessHandle,
     pub epoch: Epoch,
+    pub role: SlotRole,
     pub domain: DomainId,
     pub domain_handle: DomainHandle,
-    pub state: ProcessState,
     pub priority: Priority,
     pub cspace: CSpace,
-    pub exec: Option<ExecModel>,
-    pub resume: Option<ResumeContext>,
+    pub exec: ExecModel,
+    pub resume: ResumeContext,
     pub entry_endpoint: Option<EndpointId>,
     pub proactive_state0_pending: bool,
+    pub pending_teardown: bool,
+    pub enqueued_core: Option<u8>,
+    pub mem: Mem,
+    pub ctx: Ctx,
     delivered_msg: Option<IpcMessage>,
-    fault_reported: bool,
-    last_fault: Option<FaultNotification>,
-    exit_code: Option<i32>,
+    wake_result: Option<WakeReason>,
 }
 
-impl ProcessEntry {
-    /// Last recorded [`FaultNotification`] if this process has faulted.
-    #[inline]
-    pub const fn last_fault(&self) -> Option<FaultNotification> {
-        self.last_fault
-    }
-
-    /// Recorded exit code if this process has cleanly exited.
-    #[inline]
-    pub const fn exit_code(&self) -> Option<i32> {
-        self.exit_code
-    }
-
-    /// Peek at a copy-only message delivered directly when waking from a parked
-    /// `endpoint_recv`.
+impl<Mem, Ctx> LiveProcBody<Mem, Ctx> {
+    /// Peek at an inline/bulk message delivered directly on wakeup.
     #[inline]
     pub const fn delivered_message(&self) -> Option<&IpcMessage> {
         self.delivered_msg.as_ref()
     }
+
+    /// Peek at the most recent wakeup reason (`RecvDelivered`, `EndpointWaitReady`, etc.).
+    #[inline]
+    pub const fn wake_result(&self) -> Option<WakeReason> {
+        self.wake_result
+    }
+
+    /// Consume the pending wakeup reason when resuming execution in Ring 3.
+    #[inline]
+    pub fn take_wake_result(&mut self) -> Option<WakeReason> {
+        self.wake_result.take()
+    }
 }
 
-/// Fixed-capacity kernel process table (`MAX_PROCESSES = 64`), keyed by
-/// `(ProcessId, Epoch)` with a private [`TableMinter<ProcessTag>`] (`QA-003`).
+/// Fine-grained execution phase of a constructed/live process inside
+/// [`ProcessSlotState::Live`] (`EXEC-MODEL-SPEC §1`, `ARCH-QA-LOG QA-016`).
 ///
-/// Intentionally non-`Clone` (`QA-004`).
-pub struct ProcessTable {
+/// Factoring `LivePhase` out of `ProcessSlotState` keeps every hot-path
+/// scheduler/IPC transition (`Constructed -> Runnable <-> Running <->
+/// QuiescentAwait / ParkedRecv / ParkedWaitSet / Suspended`) an in-place
+/// `<= 64 B` field write with **0 bytes of [`LiveProcBody`] moved or copied**.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum LivePhase {
+    Constructed,
+    Runnable,
+    Running {
+        core: u32,
+        mode: RunningMode,
+    },
+    QuiescentAwait {
+        wait_ep_mask: u64,
+    },
+    ParkedRecv {
+        recv: ParkedRecvDesc,
+    },
+    ParkedWaitSet {
+        wait_ep_mask: u64,
+        deadline_tsc: Option<u64>,
+    },
+    Suspended {
+        was_quiescent: bool,
+    },
+}
+
+/// Unified single-root sum-type state of one process slot in [`ProcessTable`]
+/// (`EXEC-MODEL-SPEC §1`, `HALOS-MEMORY-SPEC §7`, `ARCH-QA-LOG QA-013, QA-016`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum ProcessSlotState<Mem = (), Ctx = ()> {
+    Empty {
+        next_epoch: Epoch,
+    },
+    ShellReserved {
+        pid: ProcessId,
+        handle: ProcessHandle,
+        epoch: Epoch,
+        role: SlotRole,
+        domain: DomainId,
+        domain_handle: DomainHandle,
+        priority: Priority,
+        cspace: CSpace,
+    },
+    Live {
+        body: LiveProcBody<Mem, Ctx>,
+        phase: LivePhase,
+    },
+    Faulted {
+        pid: ProcessId,
+        handle: ProcessHandle,
+        epoch: Epoch,
+        role: SlotRole,
+        domain: DomainId,
+        domain_handle: DomainHandle,
+        priority: Priority,
+        entry_endpoint: Option<EndpointId>,
+        info: FaultNotification,
+    },
+    Exited {
+        pid: ProcessId,
+        handle: ProcessHandle,
+        epoch: Epoch,
+        role: SlotRole,
+        domain: DomainId,
+        domain_handle: DomainHandle,
+        priority: Priority,
+        entry_endpoint: Option<EndpointId>,
+        exit_code: i32,
+    },
+}
+
+impl<Mem, Ctx> ProcessSlotState<Mem, Ctx> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self::Empty {
+            next_epoch: Epoch::INITIAL,
+        }
+    }
+
+    #[inline]
+    pub const fn is_live(&self) -> bool {
+        !matches!(self, Self::Empty { .. })
+    }
+
+    #[inline]
+    pub const fn summary_state(&self) -> ProcessState {
+        match self {
+            Self::Empty { .. } => ProcessState::Destroyed,
+            Self::ShellReserved { .. } => ProcessState::ShellReserved,
+            Self::Live { phase, .. } => match phase {
+                LivePhase::Constructed => ProcessState::Constructed,
+                LivePhase::Runnable => ProcessState::Runnable,
+                LivePhase::Running { .. } => ProcessState::Running,
+                LivePhase::QuiescentAwait { .. } => ProcessState::QuiescentAwait,
+                LivePhase::ParkedRecv { recv } => ProcessState::ParkedOnEndpoint(recv.ep_id),
+                LivePhase::ParkedWaitSet { .. } => ProcessState::ParkedWaitSet,
+                LivePhase::Suspended { .. } => ProcessState::Suspended,
+            },
+            Self::Faulted { .. } => ProcessState::Faulted,
+            Self::Exited { .. } => ProcessState::Exited,
+        }
+    }
+
+    #[inline]
+    pub const fn pid(&self) -> Option<ProcessId> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { pid, .. }
+            | Self::Faulted { pid, .. }
+            | Self::Exited { pid, .. } => Some(*pid),
+            Self::Live { body, .. } => Some(body.pid),
+        }
+    }
+
+    #[inline]
+    pub const fn handle(&self) -> Option<ProcessHandle> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { handle, .. }
+            | Self::Faulted { handle, .. }
+            | Self::Exited { handle, .. } => Some(*handle),
+            Self::Live { body, .. } => Some(body.handle),
+        }
+    }
+
+    #[inline]
+    pub const fn epoch(&self) -> Option<Epoch> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { epoch, .. }
+            | Self::Faulted { epoch, .. }
+            | Self::Exited { epoch, .. } => Some(*epoch),
+            Self::Live { body, .. } => Some(body.epoch),
+        }
+    }
+
+    #[inline]
+    pub const fn domain(&self) -> Option<DomainId> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { domain, .. }
+            | Self::Faulted { domain, .. }
+            | Self::Exited { domain, .. } => Some(*domain),
+            Self::Live { body, .. } => Some(body.domain),
+        }
+    }
+
+    #[inline]
+    pub const fn domain_handle(&self) -> Option<DomainHandle> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { domain_handle, .. }
+            | Self::Faulted { domain_handle, .. }
+            | Self::Exited { domain_handle, .. } => Some(*domain_handle),
+            Self::Live { body, .. } => Some(body.domain_handle),
+        }
+    }
+
+    #[inline]
+    pub const fn priority(&self) -> Option<Priority> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { priority, .. }
+            | Self::Faulted { priority, .. }
+            | Self::Exited { priority, .. } => Some(*priority),
+            Self::Live { body, .. } => Some(body.priority),
+        }
+    }
+
+    #[inline]
+    pub const fn entry_endpoint(&self) -> Option<EndpointId> {
+        match self {
+            Self::Empty { .. } | Self::ShellReserved { .. } => None,
+            Self::Faulted { entry_endpoint, .. } | Self::Exited { entry_endpoint, .. } => {
+                *entry_endpoint
+            }
+            Self::Live { body, .. } => body.entry_endpoint,
+        }
+    }
+
+    #[inline]
+    pub const fn role(&self) -> Option<SlotRole> {
+        match self {
+            Self::Empty { .. } => None,
+            Self::ShellReserved { role, .. }
+            | Self::Faulted { role, .. }
+            | Self::Exited { role, .. } => Some(*role),
+            Self::Live { body, .. } => Some(body.role),
+        }
+    }
+
+    #[inline]
+    pub const fn body(&self) -> Option<&LiveProcBody<Mem, Ctx>> {
+        match self {
+            Self::Live { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn body_mut(&mut self) -> Option<&mut LiveProcBody<Mem, Ctx>> {
+        match self {
+            Self::Live { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn cspace(&self) -> Option<&CSpace> {
+        match self {
+            Self::ShellReserved { cspace, .. } => Some(cspace),
+            Self::Live { body, .. } => Some(&body.cspace),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn cspace_mut(&mut self) -> Option<&mut CSpace> {
+        match self {
+            Self::ShellReserved { cspace, .. } => Some(cspace),
+            Self::Live { body, .. } => Some(&mut body.cspace),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn last_fault(&self) -> Option<FaultNotification> {
+        match self {
+            Self::Faulted { info, .. } => Some(*info),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Exited { exit_code, .. } => Some(*exit_code),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn delivered_message(&self) -> Option<&IpcMessage> {
+        match self.body() {
+            Some(b) => b.delivered_message(),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn wake_result(&self) -> Option<WakeReason> {
+        match self.body() {
+            Some(b) => b.wake_result(),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn parked_recv(&self) -> Option<&ParkedRecvDesc> {
+        match self {
+            Self::Live {
+                phase: LivePhase::ParkedRecv { recv },
+                ..
+            } => Some(recv),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn wait_ep_mask(&self) -> Option<u64> {
+        match self {
+            Self::Live {
+                phase:
+                    LivePhase::ParkedWaitSet { wait_ep_mask, .. }
+                    | LivePhase::QuiescentAwait { wait_ep_mask },
+                ..
+            } => Some(*wait_ep_mask),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn deadline_tsc(&self) -> Option<u64> {
+        match self {
+            Self::Live {
+                phase: LivePhase::ParkedWaitSet { deadline_tsc, .. },
+                ..
+            } => *deadline_tsc,
+            _ => None,
+        }
+    }
+
+    fn set_priority_in_place(&mut self, new_prio: Priority) {
+        match self {
+            Self::ShellReserved { priority, .. } => *priority = new_prio,
+            Self::Live { body, .. } => body.priority = new_prio,
+            _ => {}
+        }
+    }
+}
+
+type SlotPairMut<'a, Mem, Ctx> = (
+    &'a mut ProcessSlotState<Mem, Ctx>,
+    &'a mut ProcessSlotState<Mem, Ctx>,
+);
+
+/// Single-root fixed-capacity kernel process table (`MAX_PROCESSES = 64`),
+/// indexed in $O(1)$ by `pid.slot_index()` (`QA-013` rule 5).
+pub struct ProcessTable<Mem = (), Ctx = ()> {
     minter: TableMinter<ProcessTag>,
-    slots: [Option<ProcessEntry>; MAX_PROCESSES],
+    slots: [ProcessSlotState<Mem, Ctx>; MAX_PROCESSES],
     live_count: usize,
 }
 
-impl core::fmt::Debug for ProcessTable {
+impl<Mem, Ctx> core::fmt::Debug for ProcessTable<Mem, Ctx> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ProcessTable")
             .field("live_count", &self.live_count)
@@ -300,31 +791,28 @@ impl core::fmt::Debug for ProcessTable {
     }
 }
 
-impl Default for ProcessTable {
+impl<Mem, Ctx> Default for ProcessTable<Mem, Ctx> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ProcessTable {
-    /// Construct an empty [`ProcessTable`] in a `const` context.
+impl<Mem, Ctx> ProcessTable<Mem, Ctx> {
     #[allow(clippy::large_unopt_stack_frames)]
     #[inline]
     pub const fn new() -> Self {
         Self {
             minter: TableMinter::new(),
-            slots: [const { None }; MAX_PROCESSES],
+            slots: [const { ProcessSlotState::empty() }; MAX_PROCESSES],
             live_count: 0,
         }
     }
 
-    /// Maximum number of concurrently live processes.
     #[inline]
     pub const fn capacity() -> usize {
         MAX_PROCESSES
     }
 
-    /// Number of currently live (non-`Destroyed`) processes.
     #[inline]
     pub const fn live_count(&self) -> usize {
         self.live_count
@@ -334,173 +822,189 @@ impl ProcessTable {
     pub fn live_count_in_domain(&self, domain_handle: DomainHandle) -> usize {
         self.slots
             .iter()
-            .flatten()
-            .filter(|entry| entry.state.is_live() && entry.domain_handle == domain_handle)
+            .filter(|s| s.is_live() && s.domain_handle() == Some(domain_handle))
             .count()
     }
 
-    /// Look up any live process slot by [`ProcessId`].
-    pub fn get(&self, pid: ProcessId) -> Option<&ProcessEntry> {
-        self.find_live_idx(pid)
-            .and_then(|idx| self.slots[idx].as_ref())
+    /// $O(1)$ lookup of any live process slot by [`ProcessId`].
+    #[inline]
+    pub fn get(&self, pid: ProcessId) -> Option<&ProcessSlotState<Mem, Ctx>> {
+        let idx = pid.slot_index();
+        if idx >= MAX_PROCESSES {
+            return None;
+        }
+        let slot = &self.slots[idx];
+        if slot.is_live() && slot.pid() == Some(pid) {
+            Some(slot)
+        } else {
+            None
+        }
     }
 
-    /// Look up a live process in $O(1)$ by its generational [`ProcessHandle`].
+    /// $O(1)$ lookup by exact generational [`ProcessHandle`].
     #[inline]
-    pub fn get_by_handle(&self, handle: ProcessHandle) -> Option<&ProcessEntry> {
+    pub fn get_by_handle(&self, handle: ProcessHandle) -> Option<&ProcessSlotState<Mem, Ctx>> {
         let idx = handle.slot_index();
         if idx >= MAX_PROCESSES {
             return None;
         }
-        self.slots[idx]
-            .as_ref()
-            .filter(|entry| entry.state.is_live() && entry.handle == handle)
+        let slot = &self.slots[idx];
+        if slot.is_live() && slot.handle() == Some(handle) {
+            Some(slot)
+        } else {
+            None
+        }
     }
 
-    /// Look up a live process and validate its 64-bit [`Epoch`].
-    pub fn get_live(&self, pid: ProcessId, epoch: Epoch) -> Result<&ProcessEntry, IpcError> {
+    /// $O(1)$ lookup validating exact 64-bit [`Epoch`].
+    #[inline]
+    pub fn get_live(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<&ProcessSlotState<Mem, Ctx>, IpcError> {
         Ok(self.find_live_checked(pid, epoch)?.1)
     }
 
-    /// Copy read-only snapshots of all live (non-`Destroyed`) processes into
-    /// `out`, returning the exact number of snapshots written.
-    pub fn snapshot_processes(&self, out: &mut [Option<ProcessSnapshot>]) -> usize {
-        let mut written = 0usize;
-        for entry in self.slots.iter().flatten() {
-            if !entry.state.is_live() {
-                continue;
-            }
-            if written >= out.len() {
-                break;
-            }
-            out[written] = Some(ProcessSnapshot {
-                pid: entry.pid,
-                epoch: entry.epoch,
-                domain: entry.domain,
-                state: entry.state,
-                priority: entry.priority,
-                entry_endpoint: entry.entry_endpoint,
-            });
-            written += 1;
-        }
-        written
+    /// $O(1)$ mutable lookup validating exact 64-bit [`Epoch`].
+    #[inline]
+    pub fn get_live_mut(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<&mut ProcessSlotState<Mem, Ctx>, IpcError> {
+        let idx = self.find_live_checked(pid, epoch)?.0;
+        Ok(&mut self.slots[idx])
     }
 
-    /// Write canonical 40-byte [`ProcessSnapshotRecord`] entries for all live
-    /// processes into `out` (`OpSelector::QueryProcessTable`), returning the
-    /// exact number written.
-    pub fn snapshot_abi_records(&self, out: &mut [Option<ProcessSnapshotRecord>]) -> usize {
+    /// Copy read-only snapshots of all live processes into `out`.
+    pub fn snapshot_processes(&self, out: &mut [Option<ProcessSnapshot>]) -> usize {
         let mut written = 0usize;
-        for entry in self.slots.iter().flatten() {
-            if !entry.state.is_live() {
+        for slot in &self.slots {
+            if !slot.is_live() {
                 continue;
             }
             if written >= out.len() {
                 break;
             }
-            let snap = ProcessSnapshot {
-                pid: entry.pid,
-                epoch: entry.epoch,
-                domain: entry.domain,
-                state: entry.state,
-                priority: entry.priority,
-                entry_endpoint: entry.entry_endpoint,
-            };
-            if let Some(rec) = snap.to_abi_record() {
-                out[written] = Some(rec);
+            if let (Some(pid), Some(epoch), Some(domain), Some(priority)) =
+                (slot.pid(), slot.epoch(), slot.domain(), slot.priority())
+            {
+                out[written] = Some(ProcessSnapshot {
+                    pid,
+                    epoch,
+                    domain,
+                    state: slot.summary_state(),
+                    priority,
+                    entry_endpoint: slot.entry_endpoint(),
+                });
                 written += 1;
             }
         }
         written
     }
 
-    /// Mutably look up a live process and validate its [`Epoch`].
-    pub(crate) fn get_live_mut(
-        &mut self,
-        pid: ProcessId,
-        epoch: Epoch,
-    ) -> Result<&mut ProcessEntry, IpcError> {
-        let (idx, _) = self.find_live_checked(pid, epoch)?;
-        self.slots[idx].as_mut().ok_or(IpcError::ProcessNotFound)
+    /// Write canonical 40-byte [`ProcessSnapshotRecord`] entries into `out`.
+    pub fn snapshot_abi_records(&self, out: &mut [Option<ProcessSnapshotRecord>]) -> usize {
+        let mut written = 0usize;
+        for slot in &self.slots {
+            if !slot.is_live() {
+                continue;
+            }
+            if written >= out.len() {
+                break;
+            }
+            if let (Some(pid), Some(epoch), Some(domain), Some(priority)) =
+                (slot.pid(), slot.epoch(), slot.domain(), slot.priority())
+            {
+                let snap = ProcessSnapshot {
+                    pid,
+                    epoch,
+                    domain,
+                    state: slot.summary_state(),
+                    priority,
+                    entry_endpoint: slot.entry_endpoint(),
+                };
+                if let Some(rec) = snap.to_abi_record() {
+                    out[written] = Some(rec);
+                    written += 1;
+                }
+            }
+        }
+        written
     }
 
-    /// Safe split-borrow of two distinct process slots (`a != b`) under
-    /// `#![forbid(unsafe_code)]`.
-    fn split_two_mut(
-        &mut self,
-        a: usize,
-        b: usize,
-    ) -> Result<(&mut ProcessEntry, &mut ProcessEntry), IpcError> {
+    fn split_two_mut(&mut self, a: usize, b: usize) -> Result<SlotPairMut<'_, Mem, Ctx>, IpcError> {
         if a == b || a >= MAX_PROCESSES || b >= MAX_PROCESSES {
             return Err(IpcError::InvalidStateTransition);
         }
         if a < b {
             let (left, right) = self.slots.split_at_mut(b);
-            let first = left[a].as_mut().ok_or(IpcError::ProcessNotFound)?;
-            let second = right[0].as_mut().ok_or(IpcError::ProcessNotFound)?;
-            Ok((first, second))
+            Ok((&mut left[a], &mut right[0]))
         } else {
             let (left, right) = self.slots.split_at_mut(a);
-            let second = left[b].as_mut().ok_or(IpcError::ProcessNotFound)?;
-            let first = right[0].as_mut().ok_or(IpcError::ProcessNotFound)?;
-            Ok((first, second))
+            Ok((&mut right[0], &mut left[b]))
         }
     }
 
+    #[inline]
     fn find_live_checked(
         &self,
         pid: ProcessId,
         epoch: Epoch,
-    ) -> Result<(usize, &ProcessEntry), IpcError> {
-        let idx = self.find_live_idx(pid).ok_or(IpcError::ProcessNotFound)?;
-        let entry = self.slots[idx].as_ref().ok_or(IpcError::ProcessNotFound)?;
-        if entry.epoch != epoch {
+    ) -> Result<(usize, &ProcessSlotState<Mem, Ctx>), IpcError> {
+        let idx = pid.slot_index();
+        if idx >= MAX_PROCESSES {
+            return Err(IpcError::ProcessNotFound);
+        }
+        let slot = &self.slots[idx];
+        if !slot.is_live() || slot.pid() != Some(pid) {
+            return Err(IpcError::ProcessNotFound);
+        }
+        if slot.epoch() != Some(epoch) {
             return Err(IpcError::StaleEpoch);
         }
-        Ok((idx, entry))
-    }
-
-    fn find_slot_by_pid(&self, pid: ProcessId) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| matches!(slot, Some(entry) if entry.pid == pid))
-    }
-
-    fn find_live_idx(&self, pid: ProcessId) -> Option<usize> {
-        self.slots
-            .iter()
-            .position(|slot| matches!(slot, Some(entry) if entry.pid == pid && entry.state.is_live()))
+        Ok((idx, slot))
     }
 
     #[inline]
-    fn slots_raw(&self) -> &[Option<ProcessEntry>; MAX_PROCESSES] {
+    fn find_live_idx(&self, pid: ProcessId) -> Option<usize> {
+        let idx = pid.slot_index();
+        if idx < MAX_PROCESSES && self.slots[idx].is_live() && self.slots[idx].pid() == Some(pid) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn slots(&self) -> &[ProcessSlotState<Mem, Ctx>; MAX_PROCESSES] {
+        &self.slots
+    }
+
+    #[inline]
+    fn slots_raw(&self) -> &[ProcessSlotState<Mem, Ctx>; MAX_PROCESSES] {
         &self.slots
     }
 }
 
-/// One runnable process slot returned when dequeuing or removing from
-/// [`BitmapRunQueue`].
+/// One runnable process slot returned when dequeuing or removing from [`BitmapRunQueue`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct RunEntry {
     pub slot: usize,
+    pub epoch: Epoch,
     pub priority: Priority,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 struct RunNode {
+    epoch: Epoch,
     priority: Priority,
     prev: Option<u8>,
     next: Option<u8>,
 }
 
 /// Deterministic O(1) 64-level bitmap priority run queue (`NUM_PRIORITIES = 64`).
-///
-/// - Bit `p` of `bitmap` is `1` iff priority level `p` (`0` = highest, `63` = lowest)
-///   is non-empty.
-/// - Per-priority FIFO queues are intrusive doubly-linked index lists over
-///   `nodes[slot]`, indexed directly by process-table slot (`0..MAX_PROCESSES`).
-/// - `enqueue`, `dequeue` (`bitmap.trailing_zeros()`), and `remove_slot` are all
-///   strictly O(1) with zero floating-point, zero heuristics, and zero allocation.
 #[derive(Clone, Debug)]
 pub struct BitmapRunQueue {
     bitmap: u64,
@@ -517,7 +1021,6 @@ impl Default for BitmapRunQueue {
 }
 
 impl BitmapRunQueue {
-    /// Construct an empty [`BitmapRunQueue`].
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -529,25 +1032,21 @@ impl BitmapRunQueue {
         }
     }
 
-    /// Number of currently queued runnable processes.
     #[inline]
     pub const fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns `true` if no processes are runnable.
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Raw 64-bit active-priority occupancy bitmap (bit `p` = priority `p`).
     #[inline]
     pub const fn bitmap(&self) -> u64 {
         self.bitmap
     }
 
-    /// Highest currently non-empty [`Priority`] in O(1), or `None` if empty.
     #[inline]
     pub const fn highest_priority(&self) -> Option<Priority> {
         if self.bitmap == 0 {
@@ -557,8 +1056,16 @@ impl BitmapRunQueue {
         }
     }
 
-    /// Append `slot` to the FIFO tail of `priority` in O(1).
     pub fn enqueue(&mut self, slot: usize, priority: Priority) -> Result<(), IpcError> {
+        self.enqueue_with_epoch(slot, Epoch::INITIAL, priority)
+    }
+
+    pub fn enqueue_with_epoch(
+        &mut self,
+        slot: usize,
+        epoch: Epoch,
+        priority: Priority,
+    ) -> Result<(), IpcError> {
         if slot >= MAX_PROCESSES {
             return Err(IpcError::RunQueueFull);
         }
@@ -571,6 +1078,7 @@ impl BitmapRunQueue {
         let prev = self.tail[p];
 
         self.nodes[slot] = Some(RunNode {
+            epoch,
             priority,
             prev,
             next: None,
@@ -590,8 +1098,6 @@ impl BitmapRunQueue {
         Ok(())
     }
 
-    /// Pop the oldest runnable process slot from the highest non-empty priority
-    /// level in O(1) via `bitmap.trailing_zeros()`.
     pub fn dequeue(&mut self) -> Option<RunEntry> {
         if self.bitmap == 0 {
             return None;
@@ -601,7 +1107,18 @@ impl BitmapRunQueue {
         self.remove_slot(head_idx)
     }
 
-    /// Unlink and return the queued entry at `slot` in O(1).
+    /// Steal one runnable process from the highest-priority non-empty level tail
+    /// (`Priority(0)` = highest, matching [`Self::dequeue`] to prevent SMP
+    /// priority inversion across `PerCpu.local_runq` queues; `Audit A-1.2`).
+    pub fn steal(&mut self) -> Option<RunEntry> {
+        if self.bitmap == 0 {
+            return None;
+        }
+        let p = self.bitmap.trailing_zeros() as usize;
+        let tail_idx = self.tail[p]? as usize;
+        self.remove_slot(tail_idx)
+    }
+
     pub fn remove_slot(&mut self, slot: usize) -> Option<RunEntry> {
         if slot >= MAX_PROCESSES {
             return None;
@@ -634,18 +1151,28 @@ impl BitmapRunQueue {
         self.len -= 1;
         Some(RunEntry {
             slot,
+            epoch: node.epoch,
             priority: node.priority,
         })
     }
 
-    /// Returns `true` if `slot` is currently queued (O(1)).
     #[inline]
     pub const fn contains_slot(&self, slot: usize) -> bool {
         slot < MAX_PROCESSES && self.nodes[slot].is_some()
     }
 
-    /// Audit every internal bitmap, head/tail, doubly-linked symmetry,
-    /// acyclicity, orphan-node, and length invariant of this [`BitmapRunQueue`].
+    /// Look up `(epoch, priority)` if `slot` is currently queued in this run queue.
+    #[inline]
+    pub const fn entry_meta(&self, slot: usize) -> Option<(Epoch, Priority)> {
+        if slot >= MAX_PROCESSES {
+            return None;
+        }
+        match self.nodes[slot] {
+            Some(n) => Some((n.epoch, n.priority)),
+            None => None,
+        }
+    }
+
     pub fn verify_invariants(&self) -> Result<(), InvariantError> {
         let mut visited = [false; MAX_PROCESSES];
         let mut traversed = 0usize;
@@ -712,8 +1239,6 @@ impl BitmapRunQueue {
     }
 }
 
-/// Bounded FIFO queue delivering exact-once [`KernelEvent`] notifications to
-/// Sentinel-Core (`SENTINEL §6.3`).
 #[derive(Clone, Debug)]
 struct KernelEventQueue {
     buf: [Option<KernelEvent>; KERNEL_EVENT_QUEUE_CAP],
@@ -786,45 +1311,49 @@ impl KernelEventQueue {
     }
 }
 
-/// Integrated fixed-capacity HALOS v0.6.0 kernel runtime owning the live
-/// authoritative [`DomainTable`], generational [`ProcessTable`] &
-/// [`EndpointTable`], O(1) [`BitmapRunQueue`], overwriting [`AuditRing`], and
-/// exact-once Sentinel-Core [`KernelEvent`] queue.
+/// Integrated single-root HALOS v0.6.0 kernel runtime (`QA-013`, `QA-014`).
 ///
-/// Always `const`-constructible in `static` kernel `.bss` storage per the
-/// zero-alloc `#![no_std]` discipline (`SENTINEL §5.6`). Intentionally
-/// non-`Clone` because `CSpace`s and endpoint mailboxes may hold armed linear
-/// RAII grants (`QA-004`, `QA-007`).
+/// Generic over `<Mem = (), Ctx = ()>` so Ring 0 instantiates
+/// `KernelRuntime<ProcessMemory<X86PublishedRoot>, SavedProcessCtx>` directly
+/// with zero parallel process tables, while host tests use `KernelRuntime::new()`.
 #[allow(clippy::large_unopt_stack_frames)]
 #[derive(Debug)]
-pub struct KernelRuntime {
+pub struct KernelRuntime<Mem = (), Ctx = ()> {
     domains: DomainTable,
-    processes: ProcessTable,
+    processes: ProcessTable<Mem, Ctx>,
     run_queue: BitmapRunQueue,
+    external_runq: bool,
     endpoints: EndpointTable,
     audit: AuditRing<TraceRecord, KERNEL_AUDIT_CAP>,
     events: KernelEventQueue,
     audit_tick: u64,
 }
 
-impl Default for KernelRuntime {
+impl<Mem, Ctx> Default for KernelRuntime<Mem, Ctx> {
     #[allow(clippy::large_unopt_stack_frames)]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl KernelRuntime {
-    /// Construct a fresh [`KernelRuntime`] in a `const` context (suitable for
-    /// `static` `.bss` storage with zero `CapSecret` and zero MACs).
+impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
     #[allow(clippy::large_unopt_stack_frames)]
     #[inline]
     pub const fn new() -> Self {
         Self::with_initial_domain_epoch(Epoch::INITIAL)
     }
 
-    /// Construct a fresh [`KernelRuntime`] seeded with an explicit starting
-    /// 64-bit `DomainTable` epoch (useful for testing `2^32` wraparound immunity).
+    /// Create a [`KernelRuntime`] configured for multi-core Ring-0 per-CPU
+    /// `PerCpu[c].local_runq` scheduling (`external_runq = true`, keeping the
+    /// internal single-core `run_queue` permanently empty; `QA-017` rule 1).
+    #[allow(clippy::large_unopt_stack_frames)]
+    #[inline]
+    pub const fn new_per_cpu() -> Self {
+        let mut rt = Self::with_initial_domain_epoch(Epoch::INITIAL);
+        rt.external_runq = true;
+        rt
+    }
+
     #[allow(clippy::large_unopt_stack_frames)]
     #[inline]
     pub const fn with_initial_domain_epoch(initial_epoch: Epoch) -> Self {
@@ -832,6 +1361,7 @@ impl KernelRuntime {
             domains: DomainTable::with_initial_epoch(initial_epoch),
             processes: ProcessTable::new(),
             run_queue: BitmapRunQueue::new(),
+            external_runq: false,
             endpoints: EndpointTable::new(),
             audit: AuditRing::new(),
             events: KernelEventQueue::new(),
@@ -839,144 +1369,196 @@ impl KernelRuntime {
         }
     }
 
-    /// Borrow the authoritative Ring-0 [`DomainTable`].
+    /// Returns `true` when per-CPU external `PerCpu.local_runq` queues are authoritative.
+    #[inline]
+    pub const fn is_external_runq(&self) -> bool {
+        self.external_runq
+    }
+
+    #[inline]
+    fn enqueue_internal_if_local(
+        &mut self,
+        idx: usize,
+        epoch: Epoch,
+        priority: Priority,
+    ) -> Result<(), IpcError> {
+        if self.external_runq {
+            Ok(())
+        } else {
+            self.run_queue.enqueue_with_epoch(idx, epoch, priority)
+        }
+    }
+
+    #[inline]
+    fn remove_internal_if_local(&mut self, idx: usize) {
+        if !self.external_runq {
+            let _ = self.run_queue.remove_slot(idx);
+        }
+    }
+
     #[inline]
     pub const fn domains(&self) -> &DomainTable {
         &self.domains
     }
 
-    /// Mutably borrow the live Ring-0 [`DomainTable`] (for frame-budget charging/crediting).
     #[inline]
     pub fn domains_mut(&mut self) -> &mut DomainTable {
         &mut self.domains
     }
 
-    /// Borrow the kernel [`ProcessTable`].
     #[inline]
-    pub const fn processes(&self) -> &ProcessTable {
+    pub const fn processes(&self) -> &ProcessTable<Mem, Ctx> {
         &self.processes
     }
 
-    /// Borrow the kernel O(1) [`BitmapRunQueue`].
+    #[inline]
+    pub fn processes_mut(&mut self) -> &mut ProcessTable<Mem, Ctx> {
+        &mut self.processes
+    }
+
     #[inline]
     pub const fn run_queue(&self) -> &BitmapRunQueue {
         &self.run_queue
     }
 
-    /// Borrow the kernel [`EndpointTable`].
     #[inline]
     pub const fn endpoints(&self) -> &EndpointTable {
         &self.endpoints
     }
 
-    /// Borrow the kernel overwriting [`AuditRing`].
     #[inline]
     pub const fn audit(&self) -> &AuditRing<TraceRecord, KERNEL_AUDIT_CAP> {
         &self.audit
     }
 
-    /// Mutably borrow the kernel overwriting [`AuditRing`] (e.g. to drain).
     #[inline]
     pub const fn audit_mut(&mut self) -> &mut AuditRing<TraceRecord, KERNEL_AUDIT_CAP> {
         &mut self.audit
     }
 
-    /// Non-destructively peek at the oldest pending [`KernelEvent`] destined
-    /// for Sentinel-Core.
     #[inline]
     pub fn peek_kernel_event(&self) -> Option<&KernelEvent> {
         self.events.peek()
     }
 
-    /// Pop the oldest pending [`KernelEvent`] destined for Sentinel-Core.
     #[inline]
     pub fn pop_kernel_event(&mut self) -> Option<KernelEvent> {
         self.events.pop()
     }
 
-    /// Push a [`KernelEvent`] (e.g. `KernelEvent::SentinelFault` on Core recovery).
     #[inline]
     pub fn push_kernel_event(&mut self, event: KernelEvent) -> Result<(), IpcError> {
         self.events.push(event)
     }
 
-    /// Number of unconsumed [`KernelEvent`] notifications queued for
-    /// Sentinel-Core.
     #[inline]
     pub const fn pending_event_count(&self) -> usize {
         self.events.len()
     }
 
-    /// Copy read-only snapshots of all live processes into `out`.
     #[inline]
     pub fn snapshot_processes(&self, out: &mut [Option<ProcessSnapshot>]) -> usize {
         self.processes.snapshot_processes(out)
     }
 
-    /// Copy canonical 40-byte [`ProcessSnapshotRecord`] entries into `out`,
-    /// backing `OpSelector::QueryProcessTable`.
     #[inline]
     pub fn snapshot_abi_records(&self, out: &mut [Option<ProcessSnapshotRecord>]) -> usize {
         self.processes.snapshot_abi_records(out)
     }
 
-    /// Borrow a live process's authoritative [`CSpace`] under its current epoch.
+    /// Borrow a live process's authoritative [`CSpace`] (`ShellReserved` or active).
     pub fn cspace(&self, pid: ProcessId, epoch: Epoch) -> Result<&CSpace, IpcError> {
-        Ok(&self.processes.get_live(pid, epoch)?.cspace)
+        self.processes
+            .get_live(pid, epoch)?
+            .cspace()
+            .ok_or(IpcError::InvalidStateTransition)
     }
 
-    /// Mutably borrow a live process's authoritative [`CSpace`] under its
-    /// current epoch so the unified kernel PCB shares one `CSpace`.
+    /// Mutably borrow a live process's authoritative [`CSpace`].
     pub fn cspace_mut(&mut self, pid: ProcessId, epoch: Epoch) -> Result<&mut CSpace, IpcError> {
-        Ok(&mut self.processes.get_live_mut(pid, epoch)?.cspace)
+        self.processes
+            .get_live_mut(pid, epoch)?
+            .cspace_mut()
+            .ok_or(IpcError::InvalidStateTransition)
     }
 
-    /// Simultaneously borrow `&DomainTable` and a live process's `&mut CSpace`
-    /// plus its `DomainHandle` (for Ring-0 syscall handlers).
+    /// Borrow a constructed/live process's embedded `Mem` (`ProcessMemory`).
+    pub fn proc_mem(&self, pid: ProcessId, epoch: Epoch) -> Result<&Mem, IpcError> {
+        self.processes
+            .get_live(pid, epoch)?
+            .body()
+            .map(|b| &b.mem)
+            .ok_or(IpcError::InvalidStateTransition)
+    }
+
+    /// Mutably borrow a constructed/live process's embedded `Mem`.
+    pub fn proc_mem_mut(&mut self, pid: ProcessId, epoch: Epoch) -> Result<&mut Mem, IpcError> {
+        self.processes
+            .get_live_mut(pid, epoch)?
+            .body_mut()
+            .map(|b| &mut b.mem)
+            .ok_or(IpcError::InvalidStateTransition)
+    }
+
+    /// Simultaneously borrow `&mut DomainTable` and a live process's `&mut Mem`
+    /// for in-place dynamic MMIO/DMA region operations (`QA-013`).
+    pub fn domains_and_proc_mem_mut(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<(&mut DomainTable, &mut Mem), IpcError> {
+        let mem = self
+            .processes
+            .get_live_mut(pid, epoch)?
+            .body_mut()
+            .map(|b| &mut b.mem)
+            .ok_or(IpcError::InvalidStateTransition)?;
+        Ok((&mut self.domains, mem))
+    }
+
+    /// Simultaneously borrow `&DomainTable`, `DomainHandle`, and `&mut CSpace`.
     pub fn domains_and_cspace_mut(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
     ) -> Result<(&DomainTable, DomainHandle, &mut CSpace), IpcError> {
-        let entry = self.processes.get_live_mut(pid, epoch)?;
-        Ok((&self.domains, entry.domain_handle, &mut entry.cspace))
+        let slot = self.processes.get_live_mut(pid, epoch)?;
+        let dom = slot.domain_handle().ok_or(IpcError::ProcessNotFound)?;
+        let cspace = slot.cspace_mut().ok_or(IpcError::InvalidStateTransition)?;
+        Ok((&self.domains, dom, cspace))
     }
 
-    /// Simultaneously borrow `&mut DomainTable`, the target process's
-    /// `DomainHandle` and `&mut CSpace`, and an optional distinct caller's
-    /// `&mut CSpace` for atomic `construct_address_space_with_rehydration`.
+    /// Simultaneously borrow `&mut DomainTable`, target `DomainHandle` & `&mut CSpace`,
+    /// and an optional distinct caller's `&mut CSpace` for atomic construction.
     pub fn construct_borrow_mut(
         &mut self,
         target: (ProcessId, Epoch),
         caller: Option<(ProcessId, Epoch)>,
     ) -> Result<(&mut DomainTable, DomainHandle, &mut CSpace, Option<&mut CSpace>), IpcError> {
         let (target_idx, target_domain) = {
-            let (idx, entry) = self.processes.find_live_checked(target.0, target.1)?;
-            (idx, entry.domain_handle)
+            let (idx, slot) = self.processes.find_live_checked(target.0, target.1)?;
+            let dom = slot.domain_handle().ok_or(IpcError::ProcessNotFound)?;
+            (idx, dom)
         };
         match caller {
             Some((caller_pid, caller_epoch)) => {
                 let (caller_idx, _) = self.processes.find_live_checked(caller_pid, caller_epoch)?;
-                let (t_proc, c_proc) = self.processes.split_two_mut(target_idx, caller_idx)?;
-                Ok((
-                    &mut self.domains,
-                    target_domain,
-                    &mut t_proc.cspace,
-                    Some(&mut c_proc.cspace),
-                ))
+                let (t_slot, c_slot) = self.processes.split_two_mut(target_idx, caller_idx)?;
+                let t_cs = t_slot.cspace_mut().ok_or(IpcError::InvalidStateTransition)?;
+                let c_cs = c_slot.cspace_mut().ok_or(IpcError::InvalidStateTransition)?;
+                Ok((&mut self.domains, target_domain, t_cs, Some(c_cs)))
             }
             None => {
-                let t_proc = self.processes.slots[target_idx]
-                    .as_mut()
-                    .ok_or(IpcError::ProcessNotFound)?;
-                Ok((&mut self.domains, target_domain, &mut t_proc.cspace, None))
+                let t_cs = self.processes.slots[target_idx]
+                    .cspace_mut()
+                    .ok_or(IpcError::InvalidStateTransition)?;
+                Ok((&mut self.domains, target_domain, t_cs, None))
             }
         }
     }
 
-    // ── Domain Hierarchy Management (`HALOS-MEMORY §5.4`, `SENTINEL §3.3`) ───
+    // ── Domain Hierarchy Management ──────────────────────────────────────────
 
-    /// Create a top-level root failure domain in [`DomainTable`].
     pub fn create_root_domain(
         &mut self,
         id: DomainId,
@@ -985,7 +1567,6 @@ impl KernelRuntime {
         Ok(self.domains.create_root(id, policy)?)
     }
 
-    /// Derive a monotonically attenuated child failure domain from `parent`.
     pub fn create_child_domain(
         &mut self,
         parent: DomainHandle,
@@ -995,57 +1576,144 @@ impl KernelRuntime {
         Ok(self.domains.create_child(parent, child_id, policy)?)
     }
 
-    /// Atomically revoke `root` and its entire descendant subtree:
-    ///
-    /// 1. Executes bounded iterative BFS `DomainTable::revoke_subtree` (which
-    ///    immediately invalidates in $O(1)$ every capability originated by any
-    ///    revoked domain, even those previously delegated into surviving domains!).
-    /// 2. Tears down every endpoint owned by any revoked domain, disarming and
-    ///    reclaiming all queued [`InFlightCapTransfer`] grants and waking any
-    ///    surviving cross-domain waiters.
-    /// 3. Destroys every live process belonging to any revoked domain, draining
-    ///    all capabilities via `reclaimer` and purging them from `BitmapRunQueue`
-    ///    and endpoint wait queues.
-    pub fn revoke_domain_subtree<R: CapReclaimer>(
+    /// Atomically revoke `root` and its entire descendant subtree, destroying
+    /// all processes in revoked domains, closing their endpoints (reclaiming all
+    /// `InFlightCapTransfer`s & `TierBBulk` frames), revoking bound leases, and
+    /// returning all surviving cross-domain woken processes (`QA-013`, `QA-014`).
+    pub fn revoke_domain_subtree_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
         root: DomainHandle,
         revoked_out: &mut [Option<DomainHandle>; MAX_DOMAINS],
-        reclaimer: &mut R,
-    ) -> Result<usize, IpcError> {
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
+    ) -> Result<(usize, WokenWaiters), IpcError> {
         let count = self.domains.revoke_subtree(root, revoked_out)?;
 
-        // First destroy every live process in any revoked domain so cross-domain
-        // endpoint eviction never wakes a doomed process onto the run queue.
+        // 1. Destroy every live process belonging to any revoked domain FIRST.
         for slot_idx in 0..MAX_PROCESSES {
-            let doomed = match &self.processes.slots[slot_idx] {
-                Some(entry) if entry.state.is_live() => revoked_out[..count]
-                    .iter()
-                    .flatten()
-                    .any(|&rev| rev == entry.domain_handle),
-                _ => false,
+            let doomed = match (
+                self.processes.slots[slot_idx].pid(),
+                self.processes.slots[slot_idx].epoch(),
+                self.processes.slots[slot_idx].domain_handle(),
+            ) {
+                (Some(pid), Some(epoch), Some(dh))
+                    if revoked_out[..count]
+                        .iter()
+                        .flatten()
+                        .any(|&rev| rev == dh) =>
+                {
+                    Some((pid, epoch))
+                }
+                _ => None,
             };
-            if doomed {
-                let (pid, epoch) = {
-                    let entry = self.processes.slots[slot_idx].as_ref().unwrap();
-                    (entry.pid, entry.epoch)
-                };
-                self.destroy_process(pid, epoch, reclaimer)?;
+            if let Some((pid, epoch)) = doomed {
+                self.destroy_process_with(pid, epoch, reclaimers)?;
             }
         }
 
-        // Next close every endpoint owned by any revoked domain, revoke all
-        // surviving `LeaseUntilReply` capabilities bound to those endpoints,
-        // and wake any surviving cross-domain waiters cleanly.
-        let mut closed_eps = [None; crate::endpoint::MAX_ENDPOINTS];
+        // 2. Close every endpoint owned by any revoked domain, reclaim all bulk
+        //    frames & caps, revoke bound leases, and wake surviving waiters.
+        let mut woken = WokenWaiters::new();
+        let mut closed_eps = [None; MAX_ENDPOINTS];
         for rev in revoked_out[..count].iter().flatten() {
             let n_closed = self
                 .endpoints
                 .collect_open_handles_for_domain(*rev, &mut closed_eps);
-            let evicted = self.endpoints.teardown_domain_endpoints(*rev, reclaimer);
+            let evicted =
+                self.endpoints
+                    .teardown_domain_endpoints(*rev, reclaimers.cap, reclaimers.frames);
             for ep_h in closed_eps[..n_closed].iter().flatten() {
-                self.revoke_all_leases_for_endpoint(*ep_h, reclaimer);
+                self.revoke_all_leases_for_endpoint(*ep_h, reclaimers.cap);
+                self.wake_waitset_for_endpoint(*ep_h, &mut woken);
             }
-            self.wake_evicted_waiters(&evicted);
+            self.wake_evicted_recv_waiters(&evicted, &mut woken);
+        }
+
+        // 3. Evict & wake surviving cross-domain waiters parked through a
+        //    capability whose delegating `grant_domain` was just revoked.
+        for idx in 0..MAX_PROCESSES {
+            let wake_action = match &self.processes.slots[idx] {
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::ParkedRecv { recv },
+                } => {
+                    let grant_revoked = body
+                        .cspace
+                        .get_raw(recv.cap_slot)
+                        .is_ok_and(|entry| !self.domains.is_live(entry.grant_domain));
+                    if grant_revoked {
+                        Some((body.pid, true, WakeReason::RecvDomainRevoked))
+                    } else {
+                        None
+                    }
+                }
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::ParkedWaitSet { wait_ep_mask, .. },
+                } => {
+                    let revoked_mask = compute_revoked_grant_slot_mask(
+                        &self.domains,
+                        &body.cspace,
+                        *wait_ep_mask,
+                    );
+                    if revoked_mask != 0 {
+                        Some((
+                            body.pid,
+                            false,
+                            WakeReason::EndpointWaitReady {
+                                ready_mask: revoked_mask,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::QuiescentAwait { wait_ep_mask },
+                } if *wait_ep_mask != 0 => {
+                    let revoked_mask = compute_revoked_grant_slot_mask(
+                        &self.domains,
+                        &body.cspace,
+                        *wait_ep_mask,
+                    );
+                    if revoked_mask != 0 {
+                        Some((
+                            body.pid,
+                            false,
+                            WakeReason::QuiescentReady {
+                                ready_mask: revoked_mask,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((pid, is_parked_recv, reason)) = wake_action {
+                if is_parked_recv {
+                    let _ = self.endpoints.remove_waiter_by_pid(pid);
+                }
+                let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                    unreachable!("parked slot holds LiveProcBody");
+                };
+                let epoch = body.epoch;
+                let priority = body.priority;
+                body.wake_result = Some(reason);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, priority);
+                assert!(
+                    res.is_ok(),
+                    "woken revoked-grant waiter must not already be queued"
+                );
+                woken.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority,
+                    reason,
+                });
+            }
         }
 
         self.log_trace(
@@ -1053,41 +1721,191 @@ impl KernelRuntime {
             TraceLevel::Warn,
             &[root.slot() as u64, root.epoch().get(), count as u64],
         );
-        Ok(count)
+        Ok((count, woken))
     }
 
-    /// Revoke every `LeaseUntilReply` capability bound to `ep_handle` across
-    /// all live processes so closing a reply endpoint prior to reply immediately
-    /// invalidates every outstanding lease (`B-1.5`).
+    /// Phase 1 of lock-splitting SMP domain revocation (`QA-017` rule 2):
+    /// marks `root` and its entire descendant subtree inactive (bumping epochs
+    /// immediately so no capability minted under those domains can be used),
+    /// closes all endpoints owned by revoked domains, revokes bound leases,
+    /// and wakes surviving cross-domain waiters. Caller then iteratively destroys
+    /// processes matching [`Self::find_process_in_domains`] one `ProcessMemory`
+    /// per lock drop/re-acquire cycle.
+    pub fn revoke_domain_begin_and_close_endpoints<R: CapReclaimer>(
+        &mut self,
+        root: DomainHandle,
+        revoked_out: &mut [Option<DomainHandle>; MAX_DOMAINS],
+        cap: &mut R,
+        frames: Option<&FrameAllocator>,
+    ) -> Result<(usize, WokenWaiters), IpcError> {
+        let count = self.domains.revoke_subtree(root, revoked_out)?;
+        let mut woken = WokenWaiters::new();
+        let mut closed_eps = [None; MAX_ENDPOINTS];
+        for rev in revoked_out[..count].iter().flatten() {
+            let n_closed = self
+                .endpoints
+                .collect_open_handles_for_domain(*rev, &mut closed_eps);
+            let evicted = self.endpoints.teardown_domain_endpoints(*rev, cap, frames);
+            for ep_h in closed_eps[..n_closed].iter().flatten() {
+                self.revoke_all_leases_for_endpoint(*ep_h, cap);
+                self.wake_waitset_for_endpoint(*ep_h, &mut woken);
+            }
+            self.wake_evicted_recv_waiters(&evicted, &mut woken);
+        }
+
+        // Wake surviving cross-domain waiters parked through a capability whose
+        // delegating `grant_domain` was just revoked (skipping processes whose
+        // OWN domain is in `revoked_out` since they are about to be destroyed).
+        for idx in 0..MAX_PROCESSES {
+            if let Some(dh) = self.processes.slots[idx].domain_handle()
+                && revoked_out[..count].iter().flatten().any(|&r| r == dh)
+            {
+                continue;
+            }
+            let wake_action = match &self.processes.slots[idx] {
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::ParkedRecv { recv },
+                } => {
+                    let grant_revoked = body
+                        .cspace
+                        .get_raw(recv.cap_slot)
+                        .is_ok_and(|entry| !self.domains.is_live(entry.grant_domain));
+                    if grant_revoked {
+                        Some((body.pid, true, WakeReason::RecvDomainRevoked))
+                    } else {
+                        None
+                    }
+                }
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::ParkedWaitSet { wait_ep_mask, .. },
+                } => {
+                    let revoked_mask = compute_revoked_grant_slot_mask(
+                        &self.domains,
+                        &body.cspace,
+                        *wait_ep_mask,
+                    );
+                    if revoked_mask != 0 {
+                        Some((
+                            body.pid,
+                            false,
+                            WakeReason::EndpointWaitReady {
+                                ready_mask: revoked_mask,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::QuiescentAwait { wait_ep_mask },
+                } if *wait_ep_mask != 0 => {
+                    let revoked_mask = compute_revoked_grant_slot_mask(
+                        &self.domains,
+                        &body.cspace,
+                        *wait_ep_mask,
+                    );
+                    if revoked_mask != 0 {
+                        Some((
+                            body.pid,
+                            false,
+                            WakeReason::QuiescentReady {
+                                ready_mask: revoked_mask,
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+
+            if let Some((pid, is_parked_recv, reason)) = wake_action {
+                if is_parked_recv {
+                    let _ = self.endpoints.remove_waiter_by_pid(pid);
+                }
+                let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                    unreachable!("parked slot holds LiveProcBody");
+                };
+                let epoch = body.epoch;
+                let priority = body.priority;
+                body.wake_result = Some(reason);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, priority);
+                assert!(
+                    res.is_ok(),
+                    "woken revoked-grant waiter must not already be queued"
+                );
+                woken.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority,
+                    reason,
+                });
+            }
+        }
+
+        self.log_trace(
+            trace_event::DOMAIN_REVOKED,
+            TraceLevel::Warn,
+            &[root.slot() as u64, root.epoch().get(), count as u64],
+        );
+        Ok((count, woken))
+    }
+
+    /// Return the next live process belonging to any domain handle in `revoked`.
+    pub fn find_process_in_domains(
+        &self,
+        revoked: &[Option<DomainHandle>],
+    ) -> Option<(ProcessId, Epoch)> {
+        for slot in &self.processes.slots {
+            if let (Some(pid), Some(epoch), Some(dh)) =
+                (slot.pid(), slot.epoch(), slot.domain_handle())
+                && revoked.iter().flatten().any(|&r| r == dh)
+            {
+                return Some((pid, epoch));
+            }
+        }
+        None
+    }
+
     fn revoke_all_leases_for_endpoint<R: CapReclaimer>(
         &mut self,
         ep_handle: EndpointHandle,
         reclaimer: &mut R,
     ) {
         for slot in &mut self.processes.slots {
-            if let Some(entry) = slot
-                && entry.state.is_live()
-            {
-                let _ = entry.cspace.revoke_leases_for_endpoint(ep_handle, reclaimer);
+            if let Some(cspace) = slot.cspace_mut() {
+                let _ = cspace.revoke_leases_for_endpoint(ep_handle, reclaimer);
             }
         }
     }
 
-    // ── Endpoint Management (`SENTINEL §3.5, §5.2`, `QA-003`, `QA-007`) ──────
+    // ── Endpoint Management ──────────────────────────────────────────────────
 
-    /// Create a strictly domain-scoped IPC endpoint and return its unforgeable
-    /// generational [`EndpointHandle`].
     pub fn create_endpoint(
         &mut self,
         id: EndpointId,
         domain: DomainHandle,
         epoch: Epoch,
     ) -> Result<EndpointHandle, IpcError> {
-        self.endpoints.create_endpoint(&self.domains, id, domain, epoch)
+        self.endpoints
+            .create_endpoint_with_quota(&self.domains, id, domain, epoch, DEFAULT_ENDPOINT_BULK_QUOTA)
     }
 
-    /// Create an explicitly cross-domain bridged IPC endpoint and return its
-    /// unforgeable generational [`EndpointHandle`].
+    pub fn create_endpoint_with_quota(
+        &mut self,
+        id: EndpointId,
+        domain: DomainHandle,
+        epoch: Epoch,
+        bulk_frame_quota: u32,
+    ) -> Result<EndpointHandle, IpcError> {
+        self.endpoints
+            .create_endpoint_with_quota(&self.domains, id, domain, epoch, bulk_frame_quota)
+    }
+
     pub fn create_bridged_endpoint(
         &mut self,
         id: EndpointId,
@@ -1095,86 +1913,140 @@ impl KernelRuntime {
         peer_domain: DomainHandle,
         epoch: Epoch,
     ) -> Result<EndpointHandle, IpcError> {
-        self.endpoints
-            .create_bridged_endpoint(&self.domains, id, domain, peer_domain, epoch)
+        self.endpoints.create_bridged_endpoint_with_quota(
+            &self.domains,
+            id,
+            domain,
+            peer_domain,
+            epoch,
+            DEFAULT_ENDPOINT_BULK_QUOTA,
+        )
     }
 
-    /// Resolve a live open [`EndpointId`] to its current generational [`EndpointHandle`].
+    pub fn create_bridged_endpoint_with_quota(
+        &mut self,
+        id: EndpointId,
+        domain: DomainHandle,
+        peer_domain: DomainHandle,
+        epoch: Epoch,
+        bulk_frame_quota: u32,
+    ) -> Result<EndpointHandle, IpcError> {
+        self.endpoints.create_bridged_endpoint_with_quota(
+            &self.domains,
+            id,
+            domain,
+            peer_domain,
+            epoch,
+            bulk_frame_quota,
+        )
+    }
+
     #[inline]
     pub fn resolve_endpoint_handle(&self, id: EndpointId) -> Option<EndpointHandle> {
         self.endpoints.resolve_handle(id)
     }
 
-    /// Close an endpoint, disarming/reclaiming all queued [`InFlightCapTransfer`]s,
-    /// revoking all outstanding `LeaseUntilReply` capabilities bound to it,
-    /// and transitioning all evicted parked waiters back to `Runnable` on
-    /// [`BitmapRunQueue`].
-    pub fn close_endpoint<R: CapReclaimer>(
+    /// Close an endpoint, reclaiming all queued `InFlightCapTransfer`s AND
+    /// `TierBBulk` frames, revoking bound `LeaseUntilReply` slots, and waking
+    /// BOTH `ParkedRecv` (`RecvEndpointClosed`) AND `ParkedWaitSet`/`QuiescentAwait`
+    /// (`PeerClosed` ready bit!) processes (`QA-013`, `QA-014`).
+    pub fn close_endpoint_with<R: CapReclaimer>(
         &mut self,
         id: EndpointId,
         reclaimer: &mut R,
-    ) -> Result<EvictedWaiters, IpcError> {
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<(EvictedWaiters, WokenWaiters), IpcError> {
         let ep_handle = self.endpoints.open_handle_of(id);
-        let evicted = self.endpoints.close_endpoint(id, reclaimer)?;
+        let evicted = self.endpoints.close_endpoint(id, reclaimer, frame_alloc)?;
+        let mut woken = WokenWaiters::new();
         if let Some(ep_h) = ep_handle {
             self.revoke_all_leases_for_endpoint(ep_h, reclaimer);
+            self.wake_waitset_for_endpoint(ep_h, &mut woken);
         }
-        self.wake_evicted_waiters(&evicted);
+        self.wake_evicted_recv_waiters(&evicted, &mut woken);
         self.log_trace(
             trace_event::ENDPOINT_CLOSED,
             TraceLevel::Info,
-            &[id.get(), evicted.len() as u64],
+            &[id.get(), woken.len() as u64],
         );
-        Ok(evicted)
+        Ok((evicted, woken))
     }
 
-    /// Close every endpoint belonging to `domain`, disarming/reclaiming all
-    /// queued [`InFlightCapTransfer`]s, revoking bound leases, and waking all
-    /// evicted parked waiters.
-    pub fn teardown_domain_endpoints<R: CapReclaimer>(
+    /// Close every endpoint belonging to `domain`, reclaiming all queued caps
+    /// and `TierBBulk` frames and returning woken waiters (`QA-013`, `QA-014`).
+    pub fn teardown_domain_endpoints_with<R: CapReclaimer>(
         &mut self,
         domain: DomainHandle,
         reclaimer: &mut R,
-    ) -> EvictedWaiters {
-        let mut closed_eps = [None; crate::endpoint::MAX_ENDPOINTS];
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> (EvictedWaiters, WokenWaiters) {
+        let mut closed_eps = [None; MAX_ENDPOINTS];
         let n_closed = self
             .endpoints
             .collect_open_handles_for_domain(domain, &mut closed_eps);
-        let evicted = self.endpoints.teardown_domain_endpoints(domain, reclaimer);
+        let evicted = self
+            .endpoints
+            .teardown_domain_endpoints(domain, reclaimer, frame_alloc);
+        let mut woken = WokenWaiters::new();
         for ep_h in closed_eps[..n_closed].iter().flatten() {
             self.revoke_all_leases_for_endpoint(*ep_h, reclaimer);
+            self.wake_waitset_for_endpoint(*ep_h, &mut woken);
         }
-        self.wake_evicted_waiters(&evicted);
+        self.wake_evicted_recv_waiters(&evicted, &mut woken);
         self.log_trace(
             trace_event::ENDPOINT_CLOSED,
             TraceLevel::Warn,
-            &[domain.slot() as u64, evicted.len() as u64],
+            &[domain.slot() as u64, woken.len() as u64],
         );
-        evicted
+        (evicted, woken)
     }
 
-    /// Consume the copy-only [`IpcMessage`] delivered directly when waking a
-    /// parked receiver via [`Self::send_message`].
+    /// Consume the copy-only [`IpcMessage`] staged on direct wakeup (if any).
     pub fn take_delivered_message(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
     ) -> Result<Option<IpcMessage>, IpcError> {
-        Ok(self.processes.get_live_mut(pid, epoch)?.delivered_msg.take())
+        let body = self
+            .processes
+            .get_live_mut(pid, epoch)?
+            .body_mut()
+            .ok_or(IpcError::InvalidStateTransition)?;
+        Ok(body.delivered_msg.take())
     }
 
-    // ── Normative Lifecycle Operations (`SENTINEL §3.5, §5.2`, `EXEC-MODEL §4`) ──
+    /// Consume the pending [`WakeReason`] for a woken process.
+    pub fn take_wake_result(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<Option<WakeReason>, IpcError> {
+        let body = self
+            .processes
+            .get_live_mut(pid, epoch)?
+            .body_mut()
+            .ok_or(IpcError::InvalidStateTransition)?;
+        Ok(body.wake_result.take())
+    }
 
-    /// Reserve `(pid, epoch)` in [`ProcessState::ShellReserved`], enforce
-    /// `DomainPolicy.max_processes`, and atomically apply `initial_mutations`
-    /// into its [`CSpace`] (`SENTINEL §3.5, §5.2`, `QA-004`).
-    ///
-    /// Rejects duplicate live PIDs, non-monotonic epoch reuse after teardown,
-    /// revoked domains, domain process-quota exhaustion, and any ceiling/slot
-    /// violation without mutating state.
+    // ── Process Lifecycle Operations ─────────────────────────────────────────
+
+    /// Reserve `(pid, epoch)` in `ProcessSlotState::ShellReserved` at $O(1)$
+    /// index `pid.slot_index()`.
     pub fn create_process_shell<R: CapReclaimer>(
         &mut self,
         spec: CreateProcessShellSpec<'_>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
+        reclaimer: &mut R,
+    ) -> Result<ProcessHandle, IpcError> {
+        self.create_process_shell_with_role(spec, SlotRole::Worker, resolve_grant, reclaimer)
+    }
+
+    /// Reserve `(pid, epoch)` with explicit [`SlotRole`] (`SupervisorCore` vs `Worker`).
+    pub fn create_process_shell_with_role<R: CapReclaimer>(
+        &mut self,
+        spec: CreateProcessShellSpec<'_>,
+        role: SlotRole,
         resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
         reclaimer: &mut R,
     ) -> Result<ProcessHandle, IpcError> {
@@ -1182,13 +2054,27 @@ impl KernelRuntime {
             pid,
             epoch,
             domain,
+            priority,
             caller,
             initial_mutations,
         } = spec;
+        let idx = pid.slot_index();
+        if idx >= MAX_PROCESSES {
+            return Err(IpcError::ProcessTableFull);
+        }
         let domain_id = self.domains.domain_id_of(domain)?;
         let policy = self.domains.policy_of(domain)?;
         if self.processes.live_count_in_domain(domain) >= policy.max_processes as usize {
             return Err(IpcError::CapacityExceeded);
+        }
+
+        match &self.processes.slots[idx] {
+            ProcessSlotState::Empty { next_epoch } => {
+                if epoch < *next_epoch {
+                    return Err(IpcError::StaleEpoch);
+                }
+            }
+            _ => return Err(IpcError::ProcessAlreadyExists),
         }
 
         let caller_idx = match caller {
@@ -1198,37 +2084,10 @@ impl KernelRuntime {
             None => None,
         };
 
-        let target_idx = if let Some(idx) = self.processes.find_slot_by_pid(pid) {
-            if let Some(existing) = &self.processes.slots[idx] {
-                if existing.state.is_live() {
-                    return Err(IpcError::ProcessAlreadyExists);
-                }
-                if epoch <= existing.epoch {
-                    return Err(IpcError::StaleEpoch);
-                }
-            }
-            idx
-        } else {
-            let mut free_idx = None;
-            let mut destroyed_idx = None;
-            for (idx, slot) in self.processes.slots.iter().enumerate() {
-                match slot {
-                    None if free_idx.is_none() => free_idx = Some(idx),
-                    Some(entry) if !entry.state.is_live() && destroyed_idx.is_none() => {
-                        destroyed_idx = Some(idx);
-                    }
-                    _ => {}
-                }
-            }
-            free_idx
-                .or(destroyed_idx)
-                .ok_or(IpcError::ProcessTableFull)?
-        };
-
         let mut cspace = CSpace::new();
         if !initial_mutations.is_empty() {
             let caller_cspace = match caller_idx {
-                Some(ci) => self.processes.slots[ci].as_mut().map(|p| &mut p.cspace),
+                Some(ci) => self.processes.slots[ci].cspace_mut(),
                 None => None,
             };
             if let Err(err) = cspace.apply_slot_mutations(
@@ -1244,25 +2103,17 @@ impl KernelRuntime {
             }
         }
 
-        let handle = self.processes.minter.mint(target_idx as u16, epoch);
-        self.processes.slots[target_idx] = Some(ProcessEntry {
+        let handle = self.processes.minter.mint(idx as u16, epoch);
+        self.processes.slots[idx] = ProcessSlotState::ShellReserved {
             pid,
             handle,
             epoch,
+            role,
             domain: domain_id,
             domain_handle: domain,
-            state: ProcessState::ShellReserved,
-            priority: Priority::DEFAULT,
+            priority,
             cspace,
-            exec: None,
-            resume: None,
-            entry_endpoint: None,
-            proactive_state0_pending: false,
-            delivered_msg: None,
-            fault_reported: false,
-            last_fault: None,
-            exit_code: None,
-        });
+        };
         self.processes.live_count += 1;
 
         self.log_trace(
@@ -1278,15 +2129,16 @@ impl KernelRuntime {
         Ok(handle)
     }
 
-    /// Atomically commit address-space construction (`ShellReserved -> Constructed`),
-    /// optionally installing immutable `CapSlot(0)` (`HEAP`), applying atomic
-    /// `mutations`, and recording `exec` and `resume`
-    /// (`SENTINEL §3.5, §5.2`, `HALOS-MEMORY §6.2`).
-    pub fn commit_constructed<R: CapReclaimer>(
+    /// Atomically commit address-space construction (`ShellReserved -> Constructed(LiveProcBody)`),
+    /// embedding `mem: Mem` and `ctx: Ctx` directly inside the single-root slot (`QA-013`).
+    ///
+    /// On ANY error branch, deterministically invokes `reclaimers.mem.reclaim_mem(mem, &mut self.domains)`
+    /// before returning `Err` so `Mem` frames and domain quota can never leak.
+    pub fn commit_constructed_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
-        spec: CommitConstructedSpec<'_>,
+        spec: CommitConstructedSpec<'_, Mem, Ctx>,
         resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
-        reclaimer: &mut R,
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
     ) -> Result<(), IpcError> {
         let CommitConstructedSpec {
             pid,
@@ -1296,82 +2148,103 @@ impl KernelRuntime {
             heap_region,
             caller,
             mutations,
+            mem,
+            ctx,
         } = spec;
-        if !exec_matches_resume(exec, resume) {
-            return Err(IpcError::ExecModelMismatch);
-        }
 
-        let (idx, target_domain, heap_already_present) = {
-            let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-            if entry.state != ProcessState::ShellReserved {
-                return Err(IpcError::InvalidStateTransition);
+        let prep: Result<usize, IpcError> = (|| {
+            if !exec_matches_resume(exec, resume) {
+                return Err(IpcError::ExecModelMismatch);
             }
-            (
-                idx,
-                entry.domain_handle,
-                entry.cspace.get_raw(CAP_SLOT_HEAP).is_ok(),
-            )
+
+            let (idx, target_domain, heap_already_present) = {
+                let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+                let ProcessSlotState::ShellReserved {
+                    domain_handle,
+                    cspace,
+                    ..
+                } = slot
+                else {
+                    return Err(IpcError::InvalidStateTransition);
+                };
+                (idx, *domain_handle, cspace.get_raw(CAP_SLOT_HEAP).is_ok())
+            };
+
+            if !self.domains.is_live(target_domain) {
+                return Err(IpcError::Cap(CapError::DomainRevoked));
+            }
+            if heap_region.is_some() && heap_already_present {
+                return Err(IpcError::Cap(CapError::SlotOccupied));
+            }
+
+            if !mutations.is_empty() {
+                match caller {
+                    Some((caller_pid, caller_epoch)) => {
+                        let (caller_idx, _) =
+                            self.processes.find_live_checked(caller_pid, caller_epoch)?;
+                        let (target, caller_slot) = self.processes.split_two_mut(idx, caller_idx)?;
+                        let t_cs = target.cspace_mut().ok_or(IpcError::InvalidStateTransition)?;
+                        let c_cs = caller_slot
+                            .cspace_mut()
+                            .ok_or(IpcError::InvalidStateTransition)?;
+                        t_cs.apply_slot_mutations(
+                            &self.domains,
+                            target_domain,
+                            mutations,
+                            Some(c_cs),
+                            resolve_grant,
+                            reclaimers.cap,
+                        )?;
+                    }
+                    None => {
+                        let t_cs = self.processes.slots[idx]
+                            .cspace_mut()
+                            .ok_or(IpcError::InvalidStateTransition)?;
+                        t_cs.apply_slot_mutations(
+                            &self.domains,
+                            target_domain,
+                            mutations,
+                            None,
+                            resolve_grant,
+                            reclaimers.cap,
+                        )?;
+                    }
+                }
+            }
+
+            if let Some(region) = heap_region {
+                let t_cs = self.processes.slots[idx]
+                    .cspace_mut()
+                    .ok_or(IpcError::InvalidStateTransition)?;
+                t_cs.install_self_heap(
+                    &self.domains,
+                    target_domain,
+                    target_domain,
+                    pid,
+                    region,
+                    epoch,
+                )?;
+            }
+
+            Ok(idx)
+        })();
+
+        let idx = match prep {
+            Ok(idx) => idx,
+            Err(err) => {
+                reclaimers.mem.reclaim_mem(mem, &mut self.domains);
+                return Err(err);
+            }
         };
 
-        if !self.domains.is_live(target_domain) {
-            return Err(IpcError::Cap(CapError::DomainRevoked));
-        }
-        if heap_region.is_some() && heap_already_present {
-            return Err(IpcError::Cap(CapError::SlotOccupied));
-        }
-
-        // Apply slot mutations atomically first (if they fail, CSpace is 100% untouched).
-        if !mutations.is_empty() {
-            match caller {
-                Some((caller_pid, caller_epoch)) => {
-                    let (caller_idx, _) =
-                        self.processes.find_live_checked(caller_pid, caller_epoch)?;
-                    let (target, caller_proc) = self.processes.split_two_mut(idx, caller_idx)?;
-                    target.cspace.apply_slot_mutations(
-                        &self.domains,
-                        target_domain,
-                        mutations,
-                        Some(&mut caller_proc.cspace),
-                        resolve_grant,
-                        reclaimer,
-                    )?;
-                }
-                None => {
-                    let target = self.processes.slots[idx]
-                        .as_mut()
-                        .ok_or(IpcError::ProcessNotFound)?;
-                    target.cspace.apply_slot_mutations(
-                        &self.domains,
-                        target_domain,
-                        mutations,
-                        None,
-                        resolve_grant,
-                        reclaimer,
-                    )?;
-                }
-            }
-        }
-
-        // Install mandatory immutable CapSlot(0) HEAP grant if supplied.
-        if let Some(region) = heap_region {
-            let target = self.processes.slots[idx]
-                .as_mut()
-                .ok_or(IpcError::ProcessNotFound)?;
-            target.cspace.install_self_heap(
-                &self.domains,
-                target_domain,
-                target_domain,
-                pid,
-                region,
-                epoch,
-            )?;
-        }
-
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.exec = Some(exec);
-            entry_mut.resume = Some(resume);
-            entry_mut.state = ProcessState::Constructed;
-        }
+        Self::transition_shell_to_constructed(
+            &mut self.processes.slots[idx],
+            epoch,
+            exec,
+            resume,
+            mem,
+            ctx,
+        );
 
         self.log_trace(
             trace_event::PROCESS_CONSTRUCTED,
@@ -1381,13 +2254,66 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Atomically apply [`SlotMutation`]s to a live process's [`CSpace`]
-    /// (`OpSelector::RebindCapabilities`; `SENTINEL §3.5`, `HALOS-MEMORY §5.3`).
-    ///
-    /// Preserves `CapSlot(0)` (`HEAP`) and every untouched slot at its exact
-    /// index; unconditionally rejects mutating Slot 0 with
-    /// `CapError::HeapSlotImmutable` (`SyscallStatus::PermissionDenied`);
-    /// rolls back 100% atomically on any failure.
+    #[inline(never)]
+    fn transition_shell_to_constructed(
+        slot: &mut ProcessSlotState<Mem, Ctx>,
+        _fallback_epoch: Epoch,
+        exec: ExecModel,
+        resume: ResumeContext,
+        mem: Mem,
+        ctx: Ctx,
+    ) {
+        let (pid, handle, epoch, role, domain, domain_handle, priority, cspace) = match slot {
+            ProcessSlotState::ShellReserved {
+                pid,
+                handle,
+                epoch,
+                role,
+                domain,
+                domain_handle,
+                priority,
+                cspace,
+            } => (
+                *pid,
+                *handle,
+                *epoch,
+                *role,
+                *domain,
+                *domain_handle,
+                *priority,
+                core::mem::replace(cspace, CSpace::new()),
+            ),
+            _ => unreachable!("validated ShellReserved above"),
+        };
+
+        *slot = ProcessSlotState::Live {
+            body: LiveProcBody {
+                pid,
+                handle,
+                epoch,
+                role,
+                domain,
+                domain_handle,
+                priority,
+                cspace,
+                exec,
+                resume,
+                entry_endpoint: None,
+                proactive_state0_pending: false,
+                pending_teardown: false,
+                enqueued_core: None,
+                mem,
+                ctx,
+                delivered_msg: None,
+                wake_result: None,
+            },
+            phase: LivePhase::Constructed,
+        };
+    }
+
+    /// Atomically apply [`SlotMutation`]s to a live process's [`CSpace`],
+    /// waking it cleanly if a watched slot in `ParkedRecv` or `ParkedWaitSet` /
+    /// `QuiescentAwait` was mutated or revoked (`QA-014` rule 3).
     pub fn rebind_capabilities<R: CapReclaimer>(
         &mut self,
         pid: ProcessId,
@@ -1396,34 +2322,41 @@ impl KernelRuntime {
         mutations: &[SlotMutation],
         resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
         reclaimer: &mut R,
-    ) -> Result<usize, IpcError> {
+    ) -> Result<(usize, WokenWaiters), IpcError> {
         let (idx, target_domain) = {
-            let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-            if matches!(entry.state, ProcessState::Faulted | ProcessState::Exited) {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            if matches!(
+                slot,
+                ProcessSlotState::Faulted { .. } | ProcessSlotState::Exited { .. }
+            ) {
                 return Err(IpcError::InvalidStateTransition);
             }
-            (idx, entry.domain_handle)
+            (idx, slot.domain_handle().ok_or(IpcError::ProcessNotFound)?)
         };
 
         let mutated = match caller {
             Some((caller_pid, caller_epoch)) => {
                 let (caller_idx, _) =
                     self.processes.find_live_checked(caller_pid, caller_epoch)?;
-                let (target, caller_proc) = self.processes.split_two_mut(idx, caller_idx)?;
-                target.cspace.apply_slot_mutations(
+                let (target, caller_slot) = self.processes.split_two_mut(idx, caller_idx)?;
+                let t_cs = target.cspace_mut().ok_or(IpcError::InvalidStateTransition)?;
+                let c_cs = caller_slot
+                    .cspace_mut()
+                    .ok_or(IpcError::InvalidStateTransition)?;
+                t_cs.apply_slot_mutations(
                     &self.domains,
                     target_domain,
                     mutations,
-                    Some(&mut caller_proc.cspace),
+                    Some(c_cs),
                     resolve_grant,
                     reclaimer,
                 )?
             }
             None => {
-                let target = self.processes.slots[idx]
-                    .as_mut()
-                    .ok_or(IpcError::ProcessNotFound)?;
-                target.cspace.apply_slot_mutations(
+                let t_cs = self.processes.slots[idx]
+                    .cspace_mut()
+                    .ok_or(IpcError::InvalidStateTransition)?;
+                t_cs.apply_slot_mutations(
                     &self.domains,
                     target_domain,
                     mutations,
@@ -1434,17 +2367,65 @@ impl KernelRuntime {
             }
         };
 
+        // Wake the target if it was parked waiting on a slot that was mutated/revoked (`QA-014`).
+        let mut woken = WokenWaiters::new();
+        let mut mutated_mask = 0u64;
+        for m in mutations {
+            if !matches!(m.op, SlotOp::Keep) && m.target_slot.0 < 64 {
+                mutated_mask |= 1u64 << m.target_slot.0;
+            }
+        }
+        if mutated_mask != 0 {
+            let wake_reason = match &self.processes.slots[idx] {
+                ProcessSlotState::Live {
+                    phase: LivePhase::ParkedRecv { recv },
+                    ..
+                } if recv.cap_slot.0 < 64 && (mutated_mask & (1u64 << recv.cap_slot.0)) != 0 => {
+                    let _ = self.endpoints.remove_waiter_by_pid(pid);
+                    Some(WakeReason::RecvSlotRevoked)
+                }
+                ProcessSlotState::Live {
+                    phase: LivePhase::ParkedWaitSet { wait_ep_mask, .. },
+                    ..
+                } if (*wait_ep_mask & mutated_mask) != 0 => Some(WakeReason::EndpointWaitReady {
+                    ready_mask: *wait_ep_mask & mutated_mask,
+                }),
+                ProcessSlotState::Live {
+                    phase: LivePhase::QuiescentAwait { wait_ep_mask },
+                    ..
+                } if (*wait_ep_mask & mutated_mask) != 0 => Some(WakeReason::QuiescentReady {
+                    ready_mask: *wait_ep_mask & mutated_mask,
+                }),
+                _ => None,
+            };
+            if let Some(reason) = wake_reason {
+                let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                    unreachable!("parked slot holds LiveProcBody");
+                };
+                let prio = body.priority;
+                body.wake_result = Some(reason);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, prio);
+                assert!(res.is_ok(), "woken rebound waiter must not already be queued");
+                woken.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority: prio,
+                    reason,
+                });
+            }
+        }
+
         self.log_trace(
             trace_event::CAPABILITIES_REBOUND,
             TraceLevel::Info,
             &[pid.get(), epoch.get(), mutated as u64],
         );
-        Ok(mutated)
+        Ok((mutated, woken))
     }
 
-    /// Activate a `Constructed` process preserving its current [`Priority`],
-    /// enqueuing one unconditional proactive state-0 poll for stackless arms
-    /// (`EXEC-MODEL §4.3`).
+    /// Activate a `Constructed` or resume a `Suspended` process preserving its
+    /// current [`Priority`].
     pub fn activate_process(
         &mut self,
         pid: ProcessId,
@@ -1454,9 +2435,8 @@ impl KernelRuntime {
         self.activate_inner(pid, epoch, entry_endpoint, None)
     }
 
-    /// Validate `Constructed`, assign `priority`, store `entry_endpoint`,
-    /// transition to `Runnable` on [`BitmapRunQueue`] in O(1), and for
-    /// stackless arms unconditionally enqueue one proactive state-0 poll.
+    /// Activate a `Constructed` or resume a `Suspended` process with explicit
+    /// [`Priority`].
     pub fn activate_process_with_priority(
         &mut self,
         pid: ProcessId,
@@ -1474,27 +2454,62 @@ impl KernelRuntime {
         entry_endpoint: EndpointId,
         override_priority: Option<Priority>,
     ) -> Result<(), IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if entry.state != ProcessState::Constructed {
-            return Err(IpcError::InvalidStateTransition);
+        let (idx, was_suspended, is_stackless, priority) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            match slot {
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::Constructed,
+                } => (
+                    idx,
+                    false,
+                    matches!(body.exec, ExecModel::Stackless { .. }),
+                    override_priority.unwrap_or(body.priority),
+                ),
+                ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::Suspended { .. },
+                } => (
+                    idx,
+                    true,
+                    matches!(body.exec, ExecModel::Stackless { .. }),
+                    override_priority.unwrap_or(body.priority),
+                ),
+                _ => return Err(IpcError::InvalidStateTransition),
+            }
+        };
+
+        self.enqueue_internal_if_local(idx, epoch, priority)?;
+
+        let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+            unreachable!("Constructed or Suspended slot holds LiveProcBody");
+        };
+        body.priority = priority;
+        body.entry_endpoint = Some(entry_endpoint);
+        body.pending_teardown = false;
+        if !was_suspended {
+            body.proactive_state0_pending = is_stackless;
         }
-        let is_stackless = matches!(entry.exec, Some(ExecModel::Stackless { .. }));
-        let priority = override_priority.unwrap_or(entry.priority);
+        *phase = LivePhase::Runnable;
 
-        self.run_queue.enqueue(idx, priority)?;
-
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.priority = priority;
-            entry_mut.entry_endpoint = Some(entry_endpoint);
-            entry_mut.proactive_state0_pending = is_stackless;
-            entry_mut.state = ProcessState::Runnable;
+        if was_suspended {
+            self.log_trace(
+                trace_event::PROCESS_RESUMED,
+                TraceLevel::Info,
+                &[pid.get(), epoch.get(), entry_endpoint.get()],
+            );
+        } else {
+            self.log_trace(
+                trace_event::PROCESS_ACTIVATED,
+                TraceLevel::Info,
+                &[
+                    pid.get(),
+                    epoch.get(),
+                    entry_endpoint.get(),
+                    is_stackless as u64,
+                ],
+            );
         }
-
-        self.log_trace(
-            trace_event::PROCESS_ACTIVATED,
-            TraceLevel::Info,
-            &[pid.get(), epoch.get(), entry_endpoint.get(), is_stackless as u64],
-        );
         Ok(())
     }
 
@@ -1505,11 +2520,20 @@ impl KernelRuntime {
         epoch: Epoch,
         priority: Priority,
     ) -> Result<(), IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if matches!(entry.state, ProcessState::Faulted | ProcessState::Exited) {
-            return Err(IpcError::InvalidStateTransition);
-        }
-        let (state, prev_priority) = (entry.state, entry.priority);
+        let (idx, state, prev_priority) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            if matches!(
+                slot,
+                ProcessSlotState::Faulted { .. } | ProcessSlotState::Exited { .. }
+            ) {
+                return Err(IpcError::InvalidStateTransition);
+            }
+            (
+                idx,
+                slot.summary_state(),
+                slot.priority().ok_or(IpcError::ProcessNotFound)?,
+            )
+        };
 
         if prev_priority == priority {
             return Ok(());
@@ -1517,8 +2541,8 @@ impl KernelRuntime {
 
         match state {
             ProcessState::Runnable => {
-                self.run_queue.remove_slot(idx);
-                self.run_queue.enqueue(idx, priority)?;
+                self.remove_internal_if_local(idx);
+                self.enqueue_internal_if_local(idx, epoch, priority)?;
             }
             ProcessState::ParkedOnEndpoint(_) => {
                 self.endpoints.set_waiter_priority(pid, priority);
@@ -1526,9 +2550,7 @@ impl KernelRuntime {
             _ => {}
         }
 
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.priority = priority;
-        }
+        self.processes.slots[idx].set_priority_in_place(priority);
         self.log_trace(
             trace_event::PROCESS_PRIORITY_CHANGED,
             TraceLevel::Trace,
@@ -1542,22 +2564,95 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Pop the highest-priority (lowest [`Priority`] level, strict per-level
-    /// FIFO) runnable process in O(1), transitioning `Runnable -> Running` and
-    /// returning `(pid, epoch, ResumeContext, is_proactive_state0)`.
+    /// Pop the highest-priority runnable process in O(1) on core `0`,
+    /// transitioning `Runnable -> Running`.
     pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
-        let run_entry = self.run_queue.dequeue()?;
-        let (pid, epoch, resume, is_proactive_state0) = {
-            let proc_mut = self.processes.slots[run_entry.slot].as_mut()?;
-            if proc_mut.state != ProcessState::Runnable {
-                return None;
+        self.dispatch_next_on_core(0, 0)
+    }
+
+    /// Pop the highest-priority runnable process in O(1) on `core` with
+    /// `deadline_tsc`, transitioning `Runnable -> Running` in-place (0 bytes moved).
+    pub fn dispatch_next_on_core(
+        &mut self,
+        core: u32,
+        deadline_tsc: u64,
+    ) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+        while let Some(run_entry) = self.run_queue.dequeue() {
+            if let Some(dispatched) = self.dispatch_slot_on_core_inner(
+                run_entry.slot,
+                None,
+                core,
+                deadline_tsc,
+                run_entry.priority,
+            ) {
+                return Some(dispatched);
             }
-            let resume = proc_mut.resume?;
-            let is_proactive_state0 = proc_mut.proactive_state0_pending;
-            proc_mut.proactive_state0_pending = false;
-            proc_mut.state = ProcessState::Running;
-            (proc_mut.pid, proc_mut.epoch, resume, is_proactive_state0)
+        }
+        None
+    }
+
+    /// Transition a specific `Runnable` process `slot_idx` popped or stolen from
+    /// an external `PerCpu[c].local_runq` into `LivePhase::Running { core, mode }`
+    /// under `KERNEL_STATE` (`QA-017` rule 1; 0 ABA window, 0 bytes moved).
+    pub fn dispatch_slot_on_core(
+        &mut self,
+        slot_idx: usize,
+        expected_epoch: Epoch,
+        core: u32,
+        deadline_tsc: u64,
+    ) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+        let prio = self
+            .processes
+            .slots
+            .get(slot_idx)
+            .and_then(|s| s.priority())?;
+        self.dispatch_slot_on_core_inner(slot_idx, Some(expected_epoch), core, deadline_tsc, prio)
+    }
+
+    fn dispatch_slot_on_core_inner(
+        &mut self,
+        slot_idx: usize,
+        expected_epoch: Option<Epoch>,
+        core: u32,
+        deadline_tsc: u64,
+        priority: Priority,
+    ) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+        let ProcessSlotState::Live { body, phase } = self.processes.slots.get_mut(slot_idx)? else {
+            return None;
         };
+        if let Some(exp) = expected_epoch
+            && body.epoch != exp
+        {
+            return None;
+        }
+        if !matches!(phase, LivePhase::Runnable) {
+            return None;
+        }
+        if body.pending_teardown {
+            // Entry was already popped from `local_runq`/`run_queue`; transition
+            // directly to `Suspended` so no process is ever orphaned in `Runnable`
+            // outside all run queues (`Audit A-1.3` / `QA-017`).
+            body.enqueued_core = None;
+            *phase = LivePhase::Suspended {
+                was_quiescent: false,
+            };
+            return None;
+        }
+        let pid = body.pid;
+        let epoch = body.epoch;
+        let resume = body.resume;
+        let is_proactive_state0 = body.proactive_state0_pending;
+        body.proactive_state0_pending = false;
+        body.enqueued_core = None;
+        let mode = match body.exec {
+            ExecModel::Stackless { .. } => RunningMode::StacklessPolling {
+                poll_deadline_tsc: deadline_tsc,
+            },
+            ExecModel::Stackful { .. } => RunningMode::StackfulPreemptible {
+                slice_deadline_tsc: deadline_tsc,
+            },
+        };
+        *phase = LivePhase::Running { core, mode };
 
         self.log_trace(
             trace_event::PROCESS_DISPATCHED,
@@ -1566,81 +2661,204 @@ impl KernelRuntime {
                 pid.get(),
                 epoch.get(),
                 is_proactive_state0 as u64,
-                run_entry.priority.as_u8() as u64,
+                priority.as_u8() as u64,
             ],
         );
         Some((pid, epoch, resume, is_proactive_state0))
     }
 
-    /// Cooperatively yield a `Running` process back to the FIFO tail of its
-    /// priority queue in O(1) (`OpSelector::Yield`).
-    pub fn yield_running(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        self.requeue_from_state(
-            pid,
-            epoch,
-            ProcessState::Running,
-            trace_event::PROCESS_YIELDED,
-            TraceLevel::Trace,
-        )
+    /// Record which CPU's `PerCpu[c].local_runq` currently owns `slot_idx`.
+    #[inline]
+    pub fn set_enqueued_core(&mut self, slot_idx: usize, core: Option<u8>) {
+        if let Some(ProcessSlotState::Live { body, .. }) = self.processes.slots.get_mut(slot_idx) {
+            body.enqueued_core = core;
+        }
     }
 
-    /// Cooperatively park a `Running` stackless process in
-    /// [`ProcessState::QuiescentAwait`] (`OpSelector::PollPark`;
-    /// `SENTINEL-SPEC v0.6.0` Table 5.2c/5.2d).
+    /// Read and clear `enqueued_core` for `slot_idx`.
+    #[inline]
+    pub fn take_enqueued_core(&mut self, slot_idx: usize) -> Option<u8> {
+        if let Some(ProcessSlotState::Live { body, .. }) = self.processes.slots.get_mut(slot_idx) {
+            body.enqueued_core.take()
+        } else {
+            None
+        }
+    }
+
+    /// Mark `(pid, epoch)` for cross-core teardown eviction if currently
+    /// `LivePhase::Running { core, .. }`, returning `Some(core)` so the caller
+    /// sends `IPI_WORK_WAKE_VECTOR (0x41)` and waits for `core` to exit Ring 3
+    /// (`QA-017` rule 2).
+    pub fn mark_pending_teardown(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<Option<u32>, IpcError> {
+        let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
+        if let ProcessSlotState::Live {
+            body,
+            phase: LivePhase::Running { core, .. },
+        } = &mut self.processes.slots[idx]
+        {
+            body.pending_teardown = true;
+            return Ok(Some(*core));
+        }
+        Ok(None)
+    }
+
+    /// Cooperatively yield or preempt a `Running` process (`QA-017` rule 2).
     ///
-    /// Rejects stackful processes with `IpcError::InvalidStateTransition`
-    /// (`SyscallStatus::InvalidState`).
+    /// If `body.pending_teardown` was set by a cross-core `DestroyProcess` /
+    /// `RevokeDomain`, transitions `Running -> Suspended { was_quiescent: false }`
+    /// and returns `Ok(None)` so it is NEVER re-enqueued onto any `local_runq`!
+    /// Otherwise transitions `Running -> Runnable` and returns `Ok(Some((slot, epoch, priority)))`.
+    pub fn yield_running_smp(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+    ) -> Result<Option<(usize, Epoch, Priority)>, IpcError> {
+        let (idx, priority, pending_teardown) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Running { .. },
+            } = slot
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            (idx, body.priority, body.pending_teardown)
+        };
+        if pending_teardown {
+            let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                unreachable!("Running slot holds LiveProcBody");
+            };
+            body.enqueued_core = None;
+            *phase = LivePhase::Suspended {
+                was_quiescent: false,
+            };
+            return Ok(None);
+        }
+        self.enqueue_internal_if_local(idx, epoch, priority)?;
+        let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx] else {
+            unreachable!("Running slot holds LiveProcBody");
+        };
+        *phase = LivePhase::Runnable;
+        self.log_trace(
+            trace_event::PROCESS_YIELDED,
+            TraceLevel::Trace,
+            &[pid.get(), epoch.get()],
+        );
+        Ok(Some((idx, epoch, priority)))
+    }
+
+    /// Cooperatively yield a `Running` process back to the FIFO tail of its
+    /// priority queue in O(1) (`OpSelector::Yield`), in-place (0 bytes moved).
+    pub fn yield_running(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
+        let _ = self.yield_running_smp(pid, epoch)?;
+        Ok(())
+    }
+
+    /// Cooperatively park a `Running` stackless process in `QuiescentAwait`
+    /// (`OpSelector::PollPark`), watching `wait_ep_mask` (`0` = manual resume only).
     pub fn poll_park(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if entry.state != ProcessState::Running {
-            return Err(IpcError::InvalidStateTransition);
+        self.poll_park_mask(pid, epoch, 0)
+    }
+
+    /// Cooperatively park a `Running` stackless process in `QuiescentAwait`
+    /// with an explicit `wait_ep_mask` of watched CSpace endpoint slots.
+    pub fn poll_park_mask(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        wait_ep_mask: u64,
+    ) -> Result<(), IpcError> {
+        let (idx, pending_teardown) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Running { .. },
+            } = slot
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            if !matches!(body.exec, ExecModel::Stackless { .. }) {
+                return Err(IpcError::InvalidStateTransition);
+            }
+            (idx, body.pending_teardown)
+        };
+        let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+            unreachable!("Running slot holds LiveProcBody");
+        };
+        if pending_teardown {
+            body.enqueued_core = None;
+            *phase = LivePhase::Suspended {
+                was_quiescent: false,
+            };
+            return Ok(());
         }
-        if !matches!(entry.exec, Some(ExecModel::Stackless { .. })) {
-            return Err(IpcError::InvalidStateTransition);
-        }
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.state = ProcessState::QuiescentAwait;
-        }
+        *phase = LivePhase::QuiescentAwait { wait_ep_mask };
         self.log_trace(
             trace_event::PROCESS_QUIESCENT,
+            TraceLevel::Trace,
+            &[pid.get(), epoch.get(), wait_ep_mask],
+        );
+        Ok(())
+    }
+
+    /// Wake a `QuiescentAwait` stackless process back onto [`BitmapRunQueue`].
+    pub fn resume_quiescent(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
+        let (idx, priority) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::QuiescentAwait { .. },
+            } = slot
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            (idx, body.priority)
+        };
+        self.enqueue_internal_if_local(idx, epoch, priority)?;
+        let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx] else {
+            unreachable!("QuiescentAwait slot holds LiveProcBody");
+        };
+        *phase = LivePhase::Runnable;
+        self.log_trace(
+            trace_event::PROCESS_RESUMED,
             TraceLevel::Trace,
             &[pid.get(), epoch.get()],
         );
         Ok(())
     }
 
-    /// Wake a `QuiescentAwait` stackless process back onto [`BitmapRunQueue`]
-    /// in O(1) (e.g., when a watched endpoint becomes readable).
-    pub fn resume_quiescent(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        self.requeue_from_state(
-            pid,
-            epoch,
-            ProcessState::QuiescentAwait,
-            trace_event::PROCESS_RESUMED,
-            TraceLevel::Trace,
-        )
-    }
-
-    /// Suspend a `Running`, `Runnable`, `QuiescentAwait`, or `ParkedOnEndpoint`
-    /// process (`OpSelector::SuspendProcess`).
+    /// Suspend a `Running`, `Runnable`, `QuiescentAwait`, `ParkedRecv`, or
+    /// `ParkedWaitSet` process (`OpSelector::SuspendProcess`).
     pub fn suspend_process(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        let prev_state = entry.state;
-
-        match prev_state {
-            ProcessState::Running | ProcessState::QuiescentAwait => {}
-            ProcessState::Runnable => {
-                self.run_queue.remove_slot(idx);
+        let (idx, was_quiescent) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live { phase, .. } = slot else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            match phase {
+                LivePhase::Running { .. } | LivePhase::ParkedWaitSet { .. } => (idx, false),
+                LivePhase::QuiescentAwait { .. } => (idx, true),
+                LivePhase::Runnable => {
+                    self.remove_internal_if_local(idx);
+                    (idx, false)
+                }
+                LivePhase::ParkedRecv { .. } => {
+                    self.endpoints.remove_waiter_by_pid(pid);
+                    (idx, false)
+                }
+                _ => return Err(IpcError::InvalidStateTransition),
             }
-            ProcessState::ParkedOnEndpoint(_) => {
-                self.endpoints.remove_waiter_by_pid(pid);
-            }
-            _ => return Err(IpcError::InvalidStateTransition),
-        }
+        };
 
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.state = ProcessState::Suspended;
-        }
+        let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+            unreachable!("suspendable slot holds LiveProcBody");
+        };
+        body.enqueued_core = None;
+        *phase = LivePhase::Suspended { was_quiescent };
         self.log_trace(
             trace_event::PROCESS_SUSPENDED,
             TraceLevel::Info,
@@ -1649,21 +2867,204 @@ impl KernelRuntime {
         Ok(())
     }
 
-    /// Resume a `Suspended` process back onto the FIFO tail of its priority
-    /// queue in [`BitmapRunQueue`] in O(1).
+    /// Resume a `Suspended` process back onto [`BitmapRunQueue`].
     pub fn resume_suspended(&mut self, pid: ProcessId, epoch: Epoch) -> Result<(), IpcError> {
-        self.requeue_from_state(
-            pid,
-            epoch,
-            ProcessState::Suspended,
+        let (idx, priority) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Suspended { .. },
+            } = slot
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            (idx, body.priority)
+        };
+        self.enqueue_internal_if_local(idx, epoch, priority)?;
+        let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx] else {
+            unreachable!("Suspended slot holds LiveProcBody");
+        };
+        *phase = LivePhase::Runnable;
+        self.log_trace(
             trace_event::PROCESS_RESUMED,
             TraceLevel::Info,
-        )
+            &[pid.get(), epoch.get()],
+        );
+        Ok(())
     }
 
-    /// Execute `OpSelector::EndpointRecv` on behalf of a currently `Running`
-    /// process, popping any queued message (and installing any staged
-    /// [`InFlightCapTransfer`] per `QA-007`) or parking in the endpoint wait queue.
+    // ── Atomic Check-Then-Park `EndpointWait (0x06)` (`QA-014`) ──────────────
+
+    /// Execute atomic check-then-park `OpSelector::EndpointWait (0x06)`
+    /// (`EXEC-MODEL-SPEC §3.2`, `ARCH-QA-LOG QA-014`):
+    ///
+    /// 1. Rejects `ep_slot_mask == 0` with `IpcError::InvalidArgument`.
+    /// 2. Rejects blocking waits (`Finite` / `Infinite`) **upfront** for stackless
+    ///    callers with `IpcError::InvalidStateTransition` (`SyscallStatus::InvalidState`).
+    /// 3. Validates **every** set bit `s in 0..64` upfront:
+    ///    - Empty / non-`Endpoint` / missing `RECV` -> `InvalidCapability`.
+    ///    - Revoked `grant_domain` -> `StaleEpoch`.
+    ///    - Closed or recycled endpoint -> **sets bit `s` in `ready_mask`** (`PeerClosed`!).
+    ///    - Live endpoint -> checks cross-domain (`CrossDomainDenied`); if
+    ///      mailbox non-empty, sets bit `s` in `ready_mask`.
+    /// 4. If `ready_mask != 0` -> `Ok(EndpointWaitOutcome::Ready(ready_mask))`.
+    ///    If `ready_mask == 0` + `NonBlockingProbe` -> `Ok(EndpointWaitOutcome::WouldBlock)`.
+    ///    If `ready_mask == 0` + `Finite`/`Infinite` -> atomically parks caller
+    ///    in `ProcessSlotState::ParkedWaitSet` in the same critical section!
+    pub fn endpoint_wait(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        ep_slot_mask: u64,
+        timeout: WaitTimeout,
+    ) -> Result<EndpointWaitOutcome, IpcError> {
+        if ep_slot_mask == 0 {
+            return Err(IpcError::InvalidArgument);
+        }
+
+        let (idx, ready_mask) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Running { .. },
+            } = slot
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            // Reject blocking timeout from stackless callers UPFRONT (`QA-014` rule 1).
+            if matches!(body.exec, ExecModel::Stackless { .. })
+                && !matches!(timeout, WaitTimeout::NonBlockingProbe)
+            {
+                return Err(IpcError::InvalidStateTransition);
+            }
+
+            let mut ready = 0u64;
+            let mut rem = ep_slot_mask;
+            while rem != 0 {
+                let s = rem.trailing_zeros();
+                rem &= rem - 1;
+                let cap_slot = CapSlot(s);
+                let entry = body.cspace.get_raw(cap_slot)?;
+                let KernelCap::Endpoint { ep: ep_handle, rights } = &entry.cap else {
+                    return Err(IpcError::Cap(CapError::KindMismatch));
+                };
+                if !EpRights::Recv.is_subset_of(*rights) {
+                    return Err(IpcError::Cap(CapError::InvalidRights));
+                }
+                if !self.domains.is_live(entry.grant_domain) {
+                    return Err(IpcError::StaleEpoch);
+                }
+
+                // Look up underlying endpoint: closed or stale handle counts as
+                // immediate `PeerClosed` readiness (`QA-014` rule 1)!
+                match self.endpoints.get_by_handle(*ep_handle) {
+                    Some(ep) if ep.open => {
+                        if !ep.is_domain_permitted(body.domain_handle) {
+                            return Err(IpcError::CrossDomainDenied);
+                        }
+                        if !ep.is_mailbox_empty() {
+                            ready |= 1u64 << s;
+                        }
+                    }
+                    _ => {
+                        ready |= 1u64 << s;
+                    }
+                }
+            }
+            (idx, ready)
+        };
+
+        if ready_mask != 0 {
+            return Ok(EndpointWaitOutcome::Ready(ready_mask));
+        }
+
+        let deadline_tsc = match timeout {
+            WaitTimeout::NonBlockingProbe => return Ok(EndpointWaitOutcome::WouldBlock),
+            WaitTimeout::Finite { deadline_tsc } => Some(deadline_tsc),
+            WaitTimeout::Infinite => None,
+        };
+
+        let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+            unreachable!("Running slot holds LiveProcBody");
+        };
+        if body.pending_teardown {
+            body.enqueued_core = None;
+            *phase = LivePhase::Suspended {
+                was_quiescent: false,
+            };
+            return Ok(EndpointWaitOutcome::Parked);
+        }
+        *phase = LivePhase::ParkedWaitSet {
+            wait_ep_mask: ep_slot_mask,
+            deadline_tsc,
+        };
+        self.log_trace(
+            trace_event::PROCESS_WAITSET_PARKED,
+            TraceLevel::Trace,
+            &[pid.get(), epoch.get(), ep_slot_mask, deadline_tsc.unwrap_or(u64::MAX)],
+        );
+        Ok(EndpointWaitOutcome::Parked)
+    }
+
+    /// Wake every `ParkedWaitSet` process whose finite `deadline_tsc <= now_tsc`,
+    /// transitioning it to `Runnable` with `WakeReason::EndpointWaitTimedOut`
+    /// and returning all woken processes (`QA-014` rule 3).
+    pub fn tick_deadlines(&mut self, now_tsc: u64) -> WokenWaiters {
+        let mut woken = WokenWaiters::new();
+        for idx in 0..MAX_PROCESSES {
+            if let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx]
+                && matches!(
+                    phase,
+                    LivePhase::ParkedWaitSet {
+                        deadline_tsc: Some(dl),
+                        ..
+                    } if now_tsc >= *dl
+                )
+            {
+                let pid = body.pid;
+                let epoch = body.epoch;
+                let priority = body.priority;
+                body.wake_result = Some(WakeReason::EndpointWaitTimedOut);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, priority);
+                assert!(res.is_ok(), "timed-out waiter must not already be queued");
+                woken.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority,
+                    reason: WakeReason::EndpointWaitTimedOut,
+                });
+                self.log_trace(
+                    trace_event::PROCESS_WAITSET_WOKEN,
+                    TraceLevel::Trace,
+                    &[pid.get(), epoch.get(), 0, now_tsc],
+                );
+            }
+        }
+        woken
+    }
+
+    /// Returns `true` if any live process is parked in `ParkedWaitSet` with a
+    /// finite deadline (`deadline_tsc.is_some()`).
+    pub fn has_pending_finite_waiter(&self) -> bool {
+        self.processes.slots.iter().any(|s| {
+            matches!(
+                s,
+                ProcessSlotState::Live {
+                    phase: LivePhase::ParkedWaitSet {
+                        deadline_tsc: Some(_),
+                        ..
+                    },
+                    ..
+                }
+            )
+        })
+    }
+
+    // ── Two-Tier IPC Receive & Send (`QA-007`, `QA-013`, `QA-014`) ───────────
+
+    /// Execute `OpSelector::EndpointRecv` with default full buffer capacity
+    /// (`MAX_BULK_BYTES`, no parked user slices — ideal for standalone tests).
     pub fn park_on_recv<R: CapReclaimer>(
         &mut self,
         pid: ProcessId,
@@ -1672,37 +3073,118 @@ impl KernelRuntime {
         mode: RecvMode,
         reclaimer: &mut R,
     ) -> Result<RecvOutcome, IpcError> {
+        self.park_on_recv_with(
+            pid,
+            epoch,
+            ParkRecvRequest {
+                slot,
+                mode,
+                dst_cap: MAX_BULK_BYTES,
+                dst_payload: None,
+                dst_meta: None,
+            },
+            reclaimer,
+            None,
+        )
+    }
+
+    /// Execute `OpSelector::EndpointRecv` enforcing `req.dst_cap < msg.len()`
+    /// preservation and storing `ParkedUserSliceMut` directly inside
+    /// `ProcessSlotState::ParkedRecv` when blocking (`QA-013` rules 2 & 4).
+    pub fn park_on_recv_with<R: CapReclaimer>(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        req: ParkRecvRequest,
+        reclaimer: &mut R,
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<RecvOutcome, IpcError> {
+        if let Some(dst_payload) = req.dst_payload
+            && dst_payload.len() < req.dst_cap
+        {
+            return Err(IpcError::InvalidArgument);
+        }
+        if let Some(dst_meta) = req.dst_meta
+            && dst_meta.len() < RECV_META_WIRE_SIZE
+        {
+            return Err(IpcError::InvalidArgument);
+        }
+        if let (Some(dst_payload), Some(dst_meta)) = (req.dst_payload, req.dst_meta)
+            && dst_payload.overlaps(&dst_meta)
+        {
+            return Err(IpcError::InvalidArgument);
+        }
         let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
-        let outcome_with_ep = {
-            let proc_mut = self.processes.slots[idx]
-                .as_mut()
-                .ok_or(IpcError::ProcessNotFound)?;
-            if proc_mut.state != ProcessState::Running {
+        let (ep_handle, ep_id, outcome) = {
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Running { .. },
+            } = &mut self.processes.slots[idx]
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            // Stackless processes MUST NOT enter blocking ParkedRecv (`EXEC-MODEL §3.1`).
+            if matches!(body.exec, ExecModel::Stackless { .. }) && req.mode == RecvMode::Blocking {
                 return Err(IpcError::InvalidStateTransition);
             }
             let caller = IpcCaller {
-                cspace: &mut proc_mut.cspace,
-                domain_id: proc_mut.domain,
-                domain_handle: proc_mut.domain_handle,
+                cspace: &mut body.cspace,
+                domain_id: body.domain,
+                domain_handle: body.domain_handle,
                 pid,
                 epoch,
-                priority: proc_mut.priority,
+                priority: body.priority,
             };
-            self.endpoints
-                .recv_with_endpoint(&self.domains, caller, slot, mode, reclaimer)?
+            self.endpoints.recv_with_endpoint(
+                &self.domains,
+                caller,
+                crate::endpoint::RecvRequest {
+                    slot: req.slot,
+                    mode: req.mode,
+                    dst_cap: req.dst_cap,
+                },
+                reclaimer,
+                frame_alloc,
+            )?
         };
 
-        let (ep_id, outcome) = outcome_with_ep;
-        match outcome {
+        match &outcome {
             RecvOutcome::Parked => {
-                if let Some(proc_mut) = &mut self.processes.slots[idx] {
-                    proc_mut.state = ProcessState::ParkedOnEndpoint(ep_id);
-                }
-                self.log_trace(
-                    trace_event::PROCESS_PARKED,
-                    TraceLevel::Trace,
-                    &[pid.get(), epoch.get(), ep_id.get()],
+                let pending_teardown = matches!(
+                    &self.processes.slots[idx],
+                    ProcessSlotState::Live { body, .. } if body.pending_teardown
                 );
+                if pending_teardown {
+                    self.endpoints.remove_waiter_by_pid(pid);
+                    let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx]
+                    else {
+                        unreachable!("Running slot holds LiveProcBody");
+                    };
+                    body.enqueued_core = None;
+                    *phase = LivePhase::Suspended {
+                        was_quiescent: false,
+                    };
+                } else {
+                    let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx]
+                    else {
+                        unreachable!("Running slot holds LiveProcBody");
+                    };
+                    *phase = LivePhase::ParkedRecv {
+                        recv: ParkedRecvDesc {
+                            ep: ep_handle,
+                            ep_id,
+                            cap_slot: req.slot,
+                            dst_cap: req.dst_cap,
+                            dst_payload: req.dst_payload,
+                            dst_meta: req.dst_meta,
+                        },
+                    };
+                    self.log_trace(
+                        trace_event::PROCESS_PARKED,
+                        TraceLevel::Trace,
+                        &[pid.get(), epoch.get(), ep_id.get()],
+                    );
+                }
             }
             RecvOutcome::Message(msg) => {
                 self.log_trace(
@@ -1711,162 +3193,262 @@ impl KernelRuntime {
                     &[pid.get(), epoch.get(), ep_id.get(), msg.tag() as u64],
                 );
             }
-            RecvOutcome::WouldBlock => {}
+            RecvOutcome::CapacityExceeded(_) | RecvOutcome::WouldBlock => {}
         }
 
         Ok(outcome)
     }
 
-    /// Execute a MAC-free capability-validated copy-only `OpSelector::EndpointSend`
-    /// with optional [`CapTransfer`] (`Copy`, `Move`, or `LeaseUntilReply`) on
-    /// behalf of a currently `Running` sender (`SENTINEL §3.5, §5.2`, `QA-007`).
-    ///
-    /// - **Rendezvous (`DeliveredToWaiter`):** Inspects the highest-priority
-    ///   (FIFO tie-break) waiter in place and runs [`transfer_cap`] BEFORE
-    ///   popping the waiter, so any error (`DomainCeilingExceeded`,
-    ///   `SlotOccupied`, `RightsEscalation`, `LeaseCannotDelegate`, etc.)
-    ///   leaves sender, waiter, and wait queue 100% untouched.
-    /// - **Queued (`Enqueued`):** Checks mailbox capacity BEFORE staging
-    ///   [`InFlightCapTransfer`] with upfront `expected_dst_domain` ceiling
-    ///   validation (`QA-007`).
-    /// - **Automatic `LeaseUntilReply` Revocation (`SENTINEL §3.5`):** On any
-    ///   successful send targeting `ep_handle`, atomically revokes every
-    ///   `LeaseUntilReply` capability in the sender's `CSpace` bound to
-    ///   `ep_handle` before returning!
+    /// Execute a Tier-A inline `OpSelector::EndpointSend` (`0..=512` B, zero byte
+    /// theft), returning `(SendOutcome, WokenWaiters)` (`QA-007`, `QA-013`, `QA-014`).
     pub fn send_message<R: CapReclaimer>(
         &mut self,
         sender_pid: ProcessId,
         sender_epoch: Epoch,
         req: SendRequest<'_>,
         reclaimer: &mut R,
-    ) -> Result<SendOutcome, IpcError> {
-        let SendRequest {
+    ) -> Result<(SendOutcome, WokenWaiters), IpcError> {
+        let payload = OwnedIpcPayload::new_inline(req.payload)?;
+        self.send_owned_message(
+            sender_pid,
+            sender_epoch,
+            OwnedSendRequest {
+                slot: req.slot,
+                tag: req.tag,
+                payload,
+                cap_transfer: req.cap_transfer,
+            },
+            reclaimer,
+            None,
+        )
+    }
+
+    /// Execute a Two-Tier `OpSelector::EndpointSend` carrying a pre-staged
+    /// [`OwnedIpcPayload`] (`TierAInline` `0..=512` B or armed `TierBBulk`
+    /// `513..=65_536` B), handling direct rendezvous, undersized `ParkedRecv`
+    /// (`CapacityExceeded` preserving message + `InFlightCapTransfer`), and
+    /// `ParkedWaitSet` / `QuiescentAwait` wakeups (`QA-013`, `QA-014`).
+    pub fn send_owned_message<R: CapReclaimer>(
+        &mut self,
+        sender_pid: ProcessId,
+        sender_epoch: Epoch,
+        req: OwnedSendRequest,
+        reclaimer: &mut R,
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<(SendOutcome, WokenWaiters), IpcError> {
+        let OwnedSendRequest {
             slot,
             tag,
             payload,
             cap_transfer,
         } = req;
-        let (sender_idx, sender_domain_id, sender_domain_handle, ep_idx, ep_handle, ep_id, expected_dst_domain) = {
-            let (sender_idx, sender_ref) =
-                self.processes.find_live_checked(sender_pid, sender_epoch)?;
-            if sender_ref.state != ProcessState::Running {
-                return Err(IpcError::InvalidStateTransition);
-            }
-            let (ep_idx, ep_handle, ep_id, expected_dst_domain) = self
-                .endpoints
-                .validate_endpoint_cap(
-                    &self.domains,
-                    &sender_ref.cspace,
-                    sender_ref.domain_handle,
-                    slot,
-                    EpRights::Send,
-                )?;
-            (
-                sender_idx,
-                sender_ref.domain,
-                sender_ref.domain_handle,
-                ep_idx,
-                ep_handle,
-                ep_id,
-                expected_dst_domain,
-            )
-        };
+        let validated = self.validate_running_sender(sender_pid, sender_epoch, slot);
+        let (sender_idx, sender_domain_id, ep_idx, ep_handle, ep_id, expected_dst_domain) =
+            match validated {
+                Ok(v) => v,
+                Err(err) => {
+                    payload.reclaim(frame_alloc);
+                    return Err(err);
+                }
+            };
 
-        let mut msg = IpcMessage::new(
+        let mut msg = IpcMessage::from_owned(
             sender_pid,
             sender_domain_id,
             sender_epoch,
             tag,
             payload,
-        )?;
+        );
+        let msg_len = msg.len();
+        let bulk_frames = msg.payload.frame_count();
+        let mut woken = WokenWaiters::new();
 
-        // Case 1: Direct rendezvous with a parked waiter (`QA-007` rule 2).
+        // Case 1: A `ParkedRecv` waiter exists on `ep_id`.
         if let Some((waiter_q_idx, waiter)) = self.endpoints.peek_best_waiter(ep_id) {
-            let waiter_proc_idx = self
-                .processes
-                .find_live_idx(waiter.pid)
-                .ok_or(IpcError::ProcessNotFound)?;
-
-            if let Some(xfer) = cap_transfer {
-                let is_lease = matches!(xfer.mode, CapTransferMode::LeaseUntilReply { .. });
-                let (sender_proc, waiter_proc) =
-                    self.processes.split_two_mut(sender_idx, waiter_proc_idx)?;
-                let installed_slot = transfer_cap(
-                    &mut sender_proc.cspace,
-                    &mut waiter_proc.cspace,
-                    &self.domains,
-                    waiter_proc.domain_handle,
-                    xfer,
-                    reclaimer,
-                )?;
-                msg = msg.with_attached_cap(installed_slot, is_lease);
+            let Some(waiter_proc_idx) = self.processes.find_live_idx(waiter.pid) else {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::ProcessNotFound);
+            };
+            let Some(recv_desc) = self.processes.slots[waiter_proc_idx].parked_recv() else {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::InvalidStateTransition);
+            };
+            if recv_desc.dst_payload.is_some() || recv_desc.dst_meta.is_some() {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::InvalidStateTransition);
             }
+            let waiter_dst_cap = recv_desc.dst_cap;
 
-            // Now commit the waiter pop, wake the waiter, and auto-revoke sender leases.
-            let _ = self.endpoints.take_waiter_at(ep_idx, waiter_q_idx);
-            if let Some(waiter_mut) = &mut self.processes.slots[waiter_proc_idx]
-                && waiter_mut.epoch == waiter.epoch
-            {
-                let priority = waiter_mut.priority;
-                waiter_mut.state = ProcessState::Runnable;
-                waiter_mut.delivered_msg = Some(msg);
-                let res = self.run_queue.enqueue(waiter_proc_idx, priority);
+            if waiter_dst_cap >= msg_len {
+                // Case 1a: Direct rendezvous fits! Execute transfer_cap upfront (`QA-007`).
+                if let Some(xfer) = cap_transfer {
+                    let is_lease = matches!(xfer.mode, CapTransferMode::LeaseUntilReply { .. });
+                    let (sender_slot, waiter_slot) =
+                        match self.processes.split_two_mut(sender_idx, waiter_proc_idx) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                msg.reclaim(frame_alloc);
+                                return Err(err);
+                            }
+                        };
+                    let s_cs = sender_slot.cspace_mut().unwrap();
+                    let w_dom = waiter_slot.domain_handle().unwrap();
+                    let w_cs = waiter_slot.cspace_mut().unwrap();
+                    match transfer_cap(s_cs, w_cs, &self.domains, w_dom, xfer, reclaimer) {
+                        Ok(installed_slot) => {
+                            msg = msg.with_attached_cap(installed_slot, is_lease);
+                        }
+                        Err(err) => {
+                            msg.reclaim(frame_alloc);
+                            return Err(IpcError::Cap(err));
+                        }
+                    }
+                }
+
+                let _ = self.endpoints.take_waiter_at(ep_idx, waiter_q_idx);
+                let ProcessSlotState::Live {
+                    body: w_body,
+                    phase: w_phase,
+                } = &mut self.processes.slots[waiter_proc_idx]
+                else {
+                    unreachable!("ParkedRecv holds LiveProcBody");
+                };
+                let w_prio = w_body.priority;
+                let reason = WakeReason::RecvDelivered {
+                    bytes_len: msg_len as u32,
+                };
+                if let Some(prev) = w_body.delivered_msg.replace(msg) {
+                    prev.reclaim(frame_alloc);
+                }
+                w_body.wake_result = Some(reason);
+                *w_phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(waiter_proc_idx, waiter.epoch, w_prio);
                 assert!(res.is_ok(), "woken waiter slot must not already be queued");
-            }
-            if let Some(sender_mut) = &mut self.processes.slots[sender_idx] {
-                sender_mut
-                    .cspace
-                    .revoke_leases_for_endpoint(ep_handle, reclaimer);
+                woken.push(WokenProcess {
+                    pid: waiter.pid,
+                    epoch: waiter.epoch,
+                    priority: w_prio,
+                    reason,
+                });
+
+                if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+                    s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
+                }
+
+                self.log_trace(
+                    trace_event::PROCESS_WOKEN,
+                    TraceLevel::Trace,
+                    &[sender_pid.get(), waiter.pid.get(), waiter.epoch.get(), tag as u64],
+                );
+                return Ok((
+                    SendOutcome::DeliveredToWaiter {
+                        woken_pid: waiter.pid,
+                        woken_epoch: waiter.epoch,
+                        bytes_len: msg_len as u32,
+                        msg: None,
+                    },
+                    woken,
+                ));
             }
 
-            self.log_trace(
-                trace_event::PROCESS_WOKEN,
-                TraceLevel::Trace,
-                &[
-                    sender_pid.get(),
-                    waiter.pid.get(),
-                    waiter.epoch.get(),
-                    tag as u64,
-                ],
-            );
-            return Ok(SendOutcome::DeliveredToWaiter {
-                woken_pid: waiter.pid,
-                woken_epoch: waiter.epoch,
-                msg,
+            // Case 1b: Undersized `ParkedRecv` (`waiter_dst_cap < msg_len`, `QA-013` rule 4).
+            // Do NOT fail sender! Verify mailbox capacity + bulk quota, stage cap_xfer,
+            // wake receiver with `RecvCapacityExceeded`, and enqueue intact message!
+            if let Err(err) = self.endpoints.check_enqueue_capacity(ep_idx, bulk_frames) {
+                msg.reclaim(frame_alloc);
+                return Err(err);
+            }
+            let staged_xfer = match cap_transfer {
+                Some(xfer) => {
+                    let s_cs = self.processes.slots[sender_idx]
+                        .cspace_mut()
+                        .ok_or(IpcError::ProcessNotFound)?;
+                    match InFlightCapTransfer::stage(
+                        s_cs,
+                        &self.domains,
+                        Some(expected_dst_domain),
+                        xfer,
+                        reclaimer,
+                    ) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            msg.reclaim(frame_alloc);
+                            return Err(IpcError::Cap(err));
+                        }
+                    }
+                }
+                None => None,
+            };
+
+            let _ = self.endpoints.take_waiter_at(ep_idx, waiter_q_idx);
+            let ProcessSlotState::Live {
+                body: w_body,
+                phase: w_phase,
+            } = &mut self.processes.slots[waiter_proc_idx]
+            else {
+                unreachable!("ParkedRecv holds LiveProcBody");
+            };
+            let w_prio = w_body.priority;
+            let reason = WakeReason::RecvCapacityExceeded {
+                required_len: msg_len as u32,
+            };
+            w_body.wake_result = Some(reason);
+            *w_phase = LivePhase::Runnable;
+            let res = self.enqueue_internal_if_local(waiter_proc_idx, waiter.epoch, w_prio);
+            assert!(res.is_ok(), "woken undersized waiter must not already be queued");
+            woken.push(WokenProcess {
+                pid: waiter.pid,
+                epoch: waiter.epoch,
+                priority: w_prio,
+                reason,
             });
+
+            let queued_len =
+                self.endpoints
+                    .enqueue_at(ep_idx, msg, staged_xfer, reclaimer, frame_alloc)?;
+            if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+                s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
+            }
+            self.wake_waitset_for_endpoint(ep_handle, &mut woken);
+            return Ok((SendOutcome::Enqueued { queued_len }, woken));
         }
 
-        // Case 2: No waiter parked — verify mailbox capacity BEFORE staging CapTransfer (`QA-007`).
-        if self.endpoints.is_mailbox_full_at(ep_idx)? {
-            return Err(IpcError::MailboxFull);
+        // Case 2: No `ParkedRecv` waiter — check capacity & bulk quota BEFORE staging.
+        if let Err(err) = self.endpoints.check_enqueue_capacity(ep_idx, bulk_frames) {
+            msg.reclaim(frame_alloc);
+            return Err(err);
         }
 
         let staged_xfer = match cap_transfer {
             Some(xfer) => {
-                let sender_mut = self.processes.slots[sender_idx]
-                    .as_mut()
+                let s_cs = self.processes.slots[sender_idx]
+                    .cspace_mut()
                     .ok_or(IpcError::ProcessNotFound)?;
-                Some(InFlightCapTransfer::stage(
-                    &mut sender_mut.cspace,
+                match InFlightCapTransfer::stage(
+                    s_cs,
                     &self.domains,
                     Some(expected_dst_domain),
                     xfer,
                     reclaimer,
-                )?)
+                ) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        msg.reclaim(frame_alloc);
+                        return Err(IpcError::Cap(err));
+                    }
+                }
             }
             None => None,
         };
 
-        let _ = sender_domain_handle; // already validated above
-        let queued_len = self
-            .endpoints
-            .enqueue_at(ep_idx, msg, staged_xfer, reclaimer)?;
+        let queued_len =
+            self.endpoints
+                .enqueue_at(ep_idx, msg, staged_xfer, reclaimer, frame_alloc)?;
 
-        if let Some(sender_mut) = &mut self.processes.slots[sender_idx] {
-            sender_mut
-                .cspace
-                .revoke_leases_for_endpoint(ep_handle, reclaimer);
+        if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+            s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
         }
+        self.wake_waitset_for_endpoint(ep_handle, &mut woken);
 
         self.log_trace(
             trace_event::MESSAGE_ENQUEUED,
@@ -1878,89 +3460,110 @@ impl KernelRuntime {
                 queued_len as u64,
             ],
         );
-        Ok(SendOutcome::Enqueued { queued_len })
+        Ok((SendOutcome::Enqueued { queued_len }, woken))
     }
 
-    /// Report a hardware, watchdog, IOMMU, or capability fault for
-    /// `(pid, epoch)` (`SENTINEL §3.5, §5.6, §6.3`).
-    ///
-    /// Immediately purges the offending process from BOTH [`BitmapRunQueue`]
-    /// and any [`EndpointTable`] wait queue, drains its [`CSpace`] via
-    /// `reclaimer` (auto-revoking every `LeaseUntilReply` and reclaiming every
-    /// armed linear grant immediately!), marks it [`ProcessState::Faulted`]
-    /// while preserving metadata for inspection, and enqueues an exact-once
-    /// [`KernelEvent::Fault`] for Sentinel-Core.
-    pub fn report_fault<R: CapReclaimer>(
+    // ── Deterministic Fault, Exit, & Teardown Reclamation (`HALOS-MEMORY §7`) ──
+
+    /// Report a hardware, watchdog, IOMMU, or capability fault, immediately
+    /// dropping `LiveProcBody` (draining `CSpace`, reclaiming `Mem` and any
+    /// staged IPC frames) and enqueuing exact-once `KernelEvent::Fault`.
+    pub fn report_fault_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
-        pid: ProcessId,
-        epoch: Epoch,
-        fault_kind: FaultKind,
-        ip: u64,
-        timestamp: u64,
-        reclaimer: &mut R,
+        report: FaultReport,
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
     ) -> Result<FaultNotification, IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if entry.state == ProcessState::Faulted || entry.fault_reported {
-            return Err(IpcError::AlreadyFaulted);
-        }
-        if entry.state == ProcessState::Exited {
-            return Err(IpcError::InvalidStateTransition);
-        }
-
-        // Unconditionally isolate and drain capabilities BEFORE pushing to the
-        // Sentinel-Core event queue (SENTINEL §6.3): even if the event queue is
-        // full, zero further instructions or hardware/leased grants survive.
-        self.run_queue.remove_slot(idx);
-        self.endpoints.remove_waiter_by_pid(pid);
-
-        let notif = FaultNotification {
-            pid,
-            epoch,
-            fault: fault_kind,
-            instruction_pointer: ip,
-            timestamp,
+        let (idx, handle, role, domain, domain_handle, priority, entry_endpoint) = {
+            let (idx, slot) = self.processes.find_live_checked(report.pid, report.epoch)?;
+            if matches!(slot, ProcessSlotState::Faulted { .. }) {
+                return Err(IpcError::AlreadyFaulted);
+            }
+            if matches!(slot, ProcessSlotState::Exited { .. }) {
+                return Err(IpcError::InvalidStateTransition);
+            }
+            (
+                idx,
+                slot.handle().unwrap(),
+                slot.role().unwrap(),
+                slot.domain().unwrap(),
+                slot.domain_handle().unwrap(),
+                slot.priority().unwrap(),
+                slot.entry_endpoint(),
+            )
         };
 
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.cspace.drain_all(reclaimer);
-            entry_mut.state = ProcessState::Faulted;
-            entry_mut.proactive_state0_pending = false;
-            entry_mut.delivered_msg = None;
-            entry_mut.fault_reported = true;
-            entry_mut.last_fault = Some(notif);
-        }
+        self.remove_internal_if_local(idx);
+        self.endpoints.remove_waiter_by_pid(report.pid);
+
+        let notif = FaultNotification {
+            pid: report.pid,
+            epoch: report.epoch,
+            fault: report.fault_kind,
+            instruction_pointer: report.ip,
+            timestamp: report.timestamp,
+        };
+
+        let prev = core::mem::replace(
+            &mut self.processes.slots[idx],
+            ProcessSlotState::Faulted {
+                pid: report.pid,
+                handle,
+                epoch: report.epoch,
+                role,
+                domain,
+                domain_handle,
+                priority,
+                entry_endpoint,
+                info: notif,
+            },
+        );
+        reclaim_replaced_slot(prev, &mut self.domains, reclaimers);
 
         self.audit.push(TraceRecord::new(
             trace_event::PROCESS_FAULTED,
             TraceLevel::Error,
-            timestamp,
-            &[pid.get(), epoch.get(), fault_kind as u64, ip],
+            report.timestamp,
+            &[
+                report.pid.get(),
+                report.epoch.get(),
+                report.fault_kind as u64,
+                report.ip,
+            ],
         ));
 
         self.events.push(KernelEvent::Fault(notif))?;
         Ok(notif)
     }
 
-    /// Cleanly exit `(pid, epoch)` (`OpSelector::ProcessExit`), purging it from
-    /// scheduler queues, draining its [`CSpace`] via `reclaimer` (revoking all
-    /// `LeaseUntilReply` and linear grants), transitioning to
-    /// [`ProcessState::Exited`], and enqueuing [`KernelEvent::ProcessExited`].
-    pub fn exit_process<R: CapReclaimer>(
+    /// Cleanly exit `(pid, epoch)`, immediately dropping `LiveProcBody` and
+    /// enqueuing `KernelEvent::ProcessExited`.
+    pub fn exit_process_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
         exit_code: i32,
-        reclaimer: &mut R,
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
     ) -> Result<ProcessExit, IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if matches!(
-            entry.state,
-            ProcessState::Faulted | ProcessState::Exited | ProcessState::Destroyed
-        ) {
-            return Err(IpcError::InvalidStateTransition);
-        }
+        let (idx, handle, role, domain, domain_handle, priority, entry_endpoint) = {
+            let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            if matches!(
+                slot,
+                ProcessSlotState::Faulted { .. } | ProcessSlotState::Exited { .. }
+            ) {
+                return Err(IpcError::InvalidStateTransition);
+            }
+            (
+                idx,
+                slot.handle().unwrap(),
+                slot.role().unwrap(),
+                slot.domain().unwrap(),
+                slot.domain_handle().unwrap(),
+                slot.priority().unwrap(),
+                slot.entry_endpoint(),
+            )
+        };
 
-        self.run_queue.remove_slot(idx);
+        self.remove_internal_if_local(idx);
         self.endpoints.remove_waiter_by_pid(pid);
 
         let exit_ev = ProcessExit {
@@ -1969,13 +3572,21 @@ impl KernelRuntime {
             exit_code,
         };
 
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.cspace.drain_all(reclaimer);
-            entry_mut.state = ProcessState::Exited;
-            entry_mut.proactive_state0_pending = false;
-            entry_mut.delivered_msg = None;
-            entry_mut.exit_code = Some(exit_code);
-        }
+        let prev = core::mem::replace(
+            &mut self.processes.slots[idx],
+            ProcessSlotState::Exited {
+                pid,
+                handle,
+                epoch,
+                role,
+                domain,
+                domain_handle,
+                priority,
+                entry_endpoint,
+                exit_code,
+            },
+        );
+        reclaim_replaced_slot(prev, &mut self.domains, reclaimers);
 
         self.log_trace(
             trace_event::PROCESS_EXITED,
@@ -1987,75 +3598,111 @@ impl KernelRuntime {
         Ok(exit_ev)
     }
 
-    /// Tear down `(pid, epoch)`: immediately removes it from [`BitmapRunQueue`]
-    /// (O(1)) and any [`EndpointTable`] wait queue, drains its [`CSpace`] via
-    /// `reclaimer`, and marks it [`ProcessState::Destroyed`] (preserving its
-    /// epoch watermark so only a strictly newer epoch may reuse `pid`).
-    pub fn destroy_process<R: CapReclaimer>(
+    /// Tear down `(pid, epoch)`, dropping any live `LiveProcBody` / `ShellReserved`
+    /// `CSpace`, advancing the slot to `Empty { next_epoch: epoch + 1 }`.
+    pub fn destroy_process_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
-        reclaimer: &mut R,
-    ) -> Result<(), IpcError> {
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
+    ) -> Result<Epoch, IpcError> {
         let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
+        let next_epoch = epoch.checked_next().ok_or(IpcError::CapacityExceeded)?;
 
-        self.run_queue.remove_slot(idx);
+        self.remove_internal_if_local(idx);
         self.endpoints.remove_waiter_by_pid(pid);
 
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.cspace.drain_all(reclaimer);
-            entry_mut.exec = None;
-            entry_mut.resume = None;
-            entry_mut.entry_endpoint = None;
-            entry_mut.priority = Priority::DEFAULT;
-            entry_mut.proactive_state0_pending = false;
-            entry_mut.delivered_msg = None;
-            entry_mut.fault_reported = false;
-            entry_mut.last_fault = None;
-            entry_mut.exit_code = None;
-            entry_mut.state = ProcessState::Destroyed;
-        }
+        let prev = core::mem::replace(
+            &mut self.processes.slots[idx],
+            ProcessSlotState::Empty { next_epoch },
+        );
         self.processes.live_count -= 1;
+        reclaim_replaced_slot(prev, &mut self.domains, reclaimers);
 
         self.log_trace(
             trace_event::PROCESS_DESTROYED,
             TraceLevel::Info,
             &[pid.get(), epoch.get()],
         );
-        Ok(())
+        Ok(next_epoch)
     }
 
-    /// Deterministically drain every live process `CSpace` and close every open
-    /// endpoint mailbox via `reclaimer` so dropping [`KernelRuntime`] in tests
-    /// or clean shutdown never panics on an armed linear grant (`QA-004`).
-    pub fn drain_all_for_teardown<R: CapReclaimer>(&mut self, reclaimer: &mut R) {
-        for idx in 0..MAX_PROCESSES {
-            let live = match &self.processes.slots[idx] {
-                Some(entry) if entry.state.is_live() => Some((entry.pid, entry.epoch)),
-                _ => None,
+    /// Reset an already-drained [`KernelRuntime`] in-place with zero stack allocation
+    /// (preserves `external_runq`). Panics if any live process or open endpoint remains.
+    pub fn reset_empty_in_place(&mut self) {
+        assert_eq!(
+            self.processes.live_count, 0,
+            "KernelRuntime::reset_empty_in_place requires 0 live processes"
+        );
+        for slot in &mut self.processes.slots {
+            assert!(
+                !slot.is_live(),
+                "KernelRuntime::reset_empty_in_place found live slot"
+            );
+            *slot = ProcessSlotState::Empty {
+                next_epoch: Epoch::INITIAL,
             };
-            if let Some((pid, epoch)) = live {
-                let _ = self.destroy_process(pid, epoch, reclaimer);
+        }
+        while self.run_queue.dequeue().is_some() {}
+        self.endpoints.reset_empty_in_place();
+        self.domains.reset_in_place();
+        self.audit.clear();
+        while self.events.pop().is_some() {}
+        self.audit_tick = 0;
+    }
+
+    /// Deterministically drain every live process and close every open endpoint
+    /// so dropping [`KernelRuntime`] never panics on armed linear grants or
+    /// `OwnedIpcPayload::TierBBulk` frames (`QA-004`, `QA-013`).
+    pub fn drain_all_for_teardown_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
+        &mut self,
+        reclaimers: &mut KernelReclaimers<'_, R, MR>,
+    ) {
+        for idx in 0..MAX_PROCESSES {
+            if let (Some(pid), Some(epoch)) = (
+                self.processes.slots[idx].pid(),
+                self.processes.slots[idx].epoch(),
+            ) {
+                let _ = self.destroy_process_with(pid, epoch, reclaimers);
             }
         }
         for idx in 0..MAX_ENDPOINTS {
-            let open_id = match &self.endpoints.endpoints_raw()[idx] {
+            let open_id = match &self.endpoints.endpoints_raw()[idx].endpoint {
                 Some(ep) if ep.open => Some(ep.id),
                 _ => None,
             };
             if let Some(ep_id) = open_id {
-                let _ = self.close_endpoint(ep_id, reclaimer);
+                let _ = self.close_endpoint_with(ep_id, reclaimers.cap, reclaimers.frames);
             }
         }
     }
 
     // ── Bidirectional Cross-Table Invariant Auditor ──────────────────────────
 
-    /// Verify every structural, generational-handle, domain-liveness, and
-    /// bidirectional bijection invariant across `DomainTable`, `ProcessTable`,
-    /// `EndpointTable`, `BitmapRunQueue`, `KernelEventQueue`, and `AuditRing`.
     pub fn verify_invariants(&self) -> Result<(), InvariantError> {
-        // 1. AuditRing, KernelEventQueue, and BitmapRunQueue internal structure.
+        self.verify_invariants_with_runq(
+            |slot_idx| {
+                self.run_queue
+                    .nodes_raw()
+                    .get(slot_idx)
+                    .and_then(|n| n.map(|node| (node.epoch, node.priority)))
+            },
+            self.run_queue.len(),
+        )
+    }
+
+    /// Audit all cross-table invariants across single-root [`ProcessTable`],
+    /// [`EndpointTable`], [`DomainTable`], and either the internal `BitmapRunQueue`
+    /// or Ring-0's disjoint union of `PerCpu[c].local_runq`s (`QA-017` rule 1).
+    ///
+    /// `lookup_slot(slot_idx)` returns `Some((epoch, priority))` iff `slot_idx`
+    /// is queued in exactly one run queue; `total_queued` is the total number of
+    /// entries across all run queues.
+    pub fn verify_invariants_with_runq(
+        &self,
+        lookup_slot: impl Fn(usize) -> Option<(Epoch, Priority)>,
+        total_queued: usize,
+    ) -> Result<(), InvariantError> {
         if !self.audit.is_structurally_valid() {
             return Err(InvariantError::AuditRingCorrupt);
         }
@@ -2063,19 +3710,25 @@ impl KernelRuntime {
             return Err(InvariantError::EventQueueCorrupt);
         }
         self.run_queue.verify_invariants()?;
+        if self.external_runq && !self.run_queue.is_empty() {
+            return Err(InvariantError::RunQueueCountDrift);
+        }
 
-        // 2. EndpointTable uniqueness, handle/domain integrity, & closed cleanliness.
+        // 1. EndpointTable uniqueness, handle/domain integrity, bulk quota accounting.
         let ep_slots = self.endpoints.endpoints_raw();
         for (i, slot_i) in ep_slots.iter().enumerate() {
-            let Some(ep_i) = slot_i else {
+            let Some(ep_i) = &slot_i.endpoint else {
                 continue;
             };
             for slot_j in ep_slots.iter().skip(i + 1) {
-                if let Some(ep_j) = slot_j
+                if let Some(ep_j) = &slot_j.endpoint
                     && ep_i.id == ep_j.id
                 {
                     return Err(InvariantError::DuplicateEndpointId(ep_i.id));
                 }
+            }
+            if ep_i.count_queued_bulk_frames() != ep_i.bulk_frames_held() {
+                return Err(InvariantError::EndpointBulkFrameDrift(ep_i.id));
             }
             if ep_i.open {
                 if ep_i.handle.slot_index() != i || ep_i.handle.epoch() != ep_i.epoch {
@@ -2084,7 +3737,10 @@ impl KernelRuntime {
                 if !self.domains.is_live(ep_i.domain_handle) {
                     return Err(InvariantError::EndpointDomainNotLive(ep_i.id));
                 }
-            } else if !ep_i.is_mailbox_empty() || ep_i.waiter_count() != 0 {
+            } else if !ep_i.is_mailbox_empty()
+                || ep_i.waiter_count() != 0
+                || ep_i.bulk_frames_held() != 0
+            {
                 return Err(InvariantError::ClosedEndpointHasMessages(ep_i.id));
             }
             if !ep_i.is_mailbox_empty() && ep_i.waiter_count() > 0 {
@@ -2092,82 +3748,73 @@ impl KernelRuntime {
             }
         }
 
-        // 3. ProcessTable uniqueness, handle/domain integrity, live count, & metadata.
+        // 2. Single-root ProcessTable checks.
         let proc_slots = self.processes.slots_raw();
         let mut live_counted = 0usize;
-        let mut parked_processes = 0usize;
+        let mut parked_recv_processes = 0usize;
         let mut runnable_processes = 0usize;
 
-        for (i, slot_i) in proc_slots.iter().enumerate() {
-            let Some(p_i) = slot_i else {
-                continue;
-            };
-            if !p_i.state.is_live() {
-                if !p_i.cspace.is_empty() {
-                    return Err(InvariantError::InactiveProcessHasCaps(p_i.pid));
-                }
+        for (i, slot) in proc_slots.iter().enumerate() {
+            if !slot.is_live() {
                 continue;
             }
             live_counted += 1;
+            let pid = slot.pid().unwrap();
+            let handle = slot.handle().unwrap();
+            let epoch = slot.epoch().unwrap();
+            let dh = slot.domain_handle().unwrap();
 
-            if p_i.handle.slot_index() != i || p_i.handle.epoch() != p_i.epoch {
-                return Err(InvariantError::ProcessHandleMismatch(p_i.pid));
+            if pid.slot_index() != i || handle.slot_index() != i || handle.epoch() != epoch {
+                return Err(InvariantError::ProcessHandleMismatch(pid));
             }
-            if !self.domains.is_live(p_i.domain_handle) {
-                return Err(InvariantError::ProcessDomainNotLive(p_i.pid));
-            }
-
-            for slot_j in proc_slots.iter().skip(i + 1) {
-                if let Some(p_j) = slot_j
-                    && p_j.state.is_live()
-                    && p_i.pid == p_j.pid
-                {
-                    return Err(InvariantError::DuplicateLivePid(p_i.pid));
-                }
+            if !self.domains.is_live(dh) {
+                return Err(InvariantError::ProcessDomainNotLive(pid));
             }
 
-            match p_i.state {
-                ProcessState::ShellReserved => {
-                    if p_i.exec.is_some() || p_i.resume.is_some() {
-                        return Err(InvariantError::InvalidProcessMetadata(p_i.pid));
+            match slot {
+                ProcessSlotState::Empty { .. }
+                | ProcessSlotState::ShellReserved { .. }
+                | ProcessSlotState::Faulted { .. }
+                | ProcessSlotState::Exited { .. } => {}
+                ProcessSlotState::Live { body, phase } => match phase {
+                    LivePhase::QuiescentAwait { .. } => {
+                        if !matches!(
+                            (body.exec, body.resume),
+                            (ExecModel::Stackless { .. }, ResumeContext::Stackless { .. })
+                        ) {
+                            return Err(InvariantError::InvalidProcessMetadata(pid));
+                        }
                     }
-                }
-                ProcessState::QuiescentAwait => match (p_i.exec, p_i.resume) {
-                    (Some(ExecModel::Stackless { .. }), Some(ResumeContext::Stackless { .. })) => {}
-                    _ => return Err(InvariantError::InvalidProcessMetadata(p_i.pid)),
+                    LivePhase::ParkedRecv { .. } => {
+                        if !exec_matches_resume(body.exec, body.resume)
+                            || matches!(body.exec, ExecModel::Stackless { .. })
+                        {
+                            return Err(InvariantError::InvalidProcessMetadata(pid));
+                        }
+                        parked_recv_processes += 1;
+                    }
+                    LivePhase::ParkedWaitSet { wait_ep_mask, .. } => {
+                        if !exec_matches_resume(body.exec, body.resume)
+                            || matches!(body.exec, ExecModel::Stackless { .. })
+                            || *wait_ep_mask == 0
+                        {
+                            return Err(InvariantError::InvalidProcessMetadata(pid));
+                        }
+                    }
+                    LivePhase::Runnable => {
+                        if !exec_matches_resume(body.exec, body.resume) {
+                            return Err(InvariantError::InvalidProcessMetadata(pid));
+                        }
+                        runnable_processes += 1;
+                    }
+                    LivePhase::Constructed
+                    | LivePhase::Running { .. }
+                    | LivePhase::Suspended { .. } => {
+                        if !exec_matches_resume(body.exec, body.resume) {
+                            return Err(InvariantError::InvalidProcessMetadata(pid));
+                        }
+                    }
                 },
-                ProcessState::Constructed
-                | ProcessState::Runnable
-                | ProcessState::Running
-                | ProcessState::ParkedOnEndpoint(_)
-                | ProcessState::Suspended => match (p_i.exec, p_i.resume) {
-                    (Some(exec), Some(resume)) if exec_matches_resume(exec, resume) => {}
-                    _ => return Err(InvariantError::InvalidProcessMetadata(p_i.pid)),
-                },
-                ProcessState::Faulted => {
-                    if !p_i.fault_reported || p_i.last_fault.is_none() {
-                        return Err(InvariantError::FaultedProcessMissingRecord(p_i.pid));
-                    }
-                    if !p_i.cspace.is_empty() {
-                        return Err(InvariantError::InactiveProcessHasCaps(p_i.pid));
-                    }
-                }
-                ProcessState::Exited => {
-                    if p_i.exit_code.is_none() {
-                        return Err(InvariantError::InvalidProcessMetadata(p_i.pid));
-                    }
-                    if !p_i.cspace.is_empty() {
-                        return Err(InvariantError::InactiveProcessHasCaps(p_i.pid));
-                    }
-                }
-                ProcessState::Destroyed => {}
-            }
-
-            if matches!(p_i.state, ProcessState::ParkedOnEndpoint(_)) {
-                parked_processes += 1;
-            }
-            if p_i.state == ProcessState::Runnable {
-                runnable_processes += 1;
             }
         }
 
@@ -2175,7 +3822,7 @@ impl KernelRuntime {
             return Err(InvariantError::LiveProcessCountDrift);
         }
 
-        // 4. Endpoint waiter bijection: every active waiter <-> ParkedOnEndpoint(ep).
+        // 3. Endpoint waiter bijection: every active waiter <-> ParkedRecv.
         let waiter_slots = self.endpoints.waiters_raw();
         let mut active_waiters = 0usize;
         for (i, w_slot) in waiter_slots.iter().enumerate() {
@@ -2206,17 +3853,17 @@ impl KernelRuntime {
                 return Err(InvariantError::MailboxNonEmptyWithWaiters(w.endpoint));
             }
 
-            let proc_entry = self
+            let proc_slot = self
                 .processes
                 .get(w.pid)
                 .ok_or(InvariantError::WaiterProcessMissing(w.pid))?;
-            if proc_entry.epoch != w.epoch {
+            if proc_slot.epoch() != Some(w.epoch) {
                 return Err(InvariantError::WaiterEpochMismatch(w.pid));
             }
-            if proc_entry.state != ProcessState::ParkedOnEndpoint(w.endpoint) {
+            if proc_slot.summary_state() != ProcessState::ParkedOnEndpoint(w.endpoint) {
                 return Err(InvariantError::WaiterStateMismatch(w.pid));
             }
-            if proc_entry.priority != w.priority {
+            if proc_slot.priority() != Some(w.priority) {
                 return Err(InvariantError::WaiterPriorityMismatch(w.pid));
             }
         }
@@ -2225,7 +3872,7 @@ impl KernelRuntime {
             return Err(InvariantError::WaiterCountDrift);
         }
 
-        for ep in ep_slots.iter().flatten() {
+        for ep in ep_slots.iter().filter_map(|s| s.endpoint.as_ref()) {
             let actual = waiter_slots
                 .iter()
                 .flatten()
@@ -2236,64 +3883,73 @@ impl KernelRuntime {
             }
         }
 
-        for p in proc_slots.iter().flatten() {
-            if let ProcessState::ParkedOnEndpoint(ep) = p.state {
+        for slot in proc_slots {
+            if let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::ParkedRecv { recv },
+            } = slot
+            {
                 let matches = waiter_slots
                     .iter()
                     .flatten()
                     .filter(|w| {
-                        w.pid == p.pid
-                            && w.endpoint == ep
-                            && w.epoch == p.epoch
-                            && w.priority == p.priority
+                        w.pid == body.pid
+                            && w.endpoint == recv.ep_id
+                            && w.epoch == body.epoch
+                            && w.priority == body.priority
                     })
                     .count();
                 if matches != 1 {
-                    return Err(InvariantError::ParkedProcessMissingFromWaitQueue(p.pid));
+                    return Err(InvariantError::ParkedProcessMissingFromWaitQueue(body.pid));
                 }
             }
         }
-        if parked_processes != active_waiters {
+        if parked_recv_processes != active_waiters {
             return Err(InvariantError::WaiterCountDrift);
         }
 
-        // 5. BitmapRunQueue bijection: every queued node[slot] <-> live Runnable
-        //    ProcessTable[slot] with matching priority.
-        let rq_nodes = self.run_queue.nodes_raw();
+        // 4. BitmapRunQueue bijection: queued node[slot] <-> Runnable.
         let mut active_rq = 0usize;
-        for (slot_idx, node_slot) in rq_nodes.iter().enumerate() {
-            let Some(node) = node_slot else {
+        for (slot_idx, proc_slot) in proc_slots.iter().enumerate() {
+            let Some((_q_epoch, q_prio)) = lookup_slot(slot_idx) else {
                 continue;
             };
             active_rq += 1;
 
-            let proc_entry = proc_slots[slot_idx]
-                .as_ref()
-                .filter(|p| p.state.is_live())
-                .ok_or(InvariantError::RunQueueSlotMissing(slot_idx))?;
-            if proc_entry.state != ProcessState::Runnable {
-                return Err(InvariantError::RunQueueStateMismatch(proc_entry.pid));
+            if !proc_slot.is_live() {
+                return Err(InvariantError::RunQueueSlotMissing(slot_idx));
             }
-            if proc_entry.priority != node.priority {
-                return Err(InvariantError::RunQueuePriorityMismatch(proc_entry.pid));
+            let pid = proc_slot.pid().unwrap();
+            if !matches!(
+                proc_slot,
+                ProcessSlotState::Live {
+                    phase: LivePhase::Runnable,
+                    ..
+                }
+            ) {
+                return Err(InvariantError::RunQueueStateMismatch(pid));
+            }
+            if proc_slot.priority() != Some(q_prio) {
+                return Err(InvariantError::RunQueuePriorityMismatch(pid));
             }
         }
 
-        if active_rq != self.run_queue.len() {
+        if active_rq != total_queued {
             return Err(InvariantError::RunQueueCountDrift);
         }
 
         for (slot_idx, proc_slot) in proc_slots.iter().enumerate() {
-            let Some(p) = proc_slot else {
-                continue;
-            };
-            if p.state == ProcessState::Runnable {
+            if let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Runnable,
+            } = proc_slot
+            {
                 let matched = matches!(
-                    rq_nodes[slot_idx],
-                    Some(node) if node.priority == p.priority
+                    lookup_slot(slot_idx),
+                    Some((_, prio)) if prio == body.priority
                 );
                 if !matched {
-                    return Err(InvariantError::RunnableProcessMissingFromRunQueue(p.pid));
+                    return Err(InvariantError::RunnableProcessMissingFromRunQueue(body.pid));
                 }
             }
         }
@@ -2306,38 +3962,100 @@ impl KernelRuntime {
 
     // ── Internal Helpers ─────────────────────────────────────────────────────
 
-    fn requeue_from_state(
-        &mut self,
-        pid: ProcessId,
-        epoch: Epoch,
-        expected: ProcessState,
-        event_id: u32,
-        level: TraceLevel,
-    ) -> Result<(), IpcError> {
-        let (idx, entry) = self.processes.find_live_checked(pid, epoch)?;
-        if entry.state != expected {
+    fn validate_running_sender(
+        &self,
+        sender_pid: ProcessId,
+        sender_epoch: Epoch,
+        slot: CapSlot,
+    ) -> Result<(usize, DomainId, usize, EndpointHandle, EndpointId, DomainHandle), IpcError> {
+        let (sender_idx, proc_slot) = self.processes.find_live_checked(sender_pid, sender_epoch)?;
+        let ProcessSlotState::Live {
+            body,
+            phase: LivePhase::Running { .. },
+        } = proc_slot
+        else {
             return Err(IpcError::InvalidStateTransition);
-        }
-        let priority = entry.priority;
-        self.run_queue.enqueue(idx, priority)?;
-        if let Some(entry_mut) = &mut self.processes.slots[idx] {
-            entry_mut.state = ProcessState::Runnable;
-        }
-        self.log_trace(event_id, level, &[pid.get(), epoch.get()]);
-        Ok(())
+        };
+        let (ep_idx, ep_handle, ep_id, expected_dst_domain) =
+            self.endpoints.validate_endpoint_cap(
+                &self.domains,
+                &body.cspace,
+                body.domain_handle,
+                slot,
+                EpRights::Send,
+            )?;
+        Ok((
+            sender_idx,
+            body.domain,
+            ep_idx,
+            ep_handle,
+            ep_id,
+            expected_dst_domain,
+        ))
     }
 
-    fn wake_evicted_waiters(&mut self, evicted: &EvictedWaiters) {
+    fn wake_waitset_for_endpoint(&mut self, ep_handle: EndpointHandle, out: &mut WokenWaiters) {
+        for idx in 0..MAX_PROCESSES {
+            if let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] {
+                let matched = match phase {
+                    LivePhase::ParkedWaitSet { wait_ep_mask, .. } => {
+                        let m = compute_matching_slot_mask(&body.cspace, *wait_ep_mask, ep_handle);
+                        if m != 0 { Some((m, false)) } else { None }
+                    }
+                    LivePhase::QuiescentAwait { wait_ep_mask } if *wait_ep_mask != 0 => {
+                        let m = compute_matching_slot_mask(&body.cspace, *wait_ep_mask, ep_handle);
+                        if m != 0 { Some((m, true)) } else { None }
+                    }
+                    _ => None,
+                };
+
+                if let Some((ready_mask, is_quiescent)) = matched {
+                    let pid = body.pid;
+                    let epoch = body.epoch;
+                    let priority = body.priority;
+                    let reason = if is_quiescent {
+                        WakeReason::QuiescentReady { ready_mask }
+                    } else {
+                        WakeReason::EndpointWaitReady { ready_mask }
+                    };
+                    body.wake_result = Some(reason);
+                    *phase = LivePhase::Runnable;
+                    let res = self.enqueue_internal_if_local(idx, epoch, priority);
+                    assert!(res.is_ok(), "woken waitset process must not already be queued");
+                    out.push(WokenProcess {
+                        pid,
+                        epoch,
+                        priority,
+                        reason,
+                    });
+                    self.log_trace(
+                        trace_event::PROCESS_WAITSET_WOKEN,
+                        TraceLevel::Trace,
+                        &[pid.get(), epoch.get(), ready_mask],
+                    );
+                }
+            }
+        }
+    }
+
+    fn wake_evicted_recv_waiters(&mut self, evicted: &EvictedWaiters, out: &mut WokenWaiters) {
         for (pid, epoch) in evicted.iter() {
             if let Some(idx) = self.processes.find_live_idx(pid)
-                && let Some(entry_mut) = &mut self.processes.slots[idx]
-                && entry_mut.epoch == epoch
-                && matches!(entry_mut.state, ProcessState::ParkedOnEndpoint(_))
+                && let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx]
+                && body.epoch == epoch
+                && matches!(phase, LivePhase::ParkedRecv { .. })
             {
-                let priority = entry_mut.priority;
-                entry_mut.state = ProcessState::Runnable;
-                let res = self.run_queue.enqueue(idx, priority);
+                let priority = body.priority;
+                body.wake_result = Some(WakeReason::RecvEndpointClosed);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, priority);
                 assert!(res.is_ok(), "evicted waiter slot must not already be queued");
+                out.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority,
+                    reason: WakeReason::RecvEndpointClosed,
+                });
             }
         }
     }
@@ -2347,6 +4065,645 @@ impl KernelRuntime {
         self.audit
             .push(TraceRecord::new(event_id, level, self.audit_tick, args));
     }
+}
+
+/// Convenience wrappers for `KernelRuntime<(), ()>` (unit tests and memory-less runtimes).
+impl KernelRuntime<(), ()> {
+    pub fn commit_constructed<R: CapReclaimer>(
+        &mut self,
+        spec: CommitConstructedSpec<'_, (), ()>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
+        reclaimer: &mut R,
+    ) -> Result<(), IpcError> {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.commit_constructed_with(spec, resolve_grant, &mut reclaimers)
+    }
+
+    pub fn close_endpoint<R: CapReclaimer>(
+        &mut self,
+        id: EndpointId,
+        reclaimer: &mut R,
+    ) -> Result<(EvictedWaiters, WokenWaiters), IpcError> {
+        self.close_endpoint_with(id, reclaimer, None)
+    }
+
+    pub fn teardown_domain_endpoints<R: CapReclaimer>(
+        &mut self,
+        domain: DomainHandle,
+        reclaimer: &mut R,
+    ) -> (EvictedWaiters, WokenWaiters) {
+        self.teardown_domain_endpoints_with(domain, reclaimer, None)
+    }
+
+    pub fn revoke_domain_subtree<R: CapReclaimer>(
+        &mut self,
+        root: DomainHandle,
+        revoked_out: &mut [Option<DomainHandle>; MAX_DOMAINS],
+        reclaimer: &mut R,
+    ) -> Result<(usize, WokenWaiters), IpcError> {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.revoke_domain_subtree_with(root, revoked_out, &mut reclaimers)
+    }
+
+    pub fn report_fault<R: CapReclaimer>(
+        &mut self,
+        report: FaultReport,
+        reclaimer: &mut R,
+    ) -> Result<FaultNotification, IpcError> {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.report_fault_with(report, &mut reclaimers)
+    }
+
+    pub fn exit_process<R: CapReclaimer>(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        exit_code: i32,
+        reclaimer: &mut R,
+    ) -> Result<ProcessExit, IpcError> {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.exit_process_with(pid, epoch, exit_code, &mut reclaimers)
+    }
+
+    pub fn destroy_process<R: CapReclaimer>(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        reclaimer: &mut R,
+    ) -> Result<Epoch, IpcError> {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.destroy_process_with(pid, epoch, &mut reclaimers)
+    }
+
+    pub fn drain_all_for_teardown<R: CapReclaimer>(&mut self, reclaimer: &mut R) {
+        let mut mem_rec = NoopMemReclaimer;
+        let mut reclaimers = KernelReclaimers {
+            cap: reclaimer,
+            mem: &mut mem_rec,
+            frames: None,
+        };
+        self.drain_all_for_teardown_with(&mut reclaimers);
+    }
+}
+
+/// Request parameters for single-root [`KernelRuntime::send_user_va_message`]
+/// (`QA-010`, `QA-013`).
+#[derive(Copy, Clone, Debug)]
+pub struct UserVaSendRequest {
+    pub slot: CapSlot,
+    pub tag: u32,
+    pub src_va: VirtAddr,
+    pub src_len: usize,
+    pub cap_transfer: Option<CapTransfer>,
+    pub core: usize,
+}
+
+/// Request parameters for single-root [`KernelRuntime::park_on_recv_user_va`]
+/// (`QA-010`, `QA-013`).
+#[derive(Copy, Clone, Debug)]
+pub struct UserVaRecvRequest {
+    pub slot: CapSlot,
+    pub mode: RecvMode,
+    pub dst_va: VirtAddr,
+    pub dst_cap: usize,
+    pub meta_va: VirtAddr,
+}
+
+/// Result of single-root [`KernelRuntime::park_on_recv_user_va`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum UserRecvOutcome {
+    /// Queued message copied into caller's `dst_va` + 40-byte `RecvMeta`
+    /// written to `meta_va` (with any `TierBBulk` frames disarmed & freed).
+    Delivered(RecvMeta),
+    /// Head message exceeded `dst_cap`; intact message + `InFlightCapTransfer`
+    /// remain at queue head and required `len` was written to `meta_va`.
+    CapacityExceeded(RecvMeta),
+    /// Mailbox empty and `RecvMode::NonBlocking` requested.
+    WouldBlock,
+    /// Mailbox empty and `RecvMode::Blocking` transitioned caller to `ParkedRecv`.
+    Parked,
+}
+
+/// Bundled services for single-root user-VA Two-Tier IPC (`QA-010`).
+pub struct UserIpcServices<'a, M: PageMapper, R: CapReclaimer> {
+    pub mapper: &'a mut M,
+    pub frame_alloc: &'a FrameAllocator,
+    pub reclaimer: &'a mut R,
+}
+
+impl<R, Ctx> KernelRuntime<ProcessMemory<R>, Ctx> {
+    /// Single-root zero-allocation, zero-`CR3`-switch Two-Tier IPC send
+    /// validating `req.src_va..req.src_va + req.src_len` directly against the
+    /// sender's in-slot [`ProcessMemory`] (`QA-013`).
+    pub fn send_user_va_message<M: PageMapper<PublishedRoot = R>, RC: CapReclaimer>(
+        &mut self,
+        sender_pid: ProcessId,
+        sender_epoch: Epoch,
+        req: UserVaSendRequest,
+        svc: UserIpcServices<'_, M, RC>,
+    ) -> Result<(SendOutcome, WokenWaiters), IpcError> {
+        let UserVaSendRequest {
+            slot,
+            tag,
+            src_va,
+            src_len,
+            cap_transfer,
+            core,
+        } = req;
+        let UserIpcServices {
+            mapper,
+            frame_alloc,
+            reclaimer,
+        } = svc;
+        if src_len > MAX_BULK_BYTES {
+            return Err(IpcError::MessageTooLarge);
+        }
+
+        let (sender_idx, sender_domain_id, ep_idx, ep_handle, ep_id, expected_dst_domain) =
+            self.validate_running_sender(sender_pid, sender_epoch, slot)?;
+
+        let mut woken = WokenWaiters::new();
+        let tier_flag = if src_len <= MAX_MSG_BYTES {
+            halos_abi::RecvFlags::TIER_A_INLINE
+        } else {
+            halos_abi::RecvFlags::TIER_B_BULK
+        };
+
+        // Case 1: A `ParkedRecv` waiter exists on `ep_id`.
+        if let Some((waiter_q_idx, waiter)) = self.endpoints.peek_best_waiter(ep_id) {
+            let waiter_proc_idx = self
+                .processes
+                .find_live_idx(waiter.pid)
+                .ok_or(IpcError::ProcessNotFound)?;
+            let recv_desc = *self.processes.slots[waiter_proc_idx]
+                .parked_recv()
+                .ok_or(IpcError::InvalidStateTransition)?;
+
+            if recv_desc.dst_cap >= src_len {
+                let mut meta = RecvMeta {
+                    sender_pid,
+                    sender_domain: sender_domain_id,
+                    sender_epoch,
+                    tag,
+                    len: src_len as u32,
+                    flags: tier_flag,
+                    leased_cap_slot: RECV_NO_LEASED_SLOT,
+                };
+                {
+                    let (sender_slot, waiter_slot) =
+                        self.processes.split_two_mut(sender_idx, waiter_proc_idx)?;
+                    let sender_body = sender_slot
+                        .body_mut()
+                        .ok_or(IpcError::ProcessNotFound)?;
+                    let src_payload =
+                        sender_body.mem.validate_user_read(mapper, src_va, src_len)?;
+                    if let Some(xfer) = cap_transfer {
+                        let is_lease =
+                            matches!(xfer.mode, CapTransferMode::LeaseUntilReply { .. });
+                        let w_dom = waiter_slot.domain_handle().unwrap();
+                        let w_cs = waiter_slot.cspace_mut().unwrap();
+                        let installed = transfer_cap(
+                            &mut sender_body.cspace,
+                            w_cs,
+                            &self.domains,
+                            w_dom,
+                            xfer,
+                            reclaimer,
+                        )?;
+                        meta.leased_cap_slot = installed.0;
+                        if is_lease {
+                            meta.flags =
+                                meta.flags.union(halos_abi::RecvFlags::LEASE_ATTACHED);
+                        }
+                    }
+                    if let Some(dst_payload) = recv_desc.dst_payload {
+                        copy_user_to_user(mapper, &src_payload, &dst_payload)?;
+                    }
+                    if let Some(dst_meta) = recv_desc.dst_meta {
+                        let mut wire = [0u8; RECV_META_WIRE_SIZE];
+                        let _ = meta.encode_to_slice(&mut wire);
+                        dst_meta.copy_from_slice(mapper, &wire)?;
+                    }
+                }
+
+                let _ = self.endpoints.take_waiter_at(ep_idx, waiter_q_idx);
+                let ProcessSlotState::Live {
+                    body: w_body,
+                    phase: w_phase,
+                } = &mut self.processes.slots[waiter_proc_idx]
+                else {
+                    unreachable!("ParkedRecv holds LiveProcBody");
+                };
+                let w_prio = w_body.priority;
+                let reason = WakeReason::RecvDelivered {
+                    bytes_len: src_len as u32,
+                };
+                w_body.wake_result = Some(reason);
+                *w_phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(waiter_proc_idx, waiter.epoch, w_prio);
+                assert!(res.is_ok(), "woken direct waiter must not already be queued");
+                woken.push(WokenProcess {
+                    pid: waiter.pid,
+                    epoch: waiter.epoch,
+                    priority: w_prio,
+                    reason,
+                });
+
+                if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+                    s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
+                }
+                self.log_trace(
+                    trace_event::PROCESS_WOKEN,
+                    TraceLevel::Trace,
+                    &[
+                        sender_pid.get(),
+                        waiter.pid.get(),
+                        waiter.epoch.get(),
+                        tag as u64,
+                    ],
+                );
+                return Ok((
+                    SendOutcome::DeliveredToWaiter {
+                        woken_pid: waiter.pid,
+                        woken_epoch: waiter.epoch,
+                        bytes_len: src_len as u32,
+                        msg: None,
+                    },
+                    woken,
+                ));
+            }
+
+            // Undersized `ParkedRecv`: validate sender slice & mailbox capacity BEFORE staging!
+            let needed_bulk = if src_len <= MAX_MSG_BYTES {
+                0
+            } else {
+                src_len.div_ceil(halos_abi::FRAME_SIZE) as u32
+            };
+            let (owned_payload, staged_xfer) = {
+                let sender_body = self.processes.slots[sender_idx]
+                    .body_mut()
+                    .ok_or(IpcError::ProcessNotFound)?;
+                let src_payload = sender_body.mem.validate_user_read(mapper, src_va, src_len)?;
+                self.endpoints.check_enqueue_capacity(ep_idx, needed_bulk)?;
+                let payload =
+                    stage_payload_from_user_slice(mapper, frame_alloc, core, &src_payload)?;
+                let xfer = match cap_transfer {
+                    Some(x) => match InFlightCapTransfer::stage(
+                        &mut sender_body.cspace,
+                        &self.domains,
+                        Some(expected_dst_domain),
+                        x,
+                        reclaimer,
+                    ) {
+                        Ok(s) => Some(s),
+                        Err(err) => {
+                            payload.reclaim(Some(frame_alloc));
+                            return Err(IpcError::Cap(err));
+                        }
+                    },
+                    None => None,
+                };
+                (payload, xfer)
+            };
+
+            let msg = IpcMessage::from_owned(
+                sender_pid,
+                sender_domain_id,
+                sender_epoch,
+                tag,
+                owned_payload,
+            );
+            if let Some(dst_meta) = recv_desc.dst_meta {
+                let mut wire = [0u8; RECV_META_WIRE_SIZE];
+                let _ = msg.meta.encode_to_slice(&mut wire);
+                let _ = dst_meta.copy_from_slice(mapper, &wire);
+            }
+
+            let _ = self.endpoints.take_waiter_at(ep_idx, waiter_q_idx);
+            let ProcessSlotState::Live {
+                body: w_body,
+                phase: w_phase,
+            } = &mut self.processes.slots[waiter_proc_idx]
+            else {
+                unreachable!("ParkedRecv holds LiveProcBody");
+            };
+            let w_prio = w_body.priority;
+            let reason = WakeReason::RecvCapacityExceeded {
+                required_len: src_len as u32,
+            };
+            w_body.wake_result = Some(reason);
+            *w_phase = LivePhase::Runnable;
+            let res = self.enqueue_internal_if_local(waiter_proc_idx, waiter.epoch, w_prio);
+            assert!(
+                res.is_ok(),
+                "woken undersized waiter must not already be queued"
+            );
+            woken.push(WokenProcess {
+                pid: waiter.pid,
+                epoch: waiter.epoch,
+                priority: w_prio,
+                reason,
+            });
+
+            let queued_len = self.endpoints.enqueue_at(
+                ep_idx,
+                msg,
+                staged_xfer,
+                reclaimer,
+                Some(frame_alloc),
+            )?;
+            if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+                s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
+            }
+            self.wake_waitset_for_endpoint(ep_handle, &mut woken);
+            return Ok((SendOutcome::Enqueued { queued_len }, woken));
+        }
+
+        // Case 2: No `ParkedRecv` waiter — validate sender slice & stage into mailbox.
+        let needed_bulk = if src_len <= MAX_MSG_BYTES {
+            0
+        } else {
+            src_len.div_ceil(halos_abi::FRAME_SIZE) as u32
+        };
+        let (owned_payload, staged_xfer) = {
+            let sender_body = self.processes.slots[sender_idx]
+                .body_mut()
+                .ok_or(IpcError::ProcessNotFound)?;
+            let src_payload = sender_body.mem.validate_user_read(mapper, src_va, src_len)?;
+            self.endpoints.check_enqueue_capacity(ep_idx, needed_bulk)?;
+            let payload = stage_payload_from_user_slice(mapper, frame_alloc, core, &src_payload)?;
+            let xfer = match cap_transfer {
+                Some(x) => match InFlightCapTransfer::stage(
+                    &mut sender_body.cspace,
+                    &self.domains,
+                    Some(expected_dst_domain),
+                    x,
+                    reclaimer,
+                ) {
+                    Ok(s) => Some(s),
+                    Err(err) => {
+                        payload.reclaim(Some(frame_alloc));
+                        return Err(IpcError::Cap(err));
+                    }
+                },
+                None => None,
+            };
+            (payload, xfer)
+        };
+
+        let msg = IpcMessage::from_owned(
+            sender_pid,
+            sender_domain_id,
+            sender_epoch,
+            tag,
+            owned_payload,
+        );
+        let queued_len =
+            self.endpoints
+                .enqueue_at(ep_idx, msg, staged_xfer, reclaimer, Some(frame_alloc))?;
+
+        if let Some(s_cs) = self.processes.slots[sender_idx].cspace_mut() {
+            s_cs.revoke_leases_for_endpoint(ep_handle, reclaimer);
+        }
+        self.wake_waitset_for_endpoint(ep_handle, &mut woken);
+
+        self.log_trace(
+            trace_event::MESSAGE_ENQUEUED,
+            TraceLevel::Trace,
+            &[
+                sender_pid.get(),
+                sender_epoch.get(),
+                tag as u64,
+                queued_len as u64,
+            ],
+        );
+        Ok((SendOutcome::Enqueued { queued_len }, woken))
+    }
+
+    /// Single-root `EndpointRecv` validating `(dst_va, dst_cap)` and `meta_va`
+    /// atomically against the caller's in-slot [`ProcessMemory`] (`QA-013`).
+    pub fn park_on_recv_user_va<M: PageMapper<PublishedRoot = R>, RC: CapReclaimer>(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        req: UserVaRecvRequest,
+        svc: UserIpcServices<'_, M, RC>,
+    ) -> Result<UserRecvOutcome, IpcError> {
+        let UserIpcServices {
+            mapper,
+            frame_alloc,
+            reclaimer,
+        } = svc;
+        let (idx, _) = self.processes.find_live_checked(pid, epoch)?;
+        let (ep_handle, ep_id, parked_pair) = {
+            let ProcessSlotState::Live {
+                body,
+                phase: LivePhase::Running { .. },
+            } = &mut self.processes.slots[idx]
+            else {
+                return Err(IpcError::InvalidStateTransition);
+            };
+            if matches!(body.exec, ExecModel::Stackless { .. }) && req.mode == RecvMode::Blocking {
+                return Err(IpcError::InvalidStateTransition);
+            }
+            let (dst_slice, meta_slice) = body.mem.validate_user_write_pair(
+                mapper,
+                (req.dst_va, req.dst_cap),
+                (req.meta_va, RECV_META_WIRE_SIZE),
+            )?;
+            let caller = IpcCaller {
+                cspace: &mut body.cspace,
+                domain_id: body.domain,
+                domain_handle: body.domain_handle,
+                pid,
+                epoch,
+                priority: body.priority,
+            };
+            let (ep_handle, ep_id, outcome) = self.endpoints.recv_with_endpoint(
+                &self.domains,
+                caller,
+                crate::endpoint::RecvRequest {
+                    slot: req.slot,
+                    mode: req.mode,
+                    dst_cap: req.dst_cap,
+                },
+                reclaimer,
+                Some(frame_alloc),
+            )?;
+            match outcome {
+                RecvOutcome::Message(msg) => {
+                    let meta = msg.meta;
+                    let copy_res = msg.payload.copy_to_user_slice(mapper, &dst_slice);
+                    msg.payload.reclaim(Some(frame_alloc));
+                    let _ = copy_res?;
+                    let mut wire = [0u8; RECV_META_WIRE_SIZE];
+                    let _ = meta.encode_to_slice(&mut wire);
+                    let _ = meta_slice.copy_from_slice(mapper, &wire)?;
+                    return Ok(UserRecvOutcome::Delivered(meta));
+                }
+                RecvOutcome::CapacityExceeded(meta) => {
+                    let mut wire = [0u8; RECV_META_WIRE_SIZE];
+                    let _ = meta.encode_to_slice(&mut wire);
+                    let _ = meta_slice.copy_from_slice(mapper, &wire)?;
+                    return Ok(UserRecvOutcome::CapacityExceeded(meta));
+                }
+                RecvOutcome::WouldBlock => {
+                    return Ok(UserRecvOutcome::WouldBlock);
+                }
+                RecvOutcome::Parked => (
+                    ep_handle,
+                    ep_id,
+                    (dst_slice.into_parked(), meta_slice.into_parked()),
+                ),
+            }
+        };
+
+        let pending_teardown = matches!(
+            &self.processes.slots[idx],
+            ProcessSlotState::Live { body, .. } if body.pending_teardown
+        );
+        if pending_teardown {
+            self.endpoints.remove_waiter_by_pid(pid);
+            let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                unreachable!("Running slot holds LiveProcBody");
+            };
+            body.enqueued_core = None;
+            *phase = LivePhase::Suspended {
+                was_quiescent: false,
+            };
+            return Ok(UserRecvOutcome::Parked);
+        }
+        let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx] else {
+            unreachable!("Running slot holds LiveProcBody");
+        };
+        *phase = LivePhase::ParkedRecv {
+            recv: ParkedRecvDesc {
+                ep: ep_handle,
+                ep_id,
+                cap_slot: req.slot,
+                dst_cap: req.dst_cap,
+                dst_payload: Some(parked_pair.0),
+                dst_meta: Some(parked_pair.1),
+            },
+        };
+        self.log_trace(
+            trace_event::PROCESS_PARKED,
+            TraceLevel::Trace,
+            &[pid.get(), epoch.get(), ep_id.get(), req.slot.0 as u64],
+        );
+        Ok(UserRecvOutcome::Parked)
+    }
+}
+
+#[inline(never)]
+fn reclaim_replaced_slot<Mem, Ctx, R: CapReclaimer, MR: MemReclaimer<Mem>>(
+    slot: ProcessSlotState<Mem, Ctx>,
+    domains: &mut DomainTable,
+    reclaimers: &mut KernelReclaimers<'_, R, MR>,
+) {
+    match slot {
+        ProcessSlotState::ShellReserved { mut cspace, .. } => {
+            cspace.drain_all(reclaimers.cap);
+        }
+        ProcessSlotState::Live { body, .. } => {
+            let LiveProcBody {
+                mut cspace,
+                mem,
+                mut delivered_msg,
+                ..
+            } = body;
+            cspace.drain_all(reclaimers.cap);
+            if let Some(msg) = delivered_msg.take() {
+                msg.reclaim(reclaimers.frames);
+            }
+            reclaimers.mem.reclaim_mem(mem, domains);
+        }
+        ProcessSlotState::Empty { .. }
+        | ProcessSlotState::Faulted { .. }
+        | ProcessSlotState::Exited { .. } => {}
+    }
+}
+
+fn stage_payload_from_user_slice<M: PageMapper>(
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    core: usize,
+    src: &halos_mem::ValidatedUserSlice<'_>,
+) -> Result<OwnedIpcPayload, IpcError> {
+    let len = src.len();
+    if len <= MAX_MSG_BYTES {
+        let mut buf = [0u8; MAX_MSG_BYTES];
+        if len > 0 {
+            let _ = src.copy_to_slice(mapper, &mut buf[..len])?;
+        }
+        OwnedIpcPayload::new_inline(&buf[..len])
+    } else {
+        OwnedIpcPayload::stage_bulk_from_slice(frame_alloc, core, mapper, src)
+    }
+}
+
+fn compute_matching_slot_mask(
+    cspace: &CSpace,
+    wait_ep_mask: u64,
+    target_ep: EndpointHandle,
+) -> u64 {
+    let mut ready = 0u64;
+    let mut rem = wait_ep_mask;
+    while rem != 0 {
+        let s = rem.trailing_zeros();
+        rem &= rem - 1;
+        if let Ok(entry) = cspace.get_raw(CapSlot(s))
+            && let KernelCap::Endpoint { ep, .. } = entry.cap
+            && ep == target_ep
+        {
+            ready |= 1u64 << s;
+        }
+    }
+    ready
+}
+
+fn compute_revoked_grant_slot_mask(
+    domains: &DomainTable,
+    cspace: &CSpace,
+    wait_ep_mask: u64,
+) -> u64 {
+    let mut revoked = 0u64;
+    let mut rem = wait_ep_mask;
+    while rem != 0 {
+        let s = rem.trailing_zeros();
+        rem &= rem - 1;
+        if let Ok(entry) = cspace.get_raw(CapSlot(s))
+            && !domains.is_live(entry.grant_domain)
+        {
+            revoked |= 1u64 << s;
+        }
+    }
+    revoked
 }
 
 #[inline]

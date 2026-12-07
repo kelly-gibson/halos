@@ -250,7 +250,7 @@ for f in da_files:
         if da_pat.search(code):
             failures.append(f"{f.relative_to(root)}:{lineno}: forbidden debug_assert! (must be unconditional assert!): {code.strip()}")
 
-# 6c. Zero legacy v0.5.0 symbols across ALL Rust roots (crates, src, services, apps, tools)
+# 6c. Zero legacy v0.5.0 / pre-M2 single-core & global-scratch symbols across ALL Rust roots
 legacy_symbols = [
     r"Capability\s*\(\s*u128\s*\)",
     r"\bcompute_mac24\b",
@@ -272,13 +272,72 @@ legacy_symbols = [
     r"\.low32\s*\(",
     r"\bfull_epoch\b",
     r"\brebind_authority_class_epoch\b",
+    # M2 Wave 2a + Wave 2b deleted single-core/uaccess/global-scratch/legacy-table symbols:
+    r"\bLiveKernelSession\b",
+    r"\bSyscallSessionOps\b",
+    r"\bACTIVE_LIVE_SESSION\b",
+    r"\bARMED_CTX\b",
+    r"\bActivePreemptSession\b",
+    r"\bActiveLiveSlice\b",
+    r"\b_halos_uaccess_copy\b",
+    r"\bSYSCALL_WIRE_SCRATCH\b",
+    r"\bSYSCALL_MANIFEST_SCRATCH\b",
+    r"\bSYSCALL_STAGING_SCRATCH\b",
+    r"\bSYSCALL_SNAP_SCRATCH\b",
+    r"\bSYSCALL_SNAP_WIRE\b",
+    r"\bSYSCALL_FRAME_SCRATCH\b",
+    r"\bDRAIN_WIRE_SCRATCH\b",
+    r"\bBulkTransferPool\b",
+    r"\bProcessMemoryTable\b",
+    r"\bstackless_poll_stacks\b",
+    r"\bINIT_PROC_CTXS\b",
 ]
 legacy_pat = re.compile("|".join(legacy_symbols))
 for f in iter_rs(all_rust_roots):
     for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
         m = legacy_pat.search(code)
         if m:
-            failures.append(f"{f.relative_to(root)}:{lineno}: legacy v0.5.0 symbol '{m.group(0)}': {code.strip()}")
+            failures.append(f"{f.relative_to(root)}:{lineno}: banned legacy symbol '{m.group(0)}': {code.strip()}")
+
+# 6d. Zero `transmute` in non-comment code across ALL of src/ and crates/*/src/ (`SIMPLIFY-3`)
+transmute_pat = re.compile(r"\btransmute\b")
+transmute_roots = [root / "src"] + sorted((root / "crates").glob("*/src"))
+for base in transmute_roots:
+    if not base.exists():
+        continue
+    for f in sorted(base.rglob("*.rs")):
+        if "target" in f.parts:
+            continue
+        for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+            if transmute_pat.search(code):
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden transmute: {code.strip()}")
+
+# 6d-bis. Zero `syscall_yield` busy-spin loops in Reactor services (`MUST-FIX-1` / `SIMPLIFY-3`)
+yield_pat = re.compile(r"\bsyscall_yield\b")
+for svc_dir in ("services/sentinel-logic/src", "services/trace-svc/src"):
+    for f in iter_rs((svc_dir,)):
+        for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+            if yield_pat.search(code):
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden syscall_yield in Reactor service: {code.strip()}")
+
+# 6e. Live non-test reachability of M2 SMP & typestate primitives in Ring-0 kernel src/ (excl. kernel_tests.rs)
+nontest_src_code = "\n".join(
+    code
+    for f in iter_rs(("src",))
+    if f.name != "kernel_tests.rs"
+    for _, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
+)
+required_m2_live = [
+    ("PerCpu", re.compile(r"\bPerCpu\b")),
+    ("X86StagingRoot", re.compile(r"\bX86StagingRoot\b")),
+    ("X86PublishedRoot", re.compile(r"\bX86PublishedRoot\b")),
+    ("ValidatedUserSlice", re.compile(r"\bValidatedUserSlice\b")),
+    ("ap_join_smp_scheduler", re.compile(r"\bap_join_smp_scheduler\b")),
+    (".steal()", re.compile(r"\.steal\s*\(")),
+]
+for label, pat in required_m2_live:
+    if not pat.search(nontest_src_code):
+        failures.append(f"src/ (non-test): missing required live M2 symbol '{label}'")
 
 if failures:
     print("FAIL: mechanical v0.6.0 hygiene gate violations:", file=sys.stderr)
@@ -286,7 +345,7 @@ if failures:
         print(f"  {item}", file=sys.stderr)
     sys.exit(1)
 
-print("  [OK] 0 forbidden lints (too_many_arguments/mut_from_ref), 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy v0.5.0 symbols")
+print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2-deleted symbols, 0 transmute in src/+crates/*/src/, 0 syscall_yield in Reactor services, and all M2 SMP/typestate symbols live in non-test src/")
 PY
 
 # 7. Print TCB LOC summary table

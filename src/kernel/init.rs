@@ -1,38 +1,37 @@
-//! Minimal Ring-0 kernel `Init` and live multi-process Ring-3 scheduler loop
-//! (`SENTINEL-SPEC-v0_6_0.md §3, §5.2, §6.3`).
+//! Minimal Ring-0 kernel `Init` launching the true multi-core SMP Ring-3 OS
+//! (`SENTINEL-SPEC-v0_6_0.md §3, §5.2, §6.3`, `ARCH-QA-LOG QA-017`).
 //!
 //! Launches Ring-3 `sentinel-core` from its BLAKE3-verified PVH `HALOS_BUNDLE`
 //! image and pre-baked `sentinel-core.manifest` (**ZERO in-kernel ELF parsing**),
 //! creates root `CORE_DOMAIN` (`DomainPolicy::SENTINEL_CORE_ROOT`) in the live
 //! Ring-0 `DomainTable`, installs Core's initial `SupervisorCore` + `Endpoint`
-//! slots atomically via `SlotMutation`, pins a `MeasuredCoreImage` BLAKE3 digest
-//! for live Core recovery, and drives hardware-isolated multi-process Ring-3
-//! execution with zero leaked physical frames.
+//! slots atomically via `SlotMutation`, pins a `'static` `MeasuredCoreImage`
+//! BLAKE3 digest for live Core recovery, and enters the symmetric multi-core
+//! SMP scheduler across BSP and ALL online APs (`0..online_cpus`) with zero
+//! leaked physical frames.
+
+use core::num::NonZeroU8;
 
 use halos_abi::privileged::{ManifestBuf, ProgramAbi};
 use halos_abi::{
     CapClass, CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch,
-    ProcessId, ResourceBudget, ResumeContext, SlotMutation, SlotOp, VirtAddr,
+    ProcessId, ResourceBudget, SlotMutation, SlotOp, USER_SPACE_VA_LIMIT,
 };
-use halos_ipc::{CreateProcessShellSpec, MAX_PROCESSES, Priority, ProcessSnapshot};
-use halos_kmem::FrameAllocator;
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, read_frame_header};
+use halos_ipc::{CreateProcessShellSpec, Priority};
+use halos_kmem::{FrameAllocator, OnceInit};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, StacklessPollStackSpec};
 
-use crate::arch::context::{self, FxSaveArea, LiveSliceExit, SavedRegs};
-use crate::arch::gdt;
-use crate::arch::paging::{self, X86PageMapper};
-use crate::arch::syscall;
+use crate::arch::paging::X86PageMapper;
+use crate::arch::{self, percpu, smp, syscall};
 use crate::boot::modules::boot_modules;
+use crate::kernel::KernelCoordinator;
 use crate::kernel::core_recovery::MeasuredCoreImage;
+use crate::kernel::ipc_bridge::PRE_M3_STACKLESS_POLL_PAGES;
 use crate::kernel::pcb::ResolvedGrantTable;
-use crate::kernel::{
-    BulkTransferPool, KernelCoordinator, LiveKernelSession, STACKLESS_POLL_GUARD_VA,
+use crate::kernel::scheduler::{
+    self, KERNEL_STATE, SmpRunConfig, SmpRunStats, enqueue_runnable_under_lock,
 };
-use crate::serial::IrqSpinLock;
 use crate::serial_println;
-
-const MAX_LIVE_PROCS: usize = 16;
-const SCHED_STACK_PAGES: usize = 4;
 
 const CORE_PID: ProcessId = match ProcessId::new(1) {
     Some(p) => p,
@@ -74,339 +73,24 @@ const CORE_BUDGET: ResourceBudget = ResourceBudget {
     poll_quota_tsc: 0,
 };
 
-/// Generous LAPIC preemption quantum so cooperative IPC switches dominate while
-/// runaway Ring-3 loops remain strictly preemptible on vector `0x20`.
+/// Per-core LAPIC preemption quantum so cooperative IPC dominates while runaway
+/// Ring-3 loops remain strictly preemptible on vector `0x20` across every core.
 const LIVE_TIMER_QUANTUM: u32 = 5_000_000;
-const MAX_DISPATCH_SLICES: u64 = 4096;
 
-const EMPTY_MANIFEST: ManifestBuf =
-    ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+/// Immutable boot-decoded `sentinel-core.manifest` published once via `OnceInit`
+/// so `MeasuredCoreImage<'static>` can verify Core recovery on ANY online CPU.
+static PINNED_CORE_MANIFEST: OnceInit<ManifestBuf> = OnceInit::new();
 
-#[repr(C, align(16))]
-#[derive(Copy, Clone)]
-struct ProcContext {
-    active: bool,
-    pid: ProcessId,
-    epoch: Epoch,
-    domain: DomainId,
-    cr3_phys: u64,
-    regs: SavedRegs,
-    fpu: FxSaveArea,
-}
-
-impl ProcContext {
-    const EMPTY: Self = Self {
-        active: false,
-        pid: CORE_PID,
-        epoch: Epoch::INITIAL,
-        domain: CORE_DOMAIN,
-        cr3_phys: 0,
-        regs: SavedRegs::new_user(0, 0),
-        fpu: FxSaveArea::new_clean(),
-    };
-}
-
-// Static kernel state preventing large structures on the Ring-0 boot stack.
-static INIT_COORD: IrqSpinLock<KernelCoordinator<MAX_LIVE_PROCS>> =
-    IrqSpinLock::new(KernelCoordinator::new());
-static INIT_CORE_MANIFEST: IrqSpinLock<ManifestBuf> = IrqSpinLock::new(EMPTY_MANIFEST);
-static INIT_RECOVERY_MANIFEST: IrqSpinLock<ManifestBuf> = IrqSpinLock::new(EMPTY_MANIFEST);
-static INIT_BULK_POOL: IrqSpinLock<BulkTransferPool> = IrqSpinLock::new(BulkTransferPool::new());
-static INIT_PROC_CTXS: IrqSpinLock<[ProcContext; MAX_LIVE_PROCS]> =
-    IrqSpinLock::new([ProcContext::EMPTY; MAX_LIVE_PROCS]);
-static INIT_SNAPS: IrqSpinLock<[Option<ProcessSnapshot>; MAX_PROCESSES]> =
-    IrqSpinLock::new([None; MAX_PROCESSES]);
-
-/// Find an existing `ProcContext` for `(pid, epoch)`, or initialize a fresh one
-/// from `ProcessMemory` (`ResumeContext::Stackful` or `ResumeContext::Stackless`).
-fn get_or_init_context<'c>(
-    ctxs: &'c mut [ProcContext; MAX_LIVE_PROCS],
-    session: &mut LiveKernelSession<'_, MAX_LIVE_PROCS>,
-    pid: ProcessId,
-    epoch: Epoch,
-    resume: ResumeContext,
-) -> Result<&'c mut ProcContext, &'static str> {
-    for c in ctxs.iter_mut() {
-        if c.active
-            && session
-                .coord()
-                .runtime()
-                .processes()
-                .get_live(c.pid, c.epoch)
-                .is_err()
-        {
-            session.release_stackless_poll_stack(c.pid, c.epoch);
-            *c = ProcContext::EMPTY;
-        }
-    }
-
-    if let Some(idx) = ctxs
-        .iter()
-        .position(|c| c.active && c.pid == pid && c.epoch == epoch)
-    {
-        return Ok(&mut ctxs[idx]);
-    }
-
-    let (cr3_phys, heap_start, poll_entry, frame_va) = {
-        let mem = session
-            .coord()
-            .memory()
-            .get(pid, epoch)
-            .ok_or("missing ProcessMemory for dispatched process")?;
-        let cr3 = mem.space.root.pml4_phys();
-        match resume {
-            ResumeContext::Stackful { .. } => (cr3, 0usize, 0usize, 0usize),
-            ResumeContext::Stackless { frame } => {
-                let hs = mem.heap_range.start.as_usize();
-                let fva = hs
-                    .checked_add(frame.offset)
-                    .ok_or("stackless frame VA overflow")?;
-                let hdr = read_frame_header(session.mapper(), &mem.space.root, VirtAddr(fva))
-                    .map_err(|_| "failed to read stackless FrameHeader")?;
-                (cr3, hs, hdr.poll_entry, fva)
-            }
-        }
-    };
-
-    let mut regs = match resume {
-        ResumeContext::Stackful {
-            entry_ip, entry_sp, ..
-        } => SavedRegs::new_user(entry_ip as u64, entry_sp as u64),
-        ResumeContext::Stackless { .. } => {
-            let rsp = session.ensure_stackless_poll_stack(pid, epoch)?;
-            let mut r = SavedRegs::new_user(poll_entry as u64, rsp);
-            r.rdi = heap_start as u64;
-            r.rsi = frame_va as u64;
-            r
-        }
-    };
-    if !regs.sanitize_for_ring3() {
-        session.release_stackless_poll_stack(pid, epoch);
-        return Err("non-canonical initial Ring-3 RIP/RSP");
-    }
-
-    let target_idx = ctxs
-        .iter()
-        .position(|c| c.active && c.pid == pid)
-        .or_else(|| ctxs.iter().position(|c| !c.active))
-        .ok_or("ProcContext table full")?;
-
-    let domain = session
-        .coord()
-        .runtime()
-        .processes()
-        .get_live(pid, epoch)
-        .map_err(|_| "dispatched process missing from ProcessTable")?
-        .domain;
-
-    ctxs[target_idx] = ProcContext {
-        active: true,
-        pid,
-        epoch,
-        domain,
-        cr3_phys,
-        regs,
-        fpu: FxSaveArea::new_clean(),
-    };
-    Ok(&mut ctxs[target_idx])
-}
-
-fn invalidate_context(
-    ctxs: &mut [ProcContext; MAX_LIVE_PROCS],
-    session: &mut LiveKernelSession<'_, MAX_LIVE_PROCS>,
-    pid: ProcessId,
-    epoch: Epoch,
-) {
-    session.release_stackless_poll_stack(pid, epoch);
-    for ctx in ctxs.iter_mut() {
-        if ctx.active && ctx.pid == pid && ctx.epoch == epoch {
-            *ctx = ProcContext::EMPTY;
-        }
-    }
-}
-
-struct LiveLoopStats {
-    slices: u64,
-    preemptions: u64,
-    faults_handled: u64,
-    core_recoveries: u64,
-}
-
-fn run_live_multiprocess_loop(
-    session: &mut LiveKernelSession<'_, MAX_LIVE_PROCS>,
-    measured_core: &MeasuredCoreImage<'_>,
-    ctxs: &mut [ProcContext; MAX_LIVE_PROCS],
-    recovery_manifest: &mut ManifestBuf,
-) -> Result<LiveLoopStats, &'static str> {
-    let mut stats = LiveLoopStats {
-        slices: 0,
-        preemptions: 0,
-        faults_handled: 0,
-        core_recoveries: 0,
-    };
-
-    for _ in 0..MAX_DISPATCH_SLICES {
-        if session.completion_observed() {
-            return Ok(stats);
-        }
-
-        let Some((pid, epoch, resume, is_state0)) = session.coord_mut().dispatch_next() else {
-            return Err("run queue exhausted before completion trace");
-        };
-
-        let ctx = get_or_init_context(ctxs, session, pid, epoch, resume)?;
-        let cr3_phys = ctx.cr3_phys;
-
-        if is_state0 {
-            serial_println!(
-                "[INIT] Dispatching stackless proactive state-0: pid={} epoch={} cr3={:#x} rip={:#x}",
-                pid.get(),
-                epoch.get(),
-                cr3_phys,
-                ctx.regs.rip,
-            );
-        }
-
-        // If this process was previously parked on blocking `EndpointRecv` and woken
-        // by a sender, deliver the queued Tier-A/Tier-B message + 40-byte RecvMeta.
-        if let Some((rax_val, status)) = unsafe { session.complete_woken_recv(pid, epoch, cr3_phys) }
-        {
-            ctx.regs.rax = rax_val;
-            ctx.regs.rdx = status as u64;
-        }
-
-        session.set_current(pid, epoch);
-        stats.slices += 1;
-
-        let exit = {
-            let guard = unsafe { syscall::attach_live_session(session) };
-            let res = unsafe {
-                context::run_live_slice(
-                    pid,
-                    epoch,
-                    ctx.domain,
-                    cr3_phys,
-                    &mut ctx.regs,
-                    &mut ctx.fpu,
-                    LIVE_TIMER_QUANTUM,
-                )
-            };
-            drop(guard);
-            res
-        };
-
-        match exit {
-            LiveSliceExit::SyscallReschedule => {
-                if session.completion_observed() {
-                    return Ok(stats);
-                }
-            }
-            LiveSliceExit::Preempted => {
-                stats.preemptions += 1;
-                let _ = session.coord_mut().yield_running(pid, epoch);
-            }
-            LiveSliceExit::Faulted(fault) => {
-                stats.faults_handled += 1;
-                invalidate_context(ctxs, session, pid, epoch);
-
-                let notif = fault.notification;
-                serial_println!(
-                    "[INIT] Ring-3 hardware fault isolated: pid={} epoch={} kind={:?} rip={:#x} cr2={:#x}",
-                    notif.pid.get(),
-                    notif.epoch.get(),
-                    notif.fault,
-                    notif.instruction_pointer,
-                    fault.cr2,
-                );
-
-                let _ = session.report_fault_reclaim(
-                    notif.pid,
-                    notif.epoch,
-                    notif.fault,
-                    notif.instruction_pointer,
-                    notif.timestamp,
-                );
-
-                if notif.pid == CORE_PID {
-                    let _ = session.coord_mut().pop_kernel_event();
-                    let recovered = session
-                        .recover_core(
-                            measured_core,
-                            notif.pid,
-                            notif.epoch,
-                            Priority::DEFAULT,
-                            recovery_manifest,
-                        )
-                        .map_err(|_| "BLAKE3 Sentinel-Core recovery failed")?;
-                    stats.core_recoveries += 1;
-                    serial_println!(
-                        "[INIT] GATE 4 BLAKE3 Core Recovery OK: pid={} epoch {} -> {} (CR3={:#x}, sibling processes untouched)",
-                        recovered.pid.get(),
-                        notif.epoch.get(),
-                        recovered.new_epoch.get(),
-                        recovered.cr3_phys,
-                    );
-                }
-            }
-        }
-    }
-
-    Err("exceeded MAX_DISPATCH_SLICES without completion")
-}
-
-/// Boot the full HALOS v0.6.0 Ring-3 multi-process system from the verified
-/// `HALOS_BUNDLE` PVH initrd (**ZERO in-kernel ELF parsing**).
-pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'static str> {
-    let mods = boot_modules().ok_or("BootModuleRegistry not initialized")?;
-    let core_elf = mods
-        .find_by_name("sentinel-core.elf")
-        .ok_or("missing sentinel-core.elf in HALOS_BUNDLE")?;
-    let core_manifest_mod = mods
-        .find_by_name("sentinel-core.manifest")
-        .ok_or("missing sentinel-core.manifest in HALOS_BUNDLE")?;
-
-    serial_println!(
-        "[INIT] Booting Ring-3 multi-process system (zero in-kernel ELF parsing; core={} B, manifest={} B, total_modules={})",
-        core_elf.bytes.len(),
-        core_manifest_mod.bytes.len(),
-        mods.len(),
-    );
-
-    let mut core_manifest = INIT_CORE_MANIFEST.lock();
-    core_manifest
-        .decode_exact_into(core_manifest_mod.bytes)
-        .map_err(|_| "failed to decode sentinel-core.manifest")?;
-    core_manifest.pid = CORE_PID;
-    core_manifest.epoch = Epoch::INITIAL;
-
-    let sched_stack = paging::alloc_guarded_kernel_stack(phys_alloc, SCHED_STACK_PAGES);
-    let free_before = phys_alloc.free_frame_count();
-
-    let mut coord = INIT_COORD.lock();
-    let mut mapper = X86PageMapper::new(phys_alloc, 0);
-    let mut recovery_manifest = INIT_RECOVERY_MANIFEST.lock();
-    let mut bulk = INIT_BULK_POOL.lock();
-    let mut ctxs = INIT_PROC_CTXS.lock();
-    *ctxs = [ProcContext::EMPTY; MAX_LIVE_PROCS];
-
-    // Create root `CORE_DOMAIN` (`DomainPolicy::SENTINEL_CORE_ROOT`) in live Ring-0 DomainTable.
-    let core_domain_handle = coord
-        .create_root_domain(CORE_DOMAIN, DomainPolicy::SENTINEL_CORE_ROOT)
-        .map_err(|_| "failed to create root CORE_DOMAIN")?;
-
-    // Pin immutable BLAKE3 digest over Sentinel-Core image + manifest template.
-    let measured_core = MeasuredCoreImage::measure(
-        core_elf.bytes,
-        &core_manifest,
-        CORE_BUDGET,
-        CORE_PID,
-        CORE_DOMAIN,
-        core_domain_handle,
-        CORE_ENTRY_EP,
-    );
-
-    // Construct & activate Ring-3 `sentinel-core` (PID=1, Epoch=1, Domain=1)
-    // with atomic Slot 1 (`SupervisorCore`) and Slot 2 (`CORE_ENTRY_EP`).
+#[inline(never)]
+fn launch_initial_core(
+    coord: &mut KernelCoordinator,
+    hw: (&mut X86PageMapper, &FrameAllocator),
+    mods: &crate::boot::modules::BootModuleRegistry,
+    core_domain_handle: halos_cap::DomainHandle,
+    core_manifest: &ManifestBuf,
+    core_elf_bytes: &[u8],
+) -> Result<u64, &'static str> {
+    let (mapper, phys_alloc) = hw;
     let _ = coord
         .create_endpoint(CORE_ENTRY_EP, core_domain_handle, Epoch::INITIAL)
         .map_err(|_| "failed to create Core entry endpoint")?;
@@ -417,11 +101,12 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
                 pid: CORE_PID,
                 epoch: Epoch::INITIAL,
                 domain: core_domain_handle,
+                priority: Priority::DEFAULT,
                 caller: None,
                 initial_mutations: &[],
             },
             |_, _| Err(halos_cap::CapError::InvalidGrantSpec),
-            &mut mapper,
+            mapper,
             phys_alloc,
         )
         .map_err(|_| "failed to reserve Core process shell")?;
@@ -457,21 +142,24 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         epoch: Epoch::INITIAL,
         target_domain: core_domain_handle,
         grant_domain: core_domain_handle,
-        manifest: &core_manifest,
+        manifest: core_manifest,
         budget: CORE_BUDGET,
-        image_bytes: core_elf.bytes,
+        image_bytes: core_elf_bytes,
         install_mutations: &core_mutations,
         allow_systemv_amd64: false,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: STACKLESS_POLL_GUARD_VA as usize,
-        core: 0,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: arch::core_id(),
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
+            pages: NonZeroU8::new(PRE_M3_STACKLESS_POLL_PAGES).unwrap(),
+        },
     };
     coord
         .construct_process(
             &core_req,
             None,
-            (&mut mapper, phys_alloc),
+            (mapper, phys_alloc),
             |spec, rec| resolved_core.resolve(spec, rec),
         )
         .map_err(|_| "failed to construct Ring-3 sentinel-core address space")?;
@@ -479,33 +167,54 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         .activate_process(CORE_PID, Epoch::INITIAL, CORE_ENTRY_EP, Priority::DEFAULT)
         .map_err(|_| "failed to activate Ring-3 sentinel-core")?;
 
-    let core_cr3 = coord
-        .memory()
-        .get(CORE_PID, Epoch::INITIAL)
-        .ok_or("Core memory missing after commit")?
+    Ok(coord
+        .runtime()
+        .proc_mem(CORE_PID, Epoch::INITIAL)
+        .map_err(|_| "Core memory missing after commit")?
         .space
         .root
-        .pml4_phys();
+        .pml4_phys())
+}
+
+/// Boot the full HALOS v0.6.0 Ring-3 multi-process system across ALL online CPUs
+/// from the verified `HALOS_BUNDLE` PVH initrd (**ZERO in-kernel ELF parsing**).
+pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'static str> {
+    let mods = boot_modules().ok_or("BootModuleRegistry not initialized")?;
+    let core_elf = mods
+        .find_by_name("sentinel-core.elf")
+        .ok_or("missing sentinel-core.elf in HALOS_BUNDLE")?;
+    let core_manifest_mod = mods
+        .find_by_name("sentinel-core.manifest")
+        .ok_or("missing sentinel-core.manifest in HALOS_BUNDLE")?;
+
     serial_println!(
-        "[INIT] Ring-3 sentinel-core launched (pid=1, epoch=1, CR3={:#x}, entry={:#x})",
-        core_cr3,
-        core_manifest.entry_point,
+        "[INIT] Booting Ring-3 multi-core SMP system (online_cpus={}, zero in-kernel ELF parsing; core={} B, manifest={} B, total_modules={})",
+        smp::online_cpu_count(),
+        core_elf.bytes.len(),
+        core_manifest_mod.bytes.len(),
+        mods.len(),
     );
 
-    let caller_if = x86_64::instructions::interrupts::are_enabled();
-    x86_64::instructions::interrupts::disable();
-    let prev_rsp0 = unsafe { gdt::set_rsp0(sched_stack.top_va) };
+    let mut decoded_manifest =
+        ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+    decoded_manifest
+        .decode_exact_into(core_manifest_mod.bytes)
+        .map_err(|_| "failed to decode sentinel-core.manifest")?;
+    decoded_manifest.pid = CORE_PID;
+    decoded_manifest.epoch = Epoch::INITIAL;
 
-    let loop_result = {
-        let mut session = LiveKernelSession::new(
-            &mut coord,
-            &mut mapper,
-            phys_alloc,
-            Some(mods),
-            &mut bulk,
-        );
-        session.set_trace_logging(true);
-        session.watch_completion_traces_for(
+    let pinned_manifest: &'static ManifestBuf = PINNED_CORE_MANIFEST.init(|| decoded_manifest);
+
+    let free_before = phys_alloc.free_frame_count();
+    percpu::reset_counters();
+    percpu::clear_all_run_queues();
+
+    let core_cr3 = {
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(mods);
+        st.reset_run_metadata();
+        st.trace_logging = true;
+        st.watch_completion_traces_for(
             CORE_PID,
             &[
                 CORE_M2_ALL_GATES_PASSED,
@@ -516,63 +225,65 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
             ],
         );
 
-        let stats = run_live_multiprocess_loop(
-            &mut session,
-            &measured_core,
-            &mut ctxs,
-            &mut recovery_manifest,
+        let core_domain_handle = st
+            .coord
+            .create_root_domain(CORE_DOMAIN, DomainPolicy::SENTINEL_CORE_ROOT)
+            .map_err(|_| "failed to create root CORE_DOMAIN")?;
+
+        st.core_recovery_image = Some(MeasuredCoreImage::measure(
+            core_elf.bytes,
+            pinned_manifest,
+            CORE_BUDGET,
+            CORE_PID,
+            CORE_DOMAIN,
+            core_domain_handle,
+            CORE_ENTRY_EP,
+        ));
+
+        let mut mapper = X86PageMapper::new(phys_alloc, arch::core_id());
+        let cr3 = launch_initial_core(
+            &mut st.coord,
+            (&mut mapper, phys_alloc),
+            mods,
+            core_domain_handle,
+            pinned_manifest,
+            core_elf.bytes,
         )?;
-
-        session
-            .coord()
-            .verify_invariants()
-            .map_err(|_| "KernelCoordinator invariant check failed at completion")?;
-
-        // Clean teardown of all remaining live processes & domain endpoints.
-        let mut snaps = INIT_SNAPS.lock();
-        let live_count = session.coord().query_process_table(&mut *snaps);
-        let mut domains: [Option<DomainId>; MAX_LIVE_PROCS] = [None; MAX_LIVE_PROCS];
-        let mut domain_count = 0usize;
-        for snap in snaps[..live_count].iter().flatten() {
-            if !domains[..domain_count].contains(&Some(snap.domain))
-                && domain_count < MAX_LIVE_PROCS
-            {
-                domains[domain_count] = Some(snap.domain);
-                domain_count += 1;
-            }
-        }
-        for dom in domains[..domain_count].iter().flatten() {
-            let _ = session.teardown_domain_reclaim(*dom);
-        }
-        for snap in snaps[..live_count].iter().flatten() {
-            let _ = session.destroy_process_and_clear(snap.pid, snap.epoch);
-        }
-        if session.bulk().active_count() != 0 || session.bulk().held_frame_count() != 0 {
-            return Err("Tier-B BulkTransferPool leaked frames on teardown");
-        }
-        if session.io_tracker().has_active_resources()
-            || session.io_tracker().total_dma_frames() != 0
-        {
-            return Err("IoResourceTracker leaked MMIO/DMA resources on teardown");
-        }
-        session
-            .coord()
-            .verify_invariants()
-            .map_err(|_| "KernelCoordinator invariant check failed after teardown")?;
-
-        let _ = crate::kernel::htrace::set_enabled_mask(halos_trace::ProbeProvider::NONE);
-
-        Ok::<(LiveLoopStats, usize), &'static str>((stats, live_count))
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            CORE_PID.slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+        cr3
     };
 
-    unsafe {
-        let _ = gdt::set_rsp0(prev_rsp0);
-    }
-    if caller_if {
-        x86_64::instructions::interrupts::enable();
+    serial_println!(
+        "[INIT] Ring-3 sentinel-core launched (pid=1, epoch=1, CR3={:#x}, entry={:#x})",
+        core_cr3,
+        pinned_manifest.entry_point,
+    );
+
+    let stats = scheduler::run_smp_scheduler(SmpRunConfig {
+        timer_quantum: LIVE_TIMER_QUANTUM,
+        stop_on_fault: false,
+        max_preempt_ticks: 0,
+        stop_when_idle: false,
+        #[cfg(test)]
+        single_core_only: false,
+    });
+
+    if !stats.completion_observed {
+        return Err("SMP scheduler exited before completion trace");
     }
 
-    let (stats, live_at_completion) = loop_result?;
+    {
+        let st = KERNEL_STATE.lock();
+        st.verify_invariants_smp()
+            .map_err(|_| "KERNEL_STATE SMP invariant check failed at completion")?;
+    }
+
+    let live_at_completion = scheduler::teardown_all_live_state(phys_alloc)?;
     let free_after = phys_alloc.free_frame_count();
     if free_after != free_before {
         serial_println!(
@@ -604,11 +315,12 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
 fn log_milestone_passed(
     milestone: &str,
     gates: usize,
-    stats: &LiveLoopStats,
+    stats: &SmpRunStats,
     live_at_completion: usize,
 ) {
+    let online = smp::online_cpu_count().min(4);
     serial_println!(
-        "[INIT] === MILESTONE {} ALL {} EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={})",
+        "[INIT] === MILESTONE {} ALL {} EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={}, cpu_dispatches=[{},{},{},{}], online_cpus={})",
         milestone,
         gates,
         stats.slices,
@@ -617,5 +329,10 @@ fn log_milestone_passed(
         stats.core_recoveries,
         live_at_completion,
         syscall::syscall_count(),
+        stats.per_cpu_dispatches[0],
+        if online > 1 { stats.per_cpu_dispatches[1] } else { 0 },
+        if online > 2 { stats.per_cpu_dispatches[2] } else { 0 },
+        if online > 3 { stats.per_cpu_dispatches[3] } else { 0 },
+        smp::online_cpu_count(),
     );
 }

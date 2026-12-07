@@ -14,7 +14,8 @@ use crate::constructor::{
 };
 use crate::error::MemError;
 use crate::mapper::{PageMapper, read_virt_bytes};
-use crate::region::Region;
+use crate::region::{ProcessStack, Region};
+use crate::slice::{ValidatedUserSlice, ValidatedUserSliceMut};
 
 const _: () = {
     assert!(MAX_REGIONS.is_power_of_two());
@@ -70,9 +71,13 @@ impl<R> AddressSpace<R> {
     }
 
     /// Construct an [`AddressSpace`] with explicit monotonic reservation bounds
-    /// `[next_base, limit)`.
-    pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, MemError> {
-        Self::validate_bounds(next_base, limit)?;
+    /// `[next_base, limit)`. On invalid bounds, returns `Err((err, root))` so
+    /// linear page-table roots are never leaked.
+    #[allow(clippy::result_large_err)]
+    pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, (MemError, R)> {
+        if let Err(err) = Self::validate_bounds(next_base, limit) {
+            return Err((err, root));
+        }
         Ok(Self {
             root,
             next_base,
@@ -123,6 +128,42 @@ impl<R> AddressSpace<R> {
     #[inline]
     pub fn into_root(self) -> R {
         self.root
+    }
+
+    /// Linearly convert the inner page-table root (`StagingRoot` → `PublishedRoot`),
+    /// returning `Self` intact on error so callers can roll back without leaking
+    /// frames (`QA-011`).
+    #[allow(clippy::result_large_err)]
+    pub fn map_root<R2>(
+        self,
+        f: impl FnOnce(R) -> Result<R2, (MemError, R)>,
+    ) -> Result<AddressSpace<R2>, (MemError, Self)> {
+        let Self {
+            root,
+            next_base,
+            limit,
+            mapped_ranges,
+            mapped_count,
+        } = self;
+        match f(root) {
+            Ok(new_root) => Ok(AddressSpace {
+                root: new_root,
+                next_base,
+                limit,
+                mapped_ranges,
+                mapped_count,
+            }),
+            Err((err, old_root)) => Err((
+                err,
+                Self {
+                    root: old_root,
+                    next_base,
+                    limit,
+                    mapped_ranges,
+                    mapped_count,
+                },
+            )),
+        }
     }
 
     /// Record a validated non-overlapping mapped (or guard) [`PageRange`],
@@ -237,8 +278,8 @@ impl<R> AddressSpace<R> {
     }
 }
 
-/// Per-process memory lifecycle root held in [`ProcessMemoryTable`], keyed by
-/// `(ProcessId, Epoch)` (`HALOS-MEMORY §4.8`).
+/// Per-process memory lifecycle root embedded directly in single-root
+/// `ProcessSlotState<ProcessMemory<R>, Ctx>` (`HALOS-MEMORY §4.8`, `QA-015`).
 #[derive(Debug)]
 pub struct ProcessMemory<R> {
     pub pid: ProcessId,
@@ -252,6 +293,9 @@ pub struct ProcessMemory<R> {
     pub heap_bump_start: usize,
     pub exec: ExecModel,
     pub resume: ResumeContext,
+    /// Optional pre-M3 in-region stackless poll stack (`QA-012`; `None` for
+    /// stackful processes and `v0.6-M3+` Option B `CorePollStack`).
+    pub poll_stack: Option<ProcessStack>,
     /// Kernel-authoritative root continuation frame byte size (`Some(size)` for
     /// stackless processes, `None` for stackful processes).
     pub root_frame_size: Option<u32>,
@@ -397,9 +441,127 @@ impl<R> ProcessMemory<R> {
         self.find_region(id)
     }
 
+    /// Top virtual address (initial 16-byte-aligned `RSP`) of the pre-M3
+    /// in-region stackless poll stack, if synthesized (`QA-012`).
+    #[inline]
+    pub const fn poll_stack_top(&self) -> Option<VirtAddr> {
+        match self.poll_stack {
+            Some(ps) => Some(VirtAddr(ps.base)),
+            None => None,
+        }
+    }
+
+    /// Linearly convert the inner page-table root (`StagingRoot` → `PublishedRoot`),
+    /// returning `Self` intact on error (`QA-011`).
+    #[allow(clippy::result_large_err)]
+    pub fn map_root<R2>(
+        self,
+        f: impl FnOnce(R) -> Result<R2, (MemError, R)>,
+    ) -> Result<ProcessMemory<R2>, (MemError, Self)> {
+        let Self {
+            pid,
+            epoch,
+            domain,
+            space,
+            heap_range,
+            heap_bump_start,
+            exec,
+            resume,
+            poll_stack,
+            root_frame_size,
+            max_regions,
+            charged_frames,
+            regions,
+            region_count,
+        } = self;
+        match space.map_root(f) {
+            Ok(new_space) => Ok(ProcessMemory {
+                pid,
+                epoch,
+                domain,
+                space: new_space,
+                heap_range,
+                heap_bump_start,
+                exec,
+                resume,
+                poll_stack,
+                root_frame_size,
+                max_regions,
+                charged_frames,
+                regions,
+                region_count,
+            }),
+            Err((err, old_space)) => Err((
+                err,
+                Self {
+                    pid,
+                    epoch,
+                    domain,
+                    space: old_space,
+                    heap_range,
+                    heap_bump_start,
+                    exec,
+                    resume,
+                    poll_stack,
+                    root_frame_size,
+                    max_regions,
+                    charged_frames,
+                    regions,
+                    region_count,
+                },
+            )),
+        }
+    }
+
+    /// Validate a read-only user virtual byte slice `[va, va + len)` against
+    /// `self.regions` and `mapper.lookup_published`, accepting ONLY a single
+    /// readable [`RegionBacking::Ram`] region (or safe zero-length slice)
+    /// (`HALOS-MEMORY §4.5`, `QA-013`).
+    #[inline]
+    pub fn validate_user_read<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+    ) -> Result<ValidatedUserSlice<'space>, MemError> {
+        ValidatedUserSlice::validate(self, mapper, va, len)
+    }
+
+    /// Validate a writable user virtual byte slice `[va, va + len)` against
+    /// `self.regions` and `mapper.lookup_published`, accepting ONLY a single
+    /// writable [`RegionBacking::Ram`] region (or safe zero-length slice)
+    /// (`HALOS-MEMORY §4.5`, `QA-013`).
+    #[inline]
+    pub fn validate_user_write<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+    ) -> Result<ValidatedUserSliceMut<'space>, MemError> {
+        ValidatedUserSliceMut::validate(self, mapper, va, len)
+    }
+
+    /// Simultaneously validate two disjoint writable user output slices
+    /// (e.g. `EndpointRecv` `(dst_payload, dst_meta)` or `TRACE_SESSION_DRAIN`
+    /// `(dst_buf, out_missed)`), rejecting overlapping non-empty slices with
+    /// [`MemError::OverlappingUserSlices`] (`QA-013` rule 2).
+    pub fn validate_user_write_pair<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        a: (VirtAddr, usize),
+        b: (VirtAddr, usize),
+    ) -> Result<(ValidatedUserSliceMut<'space>, ValidatedUserSliceMut<'space>), MemError> {
+        let sa = self.validate_user_write(mapper, a.0, a.1)?;
+        let sb = self.validate_user_write(mapper, b.0, b.1)?;
+        if sa.overlaps(&sb) {
+            return Err(MemError::OverlappingUserSlices);
+        }
+        Ok((sa, sb))
+    }
+
     /// Capture the live stackless continuation `Frame` (`FrameHeader` + hoisted
     /// body bytes) from this process's synthesized `HEAP` region into `out`.
-    pub fn capture_frame<M: PageMapper<Root = R>>(
+    pub fn capture_frame<M: PageMapper<PublishedRoot = R>>(
         &self,
         mapper: &M,
         out: &mut [u8],
@@ -451,13 +613,17 @@ impl<R> ProcessMemory<R> {
         self.find_region_with_attr(RegionAttrs::HEAP)
     }
 
-    /// Synthesized `STACK` region (present iff `ExecModel::Stackful`).
+    /// Synthesized `STACK` region (present for `ExecModel::Stackful` processes,
+    /// or stackless processes constructed with
+    /// [`crate::StacklessPollStackSpec::PreM3PerProcess`]).
     #[inline]
     pub fn stack_region(&self) -> Option<&Region> {
         self.find_region_with_attr(RegionAttrs::STACK)
     }
 
-    /// Synthesized `GUARD` region (present iff `ExecModel::Stackful`).
+    /// Synthesized `GUARD` region (present for `ExecModel::Stackful` processes,
+    /// or stackless processes constructed with
+    /// [`crate::StacklessPollStackSpec::PreM3PerProcess`]).
     #[inline]
     pub fn guard_region(&self) -> Option<&Region> {
         self.find_region_with_attr(RegionAttrs::GUARD)
@@ -503,267 +669,74 @@ impl<R> ProcessMemory<R> {
     }
 }
 
-/// Internal slot in [`ProcessMemoryTable`], retaining the monotonic next epoch
-/// for a `ProcessId` across teardown and restart cycles.
-#[derive(Debug)]
-struct ProcessSlot<R> {
-    pid: Option<ProcessId>,
-    next_epoch: Epoch,
-    live: Option<ProcessMemory<R>>,
+/// Deterministic single-barrier physical teardown for a live [`ProcessMemory<M::PublishedRoot>`]
+/// WITHOUT crediting `DomainTable` yet (`HALOS-MEMORY §7`, `QA-011`, `QA-017` rule 2).
+///
+/// Designed for multi-core Ring-0 deferred shootdown: extract `ProcessMemory` under
+/// `KERNEL_STATE`, drop `KERNEL_STATE`, run `reclaim_published_root_and_frames`
+/// (fires `<= 1` batched targeted shootdown IPI + frees all PT and RAM frames),
+/// and THEN briefly re-acquire `KERNEL_STATE` to call `domains.credit_frames(domain, charged)`.
+pub fn reclaim_published_root_and_frames<M: PageMapper>(
+    mut mem: ProcessMemory<M::PublishedRoot>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+) -> (DomainHandle, u32) {
+    let domain = mem.domain;
+    let charged = mem.charged_frames;
+    let regions = core::mem::replace(&mut mem.regions, [const { None }; MAX_REGIONS]);
+    mem.region_count = 0;
+    mem.charged_frames = 0;
+
+    // 1. Destroy published page-table root FIRST: asserts `active_cpus == 0`,
+    //    fires <= 1 batched targeted shootdown IPI to `ever_loaded_cpus \ {local_cpu}`,
+    //    and reclaims `pt_head` + `pml4_frame` (`QA-011`).
+    mapper.destroy_published_root(mem.space.into_root());
+
+    // 2. Strictly AFTER TLB teardown completes, reclaim all physical region chains.
+    reclaim_region_chains(regions, frame_alloc);
+    (domain, charged)
 }
 
-impl<R> ProcessSlot<R> {
-    const fn empty() -> Self {
-        Self {
-            pid: None,
-            next_epoch: Epoch::INITIAL,
-            live: None,
-        }
-    }
+/// Deterministic single-barrier teardown for a live [`ProcessMemory<M::PublishedRoot>`]
+/// (`HALOS-MEMORY §7`, `QA-011`).
+///
+/// Calls `mapper.destroy_published_root` **strictly BEFORE** returning any
+/// `UserRam` / unpinned `DmaPinned` / `IoQueuePool` frames to `frame_alloc`
+/// (0 per-page unmap loops; `<= 1` targeted shootdown IPI batch).
+pub fn reclaim_published_memory<M: PageMapper>(
+    mem: ProcessMemory<M::PublishedRoot>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    domains: &mut DomainTable,
+) {
+    let (domain, charged) = reclaim_published_root_and_frames(mem, mapper, frame_alloc);
+    domains.credit_frames(domain, charged);
 }
 
-/// Fixed-capacity kernel table of live process address spaces keyed by
-/// `(ProcessId, Epoch)` (`HALOS-MEMORY §4.8, §7`).
-#[derive(Debug)]
-pub struct ProcessMemoryTable<R, const MAX_PROCS: usize> {
-    slots: [ProcessSlot<R>; MAX_PROCS],
-    live_count: usize,
-}
-
-impl<R, const MAX_PROCS: usize> Default for ProcessMemoryTable<R, MAX_PROCS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<R, const MAX_PROCS: usize> ProcessMemoryTable<R, MAX_PROCS> {
-    /// Create an empty [`ProcessMemoryTable`].
-    pub const fn new() -> Self {
-        Self {
-            slots: [const { ProcessSlot::empty() }; MAX_PROCS],
-            live_count: 0,
-        }
-    }
-
-    /// Number of currently live committed processes.
-    #[inline]
-    pub const fn live_count(&self) -> usize {
-        self.live_count
-    }
-
-    /// Static slot capacity of this table.
-    #[inline]
-    pub const fn capacity() -> usize {
-        MAX_PROCS
-    }
-
-    /// Verify that `(pid, epoch)` can legally be committed into this table.
-    pub fn can_commit(&self, pid: ProcessId, epoch: Epoch) -> Result<(), MemError> {
-        let mut free_slot = false;
-        for slot in &self.slots {
-            if slot.pid == Some(pid) {
-                if slot.live.is_some() {
-                    return Err(MemError::ProcessAlreadyExists(pid));
-                }
-                if epoch < slot.next_epoch {
-                    return Err(MemError::StaleEpoch {
-                        expected_min: slot.next_epoch,
-                        found: epoch,
-                    });
-                }
-                return Ok(());
-            }
-            if slot.pid.is_none() {
-                free_slot = true;
-            }
-        }
-        if free_slot {
-            Ok(())
-        } else {
-            Err(MemError::ProcessTableFull)
-        }
-    }
-
-    /// Atomically commit a fully constructed [`ProcessMemory`] into the table.
-    pub(crate) fn commit(&mut self, mem: &mut Option<ProcessMemory<R>>) -> Result<(), MemError> {
-        let Some(ref pm) = *mem else {
-            return Err(MemError::InvalidAddressSpaceBounds);
-        };
-        let pid = pm.pid;
-        let epoch = pm.epoch;
-        let mut free_idx: Option<usize> = None;
-
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.pid == Some(pid) {
-                if slot.live.is_some() {
-                    return Err(MemError::ProcessAlreadyExists(pid));
-                }
-                if epoch < slot.next_epoch {
-                    return Err(MemError::StaleEpoch {
-                        expected_min: slot.next_epoch,
-                        found: epoch,
-                    });
-                }
-                slot.next_epoch = epoch;
-                slot.live = mem.take();
-                self.live_count += 1;
-                return Ok(());
-            }
-            if slot.pid.is_none() && free_idx.is_none() {
-                free_idx = Some(idx);
-            }
-        }
-
-        match free_idx {
-            Some(idx) => {
-                self.slots[idx] = ProcessSlot {
-                    pid: Some(pid),
-                    next_epoch: epoch,
-                    live: mem.take(),
-                };
-                self.live_count += 1;
-                Ok(())
-            }
-            None => Err(MemError::ProcessTableFull),
-        }
-    }
-
-    /// Look up a live [`ProcessMemory`] by exact `(pid, epoch)` pair.
-    pub fn get(&self, pid: ProcessId, epoch: Epoch) -> Option<&ProcessMemory<R>> {
-        self.slots
-            .iter()
-            .find(|s| s.pid == Some(pid))
-            .and_then(|s| s.live.as_ref())
-            .filter(|m| m.epoch == epoch)
-    }
-
-    /// Mutably look up a live [`ProcessMemory`] by exact `(pid, epoch)` pair.
-    pub fn get_mut(&mut self, pid: ProcessId, epoch: Epoch) -> Option<&mut ProcessMemory<R>> {
-        self.slots
-            .iter_mut()
-            .find(|s| s.pid == Some(pid))
-            .and_then(|s| s.live.as_mut())
-            .filter(|m| m.epoch == epoch)
-    }
-
-    /// Look up the currently live [`ProcessMemory`] for `pid`, regardless of epoch.
-    pub fn get_by_pid(&self, pid: ProcessId) -> Option<&ProcessMemory<R>> {
-        self.slots
-            .iter()
-            .find(|s| s.pid == Some(pid))
-            .and_then(|s| s.live.as_ref())
-    }
-
-    /// Return the minimum valid next [`Epoch`] recorded for `pid` (if known).
-    pub fn next_epoch(&self, pid: ProcessId) -> Option<Epoch> {
-        self.slots
-            .iter()
-            .find(|s| s.pid == Some(pid))
-            .map(|s| s.next_epoch)
-    }
-
-    /// Deterministic single-pass bulk teardown using linear [`halos_kmem::OwnedFrameChain`]
-    /// reclamation (`HALOS-MEMORY §7`), crediting all reclaimed frames back to
-    /// `domains`.
-    ///
-    /// - Skips `RegionBacking::Guard` (unmapped, 0 frames).
-    /// - Unmaps `RegionBacking::MmioBar` and `RegionBacking::TopologyState` PTEs
-    ///   **without** freeing physical frames (`TopologyState` frames are permanent
-    ///   `FrameState::KernelStatic`).
-    /// - Unmaps and frees `RegionBacking::Ram` (and unpinned `DmaPinned` / `IoQueuePool`)
-    ///   chains via [`FrameAllocator::free_frame_chain`].
-    pub fn destroy_process<M: PageMapper<Root = R>>(
-        &mut self,
-        pid: ProcessId,
-        epoch: Epoch,
-        mapper: &mut M,
-        frame_alloc: &FrameAllocator,
-        domains: &mut DomainTable,
-    ) -> Result<Epoch, MemError> {
-        let slot = self
-            .slots
-            .iter_mut()
-            .find(|s| s.pid == Some(pid))
-            .ok_or(MemError::ProcessNotFound(pid))?;
-
-        let live_epoch = slot
-            .live
-            .as_ref()
-            .ok_or(MemError::ProcessNotFound(pid))?
-            .epoch;
-        if live_epoch != epoch {
-            return Err(MemError::EpochMismatch {
-                expected: live_epoch,
-                found: epoch,
-            });
-        }
-
-        let next_epoch = epoch.checked_next().ok_or(MemError::EpochExhausted)?;
-
-        let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
-        slot.next_epoch = next_epoch;
-        self.live_count -= 1;
-
-        reclaim_process_memory(mem, mapper, frame_alloc, domains);
-        Ok(next_epoch)
-    }
-
-    /// Defense-in-depth rollback helper: unpublish `(pid, epoch)`, unmap and
-    /// reclaim all frames linearly, credit `domains`, and destroy the page-table
-    /// root **without** bumping `slot.next_epoch`.
-    pub fn abort_commit<M: PageMapper<Root = R>>(
-        &mut self,
-        pid: ProcessId,
-        epoch: Epoch,
-        mapper: &mut M,
-        frame_alloc: &FrameAllocator,
-        domains: &mut DomainTable,
-    ) -> Result<(), MemError> {
-        let slot = self
-            .slots
-            .iter_mut()
-            .find(|s| s.pid == Some(pid))
-            .ok_or(MemError::ProcessNotFound(pid))?;
-
-        let live_epoch = slot
-            .live
-            .as_ref()
-            .ok_or(MemError::ProcessNotFound(pid))?
-            .epoch;
-        if live_epoch != epoch {
-            return Err(MemError::EpochMismatch {
-                expected: live_epoch,
-                found: epoch,
-            });
-        }
-
-        let mem = slot.live.take().ok_or(MemError::ProcessNotFound(pid))?;
-        self.live_count -= 1;
-
-        reclaim_process_memory(mem, mapper, frame_alloc, domains);
-        Ok(())
-    }
-}
-
-pub(crate) fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
-    mut mem: ProcessMemory<R>,
+/// Zero-IPI teardown for an unpublished [`ProcessMemory<M::StagingRoot>`] on
+/// constructor rollback (`QA-011`).
+pub(crate) fn reclaim_staging_memory<M: PageMapper>(
+    mut mem: ProcessMemory<M::StagingRoot>,
     mapper: &mut M,
     frame_alloc: &FrameAllocator,
     domains: &mut DomainTable,
 ) {
     let domain = mem.domain;
     let charged = mem.charged_frames;
-    for i in 0..MAX_REGIONS {
-        if let Some(mut region) = mem.regions[i].take() {
-            if region.is_guard() {
-                continue;
-            }
-            let page_count = region.pages.page_count();
-            let base = region.pages.start.as_usize();
-            for p in 0..page_count {
-                let virt = VirtAddr(base + p * FRAME_SIZE);
-                let _ = mapper.unmap_page(&mut mem.space.root, virt);
-            }
+    let regions = core::mem::replace(&mut mem.regions, [const { None }; MAX_REGIONS]);
+    mem.region_count = 0;
+    mem.charged_frames = 0;
+
+    // Unpublished root: 0 TLB flushes, 0 IPIs.
+    mapper.destroy_staging_root(mem.space.into_root());
+
+    reclaim_region_chains(regions, frame_alloc);
+    domains.credit_frames(domain, charged);
+}
+
+fn reclaim_region_chains(mut regions: [Option<Region>; MAX_REGIONS], frame_alloc: &FrameAllocator) {
+    for region_opt in &mut regions {
+        if let Some(mut region) = region_opt.take() {
             match region.backing {
                 RegionBacking::Ram => {
                     if let Some(chain) = region.take_frames() {
@@ -798,8 +771,4 @@ pub(crate) fn reclaim_process_memory<R, M: PageMapper<Root = R>>(
             }
         }
     }
-    mem.region_count = 0;
-    mem.charged_frames = 0;
-    mapper.destroy_root(mem.space.into_root());
-    domains.credit_frames(domain, charged);
 }

@@ -31,8 +31,8 @@ use halos_abi::{
     VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_recv, syscall_send,
-    syscall_trace, syscall_yield,
+    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_exit, syscall_recv,
+    syscall_send, syscall_trace, syscall_yield,
 };
 use halos_vfs_svc::wal::{WalRecord, decode_frame};
 use halos_vfs_svc::{
@@ -869,9 +869,17 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
 
     let mut cmd_buf = [0u8; 256];
     loop {
-        let Ok(meta) = syscall_recv(cmd_ep, RecvMode::Blocking, &mut cmd_buf) else {
-            let _ = syscall_yield();
-            continue;
+        let meta = match syscall_recv(cmd_ep, RecvMode::Blocking, &mut cmd_buf) {
+            Ok(m) => m,
+            Err(
+                SyscallStatus::NotFound
+                | SyscallStatus::StaleEpoch
+                | SyscallStatus::InvalidCapability,
+            ) => syscall_exit(0),
+            Err(_) => {
+                let _ = syscall_yield();
+                continue;
+            }
         };
         let tag = meta.tag;
         let len = meta.len as usize;

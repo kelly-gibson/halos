@@ -29,8 +29,8 @@ use halos_abi::{
 };
 use halos_rt::{
     ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
-    parse_stackful_auxv, read_image_cap, syscall_send, syscall_trace, syscall_trace_configure,
-    syscall_trace_drain, syscall_yield,
+    parse_stackful_auxv, read_image_cap, syscall_exit, syscall_send, syscall_trace,
+    syscall_trace_configure, syscall_trace_drain,
 };
 use halos_rune_vm::{BoundNativeHost, OwnedUnit, UnitError, UnitKind, Vm};
 use halos_trace::{
@@ -264,9 +264,14 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
         let mut counters = ScriptCounters::default();
 
         loop {
-            let Ok((tag, len)) = endpoint_recv(&poller, cmd_ep, rx_buf).await else {
-                let _ = syscall_yield();
-                continue;
+            let (tag, len) = match endpoint_recv(&poller, cmd_ep, rx_buf).await {
+                Ok(pair) => pair,
+                Err(
+                    SyscallStatus::NotFound
+                    | SyscallStatus::StaleEpoch
+                    | SyscallStatus::InvalidCapability,
+                ) => break,
+                Err(_) => syscall_exit(1),
             };
 
             match tag {
@@ -510,13 +515,10 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
     });
 
     let mut reactor = Reactor::<2>::new();
-    let Ok(task_id) = reactor.spawn(svc_task) else {
+    let Ok(_task_id) = reactor.spawn(svc_task) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    loop {
-        let _ = reactor.run_until_stalled();
-        let _ = syscall_yield();
-        reactor.wake_task(task_id);
-    }
+    let _ = reactor.run();
+    syscall_exit(0);
 }

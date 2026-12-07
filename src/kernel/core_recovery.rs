@@ -15,19 +15,20 @@
 //!    touching any other live process so Core can reconcile the live process table
 //!    via `OpSelector::QueryProcessTable`.
 
+use core::num::NonZeroU8;
+
 use halos_abi::privileged::{ManifestBuf, ProgramAbi, RuneMode};
 use halos_abi::{
     CapClass, CapGrantSpec, CapSlot, DomainId, EndpointId, EpRights, Epoch, ProcessId,
-    ResourceBudget, SlotMutation, SlotOp,
+    ResourceBudget, SlotMutation, SlotOp, USER_SPACE_VA_LIMIT,
 };
 use halos_cap::DomainHandle;
 use halos_hash::Hasher;
 use halos_ipc::{CreateProcessShellSpec, IpcError, Priority, ProcessState};
 use halos_kmem::FrameAllocator;
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, StacklessPollStackSpec};
 
 use crate::arch::paging::X86PageMapper;
-use crate::kernel::ipc_bridge::STACKLESS_POLL_GUARD_VA;
 use crate::kernel::pcb::ResolvedGrantTable;
 use crate::kernel::{KernelCoordinator, KernelError};
 
@@ -218,8 +219,8 @@ impl<'a> MeasuredCoreImage<'a> {
 }
 
 /// Recover a faulted Sentinel-Core process from its BLAKE3-measured boot image (`SENTINEL §6.3`).
-pub fn recover_sentinel_core<const MAX_PROCS: usize>(
-    coord: &mut KernelCoordinator<MAX_PROCS>,
+pub fn recover_sentinel_core(
+    coord: &mut KernelCoordinator,
     measured: &MeasuredCoreImage<'_>,
     faulted_pid: ProcessId,
     faulted_epoch: Epoch,
@@ -239,13 +240,13 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         .processes()
         .get(measured.core_pid)
         .ok_or(CoreRecoveryError::IdentityMismatch)?;
-    if live.epoch != faulted_epoch
-        || live.domain != measured.core_domain
-        || live.domain_handle != measured.core_domain_handle
+    if live.epoch() != Some(faulted_epoch)
+        || live.domain() != Some(measured.core_domain)
+        || live.domain_handle() != Some(measured.core_domain_handle)
     {
         return Err(CoreRecoveryError::IdentityMismatch);
     }
-    if live.state != ProcessState::Faulted {
+    if live.summary_state() != ProcessState::Faulted {
         return Err(CoreRecoveryError::Kernel(KernelError::Ipc(
             IpcError::InvalidStateTransition,
         )));
@@ -315,7 +316,7 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
     }
 
     // 7. Patch epoch into caller-owned scratch ManifestBuf (boot template stays untouched).
-    *ctx.manifest_scratch = *measured.manifest;
+    ctx.manifest_scratch.copy_from(measured.manifest);
     ctx.manifest_scratch.epoch = next_epoch;
 
     // 8. Reserve Core shell, then install Slot 1 (`SupervisorCore`) and Slot 2 (`core_entry_ep`)
@@ -325,6 +326,7 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
             pid: measured.core_pid,
             epoch: next_epoch,
             domain: measured.core_domain_handle,
+            priority,
             caller: None,
             initial_mutations: &[],
         },
@@ -370,9 +372,12 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
         install_mutations: &install_mutations,
         allow_systemv_amd64: false,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
-        synth_va_limit: STACKLESS_POLL_GUARD_VA as usize,
-        core: 0,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: crate::arch::core_id(),
         rehydrated_from_epoch: None,
+        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
+            pages: NonZeroU8::new(4).unwrap(),
+        },
     };
     if let Err(err) = coord.construct_process(
         &req,
@@ -404,8 +409,8 @@ pub fn recover_sentinel_core<const MAX_PROCS: usize>(
     }
 
     let cr3_phys = coord
-        .memory()
-        .get(measured.core_pid, next_epoch)
+        .runtime()
+        .proc_mem(measured.core_pid, next_epoch)
         .expect("recovered Core memory must be committed")
         .space
         .root

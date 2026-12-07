@@ -19,13 +19,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use halos_abi::{NonZeroEpoch, SyscallStatus, TraceScope};
 use halos_cap::{CapError, TableMinter, TraceSessionHandle, TraceSessionTag};
+use halos_mem::ValidatedUserSliceMut;
 use halos_trace::{
     DrainStats, PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider,
     TraceSessionStatus,
 };
 
 use crate::arch::acpi::MAX_CPUS;
-use crate::arch::uaccess::{self, ValidatedCallerRange};
+use crate::arch::percpu::DRAIN_CHUNK_EVENTS;
+use crate::arch::uaccess;
 use crate::arch::{self, idt, smp};
 use crate::serial::IrqSpinLock;
 
@@ -35,13 +37,10 @@ pub const HTRACE_RING_SLOTS: usize = 64;
 /// Maximum concurrently open capability-owned HTrace sessions.
 pub const MAX_TRACE_SESSIONS: usize = 32;
 
-/// Maximum events staged per Ring-0 -> Ring-3 copy chunk (4 KiB static scratch).
-const DRAIN_CHUNK_EVENTS: usize = 64;
-
 /// Hard upper bound on events drained in a single `TRACE_SESSION_DRAIN` syscall
 /// (`MAX_CPUS * HTRACE_RING_SLOTS`), preventing concurrent producers from
 /// keeping Ring 0 spinning indefinitely.
-const MAX_DRAIN_EVENTS_PER_CALL: usize = MAX_CPUS * HTRACE_RING_SLOTS;
+pub const MAX_DRAIN_EVENTS_PER_CALL: usize = MAX_CPUS * HTRACE_RING_SLOTS;
 
 /// Static `.bss` per-CPU lock-free seqlock trace rings (zero physical frames allocated).
 static HTRACE_RINGS: [PerCpuTraceRing<HTRACE_RING_SLOTS>; MAX_CPUS] =
@@ -88,23 +87,17 @@ impl TraceSessionTable {
 
 static TRACE_SESSIONS: IrqSpinLock<TraceSessionTable> = IrqSpinLock::new(TraceSessionTable::new());
 
-/// Single 4 KiB static kernel scratch buffer for zero-stack-bloat `TRACE_SESSION_DRAIN`
-/// wire marshalling.
-static DRAIN_WIRE_SCRATCH: IrqSpinLock<[u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE]> =
-    IrqSpinLock::new([0u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE]);
-
 /// Parameters for a Ring-3 `cap_invoke::TRACE_SESSION_DRAIN` copy-out request.
 ///
-/// Both `dst_range` and optional `out_missed_range` MUST be validated non-MMIO,
-/// non-Guard [`ValidatedCallerRange`] witnesses constructed against the caller's
-/// `ProcessMemory.regions`.
+/// Both `dst` and optional `out_missed` MUST be disjoint [`ValidatedUserSliceMut`]
+/// witnesses validated against the caller's `ProcessMemory.regions`.
 #[derive(Copy, Clone, Debug)]
-pub struct TraceDrainRequest {
+pub struct TraceDrainRequest<'a> {
     pub session: TraceSessionHandle,
     pub scope: TraceScope,
-    pub dst_range: ValidatedCallerRange,
+    pub dst: ValidatedUserSliceMut<'a>,
     pub max_events: usize,
-    pub out_missed_range: Option<ValidatedCallerRange>,
+    pub out_missed: Option<ValidatedUserSliceMut<'a>>,
 }
 
 /// Fast-path relaxed check for whether any provider in `provider` is enabled.
@@ -384,11 +377,15 @@ fn commit_session_cursors(
 
 /// Drain scope-confined [`ProbeEvent`] wire records into Ring 3 for
 /// `cap_invoke::TRACE_SESSION_DRAIN`, strictly filtering every candidate event
-/// inside Ring 0 BEFORE copying via [`uaccess::copy_to_user`].
+/// inside Ring 0 BEFORE copying via `PHYS_MAP_BASE` [`uaccess::copy_to_validated_at`].
 ///
-/// Never advances the session's stored cursors on any `uaccess` error.
-pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus> {
-    let cap_events = req.dst_range.len() / PROBE_EVENT_WIRE_SIZE;
+/// Uses the caller CPU's lock-free `drain_wire` scratch buffer (`PerCpu.scratch.drain_wire`)
+/// and never advances the session's stored cursors on any copy error.
+pub fn drain_to_user(
+    req: TraceDrainRequest<'_>,
+    drain_wire: &mut [u8],
+) -> Result<(u32, u64), SyscallStatus> {
+    let cap_events = req.dst.len() / PROBE_EVENT_WIRE_SIZE;
     if cap_events == 0 {
         return Err(SyscallStatus::CapacityExceeded);
     }
@@ -397,8 +394,8 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
     } else {
         req.max_events.min(cap_events)
     };
-    if let Some(missed_range) = req.out_missed_range
-        && missed_range.len() < 8
+    if let Some(missed_slice) = req.out_missed
+        && missed_slice.len() < 8
     {
         return Err(SyscallStatus::InvalidArgument);
     }
@@ -408,24 +405,24 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
     let mut total_written = 0usize;
     let mut total_missed = 0u64;
 
+    let chunk_cap = (drain_wire.len() / PROBE_EVENT_WIRE_SIZE).min(DRAIN_CHUNK_EVENTS);
+    if chunk_cap == 0 {
+        return Err(SyscallStatus::CapacityExceeded);
+    }
+
     while total_written < limit {
-        let want = (limit - total_written).min(DRAIN_CHUNK_EVENTS);
+        let want = (limit - total_written).min(chunk_cap);
         let mut chunk_cursors = working_cursors;
 
-        let mut wire = DRAIN_WIRE_SCRATCH.lock();
-        let st = drain_wire_with_cursors(&mut chunk_cursors, req.scope, want, &mut *wire);
+        let st = drain_wire_with_cursors(&mut chunk_cursors, req.scope, want, drain_wire);
         if st.read > 0 {
             let byte_len = st.read * PROBE_EVENT_WIRE_SIZE;
             let chunk_off = total_written * PROBE_EVENT_WIRE_SIZE;
-            let dst_sub = req
-                .dst_range
-                .subrange(chunk_off, byte_len)
-                .map_err(|_| SyscallStatus::InvalidArgument)?;
-            if uaccess::copy_to_user(dst_sub, &wire[..byte_len]).is_err() {
+            if uaccess::copy_to_validated_at(&req.dst, chunk_off, &drain_wire[..byte_len]).is_err()
+            {
                 return Err(SyscallStatus::InvalidArgument);
             }
         }
-        drop(wire);
 
         working_cursors = chunk_cursors;
         total_written += st.read;
@@ -436,8 +433,8 @@ pub fn drain_to_user(req: TraceDrainRequest) -> Result<(u32, u64), SyscallStatus
         }
     }
 
-    if let Some(missed_range) = req.out_missed_range
-        && uaccess::copy_to_user(missed_range, &total_missed.to_le_bytes()).is_err()
+    if let Some(missed_slice) = req.out_missed
+        && uaccess::copy_to_validated(&missed_slice, &total_missed.to_le_bytes()).is_err()
     {
         return Err(SyscallStatus::InvalidArgument);
     }

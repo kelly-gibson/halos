@@ -1,16 +1,20 @@
-//! Bounded, copy-only, MAC-free capability-validated kernel IPC endpoints,
-//! generational [`EndpointHandle`] minting, canonical 40-byte [`RecvMeta`],
-//! queued [`InFlightCapTransfer`] staging, and deterministic wait queues
-//! (`SENTINEL-SPEC-v0_6_0.md §3.3, §3.5, Table 5.2e`, `ARCH-QA-LOG QA-003, QA-007`).
+//! Bounded, Two-Tier (`512 B` Tier-A inline + RAII `64 KiB` Tier-B frame-backed),
+//! MAC-free capability-validated kernel IPC endpoints, generational
+//! [`EndpointHandle`] minting, canonical 40-byte [`RecvMeta`], queued
+//! [`InFlightCapTransfer`] staging, `dst_cap < msg.len` preservation, and
+//! deterministic wait queues (`EXEC-MODEL-SPEC-v0_6_0.md §3.3–§3.4`,
+//! `SENTINEL-SPEC-v0_6_0.md §3.3, §3.5, Table 5.2e`, `ARCH-QA-LOG QA-007, QA-013`).
 
 use halos_abi::{
-    CapSlot, CapTransfer, DomainId, EndpointId, EpRights, Epoch, ProcessId, RECV_NO_LEASED_SLOT,
-    RecvFlags, RecvMeta, RecvMode,
+    CapSlot, CapTransfer, DomainId, EndpointId, EpRights, Epoch, FRAME_SIZE, ProcessId,
+    RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode,
 };
 use halos_cap::{
     CSpace, CapError, CapReclaimer, DomainHandle, DomainTable, EndpointHandle, EndpointTag,
     InFlightCapTransfer, InstallTransferError, TableMinter,
 };
+use halos_kmem::{FrameAllocator, FrameState, OwnedPhysFrame, PhysFrameId};
+use halos_mem::{PageMapper, ValidatedUserSlice, ValidatedUserSliceMut};
 
 use crate::error::IpcError;
 use crate::scheduler::Priority;
@@ -18,8 +22,22 @@ use crate::scheduler::Priority;
 /// System upper bound on concurrently registered IPC endpoints.
 pub const MAX_ENDPOINTS: usize = 32;
 
-/// Maximum copy-only inline payload bytes per [`IpcMessage`] (Tier-A fast IPC).
+/// Maximum copy-only inline payload bytes per Tier-A IPC message (`0..=512` B;
+/// ZERO stolen envelope bytes; `EXEC-MODEL-SPEC §3.4`, `QA-013`).
 pub const MAX_MSG_BYTES: usize = 512;
+
+/// Maximum 4 KiB physical frames backing one Tier-B bulk IPC payload (`16 × 4 KiB = 64 KiB`).
+pub const MAX_BULK_FRAMES: usize = 16;
+
+/// Maximum Tier-B bulk IPC payload bytes (`65_536` B; `EXEC-MODEL-SPEC §3.4`).
+pub const MAX_BULK_BYTES: usize = MAX_BULK_FRAMES * FRAME_SIZE;
+
+/// Default per-endpoint quota of concurrent in-flight `FrameState::IpcBulk` frames.
+pub const DEFAULT_ENDPOINT_BULK_QUOTA: u32 = 32;
+
+/// Maximum per-endpoint quota of concurrent in-flight `FrameState::IpcBulk` frames
+/// (`ENDPOINT_QUEUE_CAP * MAX_BULK_FRAMES = 128` frames = `512 KiB`).
+pub const MAX_ENDPOINT_BULK_QUOTA: u32 = (ENDPOINT_QUEUE_CAP * MAX_BULK_FRAMES) as u32;
 
 /// Per-endpoint power-of-two ring mailbox capacity.
 pub const ENDPOINT_QUEUE_CAP: usize = 8;
@@ -35,22 +53,369 @@ const _: () = assert!(
 
 const ENDPOINT_QUEUE_MASK: usize = ENDPOINT_QUEUE_CAP - 1;
 
-/// Fixed-capacity, copy-only Tier-A IPC message carrying the canonical 40-byte
-/// kernel-authenticated [`RecvMeta`] (`SENTINEL-SPEC v0.6.0` Table 5.2e).
+/// Non-`Copy`, non-`Clone` Two-Tier RAII IPC payload (`EXEC-MODEL-SPEC §3.4`,
+/// `ARCH-QA-LOG QA-013` rule 4).
 ///
-/// Carries zero pointers, zero shared-memory references, and zero armed grants
-/// (any attached [`InFlightCapTransfer`] is installed into the receiver's
-/// `CSpace` before [`IpcMessage`] is returned to user space).
-#[derive(Copy, Clone, Debug)]
+/// - **`TierAInline` (`0..=512` B):** Full 512-byte inline payload with zero
+///   stolen envelope tag bytes.
+/// - **`TierBBulk` (`513..=65_536` B):** Owns `1..=16` linear [`OwnedPhysFrame`]s
+///   (`FrameState::IpcBulk`) protected by an **unconditional release-mode
+///   `assert!(!*armed)` in `Drop`** (`QA-004`, `QA-013`), disarmed exclusively
+///   via [`Self::reclaim`].
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum OwnedIpcPayload {
+    TierAInline {
+        len: u16,
+        bytes: [u8; MAX_MSG_BYTES],
+    },
+    TierBBulk {
+        len: u32,
+        page_count: u8,
+        frames: [Option<OwnedPhysFrame>; MAX_BULK_FRAMES],
+        armed: bool,
+    },
+}
+
+impl PartialEq for OwnedIpcPayload {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::TierAInline { len: l1, bytes: b1 },
+                Self::TierAInline { len: l2, bytes: b2 },
+            ) => l1 == l2 && b1[..*l1 as usize] == b2[..*l2 as usize],
+            (
+                Self::TierBBulk {
+                    len: l1,
+                    page_count: p1,
+                    frames: f1,
+                    armed: a1,
+                },
+                Self::TierBBulk {
+                    len: l2,
+                    page_count: p2,
+                    frames: f2,
+                    armed: a2,
+                },
+            ) => {
+                if l1 != l2 || p1 != p2 || a1 != a2 {
+                    return false;
+                }
+                let n = (*p1 as usize).min(MAX_BULK_FRAMES);
+                for i in 0..n {
+                    if f1[i].as_ref().map(|f| f.id()) != f2[i].as_ref().map(|f| f.id()) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for OwnedIpcPayload {}
+
+impl Drop for OwnedIpcPayload {
+    fn drop(&mut self) {
+        if let Self::TierBBulk { armed, .. } = self {
+            assert!(
+                !*armed,
+                "halos-ipc: OwnedIpcPayload::TierBBulk dropped without FrameAllocator reclamation (QA-013)"
+            );
+        }
+    }
+}
+
+impl OwnedIpcPayload {
+    /// Construct a full `0..=512` B Tier-A inline payload (zero byte theft).
+    pub fn new_inline(data: &[u8]) -> Result<Self, IpcError> {
+        if data.len() > MAX_MSG_BYTES {
+            return Err(IpcError::MessageTooLarge);
+        }
+        let mut bytes = [0u8; MAX_MSG_BYTES];
+        bytes[..data.len()].copy_from_slice(data);
+        Ok(Self::TierAInline {
+            len: data.len() as u16,
+            bytes,
+        })
+    }
+
+    /// Stage a `513..=65_536` B Tier-B payload directly from a validated user
+    /// slice through `PHYS_MAP_BASE` (`mapper.copy_frame_to_frame`, 0 `CR3`
+    /// switches, 0 `STAC`/`CLAC`), rolling back 100% of frames on OOM or error.
+    pub fn stage_bulk_from_slice<M: PageMapper>(
+        frame_alloc: &FrameAllocator,
+        core: usize,
+        mapper: &mut M,
+        src: &ValidatedUserSlice<'_>,
+    ) -> Result<Self, IpcError> {
+        let len = src.len();
+        if len <= MAX_MSG_BYTES || len > MAX_BULK_BYTES {
+            return Err(IpcError::MessageTooLarge);
+        }
+        let needed = len.div_ceil(FRAME_SIZE);
+        let mut frames: [Option<OwnedPhysFrame>; MAX_BULK_FRAMES] =
+            [const { None }; MAX_BULK_FRAMES];
+        let mut fids = [PhysFrameId(0); MAX_BULK_FRAMES];
+
+        for i in 0..needed {
+            let Some(frame) = frame_alloc.alloc_frame_from(core, FrameState::IpcBulk) else {
+                free_bulk_frame_array(&mut frames, needed, frame_alloc);
+                return Err(IpcError::OutOfFrames);
+            };
+            let fid = frame.id();
+            if let Err(err) = mapper.zero_frame(fid) {
+                frame_alloc.free_frame(frame, FrameState::IpcBulk);
+                free_bulk_frame_array(&mut frames, i, frame_alloc);
+                return Err(IpcError::Mem(err));
+            }
+            fids[i] = fid;
+            frames[i] = Some(frame);
+        }
+
+        if let Err(err) = src.copy_to_frames(mapper, &fids[..needed]) {
+            free_bulk_frame_array(&mut frames, needed, frame_alloc);
+            return Err(IpcError::Mem(err));
+        }
+
+        Ok(Self::TierBBulk {
+            len: len as u32,
+            page_count: needed as u8,
+            frames,
+            armed: true,
+        })
+    }
+
+    /// Stage a `513..=65_536` B Tier-B payload from a kernel/host byte slice via
+    /// `mapper.write_frame` (rolling back 100% of frames on OOM or error).
+    pub fn stage_bulk_from_bytes<M: PageMapper>(
+        frame_alloc: &FrameAllocator,
+        core: usize,
+        mapper: &mut M,
+        data: &[u8],
+    ) -> Result<Self, IpcError> {
+        let len = data.len();
+        if len <= MAX_MSG_BYTES || len > MAX_BULK_BYTES {
+            return Err(IpcError::MessageTooLarge);
+        }
+        let needed = len.div_ceil(FRAME_SIZE);
+        let mut frames: [Option<OwnedPhysFrame>; MAX_BULK_FRAMES] =
+            [const { None }; MAX_BULK_FRAMES];
+
+        let mut offset = 0usize;
+        for i in 0..needed {
+            let Some(frame) = frame_alloc.alloc_frame_from(core, FrameState::IpcBulk) else {
+                free_bulk_frame_array(&mut frames, i, frame_alloc);
+                return Err(IpcError::OutOfFrames);
+            };
+            let fid = frame.id();
+            let chunk_len = (len - offset).min(FRAME_SIZE);
+            if let Err(err) = mapper
+                .zero_frame(fid)
+                .and_then(|()| mapper.write_frame(fid, 0, &data[offset..offset + chunk_len]))
+            {
+                frame_alloc.free_frame(frame, FrameState::IpcBulk);
+                free_bulk_frame_array(&mut frames, i, frame_alloc);
+                return Err(IpcError::Mem(err));
+            }
+            frames[i] = Some(frame);
+            offset += chunk_len;
+        }
+
+        Ok(Self::TierBBulk {
+            len: len as u32,
+            page_count: needed as u8,
+            frames,
+            armed: true,
+        })
+    }
+
+    /// Exact byte length of this payload (`0..=65_536`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        match self {
+            Self::TierAInline { len, .. } => *len as usize,
+            Self::TierBBulk { len, .. } => *len as usize,
+        }
+    }
+
+    /// Returns `true` if `self.len() == 0`.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` iff this payload is a `TierBBulk` frame-backed transfer.
+    #[inline]
+    pub const fn is_bulk(&self) -> bool {
+        matches!(self, Self::TierBBulk { .. })
+    }
+
+    /// Number of physical `FrameState::IpcBulk` frames owned (`0` for Tier-A).
+    #[inline]
+    pub const fn frame_count(&self) -> u32 {
+        match self {
+            Self::TierAInline { .. } => 0,
+            Self::TierBBulk { page_count, .. } => *page_count as u32,
+        }
+    }
+
+    /// Canonical [`RecvFlags`] tier bit (`TIER_A_INLINE` or `TIER_B_BULK`).
+    #[inline]
+    pub const fn tier_flag(&self) -> RecvFlags {
+        match self {
+            Self::TierAInline { .. } => RecvFlags::TIER_A_INLINE,
+            Self::TierBBulk { .. } => RecvFlags::TIER_B_BULK,
+        }
+    }
+
+    /// Borrow inline bytes if this is a `TierAInline` payload.
+    #[inline]
+    pub fn inline_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::TierAInline { len, bytes } => {
+                let n = (*len as usize).min(MAX_MSG_BYTES);
+                Some(&bytes[..n])
+            }
+            Self::TierBBulk { .. } => None,
+        }
+    }
+
+    /// Extract read-only physical frame coordinates of a `TierBBulk` payload.
+    pub fn bulk_frame_ids(&self, out: &mut [PhysFrameId; MAX_BULK_FRAMES]) -> usize {
+        match self {
+            Self::TierAInline { .. } => 0,
+            Self::TierBBulk {
+                page_count, frames, ..
+            } => {
+                let n = (*page_count as usize).min(MAX_BULK_FRAMES);
+                for i in 0..n {
+                    if let Some(f) = &frames[i] {
+                        out[i] = f.id();
+                    }
+                }
+                n
+            }
+        }
+    }
+
+    /// Copy this payload into a contiguous kernel/host slice via `mapper.read_frame`.
+    pub fn copy_into_slice<M: PageMapper>(
+        &self,
+        mapper: &M,
+        dst: &mut [u8],
+    ) -> Result<usize, IpcError> {
+        let len = self.len();
+        if dst.len() < len {
+            return Err(IpcError::CapacityExceeded);
+        }
+        match self {
+            Self::TierAInline { bytes, .. } => {
+                dst[..len].copy_from_slice(&bytes[..len]);
+                Ok(len)
+            }
+            Self::TierBBulk {
+                page_count, frames, ..
+            } => {
+                let n = (*page_count as usize).min(MAX_BULK_FRAMES);
+                let mut off = 0usize;
+                for frame_opt in frames.iter().take(n) {
+                    let Some(f) = frame_opt else {
+                        return Err(IpcError::InvalidStateTransition);
+                    };
+                    let step = (len - off).min(FRAME_SIZE);
+                    mapper.read_frame(f.id(), 0, &mut dst[off..off + step])?;
+                    off += step;
+                }
+                Ok(off)
+            }
+        }
+    }
+
+    /// Copy the full payload bytes into a validated writable user slice
+    /// (`TierAInline` via `copy_from_slice`, `TierBBulk` via `copy_from_frames`
+    /// with 0 `CR3` switches and 0 `STAC`/`CLAC`).
+    pub fn copy_to_user_slice<M: PageMapper>(
+        &self,
+        mapper: &mut M,
+        dst: &ValidatedUserSliceMut<'_>,
+    ) -> Result<usize, IpcError> {
+        match self {
+            Self::TierAInline { len, bytes } => {
+                let n = *len as usize;
+                Ok(dst.copy_from_slice(mapper, &bytes[..n])?)
+            }
+            Self::TierBBulk {
+                len,
+                page_count,
+                frames,
+                ..
+            } => {
+                let n = (*page_count as usize).min(MAX_BULK_FRAMES);
+                let mut fids = [PhysFrameId(0); MAX_BULK_FRAMES];
+                for (i, frame_opt) in frames.iter().take(n).enumerate() {
+                    let Some(f) = frame_opt else {
+                        return Err(IpcError::InvalidStateTransition);
+                    };
+                    fids[i] = f.id();
+                }
+                Ok(dst.copy_from_frames(mapper, &fids[..n], *len as usize)?)
+            }
+        }
+    }
+
+    /// Linearly disarm and reclaim all owned `FrameState::IpcBulk` frames back
+    /// to `frame_alloc`, returning the exact number of physical frames freed.
+    pub fn reclaim(mut self, frame_alloc: Option<&FrameAllocator>) -> usize {
+        match &mut self {
+            Self::TierAInline { .. } => 0,
+            Self::TierBBulk {
+                page_count,
+                frames,
+                armed,
+                ..
+            } => {
+                if !*armed {
+                    return 0;
+                }
+                let alloc = frame_alloc
+                    .expect("halos-ipc: FrameAllocator required to reclaim TierBBulk payload");
+                let count = (*page_count as usize).min(MAX_BULK_FRAMES);
+                let freed = free_bulk_frame_array(frames, count, alloc);
+                *armed = false;
+                freed
+            }
+        }
+    }
+}
+
+fn free_bulk_frame_array(
+    frames: &mut [Option<OwnedPhysFrame>; MAX_BULK_FRAMES],
+    count: usize,
+    frame_alloc: &FrameAllocator,
+) -> usize {
+    let mut freed = 0usize;
+    for slot in frames.iter_mut().take(count) {
+        if let Some(frame) = slot.take() {
+            frame_alloc.free_frame(frame, FrameState::IpcBulk);
+            freed += 1;
+        }
+    }
+    freed
+}
+
+/// Non-`Copy`, non-`Clone` Two-Tier IPC message carrying canonical 40-byte
+/// kernel-authenticated [`RecvMeta`] and RAII [`OwnedIpcPayload`]
+/// (`SENTINEL-SPEC v0.6.0` Table 5.2e, `EXEC-MODEL §3.3–§3.4`, `QA-013`).
+#[derive(Eq, PartialEq, Debug)]
 pub struct IpcMessage {
     pub meta: RecvMeta,
-    pub payload: [u8; MAX_MSG_BYTES],
+    pub payload: OwnedIpcPayload,
 }
 
 impl IpcMessage {
-    /// Copy `data` into a new bounded Tier-A [`IpcMessage`].
-    ///
-    /// Returns [`IpcError::MessageTooLarge`] if `data.len() > MAX_MSG_BYTES`.
+    /// Construct a Tier-A inline [`IpcMessage`] (`0..=512` B, zero byte theft).
     pub fn new(
         sender_pid: ProcessId,
         sender_domain: DomainId,
@@ -58,33 +423,46 @@ impl IpcMessage {
         tag: u32,
         data: &[u8],
     ) -> Result<Self, IpcError> {
-        if data.len() > MAX_MSG_BYTES {
-            return Err(IpcError::MessageTooLarge);
-        }
-        let mut payload = [0u8; MAX_MSG_BYTES];
-        payload[..data.len()].copy_from_slice(data);
-        Ok(Self {
+        let payload = OwnedIpcPayload::new_inline(data)?;
+        Ok(Self::from_owned(
+            sender_pid,
+            sender_domain,
+            sender_epoch,
+            tag,
+            payload,
+        ))
+    }
+
+    /// Construct an [`IpcMessage`] wrapping either a `TierAInline` or armed
+    /// `TierBBulk` [`OwnedIpcPayload`].
+    #[inline]
+    pub fn from_owned(
+        sender_pid: ProcessId,
+        sender_domain: DomainId,
+        sender_epoch: Epoch,
+        tag: u32,
+        payload: OwnedIpcPayload,
+    ) -> Self {
+        let len = payload.len() as u32;
+        let flags = payload.tier_flag();
+        Self {
             meta: RecvMeta {
                 sender_pid,
                 sender_domain,
                 sender_epoch,
                 tag,
-                len: data.len() as u32,
-                flags: RecvFlags::TIER_A_INLINE,
+                len,
+                flags,
                 leased_cap_slot: RECV_NO_LEASED_SLOT,
             },
             payload,
-        })
+        }
     }
 
     /// Stamp the installed capability destination slot and lease flag onto
     /// [`RecvMeta`] (`ARCH-QA-LOG QA-007` rule 3).
-    ///
-    /// - `meta.leased_cap_slot` is set to `installed_slot.0` for ANY installed
-    ///   `CapTransfer` (`Copy`, `Move`, or `LeaseUntilReply`).
-    /// - `RecvFlags::LEASE_ATTACHED` is set if and only if `is_lease == true`.
     #[inline]
-    pub const fn with_attached_cap(mut self, installed_slot: CapSlot, is_lease: bool) -> Self {
+    pub fn with_attached_cap(mut self, installed_slot: CapSlot, is_lease: bool) -> Self {
         self.meta.leased_cap_slot = installed_slot.0;
         if is_lease {
             self.meta.flags = self.meta.flags.union(RecvFlags::LEASE_ATTACHED);
@@ -122,17 +500,22 @@ impl IpcMessage {
         self.meta.tag
     }
 
-    /// Active payload byte length.
+    /// Exact payload byte length (`0..=65_536`).
     #[inline]
     pub const fn len(&self) -> usize {
-        let n = self.meta.len as usize;
-        if n <= MAX_MSG_BYTES { n } else { MAX_MSG_BYTES }
+        self.payload.len()
     }
 
     /// Returns `true` if payload length is zero.
     #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.meta.len == 0
+        self.payload.is_empty()
+    }
+
+    /// Returns `true` iff this message carries a `TierBBulk` frame-backed payload.
+    #[inline]
+    pub const fn is_bulk(&self) -> bool {
+        self.payload.is_bulk()
     }
 
     /// Installed capability slot in the receiver's `CSpace`, if any
@@ -153,23 +536,30 @@ impl IpcMessage {
         self.meta.flags.contains(RecvFlags::LEASE_ATTACHED)
     }
 
-    /// Active payload byte slice, clamped to [`MAX_MSG_BYTES`].
+    /// Inline payload bytes (panics on `TierBBulk`; prefer [`Self::inline_payload`]
+    /// or [`OwnedIpcPayload::copy_into_slice`] for generic Two-Tier code).
     #[inline]
     pub fn payload(&self) -> &[u8] {
-        &self.payload[..self.len()]
+        self.payload
+            .inline_bytes()
+            .expect("halos-ipc: payload() called on TierBBulk message; use copy_to_user_slice/copy_into_slice")
+    }
+
+    /// Borrow inline payload bytes if `TierAInline`, or `None` if `TierBBulk`.
+    #[inline]
+    pub fn inline_payload(&self) -> Option<&[u8]> {
+        self.payload.inline_bytes()
+    }
+
+    /// Disarm and reclaim any `FrameState::IpcBulk` frames owned by this message.
+    #[inline]
+    pub fn reclaim(self, frame_alloc: Option<&FrameAllocator>) -> usize {
+        self.payload.reclaim(frame_alloc)
     }
 }
 
-impl PartialEq for IpcMessage {
-    fn eq(&self, other: &Self) -> bool {
-        self.meta == other.meta && self.payload() == other.payload()
-    }
-}
-
-impl Eq for IpcMessage {}
-
-/// Non-`Copy`, non-`Clone` mailbox entry pairing a Tier-A [`IpcMessage`] with
-/// an optional linear [`InFlightCapTransfer`] (`ARCH-QA-LOG QA-007`).
+/// Non-`Copy`, non-`Clone` mailbox entry pairing a Two-Tier [`IpcMessage`] with
+/// an optional linear [`InFlightCapTransfer`] (`QA-007`, `QA-013`).
 #[derive(Debug)]
 struct QueuedMessage {
     msg: IpcMessage,
@@ -276,30 +666,50 @@ pub struct SendRequest<'a> {
     pub cap_transfer: Option<CapTransfer>,
 }
 
+/// Typed Two-Tier IPC send parameters taking a pre-built [`OwnedIpcPayload`]
+/// (`TierAInline` `0..=512` B or armed `TierBBulk` `513..=65_536` B; `QA-013`).
+#[derive(Debug)]
+pub struct OwnedSendRequest {
+    pub slot: CapSlot,
+    pub tag: u32,
+    pub payload: OwnedIpcPayload,
+    pub cap_transfer: Option<CapTransfer>,
+}
+
 /// Result of a capability-validated `send`.
 #[allow(clippy::large_enum_variant)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq, Debug)]
 pub enum SendOutcome {
-    /// A parked receiver was selected and immediately handed the copy-only
+    /// A parked `ParkedRecv` receiver was selected and immediately handed the
     /// message (with any `CapTransfer` already installed into its `CSpace`);
-    /// the scheduler must transition `(woken_pid, woken_epoch)` back to `Runnable`.
+    /// for direct `PHYS_MAP_BASE` rendezvous (`copy_user_to_user`), `msg` is
+    /// `None` because bytes were already written directly into the receiver's
+    /// `ParkedUserSliceMut` with 0 frame allocations (`QA-013`).
     DeliveredToWaiter {
         woken_pid: ProcessId,
         woken_epoch: Epoch,
-        msg: IpcMessage,
+        bytes_len: u32,
+        msg: Option<IpcMessage>,
     },
-    /// No receiver was parked; the message (and any staged [`InFlightCapTransfer`])
-    /// was appended to the endpoint's ring mailbox.
+    /// Message (and any staged [`InFlightCapTransfer`]) was appended to the
+    /// endpoint's ring mailbox (either no `ParkedRecv` waiter existed, OR the
+    /// `ParkedRecv` waiter's destination buffer was too small and was woken
+    /// with `RecvCapacityExceeded`; `QA-013` rule 4).
     Enqueued { queued_len: usize },
 }
 
-/// Result of a capability-validated `recv`.
+/// Result of a capability-validated `recv` (`EXEC-MODEL §3.3`, `QA-013`).
 #[allow(clippy::large_enum_variant)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq, Debug)]
 pub enum RecvOutcome {
     /// Oldest message popped immediately from the endpoint's ring mailbox
     /// (with any queued [`InFlightCapTransfer`] installed into the caller's `CSpace`).
     Message(IpcMessage),
+    /// Head message's byte length exceeded caller's `dst_cap`. The message and
+    /// any attached [`InFlightCapTransfer`] remain **intact at queue head**,
+    /// and the returned [`RecvMeta`] carries the required `len` (`LEASE_ATTACHED`
+    /// cleared, `leased_cap_slot = RECV_NO_LEASED_SLOT`) for retry (`QA-013`).
+    CapacityExceeded(RecvMeta),
     /// Mailbox was empty and [`RecvMode::NonBlocking`] was requested.
     WouldBlock,
     /// Mailbox was empty and [`RecvMode::Blocking`] parked the caller in the
@@ -307,11 +717,9 @@ pub enum RecvOutcome {
     Parked,
 }
 
-/// One kernel-managed, domain-scoped IPC endpoint with a bounded copy-only
-/// ring mailbox holding optional linear [`InFlightCapTransfer`] grants.
-///
-/// Intentionally non-`Clone` because queued messages may hold armed linear
-/// capability grants (`QA-004`, `QA-007`).
+/// One kernel-managed, domain-scoped Two-Tier IPC endpoint with a bounded ring
+/// mailbox holding optional linear [`InFlightCapTransfer`] grants and RAII
+/// `OwnedIpcPayload::TierBBulk` frames (`QA-007`, `QA-013`).
 #[derive(Debug)]
 pub struct Endpoint {
     pub id: EndpointId,
@@ -322,6 +730,8 @@ pub struct Endpoint {
     pub peer_domain_handle: Option<DomainHandle>,
     pub epoch: Epoch,
     pub open: bool,
+    pub bulk_frame_quota: u32,
+    bulk_frames_held: u32,
     mailbox: [Option<QueuedMessage>; ENDPOINT_QUEUE_CAP],
     ring_head: usize,
     ring_len: usize,
@@ -337,6 +747,7 @@ impl Endpoint {
         domain_handle: DomainHandle,
         peer_domain: Option<(DomainId, DomainHandle)>,
         epoch: Epoch,
+        bulk_frame_quota: u32,
     ) -> Self {
         let (peer_id, peer_handle) = match peer_domain {
             Some((pid, ph)) => (Some(pid), Some(ph)),
@@ -351,6 +762,8 @@ impl Endpoint {
             peer_domain_handle: peer_handle,
             epoch,
             open: true,
+            bulk_frame_quota,
+            bulk_frames_held: 0,
             mailbox: [const { None }; ENDPOINT_QUEUE_CAP],
             ring_head: 0,
             ring_len: 0,
@@ -376,6 +789,21 @@ impl Endpoint {
         self.ring_len == ENDPOINT_QUEUE_CAP
     }
 
+    /// Number of `FrameState::IpcBulk` frames currently queued in this mailbox.
+    #[inline]
+    pub const fn bulk_frames_held(&self) -> u32 {
+        self.bulk_frames_held
+    }
+
+    /// Verify whether `additional_frames` fits inside this endpoint's bulk quota.
+    #[inline]
+    pub const fn can_accept_bulk_frames(&self, additional_frames: u32) -> bool {
+        match self.bulk_frames_held.checked_add(additional_frames) {
+            Some(total) => total <= self.bulk_frame_quota,
+            None => false,
+        }
+    }
+
     /// Number of receivers currently parked on this endpoint.
     #[inline]
     pub const fn waiter_count(&self) -> usize {
@@ -394,11 +822,6 @@ impl Endpoint {
 
     /// Resolve the expected destination [`DomainHandle`] for upfront
     /// `EndpointSend` ceiling validation on queued `CapTransfer`s (`QA-007`).
-    ///
-    /// - For a same-domain endpoint: returns `self.domain_handle`.
-    /// - For a cross-domain bridged endpoint (`domain_handle <-> peer_domain_handle`):
-    ///   returns `peer_domain_handle` when `sender_domain == self.domain_handle`,
-    ///   and `self.domain_handle` when `sender_domain == peer_domain_handle`.
     #[inline]
     pub fn expected_dst_domain(&self, sender_domain: DomainHandle) -> DomainHandle {
         if sender_domain == self.domain_handle {
@@ -408,43 +831,75 @@ impl Endpoint {
         }
     }
 
+    pub(crate) fn count_queued_bulk_frames(&self) -> u32 {
+        let mut sum = 0u32;
+        for slot in self.mailbox.iter().flatten() {
+            sum = sum.saturating_add(slot.msg.payload.frame_count());
+        }
+        sum
+    }
+
     fn push_queued(
         &mut self,
         queued: QueuedMessage,
         reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
     ) -> Result<usize, IpcError> {
+        let bulk_frames = queued.msg.payload.frame_count();
         if self.ring_len == ENDPOINT_QUEUE_CAP {
             if let Some(xfer) = queued.cap_xfer {
                 xfer.disarm_and_reclaim(reclaimer);
             }
+            queued.msg.reclaim(frame_alloc);
             return Err(IpcError::MailboxFull);
+        }
+        if bulk_frames > 0 && !self.can_accept_bulk_frames(bulk_frames) {
+            if let Some(xfer) = queued.cap_xfer {
+                xfer.disarm_and_reclaim(reclaimer);
+            }
+            queued.msg.reclaim(frame_alloc);
+            return Err(IpcError::BulkQuotaExceeded);
         }
         let tail = (self.ring_head + self.ring_len) & ENDPOINT_QUEUE_MASK;
         self.mailbox[tail] = Some(queued);
         self.ring_len += 1;
+        self.bulk_frames_held += bulk_frames;
         Ok(self.ring_len)
     }
 
-    /// Pop the oldest queued message, installing any staged
-    /// [`InFlightCapTransfer`] into `dst_cspace` per `QA-007` rule 2:
+    /// Pop the oldest queued message if `dst_cap >= msg.len()`, installing any
+    /// staged [`InFlightCapTransfer`] into `dst_cspace` per `QA-007` and `QA-013`:
     ///
-    /// - Security/liveness failures (`DomainRevoked`, `DomainCeilingExceeded`,
-    ///   etc.) are checked FIRST: the staged transfer is disarmed/reclaimed,
-    ///   the poisoned entry is popped and discarded (no HoL DoS), and `Err` is
-    ///   returned.
-    /// - Transient `SlotOccupied` leaves the message + intact transfer at the
-    ///   head of the mailbox so the receiver can clear the slot and retry.
+    /// - **`dst_cap < msg.len()`:** Leaves BOTH the message AND any staged
+    ///   [`InFlightCapTransfer`] intact at queue head, and returns
+    ///   `Ok(Some(PopResult::CapacityExceeded(meta)))` with `meta.len == msg.len()`.
+    /// - **Security/liveness failure (`Rejected`):** Disarms cap, pops and
+    ///   reclaims any `TierBBulk` frames (preventing HoL DoS and frame leaks!).
+    /// - **Transient `SlotOccupied`:** Restores `cap_xfer` intact at queue head
+    ///   and returns `Err(IpcError::Cap(CapError::SlotOccupied))`.
     fn pop_into(
         &mut self,
+        dst_cap: usize,
         domains: &DomainTable,
         dst_cspace: &mut CSpace,
         dst_domain: DomainHandle,
         reclaimer: &mut impl CapReclaimer,
-    ) -> Result<Option<IpcMessage>, IpcError> {
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<Option<PopResult>, IpcError> {
         if self.ring_len == 0 {
             return Ok(None);
         }
         let head = self.ring_head;
+        let head_ref = self.mailbox[head]
+            .as_ref()
+            .ok_or(IpcError::InvalidStateTransition)?;
+        if dst_cap < head_ref.msg.len() {
+            let mut meta = head_ref.msg.meta;
+            meta.leased_cap_slot = RECV_NO_LEASED_SLOT;
+            meta.flags = head_ref.msg.payload.tier_flag();
+            return Ok(Some(PopResult::CapacityExceeded(meta)));
+        }
+
         let cap_xfer = self.mailbox[head]
             .as_mut()
             .and_then(|q| q.cap_xfer.take());
@@ -454,17 +909,32 @@ impl Endpoint {
                 let queued = self.mailbox[head].take();
                 self.ring_head = (self.ring_head + 1) & ENDPOINT_QUEUE_MASK;
                 self.ring_len -= 1;
-                Ok(queued.map(|q| q.msg))
+                if let Some(q) = queued {
+                    self.bulk_frames_held = self
+                        .bulk_frames_held
+                        .saturating_sub(q.msg.payload.frame_count());
+                    Ok(Some(PopResult::Message(q.msg)))
+                } else {
+                    Ok(None)
+                }
             }
             Some(xfer) => match xfer.install_into(dst_cspace, domains, dst_domain, reclaimer) {
                 Ok((installed_slot, is_lease)) => {
                     let queued = self.mailbox[head].take();
                     self.ring_head = (self.ring_head + 1) & ENDPOINT_QUEUE_MASK;
                     self.ring_len -= 1;
-                    Ok(queued.map(|q| q.msg.with_attached_cap(installed_slot, is_lease)))
+                    if let Some(q) = queued {
+                        self.bulk_frames_held = self
+                            .bulk_frames_held
+                            .saturating_sub(q.msg.payload.frame_count());
+                        Ok(Some(PopResult::Message(
+                            q.msg.with_attached_cap(installed_slot, is_lease),
+                        )))
+                    } else {
+                        Ok(None)
+                    }
                 }
                 Err(InstallTransferError::SlotOccupied(returned_xfer)) => {
-                    // Put the intact transfer back; leave message at ring_head for retry.
                     if let Some(q) = &mut self.mailbox[head] {
                         q.cap_xfer = Some(returned_xfer);
                     }
@@ -472,8 +942,13 @@ impl Endpoint {
                 }
                 Err(InstallTransferError::Rejected(err)) => {
                     // `install_into` already disarmed/reclaimed the cap; discard poisoned entry
-                    // to prevent Head-of-Line mailbox DoS (`QA-007`).
-                    let _ = self.mailbox[head].take();
+                    // AND reclaim any TierBBulk frames to prevent HoL DoS & frame leaks (`QA-007`, `QA-013`).
+                    if let Some(q) = self.mailbox[head].take() {
+                        self.bulk_frames_held = self
+                            .bulk_frames_held
+                            .saturating_sub(q.msg.payload.frame_count());
+                        q.msg.reclaim(frame_alloc);
+                    }
                     self.ring_head = (self.ring_head + 1) & ENDPOINT_QUEUE_MASK;
                     self.ring_len -= 1;
                     Err(IpcError::Cap(err))
@@ -482,28 +957,66 @@ impl Endpoint {
         }
     }
 
-    /// Clear every queued message and deterministically disarm/reclaim all
-    /// staged [`InFlightCapTransfer`] grants (`QA-007`).
-    fn clear_mailbox(&mut self, reclaimer: &mut impl CapReclaimer) {
+    /// Clear every queued message, deterministically disarm/reclaim all staged
+    /// [`InFlightCapTransfer`] grants, and reclaim every `TierBBulk` physical
+    /// frame (`QA-007`, `QA-013`).
+    fn clear_mailbox(
+        &mut self,
+        reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
+    ) {
         for slot in &mut self.mailbox {
-            if let Some(queued) = slot.take()
-                && let Some(xfer) = queued.cap_xfer
-            {
-                xfer.disarm_and_reclaim(reclaimer);
+            if let Some(queued) = slot.take() {
+                if let Some(xfer) = queued.cap_xfer {
+                    xfer.disarm_and_reclaim(reclaimer);
+                }
+                queued.msg.reclaim(frame_alloc);
             }
         }
         self.ring_head = 0;
         self.ring_len = 0;
+        self.bulk_frames_held = 0;
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PopResult {
+    Message(IpcMessage),
+    CapacityExceeded(RecvMeta),
+}
+
+/// Typed receive parameters for [`EndpointTable::recv_with_cap`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct RecvRequest {
+    pub slot: CapSlot,
+    pub mode: RecvMode,
+    pub dst_cap: usize,
+}
+
+/// One slot in [`EndpointTable`] retaining a monotonic per-slot `next_epoch`
+/// across close and cross-ID slot recycle cycles to prevent ABA
+/// `GenHandle<EndpointTag>` forgery (`QA-003`).
+#[derive(Debug)]
+pub(crate) struct EndpointSlot {
+    pub(crate) next_epoch: Epoch,
+    pub(crate) endpoint: Option<Endpoint>,
+}
+
+impl EndpointSlot {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            next_epoch: Epoch::INITIAL,
+            endpoint: None,
+        }
     }
 }
 
 /// Fixed-capacity kernel IPC endpoint table, private [`TableMinter<EndpointTag>`],
 /// and indexed wait-queue pool.
-///
-/// Intentionally non-`Clone` (`QA-003`, `QA-004`, `QA-007`).
 pub struct EndpointTable {
     minter: TableMinter<EndpointTag>,
-    endpoints: [Option<Endpoint>; MAX_ENDPOINTS],
+    endpoints: [EndpointSlot; MAX_ENDPOINTS],
     waiters: [Option<EndpointWaiter>; MAX_WAITERS],
     active_waiters: usize,
     next_wait_seq: u64,
@@ -531,18 +1044,33 @@ impl EndpointTable {
     pub const fn new() -> Self {
         Self {
             minter: TableMinter::new(),
-            endpoints: [const { None }; MAX_ENDPOINTS],
+            endpoints: [const { EndpointSlot::empty() }; MAX_ENDPOINTS],
             waiters: [const { None }; MAX_WAITERS],
             active_waiters: 0,
             next_wait_seq: 1,
         }
     }
 
-    /// Register a new strictly domain-scoped IPC endpoint and mint its
-    /// unforgeable 64-bit generational [`EndpointHandle`] (`QA-003`).
-    ///
-    /// If a closed endpoint with the same `id` exists, `epoch` MUST be strictly
-    /// greater than the closed endpoint's epoch to prevent temporal replay.
+    /// Reset an already-drained [`EndpointTable`] in-place (zero stack allocation).
+    /// Panics if any endpoint is still open or holds queued messages/waiters.
+    pub fn reset_empty_in_place(&mut self) {
+        for slot in &mut self.endpoints {
+            if let Some(ep) = &slot.endpoint {
+                assert!(
+                    !ep.open && ep.is_mailbox_empty() && ep.waiter_count() == 0,
+                    "EndpointTable::reset_empty_in_place requires prior teardown"
+                );
+            }
+            slot.endpoint = None;
+            slot.next_epoch = Epoch::INITIAL;
+        }
+        self.waiters.fill(None);
+        self.active_waiters = 0;
+        self.next_wait_seq = 1;
+    }
+
+    /// Register a new strictly domain-scoped IPC endpoint with default bulk quota
+    /// and mint its unforgeable 64-bit generational [`EndpointHandle`] (`QA-003`).
     pub fn create_endpoint(
         &mut self,
         domains: &DomainTable,
@@ -550,12 +1078,24 @@ impl EndpointTable {
         domain: DomainHandle,
         epoch: Epoch,
     ) -> Result<EndpointHandle, IpcError> {
-        let domain_id = domains.domain_id_of(domain)?;
-        self.create_endpoint_inner(id, domain_id, domain, None, epoch)
+        self.create_endpoint_with_quota(domains, id, domain, epoch, DEFAULT_ENDPOINT_BULK_QUOTA)
     }
 
-    /// Register an explicitly cross-domain bridged IPC endpoint permitting
-    /// `domain` and `peer_domain`, minting its generational [`EndpointHandle`].
+    /// Register a new strictly domain-scoped IPC endpoint with an explicit
+    /// per-endpoint `bulk_frame_quota` (`SENTINEL-SPEC` Table 5.2b `CREATE_ENDPOINT`).
+    pub fn create_endpoint_with_quota(
+        &mut self,
+        domains: &DomainTable,
+        id: EndpointId,
+        domain: DomainHandle,
+        epoch: Epoch,
+        bulk_frame_quota: u32,
+    ) -> Result<EndpointHandle, IpcError> {
+        let domain_id = domains.domain_id_of(domain)?;
+        self.create_endpoint_inner(id, domain_id, domain, None, epoch, bulk_frame_quota)
+    }
+
+    /// Register an explicitly cross-domain bridged IPC endpoint with default bulk quota.
     pub fn create_bridged_endpoint(
         &mut self,
         domains: &DomainTable,
@@ -564,9 +1104,36 @@ impl EndpointTable {
         peer_domain: DomainHandle,
         epoch: Epoch,
     ) -> Result<EndpointHandle, IpcError> {
+        self.create_bridged_endpoint_with_quota(
+            domains,
+            id,
+            domain,
+            peer_domain,
+            epoch,
+            DEFAULT_ENDPOINT_BULK_QUOTA,
+        )
+    }
+
+    /// Register an explicitly cross-domain bridged IPC endpoint with explicit `bulk_frame_quota`.
+    pub fn create_bridged_endpoint_with_quota(
+        &mut self,
+        domains: &DomainTable,
+        id: EndpointId,
+        domain: DomainHandle,
+        peer_domain: DomainHandle,
+        epoch: Epoch,
+        bulk_frame_quota: u32,
+    ) -> Result<EndpointHandle, IpcError> {
         let domain_id = domains.domain_id_of(domain)?;
         let peer_id = domains.domain_id_of(peer_domain)?;
-        self.create_endpoint_inner(id, domain_id, domain, Some((peer_id, peer_domain)), epoch)
+        self.create_endpoint_inner(
+            id,
+            domain_id,
+            domain,
+            Some((peer_id, peer_domain)),
+            epoch,
+            bulk_frame_quota,
+        )
     }
 
     fn create_endpoint_inner(
@@ -576,51 +1143,74 @@ impl EndpointTable {
         domain_handle: DomainHandle,
         peer_domain: Option<(DomainId, DomainHandle)>,
         epoch: Epoch,
+        bulk_frame_quota: u32,
     ) -> Result<EndpointHandle, IpcError> {
-        // Check if this EndpointId already occupies a slot (open or closed).
         if let Some(idx) = self.find_endpoint_idx(id) {
-            if let Some(existing) = &self.endpoints[idx] {
+            let slot = &self.endpoints[idx];
+            if let Some(existing) = &slot.endpoint {
                 if existing.open {
                     return Err(IpcError::EndpointAlreadyExists);
                 }
-                if epoch <= existing.epoch {
+                if epoch < slot.next_epoch || epoch <= existing.epoch {
                     return Err(IpcError::StaleEpoch);
                 }
+            } else if epoch < slot.next_epoch {
+                return Err(IpcError::StaleEpoch);
             }
             let handle = self.minter.mint(idx as u16, epoch);
-            self.endpoints[idx] = Some(Endpoint::new(
+            self.endpoints[idx].endpoint = Some(Endpoint::new(
                 id,
                 handle,
                 domain_id,
                 domain_handle,
                 peer_domain,
                 epoch,
+                bulk_frame_quota,
             ));
             return Ok(handle);
         }
 
-        // Prefer an empty slot; fall back to reclaiming a closed tombstone slot.
         let mut free_idx = None;
-        let mut closed_idx = None;
+        let mut closed_compat_idx = None;
+        let mut has_stale_recyclable = false;
         for (idx, slot) in self.endpoints.iter().enumerate() {
-            match slot {
-                None if free_idx.is_none() => free_idx = Some(idx),
-                Some(ep) if !ep.open && closed_idx.is_none() => closed_idx = Some(idx),
-                _ => {}
+            match &slot.endpoint {
+                None => {
+                    if epoch >= slot.next_epoch {
+                        if free_idx.is_none() {
+                            free_idx = Some(idx);
+                        }
+                    } else {
+                        has_stale_recyclable = true;
+                    }
+                }
+                Some(ep) if !ep.open => {
+                    if epoch >= slot.next_epoch && epoch > ep.epoch {
+                        if closed_compat_idx.is_none() {
+                            closed_compat_idx = Some(idx);
+                        }
+                    } else {
+                        has_stale_recyclable = true;
+                    }
+                }
+                Some(_) => {}
             }
         }
 
-        let target_idx = free_idx
-            .or(closed_idx)
-            .ok_or(IpcError::EndpointTableFull)?;
+        let target_idx = match free_idx.or(closed_compat_idx) {
+            Some(idx) => idx,
+            None if has_stale_recyclable => return Err(IpcError::StaleEpoch),
+            None => return Err(IpcError::EndpointTableFull),
+        };
         let handle = self.minter.mint(target_idx as u16, epoch);
-        self.endpoints[target_idx] = Some(Endpoint::new(
+        self.endpoints[target_idx].endpoint = Some(Endpoint::new(
             id,
             handle,
             domain_id,
             domain_handle,
             peer_domain,
             epoch,
+            bulk_frame_quota,
         ));
         Ok(handle)
     }
@@ -628,7 +1218,7 @@ impl EndpointTable {
     /// Look up an endpoint by [`EndpointId`].
     pub fn get(&self, id: EndpointId) -> Option<&Endpoint> {
         self.find_endpoint_idx(id)
-            .and_then(|idx| self.endpoints[idx].as_ref())
+            .and_then(|idx| self.endpoints[idx].endpoint.as_ref())
     }
 
     /// Look up an endpoint in $O(1)$ by its exact generational [`EndpointHandle`].
@@ -639,6 +1229,7 @@ impl EndpointTable {
             return None;
         }
         self.endpoints[idx]
+            .endpoint
             .as_ref()
             .filter(|ep| ep.handle == handle)
     }
@@ -652,8 +1243,17 @@ impl EndpointTable {
     pub fn open_count(&self) -> usize {
         self.endpoints
             .iter()
-            .filter(|slot| matches!(slot, Some(ep) if ep.open))
+            .filter(|slot| matches!(&slot.endpoint, Some(ep) if ep.open))
             .count()
+    }
+
+    /// Total `FrameState::IpcBulk` frames currently queued across all endpoints.
+    pub fn total_bulk_frames_held(&self) -> u32 {
+        self.endpoints
+            .iter()
+            .filter_map(|slot| slot.endpoint.as_ref())
+            .map(Endpoint::bulk_frames_held)
+            .sum()
     }
 
     /// Total number of parked waiters across all endpoints.
@@ -662,12 +1262,7 @@ impl EndpointTable {
         self.active_waiters
     }
 
-    /// Standalone capability-validated `send` (without a direct-rendezvous
-    /// receiver `CSpace` — for `CapTransfer` with parked waiters, prefer
-    /// [`crate::KernelRuntime::send_message`]).
-    ///
-    /// Automatically revokes any `LeaseUntilReply` capabilities in
-    /// `caller.cspace` bound to the target endpoint before returning.
+    /// Standalone capability-validated Tier-A `send` (zero-alloc inline `0..=512` B).
     pub fn send(
         &mut self,
         domains: &DomainTable,
@@ -675,76 +1270,131 @@ impl EndpointTable {
         req: SendRequest<'_>,
         reclaimer: &mut impl CapReclaimer,
     ) -> Result<SendOutcome, IpcError> {
-        let (ep_idx, ep_handle, ep_id, expected_dst_domain) = self.validate_endpoint_cap(
+        let payload = OwnedIpcPayload::new_inline(req.payload)?;
+        self.send_owned(
+            domains,
+            caller,
+            OwnedSendRequest {
+                slot: req.slot,
+                tag: req.tag,
+                payload,
+                cap_transfer: req.cap_transfer,
+            },
+            reclaimer,
+            None,
+        )
+    }
+
+    /// Standalone capability-validated Two-Tier `send` (`TierAInline` or armed
+    /// `TierBBulk`), automatically reclaiming `req.payload` on any error.
+    pub fn send_owned(
+        &mut self,
+        domains: &DomainTable,
+        caller: IpcCaller<'_>,
+        req: OwnedSendRequest,
+        reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<SendOutcome, IpcError> {
+        let OwnedSendRequest {
+            slot,
+            tag,
+            payload,
+            cap_transfer,
+        } = req;
+        let (ep_idx, ep_handle, ep_id, expected_dst_domain) = match self.validate_endpoint_cap(
             domains,
             caller.cspace,
             caller.domain_handle,
-            req.slot,
+            slot,
             EpRights::Send,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(err) => {
+                payload.reclaim(frame_alloc);
+                return Err(err);
+            }
+        };
 
-        let msg = IpcMessage::new(
+        let msg = IpcMessage::from_owned(
             caller.pid,
             caller.domain_id,
             caller.epoch,
-            req.tag,
-            req.payload,
-        )?;
+            tag,
+            payload,
+        );
 
         if let Some(waiter_idx) = self.select_best_waiter(ep_id) {
-            // Standalone EndpointTable::send does not own the parked waiter's
-            // CSpace; reject CapTransfer here instead of silently dropping it.
-            if req.cap_transfer.is_some() {
+            if cap_transfer.is_some() {
+                msg.reclaim(frame_alloc);
                 return Err(IpcError::InvalidStateTransition);
             }
             if let Some(waiter) = self.waiters[waiter_idx].take() {
                 self.active_waiters -= 1;
-                if let Some(ep) = &mut self.endpoints[ep_idx] {
+                if let Some(ep) = &mut self.endpoints[ep_idx].endpoint {
                     ep.waiter_count = ep.waiter_count.saturating_sub(1);
                 }
                 caller
                     .cspace
                     .revoke_leases_for_endpoint(ep_handle, reclaimer);
+                let bytes_len = msg.len() as u32;
                 return Ok(SendOutcome::DeliveredToWaiter {
                     woken_pid: waiter.pid,
                     woken_epoch: waiter.epoch,
-                    msg,
+                    bytes_len,
+                    msg: Some(msg),
                 });
             }
         }
 
-        // Check mailbox capacity BEFORE staging CapTransfer out of `caller.cspace` (`QA-007`).
-        let is_full = match &self.endpoints[ep_idx] {
-            Some(ep) => ep.is_mailbox_full(),
-            None => return Err(IpcError::EndpointNotFound),
-        };
-        if is_full {
-            return Err(IpcError::MailboxFull);
+        // Check mailbox capacity and bulk quota BEFORE staging CapTransfer (`QA-007`).
+        let bulk_frames = msg.payload.frame_count();
+        match &self.endpoints[ep_idx].endpoint {
+            Some(ep) if ep.is_mailbox_full() => {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::MailboxFull);
+            }
+            Some(ep) if bulk_frames > 0 && !ep.can_accept_bulk_frames(bulk_frames) => {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::BulkQuotaExceeded);
+            }
+            None => {
+                msg.reclaim(frame_alloc);
+                return Err(IpcError::EndpointNotFound);
+            }
+            Some(_) => {}
         }
 
-        let staged_xfer = match req.cap_transfer {
-            Some(xfer) => Some(InFlightCapTransfer::stage(
+        let staged_xfer = match cap_transfer {
+            Some(xfer) => match InFlightCapTransfer::stage(
                 caller.cspace,
                 domains,
                 Some(expected_dst_domain),
                 xfer,
                 reclaimer,
-            )?),
+            ) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    msg.reclaim(frame_alloc);
+                    return Err(IpcError::Cap(err));
+                }
+            },
             None => None,
         };
 
-        let queued_len = match &mut self.endpoints[ep_idx] {
+        let queued_len = match &mut self.endpoints[ep_idx].endpoint {
             Some(ep) => ep.push_queued(
                 QueuedMessage {
                     msg,
                     cap_xfer: staged_xfer,
                 },
                 reclaimer,
+                frame_alloc,
             )?,
             None => {
                 if let Some(xfer) = staged_xfer {
                     xfer.disarm_and_reclaim(reclaimer);
                 }
+                msg.reclaim(frame_alloc);
                 return Err(IpcError::EndpointNotFound);
             }
         };
@@ -755,8 +1405,9 @@ impl EndpointTable {
         Ok(SendOutcome::Enqueued { queued_len })
     }
 
-    /// Standalone capability-validated, copy-only receive (`SENTINEL §3.5, §5.2`,
-    /// `QA-007`).
+    /// Standalone capability-validated, copy-only receive (`dst_cap` defaults to
+    /// `MAX_BULK_BYTES` for caller-unbounded Tier-A/B receives; use
+    /// [`Self::recv_with_cap`] for explicit `dst_cap < msg.len()` checks).
     pub fn recv(
         &mut self,
         domains: &DomainTable,
@@ -765,36 +1416,72 @@ impl EndpointTable {
         mode: RecvMode,
         reclaimer: &mut impl CapReclaimer,
     ) -> Result<RecvOutcome, IpcError> {
-        let (_, outcome) = self.recv_with_endpoint(domains, caller, slot, mode, reclaimer)?;
+        self.recv_with_cap(
+            domains,
+            caller,
+            RecvRequest {
+                slot,
+                mode,
+                dst_cap: MAX_BULK_BYTES,
+            },
+            reclaimer,
+            None,
+        )
+    }
+
+    /// Standalone capability-validated receive enforcing `dst_cap < msg.len()`
+    /// preservation (`QA-013` rule 4) and reclaiming `TierBBulk` frames on HoL
+    /// poisoned-entry discard.
+    pub fn recv_with_cap(
+        &mut self,
+        domains: &DomainTable,
+        caller: IpcCaller<'_>,
+        req: RecvRequest,
+        reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<RecvOutcome, IpcError> {
+        let (_, _, outcome) =
+            self.recv_with_endpoint(domains, caller, req, reclaimer, frame_alloc)?;
         Ok(outcome)
     }
 
-    /// Internal variant of [`Self::recv`] returning `(EndpointId, RecvOutcome)`.
+    /// Internal variant of [`Self::recv_with_cap`] returning `(EndpointHandle, EndpointId, RecvOutcome)`.
     pub(crate) fn recv_with_endpoint(
         &mut self,
         domains: &DomainTable,
         caller: IpcCaller<'_>,
-        slot: CapSlot,
-        mode: RecvMode,
+        req: RecvRequest,
         reclaimer: &mut impl CapReclaimer,
-    ) -> Result<(EndpointId, RecvOutcome), IpcError> {
+        frame_alloc: Option<&FrameAllocator>,
+    ) -> Result<(EndpointHandle, EndpointId, RecvOutcome), IpcError> {
         let (ep_idx, ep_handle, ep_id, _) = self.validate_endpoint_cap(
             domains,
             caller.cspace,
             caller.domain_handle,
-            slot,
+            req.slot,
             EpRights::Recv,
         )?;
 
-        if let Some(ep) = &mut self.endpoints[ep_idx]
-            && let Some(msg) =
-                ep.pop_into(domains, caller.cspace, caller.domain_handle, reclaimer)?
+        if let Some(ep) = &mut self.endpoints[ep_idx].endpoint
+            && let Some(popped) = ep.pop_into(
+                req.dst_cap,
+                domains,
+                caller.cspace,
+                caller.domain_handle,
+                reclaimer,
+                frame_alloc,
+            )?
         {
-            return Ok((ep_id, RecvOutcome::Message(msg)));
+            return match popped {
+                PopResult::Message(msg) => Ok((ep_handle, ep_id, RecvOutcome::Message(msg))),
+                PopResult::CapacityExceeded(meta) => {
+                    Ok((ep_handle, ep_id, RecvOutcome::CapacityExceeded(meta)))
+                }
+            };
         }
 
-        match mode {
-            RecvMode::NonBlocking => Ok((ep_id, RecvOutcome::WouldBlock)),
+        match req.mode {
+            RecvMode::NonBlocking => Ok((ep_handle, ep_id, RecvOutcome::WouldBlock)),
             RecvMode::Blocking => {
                 if self.find_waiter_idx_by_pid(caller.pid).is_some() {
                     return Err(IpcError::AlreadyParked);
@@ -814,10 +1501,10 @@ impl EndpointTable {
                     enqueue_seq: seq,
                 });
                 self.active_waiters += 1;
-                if let Some(ep) = &mut self.endpoints[ep_idx] {
+                if let Some(ep) = &mut self.endpoints[ep_idx].endpoint {
                     ep.waiter_count += 1;
                 }
-                Ok((ep_id, RecvOutcome::Parked))
+                Ok((ep_handle, ep_id, RecvOutcome::Parked))
             }
         }
     }
@@ -827,7 +1514,7 @@ impl EndpointTable {
     #[inline]
     pub fn open_handle_of(&self, id: EndpointId) -> Option<EndpointHandle> {
         let ep_idx = self.find_endpoint_idx(id)?;
-        match &self.endpoints[ep_idx] {
+        match &self.endpoints[ep_idx].endpoint {
             Some(ep) if ep.open => Some(ep.handle),
             _ => None,
         }
@@ -842,7 +1529,7 @@ impl EndpointTable {
     ) -> usize {
         let mut count = 0usize;
         for slot in &self.endpoints {
-            if let Some(ep) = slot
+            if let Some(ep) = &slot.endpoint
                 && ep.open
                 && ep.domain_handle == domain_handle
             {
@@ -854,17 +1541,19 @@ impl EndpointTable {
     }
 
     /// Close an open endpoint, deterministically disarming/reclaiming all
-    /// queued [`InFlightCapTransfer`]s and evicting all parked waiters in
-    /// priority/FIFO order (`QA-007`).
+    /// queued [`InFlightCapTransfer`]s and `TierBBulk` frames, advancing the
+    /// slot's monotonic `next_epoch`, and evicting all parked waiters in
+    /// priority/FIFO order (`QA-007`, `QA-013`).
     pub fn close_endpoint(
         &mut self,
         id: EndpointId,
         reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
     ) -> Result<EvictedWaiters, IpcError> {
         let ep_idx = self
             .find_endpoint_idx(id)
             .ok_or(IpcError::EndpointNotFound)?;
-        match &self.endpoints[ep_idx] {
+        match &self.endpoints[ep_idx].endpoint {
             Some(ep) if ep.open => {}
             Some(_) => return Err(IpcError::EndpointClosed),
             None => return Err(IpcError::EndpointNotFound),
@@ -873,40 +1562,54 @@ impl EndpointTable {
         let mut evicted = EvictedWaiters::new();
         self.evict_endpoint_waiters(id, &mut evicted);
 
-        if let Some(ep) = &mut self.endpoints[ep_idx] {
+        let slot = &mut self.endpoints[ep_idx];
+        if let Some(ep) = &mut slot.endpoint {
             ep.open = false;
-            ep.clear_mailbox(reclaimer);
+            ep.clear_mailbox(reclaimer, frame_alloc);
             ep.waiter_count = 0;
+            if let Some(next) = ep.epoch.checked_next()
+                && next > slot.next_epoch
+            {
+                slot.next_epoch = next;
+            }
         }
         Ok(evicted)
     }
 
     /// Close every open endpoint owned by `domain_handle`, disarming/reclaiming
-    /// all queued [`InFlightCapTransfer`]s and evicting all parked waiters.
+    /// all queued [`InFlightCapTransfer`]s and `TierBBulk` frames, advancing
+    /// each closed slot's monotonic `next_epoch`, and evicting all parked waiters.
     pub fn teardown_domain_endpoints(
         &mut self,
         domain_handle: DomainHandle,
         reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
     ) -> EvictedWaiters {
         let mut evicted = EvictedWaiters::new();
         for idx in 0..MAX_ENDPOINTS {
-            let target_id = match &self.endpoints[idx] {
+            let target_id = match &self.endpoints[idx].endpoint {
                 Some(ep) if ep.open && ep.domain_handle == domain_handle => Some(ep.id),
                 _ => None,
             };
             if let Some(ep_id) = target_id {
                 self.evict_endpoint_waiters(ep_id, &mut evicted);
-                if let Some(ep) = &mut self.endpoints[idx] {
+                let slot = &mut self.endpoints[idx];
+                if let Some(ep) = &mut slot.endpoint {
                     ep.open = false;
-                    ep.clear_mailbox(reclaimer);
+                    ep.clear_mailbox(reclaimer, frame_alloc);
                     ep.waiter_count = 0;
+                    if let Some(next) = ep.epoch.checked_next()
+                        && next > slot.next_epoch
+                    {
+                        slot.next_epoch = next;
+                    }
                 }
             }
         }
         evicted
     }
 
-    // ── Crate-Internal Primitives for Atomic KernelRuntime Rendezvous (`QA-007`) ──
+    // ── Crate-Internal Primitives for Atomic KernelRuntime Rendezvous (`QA-007`, `QA-013`) ──
 
     pub fn validate_endpoint_cap(
         &self,
@@ -922,6 +1625,7 @@ impl EndpointTable {
             return Err(IpcError::EndpointNotFound);
         }
         let ep = self.endpoints[ep_idx]
+            .endpoint
             .as_ref()
             .ok_or(IpcError::EndpointNotFound)?;
         if ep.handle != ep_handle {
@@ -941,29 +1645,44 @@ impl EndpointTable {
     }
 
     /// Inspect the best parked waiter for `ep_id` WITHOUT popping it, so
-    /// [`crate::KernelRuntime::send_message`] can execute `transfer_cap`
-    /// atomically BEFORE removing the waiter (`QA-007`).
+    /// [`crate::KernelRuntime`] can check `dst_payload.len()` and execute
+    /// `transfer_cap` atomically BEFORE removing the waiter (`QA-007`, `QA-013`).
     pub(crate) fn peek_best_waiter(&self, ep_id: EndpointId) -> Option<(usize, EndpointWaiter)> {
         let idx = self.select_best_waiter(ep_id)?;
         Some((idx, self.waiters[idx]?))
     }
 
-    /// Pop a previously peeked waiter after `transfer_cap` has succeeded.
-    pub(crate) fn take_waiter_at(&mut self, ep_idx: usize, waiter_idx: usize) -> Option<EndpointWaiter> {
+    /// Pop a previously peeked waiter after `transfer_cap` / capacity handling succeeded.
+    pub(crate) fn take_waiter_at(
+        &mut self,
+        ep_idx: usize,
+        waiter_idx: usize,
+    ) -> Option<EndpointWaiter> {
         let waiter = self.waiters[waiter_idx].take()?;
         self.active_waiters -= 1;
-        if let Some(ep) = &mut self.endpoints[ep_idx] {
+        if let Some(ep) = &mut self.endpoints[ep_idx].endpoint {
             ep.waiter_count = ep.waiter_count.saturating_sub(1);
         }
         Some(waiter)
     }
 
-    /// Check whether `endpoints[ep_idx]` has a full mailbox.
-    pub(crate) fn is_mailbox_full_at(&self, ep_idx: usize) -> Result<bool, IpcError> {
-        self.endpoints[ep_idx]
+    /// Check whether `endpoints[ep_idx]` can enqueue a message requiring `bulk_frames`.
+    pub(crate) fn check_enqueue_capacity(
+        &self,
+        ep_idx: usize,
+        bulk_frames: u32,
+    ) -> Result<(), IpcError> {
+        let ep = self.endpoints[ep_idx]
+            .endpoint
             .as_ref()
-            .map(Endpoint::is_mailbox_full)
-            .ok_or(IpcError::EndpointNotFound)
+            .ok_or(IpcError::EndpointNotFound)?;
+        if ep.is_mailbox_full() {
+            return Err(IpcError::MailboxFull);
+        }
+        if bulk_frames > 0 && !ep.can_accept_bulk_frames(bulk_frames) {
+            return Err(IpcError::BulkQuotaExceeded);
+        }
+        Ok(())
     }
 
     /// Append a queued message (with optional staged [`InFlightCapTransfer`]) to
@@ -974,26 +1693,28 @@ impl EndpointTable {
         msg: IpcMessage,
         cap_xfer: Option<InFlightCapTransfer>,
         reclaimer: &mut impl CapReclaimer,
+        frame_alloc: Option<&FrameAllocator>,
     ) -> Result<usize, IpcError> {
-        match &mut self.endpoints[ep_idx] {
-            Some(ep) => ep.push_queued(QueuedMessage { msg, cap_xfer }, reclaimer),
+        match &mut self.endpoints[ep_idx].endpoint {
+            Some(ep) => ep.push_queued(QueuedMessage { msg, cap_xfer }, reclaimer, frame_alloc),
             None => {
                 if let Some(xfer) = cap_xfer {
                     xfer.disarm_and_reclaim(reclaimer);
                 }
+                msg.reclaim(frame_alloc);
                 Err(IpcError::EndpointNotFound)
             }
         }
     }
 
     /// Remove a specific process from whichever endpoint wait queue it is
-    /// parked in (used by fault isolation, suspend, exit, and process teardown).
+    /// parked in (used by fault isolation, suspend, exit, rebind, and teardown).
     pub(crate) fn remove_waiter_by_pid(&mut self, pid: ProcessId) -> Option<EndpointWaiter> {
         let idx = self.find_waiter_idx_by_pid(pid)?;
         let waiter = self.waiters[idx].take()?;
         self.active_waiters -= 1;
         if let Some(ep_idx) = self.find_endpoint_idx(waiter.endpoint)
-            && let Some(ep) = &mut self.endpoints[ep_idx]
+            && let Some(ep) = &mut self.endpoints[ep_idx].endpoint
         {
             ep.waiter_count = ep.waiter_count.saturating_sub(1);
         }
@@ -1011,7 +1732,7 @@ impl EndpointTable {
 
     /// Inspect raw endpoint slots for invariant auditing.
     #[inline]
-    pub(crate) fn endpoints_raw(&self) -> &[Option<Endpoint>; MAX_ENDPOINTS] {
+    pub(crate) fn endpoints_raw(&self) -> &[EndpointSlot; MAX_ENDPOINTS] {
         &self.endpoints
     }
 
@@ -1053,7 +1774,7 @@ impl EndpointTable {
 
     fn find_endpoint_idx(&self, id: EndpointId) -> Option<usize> {
         for (idx, slot) in self.endpoints.iter().enumerate() {
-            if let Some(ep) = slot
+            if let Some(ep) = &slot.endpoint
                 && ep.id == id
             {
                 return Some(idx);

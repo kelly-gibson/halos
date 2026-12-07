@@ -33,6 +33,29 @@ QEMU_SMP="${HALOS_QEMU_SMP:-4}"
 WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
 USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
 
+check_ap_dispatches() {
+  local log_path="$1"
+  local label="$2"
+  python3 - "$log_path" "$label" "$QEMU_SMP" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+label = sys.argv[2]
+expected_smp = int(sys.argv[3])
+m = re.search(r"cpu_dispatches=\[(\d+),(\d+),(\d+),(\d+)\],\s*online_cpus=(\d+)", text)
+if not m:
+    sys.exit(f"FAIL ({label}): missing cpu_dispatches=[...] summary line")
+counts = [int(m.group(i)) for i in range(1, 5)]
+online = int(m.group(5))
+if expected_smp >= 2:
+    if online < 2:
+        sys.exit(f"FAIL ({label}): expected online_cpus >= 2, got {online}")
+    ap_total = sum(counts[1:])
+    if ap_total == 0:
+        sys.exit(f"FAIL ({label}): 0 AP dispatches in multi-core boot (cpu_dispatches={counts}, online={online})")
+print(f"  [OK] {label}: online_cpus={online}, cpu_dispatches={counts} (AP dispatches={sum(counts[1:])} > 0)")
+PY
+}
+
 echo "=== [1/11] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
@@ -162,18 +185,30 @@ RUSTFLAGS="--cfg loom" cargo +nightly test \
   -- --test-threads=1
 
 echo ""
-echo "=== [5/11] Bare-Metal Xen PVH Kernel Build (default + require-signed-boot) & ${QEMU_SMP}-Core SMP QEMU Tests ==="
+echo "=== [5/11] Bare-Metal Xen PVH Kernel Build (default + require-signed-boot) & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Tests ==="
 cargo +nightly kernel-build
 cargo +nightly kernel-build --features require-signed-boot
 HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
+echo ""
+echo "--- [5b/11] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
+HALOS_NO_KVM=1 HALOS_QEMU_SMP=2 HALOS_QEMU_TIMEOUT_S=90 cargo +nightly kernel-test
 
 echo ""
 echo "=== [6/11] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
 "$REPO_ROOT/scripts/build_m3_bundle.sh"
 
 echo ""
-echo "=== [7/11] Live QEMU Milestone M3 Initrd Verification ==="
-HALOS_INITRD="$REPO_ROOT/target/halos-m3-bundle.img" cargo +nightly kernel-run
+echo "=== [7/11] Live ${QEMU_SMP}-Core SMP QEMU Milestone M3 Initrd Verification ==="
+M3_LOG="$REPO_ROOT/target/m3-kvm.log"
+rm -f "$M3_LOG"
+HALOS_QEMU_SMP="$QEMU_SMP" \
+  HALOS_INITRD="$REPO_ROOT/target/halos-m3-bundle.img" \
+  cargo +nightly kernel-run | tee "$M3_LOG"
+grep -q "leaked_frames=0" "$M3_LOG" || {
+  echo "FAIL: non-zero leaked_frames in M3 KVM log" >&2
+  exit 1
+}
+check_ap_dispatches "$M3_LOG" "Gate 7 (M3)"
 
 echo ""
 echo "=== [8/11] Live ${QEMU_SMP}-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
@@ -245,6 +280,7 @@ grep -q "leaked_frames=0" "$M5_LOG" || {
   echo "FAIL: non-zero leaked_frames in M5 KVM log" >&2
   exit 1
 }
+check_ap_dispatches "$M5_LOG" "Gate 9 (M5)"
 
 echo ""
 echo "=== [10/11] Milestone M6 TCB Audit, Reproducible Build, Ed25519 Signed Boot & Trace Replay ==="
@@ -268,6 +304,7 @@ grep -q "leaked_frames=0" "$M7_LOG" || {
   echo "FAIL: non-zero leaked_frames in M7 KVM log" >&2
   exit 1
 }
+check_ap_dispatches "$M7_LOG" "Gate 11 (M7)"
 
 echo ""
 echo "=== Offline Deterministic M7 Trace-Replay & DTrace Quantize Audit ==="

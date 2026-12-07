@@ -6,9 +6,8 @@ use halos_cap::CapError;
 use halos_kmem::PhysFrameId;
 
 /// Errors returned by [`crate::PageMapper`], [`crate::AddressSpace`],
-/// [`crate::ProcessMemory`], [`crate::ProcessMemoryTable`], and
-/// [`crate::construct_address_space`].
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+/// [`crate::ProcessMemory`], and [`crate::construct_address_space`].
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum MemError {
     /// Physical frame allocator returned `None` (physical memory exhaustion).
     OutOfFrames,
@@ -98,6 +97,13 @@ pub enum MemError {
     InvalidAddressSpaceBounds,
     /// Fixed or synthesized region table in `AddressSpace` is full.
     AddressSpaceRegionsFull,
+    /// User slice length spans more than `MAX_VALIDATED_SLICE_PAGES` 4 KiB pages.
+    SliceTooLarge,
+    /// User slice targets non-RAM backing (`Guard`, `MmioBar`, `DmaPinned`,
+    /// `IoQueuePool`, or `TopologyState`), or straddles outside a single RAM region.
+    NonRamSliceAccess,
+    /// Two mutable user output slices passed to a multi-output syscall overlap.
+    OverlappingUserSlices,
 }
 
 impl From<CapError> for MemError {
@@ -150,7 +156,10 @@ impl MemError {
             | Self::InvalidStackSize
             | Self::InvalidTls
             | Self::RelocationOverflow { .. }
-            | Self::InvalidAddressSpaceBounds => SyscallStatus::InvalidArgument,
+            | Self::InvalidAddressSpaceBounds
+            | Self::SliceTooLarge
+            | Self::NonRamSliceAccess
+            | Self::OverlappingUserSlices => SyscallStatus::InvalidArgument,
         }
     }
 }

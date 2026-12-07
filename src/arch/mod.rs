@@ -21,6 +21,7 @@ pub mod gdt;
 pub mod idt;
 pub mod paging;
 pub mod pci;
+pub mod percpu;
 pub mod security;
 pub mod smp;
 pub mod syscall;
@@ -28,10 +29,38 @@ pub mod tlb;
 pub mod uaccess;
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::entropy::EntropySource;
 use crate::boot::boot_info::BootInfo;
 use halos_kmem::FrameAllocator;
+
+/// Calibrated TSC frequency in kHz (defaults to 2.0 GHz until [`calibrate_tsc`] runs).
+static TSC_KHZ: AtomicU64 = AtomicU64::new(2_000_000);
+
+/// Calibrate the approximate TSC frequency against PIT channel 2 (`apic::busy_wait_us(1_000)`),
+/// clamping to `[100 MHz, 10 GHz]` so `EndpointWait` finite deadlines stay well-behaved across
+/// both KVM and slow 2-core TCG emulation.
+fn calibrate_tsc() -> u64 {
+    let start = idt::read_tsc();
+    apic::busy_wait_us(1_000);
+    let delta = idt::read_tsc().saturating_sub(start);
+    let khz = delta.clamp(100_000, 10_000_000);
+    TSC_KHZ.store(khz, Ordering::Release);
+    khz
+}
+
+/// Convert a relative nanosecond timeout into TSC ticks using the boot-calibrated frequency.
+/// Returns at least `1` tick for any non-zero `ns`.
+#[inline]
+pub fn ns_to_tsc(ns: u64) -> u64 {
+    if ns == 0 {
+        return 0;
+    }
+    let khz = TSC_KHZ.load(Ordering::Acquire);
+    let ticks = (u128::from(ns) * u128::from(khz)) / 1_000_000u128;
+    u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+}
 
 /// Return the logical core ID of the executing CPU by reading `IA32_TSC_AUX` via `RDTSCP`.
 #[inline]
@@ -117,9 +146,21 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let entropy_source = entropy::init_boot_entropy();
     let phys_alloc = paging::init_phys_memory(boot);
     let boot_cr3_phys = paging::finalize_kernel_page_tables(phys_alloc);
+    // Upgrade BSP's unified trap/syscall stack (`PerCpu[0].kernel_rsp == TSS[0].RSP0`)
+    // to a 128 KiB guard-bounded higher-half stack in `PML4[416]` (symmetric with APs).
+    let bsp_trap_stack = paging::alloc_guarded_kernel_stack(phys_alloc, 32);
+    unsafe {
+        gdt::upgrade_bsp_kernel_stack(bsp_trap_stack.top_va);
+    }
+    assert_eq!(
+        percpu::current().core_id,
+        0,
+        "BSP PerCpu gs:0x00 self_ptr/core_id mismatch"
+    );
     let security = security::init_bsp();
     let lapic = apic::init(phys_alloc);
     gdt::set_bsp_apic_id(lapic.lapic_id);
+    let _tsc_khz = calibrate_tsc();
     let acpi_info = acpi::discover(boot);
     let smp_info = smp::init(acpi_info.as_ref(), phys_alloc);
     let virtio_blk_pci = pci::discover_virtio_blk(
