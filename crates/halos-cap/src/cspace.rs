@@ -5,9 +5,10 @@
 //! (`HALOS-MEMORY-SPEC-v0_6_0.md §5.2–§5.4`, `SENTINEL-SPEC §3.5`, `QA-004`).
 
 use halos_abi::{
-    CAP_SLOT_HEAP, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, EpRights, Epoch,
-    IoClass, MAX_CSPACE_SLOTS, MAX_SLOT_MUTATIONS, MemoryGrant, ModuleId, MountRights, ProcessId,
-    Protection, RegionId, RightsAttenuation, SlotMutation, SlotOp, TraceClass, VolumeId,
+    CAP_SLOT_HEAP, CSpaceLayout, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+    EpRights, Epoch, IoClass, MAX_CSPACE_SLOTS, MAX_SLOT_MUTATIONS, MemoryGrant, ModuleId,
+    MountRights, ProcessId, Protection, RegionId, RightsAttenuation, SlotMutation, SlotOp,
+    TraceClass, VolumeId,
 };
 
 use crate::domain::DomainTable;
@@ -23,6 +24,17 @@ const _: () = {
     assert!(MAX_SLOT_MUTATIONS <= MAX_CSPACE_SLOTS);
 };
 
+/// Atomic address-space construction capability commit parameters (`QA-018` §3).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ConstructCSpaceSpec {
+    pub target_domain: DomainHandle,
+    pub grant_domain: DomainHandle,
+    pub owner_pid: ProcessId,
+    pub heap_region: RegionId,
+    pub epoch: Epoch,
+    pub layout: Option<CSpaceLayout>,
+}
+
 /// Fixed-capacity per-process MAC-free capability table (`MAX_CSPACE_SLOTS = 64`).
 ///
 /// Deliberately non-`Clone` because slots may contain armed linear RAII grants.
@@ -32,6 +44,7 @@ const _: () = {
 pub struct CSpace {
     slots: [Option<CSpaceSlotEntry>; MAX_CSPACE_SLOTS],
     count: usize,
+    layout: Option<CSpaceLayout>,
 }
 
 impl Default for CSpace {
@@ -41,13 +54,103 @@ impl Default for CSpace {
 }
 
 impl CSpace {
-    /// Create an empty [`CSpace`] with all `MAX_CSPACE_SLOTS` unoccupied.
+    /// Create an empty [`CSpace`] with all `MAX_CSPACE_SLOTS` unoccupied and no
+    /// bound [`CSpaceLayout`].
     #[inline]
     pub const fn new() -> Self {
         Self {
             slots: [const { None }; MAX_CSPACE_SLOTS],
             count: 0,
+            layout: None,
         }
+    }
+
+    /// Return the bound [`CSpaceLayout`] for this process (`None` prior to
+    /// `ConstructAddressSpace` or for `SystemVAmd64` binaries without a schema note).
+    #[inline]
+    pub const fn layout(&self) -> Option<&CSpaceLayout> {
+        self.layout.as_ref()
+    }
+
+    /// Verify that `cap` is permitted at `slot` under the currently bound
+    /// [`CSpaceLayout`] (`Ok(())` when no layout is bound).
+    #[inline]
+    pub fn check_slot_against_layout(
+        &self,
+        slot: CapSlot,
+        cap: &KernelCap,
+    ) -> Result<(), CapError> {
+        let Some(ref layout) = self.layout else {
+            return Ok(());
+        };
+        if !slot.is_valid() {
+            return Err(CapError::InvalidSlot);
+        }
+        let Some(spec) = layout.find_slot(slot) else {
+            return Err(CapError::SchemaMismatch);
+        };
+        if !cap.matches_slot_spec(spec) {
+            return Err(CapError::SchemaMismatch);
+        }
+        Ok(())
+    }
+
+    /// Verify that moving `cap` with `attenuate_rights` into `slot` satisfies
+    /// the currently bound [`CSpaceLayout`] without mutating `cap`.
+    #[inline]
+    pub(crate) fn check_move_against_layout(
+        &self,
+        slot: CapSlot,
+        cap: &KernelCap,
+        attenuate_rights: RightsAttenuation,
+    ) -> Result<(), CapError> {
+        let Some(ref layout) = self.layout else {
+            return Ok(());
+        };
+        if !slot.is_valid() {
+            return Err(CapError::InvalidSlot);
+        }
+        let Some(spec) = layout.find_slot(slot) else {
+            return Err(CapError::SchemaMismatch);
+        };
+        if !cap.matches_slot_spec_after_move_attenuation(attenuate_rights, spec) {
+            return Err(CapError::SchemaMismatch);
+        }
+        Ok(())
+    }
+
+    /// Atomically verify and bind a [`CSpaceLayout`] onto this [`CSpace`]
+    /// during `ConstructAddressSpace` (`SENTINEL-SPEC §5.3.2`, `QA-018` §3).
+    ///
+    /// Succeeds iff:
+    /// 1. `layout.is_valid()` holds (sorted, unique slots `< 64`, `slots[0] == SELF_HEAP`).
+    /// 2. Every currently occupied slot in `self` is declared in `layout` and its
+    ///    live [`KernelCap`] satisfies [`KernelCap::matches_slot_spec`].
+    /// 3. Every non-optional (`!spec.is_optional()`) slot in `layout` is currently
+    ///    occupied in `self`.
+    ///
+    /// On error, leaves `self.layout` unchanged and returns [`CapError::SchemaMismatch`].
+    pub fn bind_and_verify_layout(&mut self, layout: CSpaceLayout) -> Result<(), CapError> {
+        if !layout.is_valid() {
+            return Err(CapError::SchemaMismatch);
+        }
+        for (idx, entry) in self.slots.iter().enumerate() {
+            if let Some(e) = entry {
+                let Some(spec) = layout.find_slot(CapSlot(idx as u32)) else {
+                    return Err(CapError::SchemaMismatch);
+                };
+                if !e.cap.matches_slot_spec(spec) {
+                    return Err(CapError::SchemaMismatch);
+                }
+            }
+        }
+        for spec in layout.slots() {
+            if !spec.is_optional() && self.slots[spec.slot as usize].is_none() {
+                return Err(CapError::SchemaMismatch);
+            }
+        }
+        self.layout = Some(layout);
+        Ok(())
     }
 
     /// Static slot capacity (`MAX_CSPACE_SLOTS = 64`).
@@ -133,10 +236,6 @@ impl CSpace {
                 return Err(e);
             }
         };
-        if self.slots[idx].is_some() {
-            entry.cap.disarm_and_reclaim(reclaimer);
-            return Err(CapError::SlotOccupied);
-        }
         if !domains.is_live(entry.grant_domain) {
             entry.cap.disarm_and_reclaim(reclaimer);
             return Err(CapError::DomainRevoked);
@@ -144,6 +243,14 @@ impl CSpace {
         if let Err(e) = domains.check_install_allowed(target_domain, &entry.cap) {
             entry.cap.disarm_and_reclaim(reclaimer);
             return Err(e);
+        }
+        if let Err(e) = self.check_slot_against_layout(slot, &entry.cap) {
+            entry.cap.disarm_and_reclaim(reclaimer);
+            return Err(e);
+        }
+        if self.slots[idx].is_some() {
+            entry.cap.disarm_and_reclaim(reclaimer);
+            return Err(CapError::SlotOccupied);
         }
         self.slots[idx] = Some(entry);
         self.count += 1;
@@ -237,6 +344,7 @@ impl CSpace {
             }
         }
         self.count = 0;
+        self.layout = None;
         drained
     }
 
@@ -275,8 +383,8 @@ impl CSpace {
         domains: &DomainTable,
         target_domain: DomainHandle,
         mutations: &[SlotMutation],
-        mut caller_cspace: Option<&mut CSpace>,
-        mut resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
+        caller_cspace: Option<&mut CSpace>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
         reclaimer: &mut R,
     ) -> Result<usize, CapError> {
         if !domains.is_live(target_domain) {
@@ -286,43 +394,172 @@ impl CSpace {
             return Err(CapError::CSpaceFull);
         }
 
-        enum StagedOp {
-            None,
-            Revoke,
-            Replace(CSpaceSlotEntry),
-            MoveFromCaller {
-                caller_idx: usize,
-                attenuate_rights: RightsAttenuation,
+        let (mut staged, mutated_count) = self.stage_slot_mutations(
+            StageMutationCtx {
+                domains,
+                target_domain,
+                mutations,
+                caller_cspace: caller_cspace.as_deref(),
+                check_bound_layout: true,
             },
+            resolve_grant,
+            reclaimer,
+        )?;
+        self.commit_staged_ops(&mut staged, caller_cspace, reclaimer);
+        Ok(mutated_count)
+    }
+
+    /// Atomically apply construction `install_mutations`, install immutable
+    /// `CapSlot(0)` (`HEAP`), and verify + bind `spec.layout` in a single
+    /// two-phase transaction (`SENTINEL-SPEC §5.3.2`, `QA-018` §3).
+    ///
+    /// On ANY error (including `CapError::SchemaMismatch`, `SlotOccupied`, or
+    /// `DomainCeilingExceeded`), leaves BOTH `self` and `caller_cspace` 100%
+    /// untouched (zero partial mutations, zero displaced moved linear caps).
+    pub fn commit_construct<R: CapReclaimer>(
+        &mut self,
+        domains: &DomainTable,
+        spec: &ConstructCSpaceSpec,
+        mutations: &[SlotMutation],
+        caller_cspace: Option<&mut CSpace>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
+        reclaimer: &mut R,
+    ) -> Result<usize, CapError> {
+        if !domains.is_live(spec.target_domain) || !domains.is_live(spec.grant_domain) {
+            return Err(CapError::DomainRevoked);
+        }
+        if self.slots[CAP_SLOT_HEAP.index()].is_some() {
+            return Err(CapError::SlotOccupied);
+        }
+        if mutations.len() > MAX_SLOT_MUTATIONS {
+            return Err(CapError::CSpaceFull);
+        }
+        if let Some(ref layout) = spec.layout
+            && !layout.is_valid()
+        {
+            return Err(CapError::SchemaMismatch);
         }
 
-        let mut staged = [const { StagedOp::None }; MAX_CSPACE_SLOTS];
+        let heap_cap = KernelCap::Memory {
+            owner_pid: spec.owner_pid,
+            region: spec.heap_region,
+            epoch: spec.epoch,
+            rights: Protection::ReadWrite,
+        };
+        domains.check_install_allowed(spec.target_domain, &heap_cap)?;
+
+        // Phase 1a: Stage & validate all install_mutations without mutating `self` or `caller_cspace`.
+        let (mut staged, mutated_count) = self.stage_slot_mutations(
+            StageMutationCtx {
+                domains,
+                target_domain: spec.target_domain,
+                mutations,
+                caller_cspace: caller_cspace.as_deref(),
+                check_bound_layout: false,
+            },
+            resolve_grant,
+            reclaimer,
+        )?;
+
+        // Phase 1b: Verify post-commit CSpace occupancy & types against `spec.layout` BEFORE commit!
+        if let Some(ref layout) = spec.layout {
+            let mut post_occupied_mask = 1u64; // slot 0 (HEAP) will be occupied
+            for idx in 1..MAX_CSPACE_SLOTS {
+                let slot = CapSlot(idx as u32);
+                match &staged[idx] {
+                    StagedSlotOp::Revoke => {}
+                    StagedSlotOp::Replace(entry) => {
+                        post_occupied_mask |= 1u64 << idx;
+                        let Some(slot_spec) = layout.find_slot(slot) else {
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(CapError::SchemaMismatch);
+                        };
+                        if !entry.cap.matches_slot_spec(slot_spec) {
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(CapError::SchemaMismatch);
+                        }
+                    }
+                    StagedSlotOp::MoveFromCaller {
+                        caller_idx,
+                        attenuate_rights,
+                    } => {
+                        post_occupied_mask |= 1u64 << idx;
+                        let Some(slot_spec) = layout.find_slot(slot) else {
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(CapError::SchemaMismatch);
+                        };
+                        let caller = caller_cspace
+                            .as_deref()
+                            .expect("validated MoveFromCaller missing caller_cspace");
+                        let src_entry = caller.slots[*caller_idx]
+                            .as_ref()
+                            .expect("validated MoveFromCaller slot empty");
+                        if !src_entry
+                            .cap
+                            .matches_slot_spec_after_move_attenuation(*attenuate_rights, slot_spec)
+                        {
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(CapError::SchemaMismatch);
+                        }
+                    }
+                    StagedSlotOp::None => {
+                        if let Some(existing) = &self.slots[idx] {
+                            post_occupied_mask |= 1u64 << idx;
+                            let Some(slot_spec) = layout.find_slot(slot) else {
+                                unwind_staged_ops(&mut staged, reclaimer);
+                                return Err(CapError::SchemaMismatch);
+                            };
+                            if !existing.cap.matches_slot_spec(slot_spec) {
+                                unwind_staged_ops(&mut staged, reclaimer);
+                                return Err(CapError::SchemaMismatch);
+                            }
+                        }
+                    }
+                }
+            }
+            for slot_spec in layout.slots() {
+                if !slot_spec.is_optional() && (post_occupied_mask & (1u64 << slot_spec.slot)) == 0
+                {
+                    unwind_staged_ops(&mut staged, reclaimer);
+                    return Err(CapError::SchemaMismatch);
+                }
+            }
+        }
+
+        // Phase 2: Infallible atomic commit (mutations + self-HEAP + bind layout).
+        self.commit_staged_ops(&mut staged, caller_cspace, reclaimer);
+        self.slots[CAP_SLOT_HEAP.index()] =
+            Some(CSpaceSlotEntry::new(spec.grant_domain, heap_cap));
+        self.count += 1;
+        self.layout = spec.layout;
+        Ok(mutated_count)
+    }
+
+    /// Shared Phase 1 validator & stager for [`Self::apply_slot_mutations`] and
+    /// [`Self::commit_construct`]. Leaves `self` and `caller_cspace` untouched on
+    /// any error and reclaims all newly minted linear capabilities.
+    fn stage_slot_mutations<R: CapReclaimer>(
+        &self,
+        ctx: StageMutationCtx<'_>,
+        mut resolve_grant: impl FnMut(&CapGrantSpec, &mut R) -> Result<CSpaceSlotEntry, CapError>,
+        reclaimer: &mut R,
+    ) -> Result<([StagedSlotOp; MAX_CSPACE_SLOTS], usize), CapError> {
+        let mut staged = [const { StagedSlotOp::None }; MAX_CSPACE_SLOTS];
         let mut seen_mask = 0u64;
         let mut moved_caller_mask = 0u64;
         let mut mutated_count = 0usize;
 
-        // Unwind any newly-staged linear grants on failure (never touching `caller_cspace`).
-        let unwind_staged = |staged: &mut [StagedOp; MAX_CSPACE_SLOTS], reclaimer: &mut R| {
-            for op in staged.iter_mut() {
-                let prev = core::mem::replace(op, StagedOp::None);
-                if let StagedOp::Replace(entry) = prev {
-                    entry.cap.disarm_and_reclaim(reclaimer);
-                }
-            }
-        };
-
-        // Phase 1: Upfront validation & staging (zero mutation to `self` or `caller_cspace`).
-        for m in mutations {
+        for m in ctx.mutations {
             let idx = match Self::clamped_index(m.target_slot) {
                 Ok(i) => i,
                 Err(e) => {
-                    unwind_staged(&mut staged, reclaimer);
+                    unwind_staged_ops(&mut staged, reclaimer);
                     return Err(e);
                 }
             };
             let bit = 1u64 << idx;
             if (seen_mask & bit) != 0 {
-                unwind_staged(&mut staged, reclaimer);
+                unwind_staged_ops(&mut staged, reclaimer);
                 return Err(CapError::DuplicateMutationSlot);
             }
             seen_mask |= bit;
@@ -331,10 +568,10 @@ impl CSpace {
                 SlotOp::Keep => {}
                 SlotOp::Revoke => {
                     if m.target_slot == CAP_SLOT_HEAP {
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::HeapSlotImmutable);
                     }
-                    staged[idx] = StagedOp::Revoke;
+                    staged[idx] = StagedSlotOp::Revoke;
                     mutated_count += 1;
                 }
                 SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
@@ -343,48 +580,58 @@ impl CSpace {
                     attenuate_rights,
                 }) => {
                     if m.target_slot == CAP_SLOT_HEAP {
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::HeapSlotImmutable);
                     }
-                    let Some(caller) = caller_cspace.as_deref() else {
-                        unwind_staged(&mut staged, reclaimer);
+                    let Some(caller) = ctx.caller_cspace else {
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::InvalidGrantSpec);
                     };
                     if *move_from_caller && *caller_slot == CAP_SLOT_HEAP {
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::HeapSlotImmutable);
                     }
                     let caller_idx = match Self::clamped_index(*caller_slot) {
                         Ok(i) => i,
                         Err(err) => {
-                            unwind_staged(&mut staged, reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
                             return Err(err);
                         }
                     };
                     let caller_bit = 1u64 << caller_idx;
                     if (moved_caller_mask & caller_bit) != 0 {
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::DuplicateMutationSlot);
                     }
-                    let src_entry = match caller.get_live(domains, *caller_slot) {
+                    let src_entry = match caller.get_live(ctx.domains, *caller_slot) {
                         Ok(e) => e,
                         Err(err) => {
-                            unwind_staged(&mut staged, reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
                             return Err(err);
                         }
                     };
 
                     if *move_from_caller {
-                        if let Err(err) = domains.check_move_allowed(
-                            target_domain,
+                        if let Err(err) = ctx.domains.check_move_allowed(
+                            ctx.target_domain,
                             &src_entry.cap,
                             *attenuate_rights,
                         ) {
-                            unwind_staged(&mut staged, reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(err);
+                        }
+                        if ctx.check_bound_layout
+                            && let Err(err) = self.check_move_against_layout(
+                                m.target_slot,
+                                &src_entry.cap,
+                                *attenuate_rights,
+                            )
+                        {
+                            unwind_staged_ops(&mut staged, reclaimer);
                             return Err(err);
                         }
                         moved_caller_mask |= caller_bit;
-                        staged[idx] = StagedOp::MoveFromCaller {
+                        staged[idx] = StagedSlotOp::MoveFromCaller {
                             caller_idx,
                             attenuate_rights: *attenuate_rights,
                         };
@@ -396,65 +643,91 @@ impl CSpace {
                         {
                             Ok(c) => c,
                             Err(err) => {
-                                unwind_staged(&mut staged, reclaimer);
+                                unwind_staged_ops(&mut staged, reclaimer);
                                 return Err(err);
                             }
                         };
-                        if let Err(err) = domains.check_install_allowed(target_domain, &new_cap) {
+                        if let Err(err) =
+                            ctx.domains.check_install_allowed(ctx.target_domain, &new_cap)
+                        {
                             new_cap.disarm_and_reclaim(reclaimer);
-                            unwind_staged(&mut staged, reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
                             return Err(err);
                         }
-                        staged[idx] = StagedOp::Replace(CSpaceSlotEntry::new(grant_domain, new_cap));
+                        if ctx.check_bound_layout
+                            && let Err(err) = self.check_slot_against_layout(m.target_slot, &new_cap)
+                        {
+                            new_cap.disarm_and_reclaim(reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
+                            return Err(err);
+                        }
+                        staged[idx] =
+                            StagedSlotOp::Replace(CSpaceSlotEntry::new(grant_domain, new_cap));
                     }
                     mutated_count += 1;
                 }
                 SlotOp::Replace(spec) => {
                     if m.target_slot == CAP_SLOT_HEAP {
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::HeapSlotImmutable);
                     }
                     let entry = match resolve_grant(spec, reclaimer) {
                         Ok(e) => e,
                         Err(err) => {
-                            unwind_staged(&mut staged, reclaimer);
+                            unwind_staged_ops(&mut staged, reclaimer);
                             return Err(err);
                         }
                     };
-                    if !domains.is_live(entry.grant_domain) {
+                    if !ctx.domains.is_live(entry.grant_domain) {
                         entry.cap.disarm_and_reclaim(reclaimer);
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(CapError::DomainRevoked);
                     }
-                    if let Err(err) = domains.check_install_allowed(target_domain, &entry.cap) {
+                    if let Err(err) =
+                        ctx.domains.check_install_allowed(ctx.target_domain, &entry.cap)
+                    {
                         entry.cap.disarm_and_reclaim(reclaimer);
-                        unwind_staged(&mut staged, reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
                         return Err(err);
                     }
-                    staged[idx] = StagedOp::Replace(entry);
+                    if ctx.check_bound_layout
+                        && let Err(err) = self.check_slot_against_layout(m.target_slot, &entry.cap)
+                    {
+                        entry.cap.disarm_and_reclaim(reclaimer);
+                        unwind_staged_ops(&mut staged, reclaimer);
+                        return Err(err);
+                    }
+                    staged[idx] = StagedSlotOp::Replace(entry);
                     mutated_count += 1;
                 }
             }
         }
 
-        // Phase 2: Infallible atomic commit (moving validated caller slots &
-        // disarming/reclaiming displaced target slots).
+        Ok((staged, mutated_count))
+    }
+
+    /// Shared Phase 2 infallible commit for [`Self::apply_slot_mutations`] and
+    /// [`Self::commit_construct`].
+    fn commit_staged_ops<R: CapReclaimer>(
+        &mut self,
+        staged: &mut [StagedSlotOp; MAX_CSPACE_SLOTS],
+        mut caller_cspace: Option<&mut CSpace>,
+        reclaimer: &mut R,
+    ) {
         for (idx, op) in staged.iter_mut().enumerate() {
-            match core::mem::replace(op, StagedOp::None) {
-                StagedOp::None => {}
-                StagedOp::Revoke => {
+            match core::mem::replace(op, StagedSlotOp::None) {
+                StagedSlotOp::None => {}
+                StagedSlotOp::Revoke => {
                     if let Some(old) = self.slots[idx].take() {
                         self.count -= 1;
                         old.cap.disarm_and_reclaim(reclaimer);
                     }
                 }
-                StagedOp::Replace(new_entry) => {
-                    match self.slots[idx].replace(new_entry) {
-                        Some(old) => old.cap.disarm_and_reclaim(reclaimer),
-                        None => self.count += 1,
-                    }
-                }
-                StagedOp::MoveFromCaller {
+                StagedSlotOp::Replace(new_entry) => match self.slots[idx].replace(new_entry) {
+                    Some(old) => old.cap.disarm_and_reclaim(reclaimer),
+                    None => self.count += 1,
+                },
+                StagedSlotOp::MoveFromCaller {
                     caller_idx,
                     attenuate_rights,
                 } => {
@@ -473,8 +746,6 @@ impl CSpace {
                 }
             }
         }
-
-        Ok(mutated_count)
     }
 
     // ── Typed Capability Validation Lookups (Full 64-Bit Epoch + O(1) Domain Liveness) ──
@@ -694,9 +965,6 @@ pub fn transfer_cap(
                 return Err(CapError::HeapSlotImmutable);
             }
             let dst_idx = CSpace::clamped_index(dst_slot)?;
-            if dst.slots[dst_idx].is_some() {
-                return Err(CapError::SlotOccupied);
-            }
             let src_entry = src.get_live(domains, xfer.src_slot)?;
             let grant_domain = src_entry.grant_domain;
             let new_cap = src_entry
@@ -705,6 +973,14 @@ pub fn transfer_cap(
             if let Err(err) = domains.check_install_allowed(dst_domain, &new_cap) {
                 new_cap.disarm_and_reclaim(reclaimer);
                 return Err(err);
+            }
+            if let Err(err) = dst.check_slot_against_layout(dst_slot, &new_cap) {
+                new_cap.disarm_and_reclaim(reclaimer);
+                return Err(err);
+            }
+            if dst.slots[dst_idx].is_some() {
+                new_cap.disarm_and_reclaim(reclaimer);
+                return Err(CapError::SlotOccupied);
             }
             dst.slots[dst_idx] = Some(CSpaceSlotEntry::new(grant_domain, new_cap));
             dst.count += 1;
@@ -715,14 +991,15 @@ pub fn transfer_cap(
                 return Err(CapError::HeapSlotImmutable);
             }
             let dst_idx = CSpace::clamped_index(dst_slot)?;
+            let src_idx = CSpace::clamped_index(xfer.src_slot)?;
+            let src_entry = src.get_live(domains, xfer.src_slot)?;
+            // Pre-validate attenuation, receiver domain ceiling, AND receiver CSpaceLayout
+            // BEFORE checking SlotOccupied or mutating `src`.
+            domains.check_move_allowed(dst_domain, &src_entry.cap, xfer.attenuate_rights)?;
+            dst.check_move_against_layout(dst_slot, &src_entry.cap, xfer.attenuate_rights)?;
             if dst.slots[dst_idx].is_some() {
                 return Err(CapError::SlotOccupied);
             }
-            let src_idx = CSpace::clamped_index(xfer.src_slot)?;
-            let src_entry = src.get_live(domains, xfer.src_slot)?;
-            // Pre-validate attenuation AND receiver domain ceiling BEFORE mutating
-            // `src` so a failed Move leaves `src` 100% untouched.
-            domains.check_move_allowed(dst_domain, &src_entry.cap, xfer.attenuate_rights)?;
 
             let mut moved = src.slots[src_idx].take().ok_or(CapError::SlotEmpty)?;
             src.count -= 1;
@@ -741,9 +1018,6 @@ pub fn transfer_cap(
                 return Err(CapError::HeapSlotImmutable);
             }
             let dst_idx = CSpace::clamped_index(dst_lease_slot)?;
-            if dst.slots[dst_idx].is_some() {
-                return Err(CapError::SlotOccupied);
-            }
 
             // 1. Validate caller's `reply_ep_slot` holds a live Endpoint capability.
             let reply_ep = match src.get_live(domains, reply_ep_slot)?.cap {
@@ -773,13 +1047,17 @@ pub fn transfer_cap(
                 return Err(CapError::KindMismatch);
             }
 
-            // 3. Construct leased capability and check receiver's DomainPolicy ceiling.
+            // 3. Construct leased capability, check DomainPolicy AND CSpaceLayout before SlotOccupied.
             let leased_cap = KernelCap::ImageRead {
                 image,
                 module_id,
                 lease_reply_ep: Some(reply_ep),
             };
             domains.check_install_allowed(dst_domain, &leased_cap)?;
+            dst.check_slot_against_layout(dst_lease_slot, &leased_cap)?;
+            if dst.slots[dst_idx].is_some() {
+                return Err(CapError::SlotOccupied);
+            }
 
             dst.slots[dst_idx] = Some(CSpaceSlotEntry::new(grant_domain, leased_cap));
             dst.count += 1;
@@ -1002,6 +1280,12 @@ impl InFlightCapTransfer {
             self.entry.cap.disarm_and_reclaim(reclaimer);
             return Err(InstallTransferError::Rejected(err));
         }
+        // Enforce bound CSpaceLayout as a non-retryable security check BEFORE SlotOccupied
+        // (`QA-018` §3, `QA-007` rule 2) so mismatched transfers never HoL-block the mailbox.
+        if let Err(err) = dst.check_slot_against_layout(self.dst_slot, &self.entry.cap) {
+            self.entry.cap.disarm_and_reclaim(reclaimer);
+            return Err(InstallTransferError::Rejected(err));
+        }
         if dst.slots[dst_idx].is_some() {
             return Err(InstallTransferError::SlotOccupied(self));
         }
@@ -1015,5 +1299,35 @@ impl InFlightCapTransfer {
     #[inline]
     pub fn disarm_and_reclaim(self, reclaimer: &mut impl CapReclaimer) {
         self.entry.cap.disarm_and_reclaim(reclaimer);
+    }
+}
+
+enum StagedSlotOp {
+    None,
+    Revoke,
+    Replace(CSpaceSlotEntry),
+    MoveFromCaller {
+        caller_idx: usize,
+        attenuate_rights: RightsAttenuation,
+    },
+}
+
+struct StageMutationCtx<'a> {
+    domains: &'a DomainTable,
+    target_domain: DomainHandle,
+    mutations: &'a [SlotMutation],
+    caller_cspace: Option<&'a CSpace>,
+    check_bound_layout: bool,
+}
+
+fn unwind_staged_ops<R: CapReclaimer>(
+    staged: &mut [StagedSlotOp; MAX_CSPACE_SLOTS],
+    reclaimer: &mut R,
+) {
+    for op in staged.iter_mut() {
+        let prev = core::mem::replace(op, StagedSlotOp::None);
+        if let StagedSlotOp::Replace(entry) = prev {
+            entry.cap.disarm_and_reclaim(reclaimer);
+        }
     }
 }

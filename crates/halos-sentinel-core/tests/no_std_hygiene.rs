@@ -6,21 +6,23 @@
 
 use core::mem::size_of;
 
+use halos_abi::cap::CSpaceLayout;
+use halos_abi::memory::{ExecFlavour, MAX_FRAME_BYTES, ProgramAbi, RuntimeSubstrate};
 use halos_abi::privileged::{
     ActivateProcess, BerthCommand, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess,
-    ImageParsed, KernelCommand, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseImage, ProgramAbi,
-    Relocation, RelocationKind, RuneMode, Segment, SegmentPerms, StackRequest, TlsTemplate,
+    ImageParsed, KernelCommand, MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseImage, Relocation,
+    RelocationKind, Segment, SegmentPerms, StackRequest, TlsTemplate,
 };
 use halos_abi::{
     CapGrantSpec, CapSlot, DomainId, EndpointId, EpRights, Epoch, FRAME_SIZE, FaultKind,
-    FaultNotification, FrameHeader, KernelEvent, LifecycleState, MAX_REGIONS, ProcessId,
-    ProposeRestart, ProposeTeardown, ResourceBudget, RightsAttenuation, SlotMutation, SlotOp,
-    StartRecord, TopologyRequest,
+    FaultNotification, KernelEvent, LifecycleState, LogicActionReply, LogicVmStatus, MAX_REGIONS,
+    PolicyEventKind, ProcessId, ResourceBudget, RestartMode, RightsAttenuation, SlotMutation,
+    SlotOp, StartRecord, TopologyAction, TopologyActionBatch,
 };
 use halos_sentinel_core::{
-    CoreAction, CoreController, CoreFactEvent, CorePolicyBounds, MAX_DOMAINS, MAX_EDGES,
-    MAX_GROUP_MEMBERS, MAX_GROUPS, MAX_NODES, USER_SPACE_VA_LIMIT, USER_VA_MAX, USER_VA_MIN,
-    ValidationError, synthesized_region_count, validate_manifest,
+    AppliedAction, AppliedActionBatch, CoreController, CoreFactEvent, CorePolicyBounds,
+    MAX_DOMAINS, MAX_EDGES, MAX_GROUP_MEMBERS, MAX_GROUPS, MAX_NODES, USER_SPACE_VA_LIMIT,
+    USER_VA_MAX, USER_VA_MIN, ValidationError, synthesized_region_count, validate_manifest,
 };
 
 fn pid(v: u64) -> ProcessId {
@@ -44,8 +46,11 @@ fn default_budget() -> ResourceBudget {
     }
 }
 
+const TEST_SCHEMA_HASH: [u8; 32] = [0x33; 32];
+
 fn valid_stackless_manifest(p: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
     let mut m = ManifestBuf::new(p, epoch, abi, 0x0040_1000);
+    m.set_cspace_layout(&CSpaceLayout::heap_only());
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 0x1000,
@@ -87,7 +92,13 @@ fn valid_stackless_manifest(p: ProcessId, epoch: Epoch, abi: ProgramAbi) -> Mani
 
 fn valid_stackful_manifest(p: ProcessId, epoch: Epoch, abi: ProgramAbi) -> ManifestBuf {
     let mut m = valid_stackless_manifest(p, epoch, abi);
-    m.stack = StackRequest { size: 16 * 1024 };
+    let pages = match abi.flavour {
+        ExecFlavour::Stackful { stack_pages } => stack_pages,
+        ExecFlavour::Stackless { .. } => 4,
+    };
+    m.stack = StackRequest {
+        size: u64::from(pages) * (FRAME_SIZE as u64),
+    };
     m.tls = Some(TlsTemplate {
         source_offset: 0x4000,
         file_size: 64,
@@ -115,30 +126,24 @@ fn no_std_hygiene_and_normative_constants() {
 
     assert_eq!(
         synthesized_region_count(
-            ProgramAbi::HalosNative {
-                root_frame_size: 64,
-                initial_state: 0,
-            },
+            ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
             false,
         ),
         1
     );
     assert_eq!(
         synthesized_region_count(
-            ProgramAbi::HalosRune(RuneMode::Stackless {
-                root_frame_size: 64,
-                initial_state: 0,
-            }),
+            ProgramAbi::halos_rune_stackless(64, 0, TEST_SCHEMA_HASH),
             true,
         ),
         1
     );
     assert_eq!(
-        synthesized_region_count(ProgramAbi::HalosRune(RuneMode::Stackful), false),
+        synthesized_region_count(ProgramAbi::halos_rune_stackful(4), false),
         3
     );
     assert_eq!(
-        synthesized_region_count(ProgramAbi::HalosRune(RuneMode::Stackful), true),
+        synthesized_region_count(ProgramAbi::halos_rune_stackful(4), true),
         4
     );
 }
@@ -164,9 +169,10 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
             attenuate_rights: RightsAttenuation::Endpoint(EpRights::Send),
         }),
     }];
-    let budget = default_budget();
-
-    // Setup domain
+    let budget = ResourceBudget {
+        stack_bytes: 0,
+        ..default_budget()
+    };
     ctrl.topology_mut().create_domain(domain, false).unwrap();
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
@@ -211,10 +217,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     let manifest0 = valid_stackless_manifest(
         p,
         epoch0,
-        ProgramAbi::HalosNative {
-            root_frame_size: 256,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(256, 0, TEST_SCHEMA_HASH),
     );
     let parsed = ImageParsed {
         pid: p,
@@ -301,26 +304,55 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
-    // 7. Logic ProposeRestart -> Restarting under fresh epoch1
-    let restart_action = ctrl
-        .handle_topology_request(&TopologyRequest::ProposeRestart(ProposeRestart {
-            target: p,
-            reason_hint: 7,
-        }))
+    // 7. Logic TopologyActionBatch RestartProcess -> Restarting under fresh epoch1
+    let pev = ctrl
+        .build_policy_event(PolicyEventKind::Fault, p, FaultKind::PageFault as u32, 12_345)
         .unwrap();
+    assert_eq!(pev.pid, p);
+    assert_eq!(pev.epoch, epoch0);
+
+    let mut restart_batch = TopologyActionBatch::empty();
+    restart_batch
+        .push(TopologyAction::RestartProcess {
+            target: p,
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 7,
+        })
+        .unwrap();
+    let mut applied_restart = AppliedActionBatch::empty();
+    ctrl.validate_and_apply_action_batch(
+        &LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 1000,
+            batch: restart_batch,
+        },
+        &mut applied_restart,
+    )
+    .unwrap();
+    assert_eq!(applied_restart.len(), 1);
     let epoch1 = epoch0.checked_next().unwrap();
     assert_eq!(
-        restart_action,
-        CoreAction::RestartProcess {
+        applied_restart.actions()[0],
+        Some(AppliedAction::RestartProcess {
             pid: p,
             old_epoch: epoch0,
             new_epoch: epoch1,
-            destroy_old: KernelCommand::DestroyProcess(DestroyProcess {
-                pid: p,
-                epoch: epoch0
-            }),
-            create_new: KernelCommand::CreateProcess(CreateProcessCmd::new(p, epoch1, domain, 5)),
-        }
+            domain,
+            priority: 5,
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 7,
+        })
+    );
+    assert_eq!(
+        applied_restart.actions()[0].unwrap().destroy_cmd(),
+        Some(DestroyProcess {
+            pid: p,
+            epoch: epoch0
+        })
+    );
+    assert_eq!(
+        applied_restart.actions()[0].unwrap().create_cmd(),
+        Some(CreateProcessCmd::new(p, epoch1, domain, 5))
     );
     let node_after_restart = ctrl.topology().get_node(p).unwrap();
     assert_eq!(node_after_restart.state, LifecycleState::Restarting);
@@ -331,10 +363,7 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     let manifest1 = valid_stackless_manifest(
         p,
         epoch1,
-        ProgramAbi::HalosNative {
-            root_frame_size: 256,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(256, 0, TEST_SCHEMA_HASH),
     );
     let recon_cmd = ctrl
         .begin_reconstruct(p, epoch1, &manifest1, img_slot, &install_mutations)
@@ -361,23 +390,39 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
     );
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 
-    // 10. Logic ProposeTeardown -> DestroyProcess -> Dead
-    let teardown_action = ctrl
-        .handle_topology_request(&TopologyRequest::ProposeTeardown(ProposeTeardown {
+    // 10. Logic TopologyActionBatch TeardownProcess -> DestroyProcess -> Dead
+    let mut teardown_batch = TopologyActionBatch::empty();
+    teardown_batch
+        .push(TopologyAction::TeardownProcess {
             target: p,
             reason_hint: 99,
-        }))
+        })
         .unwrap();
+    let mut applied_td = AppliedActionBatch::empty();
+    ctrl.validate_and_apply_action_batch(
+        &LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 900,
+            batch: teardown_batch,
+        },
+        &mut applied_td,
+    )
+    .unwrap();
+    assert_eq!(applied_td.len(), 1);
     assert_eq!(
-        teardown_action,
-        CoreAction::TeardownProcess {
+        applied_td.actions()[0],
+        Some(AppliedAction::TeardownProcess {
             pid: p,
             epoch: epoch1,
-            destroy: KernelCommand::DestroyProcess(DestroyProcess {
-                pid: p,
-                epoch: epoch1
-            }),
-        }
+            reason_hint: 99,
+        })
+    );
+    assert_eq!(
+        applied_td.actions()[0].unwrap().destroy_cmd(),
+        Some(DestroyProcess {
+            pid: p,
+            epoch: epoch1
+        })
     );
     assert_eq!(
         ctrl.topology().get_node(p).unwrap().state,
@@ -390,44 +435,53 @@ fn full_lifecycle_walkthrough_verifies_invariants_at_every_step() {
 fn manifest_validator_accepts_all_v0_6_active_arms_relro_and_opt_in_sysv() {
     let bounds = CorePolicyBounds::default();
     let budget = default_budget();
+    let stackless_budget = ResourceBudget {
+        stack_bytes: 0,
+        ..budget
+    };
 
     // HalosNative (stackless) with RelRo + RW relocations
     let native = valid_stackless_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: size_of::<FrameHeader>() as u32,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
     );
-    assert_eq!(validate_manifest(&native, &budget, &bounds), Ok(()));
+    assert_eq!(validate_manifest(&native, &stackless_budget, &bounds), Ok(()));
+
+    // HalosNative (stackful) with TLS
+    let native_sf = valid_stackful_manifest(
+        pid(1),
+        Epoch::INITIAL,
+        ProgramAbi::halos_native_stackful(4),
+    );
+    assert_eq!(validate_manifest(&native_sf, &budget, &bounds), Ok(()));
 
     // HalosRune(Stackless)
     let rune_stackless = valid_stackless_manifest(
         pid(2),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size: 512,
-            initial_state: 0,
-        }),
+        ProgramAbi::halos_rune_stackless(512, 0, TEST_SCHEMA_HASH),
     );
-    assert_eq!(validate_manifest(&rune_stackless, &budget, &bounds), Ok(()));
+    assert_eq!(
+        validate_manifest(&rune_stackless, &stackless_budget, &bounds),
+        Ok(())
+    );
 
     // HalosRune(Stackful) with TLS
     let rune_stackful = valid_stackful_manifest(
         pid(3),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackful),
+        ProgramAbi::halos_rune_stackful(4),
     );
     assert_eq!(validate_manifest(&rune_stackful, &budget, &bounds), Ok(()));
 
     // SystemVAmd64 rejected by default, accepted when explicitly opted in
-    let sysv = valid_stackful_manifest(pid(4), Epoch::INITIAL, ProgramAbi::SystemVAmd64);
+    let sysv_abi = ProgramAbi::systemv_amd64(4);
+    let mut sysv = valid_stackful_manifest(pid(4), Epoch::INITIAL, sysv_abi);
+    sysv.cspace_slot_count = 0; // CSpace schema optional for SystemVAmd64
     assert_eq!(
         validate_manifest(&sysv, &budget, &bounds),
-        Err(ValidationError::DormantAbiRejected(
-            ProgramAbi::SystemVAmd64
-        ))
+        Err(ValidationError::DormantAbiRejected(sysv_abi))
     );
     let sysv_bounds = CorePolicyBounds {
         allow_systemv_amd64: true,
@@ -440,38 +494,97 @@ fn manifest_validator_accepts_all_v0_6_active_arms_relro_and_opt_in_sysv() {
 fn manifest_validator_rejection_matrix() {
     let bounds = CorePolicyBounds::default();
     let budget = default_budget();
-    let base_abi = ProgramAbi::HalosNative {
-        root_frame_size: 256,
-        initial_state: 0,
-    };
+    let base_abi = ProgramAbi::halos_native_stackless(256, 0, TEST_SCHEMA_HASH);
 
-    // 1. Oversized root_frame_size (> arena_bytes - StartRecord)
+    // 0. Invalid orthogonal ABI (SystemVAmd64 + Stackless) & missing CSpaceLayout
+    let bad_sysv_sl = ProgramAbi {
+        substrate: RuntimeSubstrate::SystemVAmd64,
+        flavour: ExecFlavour::Stackless {
+            frame_bytes: 64,
+            initial_state: 0,
+            schema_hash: TEST_SCHEMA_HASH,
+        },
+    };
+    let m_bad_abi = valid_stackless_manifest(pid(1), Epoch::INITIAL, bad_sysv_sl);
+    assert_eq!(
+        validate_manifest(&m_bad_abi, &budget, &bounds),
+        Err(ValidationError::InvalidAbi(bad_sysv_sl))
+    );
+    let mut m_no_cspace = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_no_cspace.cspace_slot_count = 0;
+    assert_eq!(
+        validate_manifest(&m_no_cspace, &budget, &bounds),
+        Err(ValidationError::InvalidCSpaceLayout)
+    );
+
+    // 1. Oversized frame_bytes (> arena_bytes - StartRecord) with small arena budget
+    let stackless_budget = ResourceBudget {
+        stack_bytes: 0,
+        ..budget
+    };
+    let tight_arena = ResourceBudget {
+        arena_bytes: (size_of::<StartRecord>() as u64).next_multiple_of(16) + 128,
+        ..stackless_budget
+    };
     let m_huge_frame = valid_stackless_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: (budget.arena_bytes as u32) - (size_of::<StartRecord>() as u32) + 1,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(256, 0, TEST_SCHEMA_HASH),
     );
     assert!(matches!(
-        validate_manifest(&m_huge_frame, &budget, &bounds),
+        validate_manifest(&m_huge_frame, &tight_arena, &bounds),
         Err(ValidationError::RootFrameExceedsArena { .. })
     ));
 
-    // 2. Undersized root_frame_size (< FrameHeader)
-    let m_tiny_frame = valid_stackless_manifest(
+    // 1b. Non-zero budget.stack_bytes on Stackless -> StackSizeMismatch (`SENTINEL-SPEC §5.3.2`)
+    assert_eq!(
+        validate_manifest(&m_huge_frame, &budget, &bounds),
+        Err(ValidationError::StackSizeMismatch {
+            expected: 0,
+            actual: budget.stack_bytes,
+        })
+    );
+
+    // 1c. Unaligned budget.stack_bytes on Stackful -> StackSizeExceedsBounds
+    let m_sf = valid_stackful_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size: (size_of::<FrameHeader>() as u32) - 1,
-            initial_state: 0,
-        }),
+        ProgramAbi::halos_native_stackful(4),
     );
+    let unaligned_stack_budget = ResourceBudget {
+        stack_bytes: 4 * 4096 + 1,
+        ..budget
+    };
     assert!(matches!(
-        validate_manifest(&m_tiny_frame, &budget, &bounds),
-        Err(ValidationError::RootFrameTooSmall { .. })
+        validate_manifest(&m_sf, &unaligned_stack_budget, &bounds),
+        Err(ValidationError::StackSizeExceedsBounds { .. })
     ));
+
+    // 2. Invalid frame_bytes (0 or > MAX_FRAME_BYTES or unaligned) -> InvalidAbi
+    let bad_frame_abi = ProgramAbi {
+        substrate: RuntimeSubstrate::HalosRune,
+        flavour: ExecFlavour::Stackless {
+            frame_bytes: (MAX_FRAME_BYTES as u32) + 8,
+            initial_state: 0,
+            schema_hash: TEST_SCHEMA_HASH,
+        },
+    };
+    let m_bad_frame = valid_stackless_manifest(pid(1), Epoch::INITIAL, bad_frame_abi);
+    assert_eq!(
+        validate_manifest(&m_bad_frame, &budget, &bounds),
+        Err(ValidationError::InvalidAbi(bad_frame_abi))
+    );
+
+    // Stackless with non-zero stack.size -> StackSizeMismatch
+    let mut m_sl_stack = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
+    m_sl_stack.stack.size = 4096;
+    assert_eq!(
+        validate_manifest(&m_sl_stack, &budget, &bounds),
+        Err(ValidationError::StackSizeMismatch {
+            expected: 0,
+            actual: 4096,
+        })
+    );
 
     // 3. PT_TLS on stackless ABI -> TlsForbiddenInStackless
     let mut m_tls_stackless = valid_stackless_manifest(pid(1), Epoch::INITIAL, base_abi);
@@ -488,6 +601,7 @@ fn manifest_validator_rejection_matrix() {
 
     // 4. Entry point in BSS (inside mem_size but >= file_size of ReadExecute segment)
     let mut m_bss_entry = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1800);
+    m_bss_entry.set_cspace_layout(&CSpaceLayout::heap_only());
     m_bss_entry
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -520,6 +634,7 @@ fn manifest_validator_rejection_matrix() {
 
     // 6. Page-aligned overlap detection
     let mut m_page_overlap = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    m_page_overlap.set_cspace_layout(&CSpaceLayout::heap_only());
     m_page_overlap
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -573,12 +688,12 @@ fn manifest_validator_rejection_matrix() {
     );
 
     // 8. Stack bounds
-    let mut m_big_stack = valid_stackful_manifest(
+    let big_pages = (budget.stack_bytes / (FRAME_SIZE as u64)) as u32 + 1;
+    let m_big_stack = valid_stackful_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackful),
+        ProgramAbi::halos_rune_stackful(big_pages),
     );
-    m_big_stack.stack.size = budget.stack_bytes + 4096;
     assert!(matches!(
         validate_manifest(&m_big_stack, &budget, &bounds),
         Err(ValidationError::StackSizeExceedsBounds { .. })
@@ -587,7 +702,7 @@ fn manifest_validator_rejection_matrix() {
     let mut m_zero_stack = valid_stackful_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackful),
+        ProgramAbi::halos_rune_stackful(4),
     );
     m_zero_stack.stack.size = 0;
     assert_eq!(
@@ -595,8 +710,23 @@ fn manifest_validator_rejection_matrix() {
         Err(ValidationError::ZeroStackSize)
     );
 
+    let mut m_mismatch_stack = valid_stackful_manifest(
+        pid(1),
+        Epoch::INITIAL,
+        ProgramAbi::halos_rune_stackful(4),
+    );
+    m_mismatch_stack.stack.size = 8 * (FRAME_SIZE as u64);
+    assert_eq!(
+        validate_manifest(&m_mismatch_stack, &budget, &bounds),
+        Err(ValidationError::StackSizeMismatch {
+            expected: 4 * (FRAME_SIZE as u64),
+            actual: 8 * (FRAME_SIZE as u64),
+        })
+    );
+
     // 9. Null page & USER_SPACE_VA_LIMIT (0x0000_7F80_0000_0000) rejection
     let mut m_null = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0000_0100);
+    m_null.set_cspace_layout(&CSpaceLayout::heap_only());
     m_null
         .push_segment(Segment {
             virt_addr: 0x0000_0100,
@@ -612,6 +742,7 @@ fn manifest_validator_rejection_matrix() {
     );
 
     let mut m_pml4_255 = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, USER_SPACE_VA_LIMIT);
+    m_pml4_255.set_cspace_layout(&CSpaceLayout::heap_only());
     m_pml4_255
         .push_segment(Segment {
             virt_addr: USER_SPACE_VA_LIMIT,
@@ -636,6 +767,7 @@ fn manifest_validator_rejection_matrix() {
 
     // 10. Segment/relocation count & size errors
     let mut m_bad_fs = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    m_bad_fs.set_cspace_layout(&CSpaceLayout::heap_only());
     m_bad_fs
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -651,6 +783,7 @@ fn manifest_validator_rejection_matrix() {
     );
 
     let mut m_zero_mem = ManifestBuf::new(pid(1), Epoch::INITIAL, base_abi, 0x0040_1000);
+    m_zero_mem.set_cspace_layout(&CSpaceLayout::heap_only());
     m_zero_mem
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -689,7 +822,7 @@ fn manifest_validator_rejection_matrix() {
     let mut m_bad_tls_size = valid_stackful_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackful),
+        ProgramAbi::halos_rune_stackful(4),
     );
     m_bad_tls_size.tls = Some(TlsTemplate {
         source_offset: 0,
@@ -705,7 +838,7 @@ fn manifest_validator_rejection_matrix() {
     let mut m_bad_tls_align = valid_stackful_manifest(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosRune(RuneMode::Stackful),
+        ProgramAbi::halos_rune_stackful(4),
     );
     m_bad_tls_align.tls = Some(TlsTemplate {
         source_offset: 0,
@@ -729,7 +862,7 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_text_reloc, &budget, &bounds),
+        validate_manifest(&m_text_reloc, &stackless_budget, &bounds),
         Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
@@ -752,7 +885,7 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_ro_reloc, &budget, &bounds),
+        validate_manifest(&m_ro_reloc, &stackless_budget, &bounds),
         Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
@@ -767,7 +900,7 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_straddle, &budget, &bounds),
+        validate_manifest(&m_straddle, &stackless_budget, &bounds),
         Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
@@ -781,7 +914,7 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_overflow_reloc, &budget, &bounds),
+        validate_manifest(&m_overflow_reloc, &stackless_budget, &bounds),
         Err(ValidationError::TextRelocationForbidden { index: 0 })
     );
 
@@ -824,7 +957,7 @@ fn manifest_validator_rejection_matrix() {
         })
         .unwrap();
     assert_eq!(
-        validate_manifest(&m_rel_underflow, &budget, &bounds),
+        validate_manifest(&m_rel_underflow, &stackless_budget, &bounds),
         Err(ValidationError::RelocationOverflow { index: 0 })
     );
 }

@@ -16,32 +16,76 @@ use core::panic::PanicInfo;
 
 use halos_abi::privileged::{
     BERTH_PARSE_REQ_WIRE_SIZE, BerthEvent, BerthParseReq, ConstructAddressSpaceCmd,
-    CreateProcessCmd, DecodedBerthEvent, ManageDomainCmd, ManageDomainOp, ManifestBuf, ProgramAbi,
-    RebindCapabilitiesCmd, RehydrationSliceRef, RuneMode,
+    CreateProcessCmd, DecodedBerthEvent, ExecFlavour, ManageDomainCmd, ManageDomainOp, ManifestBuf,
+    ProgramAbi, RebindCapabilitiesCmd, RehydrationSliceRef, RuntimeSubstrate,
 };
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord, cap_invoke};
 #[cfg(feature = "fault-injection")]
 use halos_abi::LOGIC_FAULT_TRIGGER_TAG;
 use halos_abi::{
-    CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, Decision, DomainId,
-    DomainPolicy, EVENT_KIND_FAULT, EndpointId, EpRights, Epoch, FaultKind, GroupId, HandleKind,
-    IoClass, KernelEvent, LOGIC_DECISION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG,
-    LOGIC_POLICY_EVENT_TAG, LogicDecisionReply, LogicLoadReply, LogicLoadReq, LogicPolicyReq,
-    LogicProposalKind, LogicVmStatus, ModuleId, OpSelector, PciBdf, PolicyEvent, ProcessId,
-    ProcessState, RecvMode, ResourceBudget, RightsAttenuation, SlotMutation, SlotOp,
-    SyscallStatus, TraceClass, TraceLevel, TraceRecord, TraceScope, TraceScopeCeiling,
-    VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode,
-    VfsClientCmd, VfsReply, WireCodec,
+    CAPTURED_FRAME_HEADER_SIZE, CAPTURED_FRAME_MAGIC, CAPTURED_FRAME_VERSION, CSpaceSlotSpec,
+    CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, CapturedFrameHeader, DomainId,
+    DomainPolicy, EndpointId, EpRights, Epoch, ExpectedCapKind, FaultKind, GroupId, HandleKind,
+    IoClass, KernelEvent, LOGIC_ACTION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG,
+    LOGIC_POLICY_EVENT_TAG, LogicActionReply, LogicLoadReply, LogicLoadReq, LogicPolicyReq,
+    LogicVmStatus, ModuleId, OpSelector, PciBdf, PolicyEvent, PolicyEventKind, ProcessId,
+    ProcessState, RecvMode, ResourceBudget, RestartMode, RightsAttenuation, SLOT_FLAG_OPTIONAL,
+    SlotMutation, SlotOp, SyscallStatus, TopologyAction, TraceClass, TraceLevel, TraceRecord,
+    TraceScope, TraceScopeCeiling, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG,
+    VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec, ct_eq_32,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_activate_process,
+    CSpaceSchemaNote, ClaimOnceStatic, EndpointRecvRole, EndpointSendRecvRole, EndpointSendRole,
+    ImageReadRole, SupervisorCoreRole, TYPED_SLOT_HEAP, TraceSessionRole, TypedSlot,
+    find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_activate_process,
     syscall_cap_invoke, syscall_capture_frame, syscall_create_endpoint, syscall_destroy_process,
     syscall_find_pci_device, syscall_privileged, syscall_query_process_table, syscall_recv,
-    syscall_send, syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_yield,
+    syscall_send, syscall_trace, syscall_trace_configure, syscall_yield,
 };
 use halos_sentinel_core::{CorePolicyBounds, Topology, validate_manifest};
 
-halos_rt::halos_note_stackful!();
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`, `QA-021 §3a`):
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `SupervisorCore` (`CapClass::SENTINEL_CORE`)
+/// - Slot 2: `CORE_ENTRY_EP` (`EndpointSendRecv`)
+/// - Slot 3: `CORE_IMG_SCRATCH_SLOT` (`ImageRead | OPTIONAL`)
+/// - Slot 4: `CORE_TRACE_SCRATCH_SLOT` (`TraceSession(CONFIGURE) | OPTIONAL`)
+/// - Slots 5..=33: `EndpointSend | OPTIONAL` (`next_send_slot` pool)
+/// - Slots 34..=63: `EndpointRecv | OPTIONAL` (`next_recv_slot` pool)
+const SLOT_CORE_AUTH: TypedSlot<SupervisorCoreRole> = TypedSlot::new(CapSlot(1));
+const SLOT_CORE_ENTRY: TypedSlot<EndpointSendRecvRole> = TypedSlot::new(CapSlot(2));
+const SLOT_CORE_IMG_SCRATCH: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(3));
+const SLOT_CORE_TRACE_SCRATCH: TypedSlot<TraceSessionRole> = TypedSlot::new(CapSlot(4));
+
+const CORE_SEND_POOL_START: u32 = 5;
+const CORE_SEND_POOL_END: u32 = 34;
+const CORE_RECV_POOL_START: u32 = 34;
+const CORE_RECV_POOL_END: u32 = 64;
+
+const fn build_core_cspace_specs() -> [CSpaceSlotSpec; 64] {
+    let mut specs = [CSpaceSlotSpec::SELF_HEAP; 64];
+    specs[0] = TYPED_SLOT_HEAP.default_spec();
+    specs[1] = SLOT_CORE_AUTH.spec(CapClass::SENTINEL_CORE.0, 0);
+    specs[2] = SLOT_CORE_ENTRY.default_spec();
+    specs[3] = SLOT_CORE_IMG_SCRATCH.spec(0, SLOT_FLAG_OPTIONAL);
+    specs[4] = SLOT_CORE_TRACE_SCRATCH.spec(TraceClass::CONFIGURE.0, SLOT_FLAG_OPTIONAL);
+    let mut i = CORE_SEND_POOL_START as usize;
+    while i < CORE_SEND_POOL_END as usize {
+        specs[i] = CSpaceSlotSpec::new(i as u8, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL);
+        i += 1;
+    }
+    while i < CORE_RECV_POOL_END as usize {
+        specs[i] = CSpaceSlotSpec::new(i as u8, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL);
+        i += 1;
+    }
+    specs
+}
+
+halos_rt::halos_note_stackful!(16);
+#[used]
+#[unsafe(link_section = ".note.halos")]
+static __HALOS_CSPACE_SCHEMA_NOTE: CSpaceSchemaNote<64> =
+    CSpaceSchemaNote::new(build_core_cspace_specs());
 halos_rt::halos_entry_stackful!(sentinel_core_main);
 
 const fn pid(raw: u64) -> ProcessId {
@@ -128,15 +172,16 @@ const BLK_REPLY_EP: EndpointId = ep(73);
 const TRACE_CMD_EP: EndpointId = ep(80);
 const TRACE_REPLY_EP: EndpointId = ep(81);
 
-// Core CSpace layout:
+// Core CSpace layout (`QA-021 §3a`):
 //   Slot 0 = HEAP (immutable)
-//   Slot 1 = SupervisorCore authority
-//   Slot 2 = CORE_ENTRY_EP
-//   Slot 3 = CORE_IMG_SCRATCH_SLOT (rebound atomically for each boot module read/construct/lease)
-//   Slot 4 = CORE_TRACE_SCRATCH_SLOT (temporary TraceSession for M7 mask cleanup)
-//   Slot 5..63 = Core endpoint caps (allocated via `CoreCtx::alloc_slot`)
-const CORE_IMG_SCRATCH_SLOT: CapSlot = CapSlot(3);
-const CORE_TRACE_SCRATCH_SLOT: CapSlot = CapSlot(4);
+//   Slot 1 = SupervisorCore authority (`SLOT_CORE_AUTH`)
+//   Slot 2 = CORE_ENTRY_EP (`SLOT_CORE_ENTRY`)
+//   Slot 3 = CORE_IMG_SCRATCH_SLOT (`SLOT_CORE_IMG_SCRATCH`)
+//   Slot 4 = CORE_TRACE_SCRATCH_SLOT (`SLOT_CORE_TRACE_SCRATCH`)
+//   Slots 5..=33 = Core `EndpointSend` pool (`alloc_send_slot`)
+//   Slots 34..=63 = Core `EndpointRecv` pool (`alloc_recv_slot`)
+const CORE_IMG_SCRATCH_SLOT: CapSlot = SLOT_CORE_IMG_SCRATCH.slot();
+const CORE_TRACE_SCRATCH_SLOT: CapSlot = SLOT_CORE_TRACE_SCRATCH.slot();
 const BERTH_LEASE_SLOT: CapSlot = CapSlot(3);
 const DEFAULT_PRIORITY: u8 = 32;
 
@@ -215,10 +260,9 @@ const TRACE_REPLY_LOAD: u32 = 0x7A11;
 const TRACE_REPLY_CONFIGURE: u32 = 0x7A12;
 const TRACE_REPLY_DRAIN: u32 = 0x7A13;
 const TRACE_REPLY_REVOKED: u32 = 0x7A14;
-const RUNE_SL_RUN_TAG: u32 = 0xC001;
+const RUNE_SL_CMD_ADD_TAG: u32 = 1;
+const RUNE_SL_CMD_STOP_TAG: u32 = 2;
 const RUNE_SL_REPLY_TAG: u32 = 0xC002;
-const RUNE_STEP_ONCE_TAG: u32 = 0xA002;
-const RUNE_RESUME_TO_DONE_TAG: u32 = 0xA003;
 const RUNE_SF_RUN_TAG: u32 = 0xC011;
 const RUNE_SF_REPLY_TAG: u32 = 0xC012;
 
@@ -290,7 +334,7 @@ const ECHO_BUDGET: ResourceBudget = ResourceBudget {
 };
 
 const EMPTY_MANIFEST: ManifestBuf =
-    ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+    ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::systemv_amd64(1), 0);
 
 // Static `.bss` buffers & authoritative topology graph (claimed ONCE in `sentinel_core_main`).
 static TOPOLOGY: ClaimOnceStatic<Topology> = ClaimOnceStatic::new(Topology::new());
@@ -318,7 +362,8 @@ static BULK_RX: ClaimOnceStatic<[u8; 1028]> = ClaimOnceStatic::new([0u8; 1028]);
 struct CoreCtx<'a> {
     auth: CapSlot,
     core_epoch: Epoch,
-    next_ep_slot: u32,
+    next_send_slot: u32,
+    next_recv_slot: u32,
     topo: &'a mut Topology,
     wire_tx: &'a mut [u8; 8192],
     wire_rx: &'a mut [u8; 8192],
@@ -344,13 +389,22 @@ struct ConstructSpec<'a> {
 }
 
 impl CoreCtx<'_> {
-    fn alloc_slot(&mut self) -> CapSlot {
-        let s = self.next_ep_slot;
-        if s >= 64 {
+    fn alloc_send_slot(&mut self) -> TypedSlot<EndpointSendRole> {
+        let s = self.next_send_slot;
+        if s >= CORE_SEND_POOL_END {
             abort_step(9, s as u64);
         }
-        self.next_ep_slot = s + 1;
-        CapSlot(s)
+        self.next_send_slot = s + 1;
+        TypedSlot::new(CapSlot(s))
+    }
+
+    fn alloc_recv_slot(&mut self) -> TypedSlot<EndpointRecvRole> {
+        let s = self.next_recv_slot;
+        if s >= CORE_RECV_POOL_END {
+            abort_step(9, 0x100 | (s as u64));
+        }
+        self.next_recv_slot = s + 1;
+        TypedSlot::new(CapSlot(s))
     }
 
     fn ensure_domain(&self, domain: DomainId, policy: DomainPolicy) {
@@ -396,9 +450,14 @@ impl CoreCtx<'_> {
         CORE_IMG_SCRATCH_SLOT
     }
 
-    /// Atomically install a fresh endpoint capability into Core's own CSpace and return its slot.
+    /// Atomically install a directional endpoint capability into Core's own CSpace
+    /// (`5..=33` for `Send`, `34..=63` for `Recv`) and return its slot.
     fn install_core_ep(&mut self, endpoint: EndpointId, rights: EpRights) -> CapSlot {
-        let slot = self.alloc_slot();
+        let slot = match rights {
+            EpRights::Send => self.alloc_send_slot().slot(),
+            EpRights::Recv => self.alloc_recv_slot().slot(),
+            EpRights::SendRecv => abort_step(9, 0x200),
+        };
         self.rebind_mutations(
             CORE_PID,
             self.core_epoch,
@@ -479,12 +538,6 @@ impl CoreCtx<'_> {
         }
     }
 
-    fn cmd_suspend_process(&self, target_pid: ProcessId, epoch: Epoch) {
-        if let Err(st) = syscall_suspend_process(self.auth, target_pid, epoch) {
-            abort_step(18, 0x200 | (st as u64));
-        }
-    }
-
     /// Send a `BerthParseReq` with a `CapTransferMode::LeaseUntilReply` leasing
     /// `img_mod_id` into Berth's `BERTH_LEASE_SLOT` (auto-revoked on Berth reply!).
     fn send_berth_parse_req_leased(
@@ -534,14 +587,64 @@ impl CoreCtx<'_> {
                 target_slot: CapSlot(1),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: params.req_ep,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Recv,
                 }),
             },
             SlotMutation {
                 target_slot: CapSlot(2),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: params.reply_ep,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Send,
+                }),
+            },
+        ];
+        self.cmd_construct_with_mutations(&ConstructSpec {
+            pid: params.pid,
+            epoch: params.epoch,
+            manifest: params.manifest,
+            budget: params.budget,
+            elf_mod_id: params.elf_mod_id,
+            synth_va_base,
+            initial_frame,
+            mutations: &mutations,
+        });
+        self.cmd_activate_process(params.pid, params.epoch, params.req_ep);
+
+        let send = self.install_core_ep(params.req_ep, EpRights::Send);
+        let recv = self.install_core_ep(params.reply_ep, EpRights::Recv);
+        (send, recv)
+    }
+
+    /// Spawn `apps/rune-stackless` with its mandatory pre-activation Slot 3
+    /// `ImageRead(unit_mod_id)` installed atomically inside `ConstructAddressSpace`
+    /// (`ARCH-QA-LOG QA-021 §1c`).
+    fn spawn_rune_stackless(
+        &mut self,
+        params: &SpawnParams<'_>,
+        unit_mod_id: ModuleId,
+        synth_va_base: u64,
+        initial_frame: Option<&[u8]>,
+    ) -> (CapSlot, CapSlot) {
+        self.cmd_create_process(params.pid, params.epoch, params.domain);
+        let mutations = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: params.req_ep,
+                    rights: EpRights::Recv,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: params.reply_ep,
+                    rights: EpRights::Send,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(3),
+                op: SlotOp::Replace(CapGrantSpec::MintImageRead {
+                    module_id: unit_mod_id,
                 }),
             },
         ];
@@ -786,6 +889,142 @@ fn wait_for_fault_event(
         }
     }
     abort_step(19, 0xDEAD)
+}
+
+fn wait_for_exit_event(auth: CapSlot, expected_pid: ProcessId, expected_epoch: Epoch) -> i32 {
+    let mut evt_buf = [0u8; 64];
+    for _ in 0..512 {
+        match syscall_cap_invoke(
+            auth,
+            cap_invoke::POP_KERNEL_EVENT,
+            evt_buf.as_mut_ptr() as usize as u64,
+            evt_buf.len() as u64,
+            0,
+        ) {
+            Ok(n) => {
+                if let Ok(KernelEvent::ProcessExited(ex)) =
+                    KernelEvent::decode_exact(&evt_buf[..n as usize])
+                    && ex.pid == expected_pid
+                    && ex.epoch == expected_epoch
+                {
+                    return ex.exit_code;
+                }
+            }
+            Err(SyscallStatus::WouldBlock) => {
+                let _ = syscall_yield();
+            }
+            Err(st) => abort_step(19, 0x100 | (st as u64)),
+        }
+    }
+    abort_step(19, 0xE017)
+}
+
+/// Capture a stackless process's continuation strictly in `LivePhase::QuiescentAwait`
+/// (ZERO `SuspendProcess`!), retrying transiently on `InvalidState` while a remote
+/// SMP core finishes unwinding its `poll_step` into `OpSelector::PollPark` (`QA-021 §3b`).
+fn capture_quiescent_frame(
+    auth: CapSlot,
+    target_pid: ProcessId,
+    target_epoch: Epoch,
+    expected_schema_hash: &[u8; 32],
+    expected_frame_bytes: u32,
+    dst: &mut [u8],
+    err_step: u64,
+) -> (usize, CapturedFrameHeader) {
+    let mut cap_len = 0usize;
+    let mut captured = false;
+    for _ in 0..2_048 {
+        match syscall_capture_frame(auth, target_pid, target_epoch, dst) {
+            Ok(n) => {
+                cap_len = n;
+                captured = true;
+                break;
+            }
+            Err(SyscallStatus::InvalidState) => {
+                let _ = syscall_yield();
+            }
+            Err(st) => abort_step(err_step, st as u64),
+        }
+    }
+    if !captured || cap_len < CAPTURED_FRAME_HEADER_SIZE {
+        abort_step(err_step, 0xF000 | (cap_len as u64));
+    }
+    let hdr = CapturedFrameHeader::decode_exact(&dst[..CAPTURED_FRAME_HEADER_SIZE])
+        .unwrap_or_else(|_| abort_step(err_step, 0xF100));
+    if hdr.magic != CAPTURED_FRAME_MAGIC
+        || hdr.version != CAPTURED_FRAME_VERSION
+        || hdr.prior_epoch != target_epoch
+        || hdr.frame_bytes != expected_frame_bytes
+        || cap_len != CAPTURED_FRAME_HEADER_SIZE + (expected_frame_bytes as usize)
+        || !ct_eq_32(&hdr.schema_hash, expected_schema_hash)
+    {
+        abort_step(
+            err_step,
+            ((cap_len as u64) << 32) | ((hdr.resume_state as u64) << 16) | (hdr.frame_bytes as u64),
+        );
+    }
+    (cap_len, hdr)
+}
+
+/// Persist an arbitrary-length captured stackless continuation image across
+/// contiguous `VFS_FILE_BLOCK_SIZE` (64 B) files starting at `base_file_id`.
+fn vfs_write_frame_chunks(vfs_send: CapSlot, vfs_recv: CapSlot, base_file_id: u32, payload: &[u8]) {
+    let mut offset = 0usize;
+    let mut idx = 0u32;
+    while offset < payload.len() {
+        let mut block = [0u8; VFS_FILE_BLOCK_SIZE];
+        let take = (payload.len() - offset).min(VFS_FILE_BLOCK_SIZE);
+        block[..take].copy_from_slice(&payload[offset..offset + take]);
+        let _ = send_vfs_cmd(
+            vfs_send,
+            vfs_recv,
+            &VfsClientCmd::WriteFile {
+                file_id: base_file_id + idx,
+                data: block,
+            },
+        );
+        offset += take;
+        idx += 1;
+    }
+}
+
+/// Reassemble an arbitrary-length captured stackless continuation image from
+/// contiguous `VFS_FILE_BLOCK_SIZE` (64 B) files starting at `base_file_id`.
+fn vfs_read_frame_chunks(vfs_send: CapSlot, vfs_recv: CapSlot, base_file_id: u32, dst: &mut [u8]) {
+    let mut offset = 0usize;
+    let mut idx = 0u32;
+    while offset < dst.len() {
+        let rep = send_vfs_cmd(
+            vfs_send,
+            vfs_recv,
+            &VfsClientCmd::ReadFile {
+                file_id: base_file_id + idx,
+            },
+        );
+        let take = (dst.len() - offset).min(VFS_FILE_BLOCK_SIZE);
+        dst[offset..offset + take].copy_from_slice(&rep.file_data[..take]);
+        offset += take;
+        idx += 1;
+    }
+}
+
+fn rune_sl_send_add(send_ep: CapSlot, reply_ep: CapSlot, w0: i64, w1: i64, err_step: u64) -> (i64, i64) {
+    let mut tx = [0u8; 16];
+    tx[0..8].copy_from_slice(&w0.to_le_bytes());
+    tx[8..16].copy_from_slice(&w1.to_le_bytes());
+    if let Err(st) = syscall_send(send_ep, RUNE_SL_CMD_ADD_TAG, &tx, None, 0) {
+        abort_step(err_step, st as u64);
+    }
+    let mut rx = [0u8; 32];
+    let meta = match syscall_recv(reply_ep, RecvMode::Blocking, &mut rx) {
+        Ok(m) => m,
+        Err(st) => abort_step(err_step, 0x100 | (st as u64)),
+    };
+    let len = meta.len as usize;
+    if meta.tag != RUNE_SL_REPLY_TAG || len < 16 {
+        abort_step(err_step, ((meta.tag as u64) << 32) | (len as u64));
+    }
+    (read_u64_le(&rx, 0) as i64, read_u64_le(&rx, 8) as i64)
 }
 
 fn run_fresh_boot_gates(ctx: &mut CoreCtx<'_>) -> ! {
@@ -1119,22 +1358,22 @@ fn logic_eval_event(
     logic_cmd: CapSlot,
     logic_reply: CapSlot,
     req: &LogicPolicyReq,
-) -> LogicDecisionReply {
-    let mut tx = [0u8; 64];
+) -> LogicActionReply {
+    let mut tx = [0u8; 512];
     let tx_len = req.encode_to_slice(&mut tx).unwrap_or_else(|_| abort_step(75, 1));
     if let Err(st) = syscall_send(logic_cmd, LOGIC_POLICY_EVENT_TAG, &tx[..tx_len], None, 0) {
         abort_step(75, st as u64);
     }
-    let mut rx = [0u8; 256];
+    let mut rx = [0u8; 4096];
     let meta = match syscall_recv(logic_reply, RecvMode::Blocking, &mut rx) {
         Ok(m) => m,
         Err(st) => abort_step(76, st as u64),
     };
     let len = meta.len as usize;
-    if meta.tag != LOGIC_DECISION_REPLY_TAG {
+    if meta.tag != LOGIC_ACTION_REPLY_TAG {
         abort_step(76, ((meta.tag as u64) << 32) | (len as u64));
     }
-    LogicDecisionReply::decode_exact(&rx[..len]).unwrap_or_else(|_| abort_step(76, 0xBAD))
+    LogicActionReply::decode_exact(&rx[..len]).unwrap_or_else(|_| abort_step(76, 0xBAD))
 }
 
 #[derive(Copy, Clone)]
@@ -1198,7 +1437,7 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
         &mut logic_manifest,
     );
     *ctx.logic_manifest = logic_manifest;
-    if logic_manifest.abi != ProgramAbi::HalosRune(RuneMode::Stackful)
+    if logic_manifest.abi != ProgramAbi::halos_native_stackful(16)
         || validate_manifest(&logic_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_6_default())
             .is_err()
     {
@@ -1240,18 +1479,19 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
         logic_cmd_e1,
         logic_reply_e1,
         &LogicPolicyReq {
-            event: PolicyEvent {
-                kind: EVENT_KIND_FAULT,
-                pid: HOSTILE_TARGET_PID,
-                epoch: Epoch::INITIAL,
-                group_id: Some(grp(99)),
-                fault_kind: 0,
-                timestamp: 1,
-            },
+            event: PolicyEvent::new(
+                PolicyEventKind::Fault,
+                HOSTILE_TARGET_PID,
+                Epoch::INITIAL,
+                GROUP2_DOMAIN,
+                Some(grp(99)),
+                0,
+                1,
+            ),
             fuel: 3,
         },
     );
-    if fuel_probe.vm_status != LogicVmStatus::FuelExhausted {
+    if fuel_probe.vm_status != LogicVmStatus::FuelExhausted || !fuel_probe.batch.is_empty() {
         abort_step(83, fuel_probe.vm_status as u64);
     }
     trace_info(
@@ -1340,143 +1580,135 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
             abort_step(86, fkind as u64);
         }
 
-        let dec = logic_eval_event(
+        // Populate ordered `group_members` directly from authoritative `Topology` (zero PID math!).
+        let members = ctx
+            .topo
+            .group_members(g2_id)
+            .unwrap_or_else(|_| abort_step(87, 1));
+        let mut member_pids = [CORE_PID; 4];
+        let mut member_count = 0usize;
+        for m in members.iter().flatten() {
+            if member_count < member_pids.len() {
+                member_pids[member_count] = *m;
+                member_count += 1;
+            }
+        }
+        if member_count != 2 {
+            abort_step(87, member_count as u64);
+        }
+
+        let policy_ev = PolicyEvent::new(
+            PolicyEventKind::Fault,
+            workers[0].pid,
+            cur_epoch,
+            GROUP2_DOMAIN,
+            Some(g2_id),
+            fkind as u32,
+            attempt * 100,
+        )
+        .with_group_members(&member_pids[..member_count])
+        .unwrap_or_else(|_| abort_step(87, 2));
+
+        let reply = logic_eval_event(
             logic_cmd_e1,
             logic_reply_e1,
             &LogicPolicyReq {
-                event: PolicyEvent {
-                    kind: EVENT_KIND_FAULT,
-                    pid: workers[0].pid,
-                    epoch: cur_epoch,
-                    group_id: Some(g2_id),
-                    fault_kind: fkind as u32,
-                    timestamp: attempt * 100,
-                },
+                event: policy_ev,
                 fuel: 10_000,
             },
         );
-        if dec.vm_status != LogicVmStatus::Ok || dec.proposals_overflowed {
-            abort_step(87, dec.vm_status as u64);
+        if reply.vm_status != LogicVmStatus::Ok {
+            abort_step(87, reply.vm_status as u64);
         }
-        let props = dec.proposals();
+        let actions = reply.batch.actions();
 
         if attempt <= 2 {
-            let Decision::RestartGroup { group_id, reason } = dec.decision else {
-                abort_step(88, 1);
-            };
-            let Some(first_prop) = props.first().copied().flatten() else {
-                abort_step(88, 10);
-            };
-            if group_id != g2_id
-                || reason != 0x2001
-                || props.len() != 1
-                || first_prop.kind != LogicProposalKind::Restart
-                || first_prop.target_pid != workers[0].pid
-            {
-                abort_step(88, reason as u64);
+            if actions.len() != 2 {
+                abort_step(88, actions.len() as u64);
             }
-
-            let members = ctx
-                .topo
-                .group_members(group_id)
-                .unwrap_or_else(|_| abort_step(88, 2));
-            let mut member_pids = [CORE_PID; 4];
-            let mut member_count = 0usize;
-            for m in members.iter().flatten() {
-                if member_count < member_pids.len() {
-                    member_pids[member_count] = *m;
-                    member_count += 1;
-                }
-            }
-            if member_count != 2 {
-                abort_step(88, member_count as u64);
-            }
-
             let next_epoch = epc(attempt + 1);
-            for &mpid in &member_pids[..member_count] {
+            let mut restarted = 0usize;
+            for act in actions.iter().flatten() {
+                let TopologyAction::RestartProcess {
+                    target,
+                    mode,
+                    reason_hint,
+                } = *act
+                else {
+                    abort_step(88, 1);
+                };
+                if mode != RestartMode::RehydrateIfAvailable || reason_hint != 0x2001 {
+                    abort_step(88, reason_hint as u64);
+                }
                 let idx = workers
                     .iter()
-                    .position(|w| w.pid == mpid)
-                    .unwrap_or_else(|| abort_step(88, mpid.get()));
+                    .position(|w| w.pid == target)
+                    .unwrap_or_else(|| abort_step(88, target.get()));
                 ctx.cmd_destroy_process(workers[idx].pid, cur_epoch);
                 rotate_worker_eps(ctx, &workers[idx]);
                 worker_eps[idx] = spawn_echo_worker(ctx, &workers[idx], next_epoch, echo_elf_mod);
                 let _ = ctx.echo_ping_pong(worker_eps[idx].0, worker_eps[idx].1, b"G2-OK", 2);
 
-                if ctx.topo.destroy_node(mpid).is_err()
+                if ctx.topo.destroy_node(target).is_err()
                     || ctx
                         .topo
                         .create_node(
-                            mpid,
+                            target,
                             next_epoch,
                             GROUP2_DOMAIN,
                             ECHO_BUDGET,
                             Some(workers[idx].req_ep),
                         )
                         .is_err()
-                    || ctx.topo.add_to_group(mpid, group_id).is_err()
+                    || ctx.topo.add_to_group(target, g2_id).is_err()
                 {
                     abort_step(88, 3);
                 }
+                restarted += 1;
             }
-            if ctx.topo.verify_invariants().is_err() {
+            if restarted != 2 || ctx.topo.verify_invariants().is_err() {
                 abort_step(88, 4);
             }
 
             trace_info(
                 TRACE_M3_STEP2_GROUP_RESTART,
                 &[
-                    group_id.get(),
+                    g2_id.get(),
                     next_epoch.get(),
-                    reason as u64,
-                    props.len() as u64,
+                    0x2001,
+                    restarted as u64,
                 ],
             );
         } else {
-            let Decision::Escalate { group_id, reason } = dec.decision else {
-                abort_step(89, 1);
-            };
-            let Some(first_prop) = props.first().copied().flatten() else {
-                abort_step(89, 10);
-            };
-            if group_id != g2_id
-                || reason != 0x20FF
-                || props.len() != 1
-                || first_prop.kind != LogicProposalKind::Teardown
-                || first_prop.reason_hint != 0x20FF
-            {
-                abort_step(89, reason as u64);
+            if actions.len() != 2 {
+                abort_step(89, actions.len() as u64);
             }
-
-            let members = ctx
-                .topo
-                .group_members(group_id)
-                .unwrap_or_else(|_| abort_step(89, 2));
-            let mut member_pids = [CORE_PID; 4];
-            let mut member_count = 0usize;
-            for m in members.iter().flatten() {
-                if member_count < member_pids.len() {
-                    member_pids[member_count] = *m;
-                    member_count += 1;
+            let mut torn_down = 0usize;
+            for act in actions.iter().flatten() {
+                let TopologyAction::TeardownProcess {
+                    target,
+                    reason_hint,
+                } = *act
+                else {
+                    abort_step(89, 1);
+                };
+                if reason_hint != 0x20FF {
+                    abort_step(89, reason_hint as u64);
                 }
-            }
-            if member_count != 2 {
-                abort_step(89, member_count as u64);
-            }
-
-            for &mpid in &member_pids[..member_count] {
                 let idx = workers
                     .iter()
-                    .position(|w| w.pid == mpid)
-                    .unwrap_or_else(|| abort_step(89, mpid.get()));
+                    .position(|w| w.pid == target)
+                    .unwrap_or_else(|| abort_step(89, target.get()));
                 ctx.cmd_destroy_process(workers[idx].pid, cur_epoch);
                 ctx.close_ep(workers[idx].req_ep);
                 ctx.close_ep(workers[idx].reply_ep);
-                if ctx.topo.destroy_node(mpid).is_err() {
+                if ctx.topo.destroy_node(target).is_err() {
                     abort_step(89, 3);
                 }
+                torn_down += 1;
             }
-            if !ctx.topo.group_members(group_id).is_ok_and(|m| m.is_empty())
+            if torn_down != 2
+                || !ctx.topo.group_members(g2_id).is_ok_and(|m| m.is_empty())
                 || ctx.topo.verify_invariants().is_err()
             {
                 abort_step(89, 4);
@@ -1484,7 +1716,7 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
 
             trace_info(
                 TRACE_M3_STEP2_ESCALATED,
-                &[group_id.get(), attempt, reason as u64, first_prop.kind as u64],
+                &[g2_id.get(), attempt, 0x20FF, torn_down as u64],
             );
         }
     }
@@ -1533,29 +1765,30 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
     if live_v2_reply.status != 0 || live_v2_reply.unit_len == 0 || live_v2_reply.global_slots != 1 {
         abort_step(90, 0xE002);
     }
-    let live_v2_dec = logic_eval_event(
+    let live_v2_rep = logic_eval_event(
         logic_cmd_e1,
         logic_reply_e1,
         &LogicPolicyReq {
-            event: PolicyEvent {
-                kind: EVENT_KIND_FAULT,
-                pid: SURVIVOR_PID,
-                epoch: Epoch::INITIAL,
-                group_id: Some(grp(1)),
-                fault_kind: FaultKind::PageFault as u32,
-                timestamp: 800,
-            },
+            event: PolicyEvent::new(
+                PolicyEventKind::Fault,
+                SURVIVOR_PID,
+                Epoch::INITIAL,
+                SURVIVOR_DOMAIN,
+                Some(grp(1)),
+                FaultKind::PageFault as u32,
+                800,
+            ),
             fuel: 10_000,
         },
     );
-    if live_v2_dec.vm_status != LogicVmStatus::Ok
-        || live_v2_dec.decision
-            != (Decision::Restart {
-                pid: SURVIVOR_PID,
-                reason: 0x5002,
+    if live_v2_rep.vm_status != LogicVmStatus::Ok
+        || live_v2_rep.batch.len() != 1
+        || live_v2_rep.batch.actions()[0]
+            != Some(TopologyAction::RestartProcess {
+                target: SURVIVOR_PID,
+                mode: RestartMode::RehydrateIfAvailable,
+                reason_hint: 0x5002,
             })
-        || live_v2_dec.proposals().len() != 1
-        || live_v2_dec.proposals()[0].is_none_or(|p| p.reason_hint != 0x5002)
     {
         abort_step(90, 0xE003);
     }
@@ -1626,25 +1859,26 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
             logic_cmd_e2,
             logic_reply_e2,
             &LogicPolicyReq {
-                event: PolicyEvent {
-                    kind: EVENT_KIND_FAULT,
-                    pid: SURVIVOR_PID,
-                    epoch: Epoch::INITIAL,
-                    group_id: Some(grp(1)),
-                    fault_kind: FaultKind::PageFault as u32,
-                    timestamp: 900,
-                },
+                event: PolicyEvent::new(
+                    PolicyEventKind::Fault,
+                    SURVIVOR_PID,
+                    Epoch::INITIAL,
+                    SURVIVOR_DOMAIN,
+                    Some(grp(1)),
+                    FaultKind::PageFault as u32,
+                    900,
+                ),
                 fuel: 10_000,
             },
         );
         if dec_v2.vm_status != LogicVmStatus::Ok
-            || dec_v2.decision
-                != (Decision::Restart {
-                    pid: SURVIVOR_PID,
-                    reason: 0x5002,
+            || dec_v2.batch.len() != 1
+            || dec_v2.batch.actions()[0]
+                != Some(TopologyAction::RestartProcess {
+                    target: SURVIVOR_PID,
+                    mode: RestartMode::RehydrateIfAvailable,
+                    reason_hint: 0x5002,
                 })
-            || dec_v2.proposals().len() != 1
-            || dec_v2.proposals()[0].is_none_or(|p| p.reason_hint != 0x5002)
         {
             abort_step(94, 1);
         }
@@ -1660,6 +1894,8 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
     );
 
     // ── M3 STEP 4: Dual-Flavour Ring-3 Rune Execution (Gate 6) ──
+    // 4a. `(HalosRune, Stackless)` (`counter.unit` loaded ONCE per epoch at Slot 3,
+    //     genuinely parking in `QuiescentAwait` via `await ipc_recv(CMD_RECV_EP)`)
     let mut sl_manifest = EMPTY_MANIFEST;
     let _ = ctx.parse_elf_via_berth(
         berth_cmd,
@@ -1668,81 +1904,72 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
         rune_sl_elf_mod,
         &mut sl_manifest,
     );
-    if sl_manifest.abi
-        != ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size: 32,
+    let sl_frame_bytes = match sl_manifest.abi.flavour {
+        ExecFlavour::Stackless {
+            frame_bytes,
             initial_state: 0,
-        })
-        || validate_manifest(&sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default()).is_err()
-    {
-        abort_step(95, 1);
+            schema_hash,
+        } if sl_manifest.abi.substrate == RuntimeSubstrate::HalosRune
+            && frame_bytes == 160
+            && schema_hash != [0u8; 32] =>
+        {
+            frame_bytes
+        }
+        _ => abort_step(95, 1),
+    };
+    if validate_manifest(&sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default()).is_err() {
+        abort_step(95, 2);
     }
 
     ctx.ensure_domain(RUNE_SL_DOMAIN, WORKER_DOMAIN_POLICY);
     ctx.create_bridged_ep(RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
     ctx.create_bridged_ep(RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
-    let (sl_send, sl_recv) = ctx.spawn_parsed_elf(&SpawnParams {
-        pid: RUNE_SL_PID,
-        epoch: Epoch::INITIAL,
-        domain: RUNE_SL_DOMAIN,
-        manifest: &sl_manifest,
-        budget: ECHO_BUDGET,
-        req_ep: RUNE_SL_CMD_EP,
-        reply_ep: RUNE_SL_REPLY_EP,
-        elf_mod_id: rune_sl_elf_mod,
-    });
-
-    let sl_unit_slot = CapSlot(3);
-    ctx.rebind_mutations(
-        RUNE_SL_PID,
-        Epoch::INITIAL,
-        &[SlotMutation {
-            target_slot: sl_unit_slot,
-            op: SlotOp::Replace(CapGrantSpec::MintImageRead {
-                module_id: counter_unit_mod,
-            }),
-        }],
+    let (sl_send, sl_recv) = ctx.spawn_rune_stackless(
+        &SpawnParams {
+            pid: RUNE_SL_PID,
+            epoch: Epoch::INITIAL,
+            domain: RUNE_SL_DOMAIN,
+            manifest: &sl_manifest,
+            budget: ECHO_BUDGET,
+            req_ep: RUNE_SL_CMD_EP,
+            reply_ep: RUNE_SL_REPLY_EP,
+            elf_mod_id: rune_sl_elf_mod,
+        },
+        counter_unit_mod,
+        0,
+        None,
     );
-    if let Err(st) = syscall_send(sl_send, RUNE_SL_RUN_TAG, &sl_unit_slot.0.to_le_bytes(), None, 0)
-    {
-        abort_step(96, st as u64);
+
+    // CMD_ADD(w0=0, w1=7): counter = 10 + 0 + 5 = 15, step = 12.
+    let (c1, s1_step) = rune_sl_send_add(sl_send, sl_recv, 0, 7, 96);
+    if c1 != 15 || s1_step != 12 {
+        abort_step(96, ((c1 as u64) << 16) | (s1_step as u64 & 0xFFFF));
     }
-    let mut sl_rx = [0u8; 32];
-    let sl_meta = match syscall_recv(sl_recv, RecvMode::Blocking, &mut sl_rx) {
-        Ok(m) => m,
-        Err(st) => abort_step(97, st as u64),
-    };
-    let sl_len = sl_meta.len as usize;
-    if sl_meta.tag != RUNE_SL_REPLY_TAG || sl_len < 24 {
-        abort_step(97, ((sl_meta.tag as u64) << 32) | (sl_len as u64));
+    // CMD_ADD(w0=12, w1=0): counter = 15 + 12 + 12 = 39, step = 12.
+    let (c2, s2_step) = rune_sl_send_add(sl_send, sl_recv, 12, 0, 97);
+    if c2 != 39 || s2_step != 12 {
+        abort_step(97, ((c2 as u64) << 16) | (s2_step as u64 & 0xFFFF));
     }
-    let sl_status = read_u32_le(&sl_rx, 0);
-    let sl_final_state = read_u32_le(&sl_rx, 4);
-    let sl_suspends = read_u32_le(&sl_rx, 8);
-    let sl_frame_size = read_u32_le(&sl_rx, 12);
-    let sl_result = read_u64_le(&sl_rx, 16) as i64;
-    if sl_status != 0
-        || sl_final_state != u32::MAX
-        || sl_suspends != 2
-        || sl_frame_size != 32
-        || sl_result != 39
-    {
-        abort_step(
-            98,
-            ((sl_status as u64) << 32) | (sl_result as u64 & 0xFFFF_FFFF),
-        );
+    // CMD_STOP: clean `PollDisposition::Exit(39)` -> `KernelEvent::ProcessExited(39)`.
+    if let Err(st) = syscall_send(sl_send, RUNE_SL_CMD_STOP_TAG, &[], None, 0) {
+        abort_step(98, st as u64);
     }
+    let sl_exit_code = wait_for_exit_event(ctx.auth, RUNE_SL_PID, Epoch::INITIAL);
+    if sl_exit_code != 39 {
+        abort_step(98, 0x1000 | (sl_exit_code as u32 as u64));
+    }
+    let sl_result = sl_exit_code as i64;
     trace_info(
         TRACE_M3_STEP4_STACKLESS_OK,
         &[
-            sl_final_state as u64,
-            sl_suspends as u64,
-            sl_frame_size as u64,
+            c1 as u64,
+            c2 as u64,
+            sl_frame_bytes as u64,
             sl_result as u64,
         ],
     );
 
-    // 4b. `HalosRune(Stackful)` (`worker.unit` at deterministic CSpace slot 2)
+    // 4b. `(HalosRune, Stackful { stack_pages: 16 })` (`worker.unit` at CSpace slot 2)
     let mut sf_manifest = EMPTY_MANIFEST;
     let _ = ctx.parse_elf_via_berth(
         berth_cmd,
@@ -1751,7 +1978,7 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
         rune_sf_elf_mod,
         &mut sf_manifest,
     );
-    if sf_manifest.abi != ProgramAbi::HalosRune(RuneMode::Stackful)
+    if sf_manifest.abi != ProgramAbi::halos_rune_stackful(16)
         || validate_manifest(&sf_manifest, &LOGIC_BUDGET, &CorePolicyBounds::v0_6_default())
             .is_err()
     {
@@ -1762,7 +1989,7 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
     ctx.create_bridged_ep(RUNE_SF_CMD_EP, RUNE_SF_DOMAIN, CORE_DOMAIN);
     ctx.create_bridged_ep(RUNE_SF_REPLY_EP, CORE_DOMAIN, RUNE_SF_DOMAIN);
     ctx.cmd_create_process(RUNE_SF_PID, Epoch::INITIAL, RUNE_SF_DOMAIN);
-    // Slot 0 = HEAP, Slot 1 = RUNE_SF_CMD_EP, Slot 2 = worker.unit (`WORKER_CAP_SLOT`), Slot 3 = RUNE_SF_REPLY_EP.
+    // Slot 0 = HEAP, Slot 1 = RUNE_SF_CMD_EP (Recv), Slot 2 = worker.unit (`WORKER_IMG`), Slot 3 = RUNE_SF_REPLY_EP (Send).
     let sf_unit_slot = CapSlot(2);
     let sf_reply_slot_in_child = CapSlot(3);
     ctx.cmd_construct_with_mutations(&ConstructSpec {
@@ -1778,7 +2005,7 @@ fn run_m3_supervision_gates(ctx: &mut CoreCtx<'_>, logic_elf_mod: ModuleId) -> !
                 target_slot: CapSlot(1),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: RUNE_SF_CMD_EP,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Recv,
                 }),
             },
             SlotMutation {
@@ -1903,14 +2130,14 @@ fn spawn_virtio_blk(
                 target_slot: CapSlot(1),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: BLK_REQ_EP,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Recv,
                 }),
             },
             SlotMutation {
                 target_slot: CapSlot(2),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: BLK_REPLY_EP,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Send,
                 }),
             },
             SlotMutation {
@@ -2051,14 +2278,14 @@ fn bootstrap_storage_services(
                 target_slot: CapSlot(1),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: VFS_CMD_EP,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Recv,
                 }),
             },
             SlotMutation {
                 target_slot: CapSlot(2),
                 op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
                     endpoint: VFS_REPLY_EP,
-                    rights: EpRights::SendRecv,
+                    rights: EpRights::Send,
                 }),
             },
             SlotMutation {
@@ -2247,7 +2474,7 @@ fn run_m5_rehydration_gates(
         ],
     );
 
-    // ── M5 Gate 1a: `HalosNative` (`echo-stackless`) Checkpoint-to-VFS & Cross-ASLR Rehydration ──
+    // ── M5 Gate 1a: `(HalosNative, Stackless)` (`echo-stackless`) QuiescentAwait Capture & Cross-ASLR Rehydration ──
     let mut echo_manifest = EMPTY_MANIFEST;
     let _ = ctx.parse_elf_via_berth(
         berth_cmd,
@@ -2256,15 +2483,21 @@ fn run_m5_rehydration_gates(
         echo_elf_mod,
         &mut echo_manifest,
     );
-    if echo_manifest.abi
-        != (ProgramAbi::HalosNative {
-            root_frame_size: 64,
+    let (echo_frame_bytes, echo_schema_hash) = match echo_manifest.abi.flavour {
+        ExecFlavour::Stackless {
+            frame_bytes,
             initial_state: 0,
-        })
-        || validate_manifest(&echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default())
-            .is_err()
-    {
-        abort_step(132, 1);
+            schema_hash,
+        } if echo_manifest.abi.substrate == RuntimeSubstrate::HalosNative
+            && frame_bytes == 16
+            && schema_hash != [0u8; 32] =>
+        {
+            (frame_bytes, schema_hash)
+        }
+        _ => abort_step(132, 1),
+    };
+    if validate_manifest(&echo_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default()).is_err() {
+        abort_step(132, 2);
     }
 
     ctx.ensure_domain(ECHO_DOMAIN, WORKER_DOMAIN_POLICY);
@@ -2288,44 +2521,31 @@ fn run_m5_rehydration_gates(
     let _ = ctx.echo_ping_pong(echo_send_e1, echo_recv_e1, b"M5-NATIVE-PING-1", 2);
     let _ = ctx.echo_ping_pong(echo_send_e1, echo_recv_e1, b"M5-NATIVE-PING-2", 3);
 
-    ctx.cmd_suspend_process(ECHO_PID, Epoch::INITIAL);
-    let mut native_frame = [0u8; VFS_FILE_BLOCK_SIZE];
-    let native_cap_len =
-        match syscall_capture_frame(ctx.auth, ECHO_PID, Epoch::INITIAL, &mut native_frame) {
-            Ok(n) => n,
-            Err(st) => abort_step(133, st as u64),
-        };
-    let native_state_e1 = read_u32_le(&native_frame, 0);
-    let native_counter_e1 = read_u64_le(&native_frame, 16);
-    let native_heap_e1 = read_u64_le(&native_frame, 24);
-    if native_cap_len != 64
-        || native_state_e1 != 3
-        || native_counter_e1 != 3
-        || (native_heap_e1 & !0xFFF) != 0x4000_0000
-    {
-        abort_step(
-            134,
-            ((native_cap_len as u64) << 32) | ((native_state_e1 as u64) << 16) | native_counter_e1,
-        );
+    // Capture strictly in `QuiescentAwait` (ZERO `SuspendProcess`!) using canonical 56B `CapturedFrameHeader` v2.
+    let mut native_frame = [0u8; 256];
+    let (native_cap_len, native_hdr_e1) = capture_quiescent_frame(
+        ctx.auth,
+        ECHO_PID,
+        Epoch::INITIAL,
+        &echo_schema_hash,
+        echo_frame_bytes,
+        &mut native_frame,
+        133,
+    );
+    if native_hdr_e1.resume_state != 1 {
+        abort_step(134, native_hdr_e1.resume_state as u64);
     }
     trace_info(
         TRACE_M5_NATIVE_CAPTURED,
         &[
             native_cap_len as u64,
-            native_state_e1 as u64,
-            native_counter_e1,
-            native_heap_e1,
+            native_hdr_e1.resume_state as u64,
+            native_hdr_e1.prior_epoch.get(),
+            native_hdr_e1.frame_bytes as u64,
         ],
     );
 
-    let _ = send_vfs_cmd(
-        vfs_send,
-        vfs_recv,
-        &VfsClientCmd::WriteFile {
-            file_id: 42,
-            data: native_frame,
-        },
-    );
+    vfs_write_frame_chunks(vfs_send, vfs_recv, 42, &native_frame[..native_cap_len]);
 
     ctx.cmd_destroy_process(ECHO_PID, Epoch::INITIAL);
     ctx.close_ep(ECHO_REQ_EP);
@@ -2333,8 +2553,14 @@ fn run_m5_rehydration_gates(
     ctx.create_bridged_ep(ECHO_REQ_EP, ECHO_DOMAIN, CORE_DOMAIN);
     ctx.create_bridged_ep(ECHO_REPLY_EP, CORE_DOMAIN, ECHO_DOMAIN);
 
-    let vfs_native_read = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 42 });
-    if vfs_native_read.file_data != native_frame {
+    let mut native_frame_restored = [0u8; 256];
+    vfs_read_frame_chunks(
+        vfs_send,
+        vfs_recv,
+        42,
+        &mut native_frame_restored[..native_cap_len],
+    );
+    if native_frame_restored[..native_cap_len] != native_frame[..native_cap_len] {
         abort_step(135, 1);
     }
 
@@ -2351,29 +2577,35 @@ fn run_m5_rehydration_gates(
             elf_mod_id: echo_elf_mod,
         },
         0x4020_0000,
-        Some(&vfs_native_read.file_data),
+        Some(&native_frame_restored[..native_cap_len]),
     );
 
     let c4 = ctx.echo_ping_pong(echo_send_e2, echo_recv_e2, b"M5-REHYDRATED-NATIVE", 4);
 
-    ctx.cmd_suspend_process(ECHO_PID, epc(2));
-    let mut native_frame_e2 = [0u8; VFS_FILE_BLOCK_SIZE];
-    let e2_cap_len =
-        match syscall_capture_frame(ctx.auth, ECHO_PID, epc(2), &mut native_frame_e2) {
-            Ok(n) => n,
-            Err(st) => abort_step(136, st as u64),
-        };
-    let native_heap_e2 = read_u64_le(&native_frame_e2, 24);
-    let native_counter_e2 = read_u64_le(&native_frame_e2, 16);
-    if e2_cap_len != 64 || native_counter_e2 != 4 || (native_heap_e2 & !0xFFF) != 0x4020_0000 {
-        abort_step(136, native_heap_e2);
+    let mut native_frame_e2 = [0u8; 256];
+    let (e2_cap_len, native_hdr_e2) = capture_quiescent_frame(
+        ctx.auth,
+        ECHO_PID,
+        epc(2),
+        &echo_schema_hash,
+        echo_frame_bytes,
+        &mut native_frame_e2,
+        136,
+    );
+    if native_hdr_e2.resume_state != 1 {
+        abort_step(136, native_hdr_e2.resume_state as u64);
     }
     trace_info(
         TRACE_M5_NATIVE_REHYDRATED_OK,
-        &[c4 as u64, native_counter_e2, native_heap_e1, native_heap_e2],
+        &[
+            c4 as u64,
+            e2_cap_len as u64,
+            native_hdr_e1.prior_epoch.get(),
+            native_hdr_e2.prior_epoch.get(),
+        ],
     );
 
-    // ── M5 Gate 1b: `HalosRune(Stackless)` (`rune-stackless`) Cross-ASLR Rehydration ──
+    // ── M5 Gate 1b: `(HalosRune, Stackless)` (`rune-stackless` + `counter.unit`) Cross-ASLR Rehydration ──
     let mut sl_manifest = EMPTY_MANIFEST;
     let _ = ctx.parse_elf_via_berth(
         berth_cmd,
@@ -2382,20 +2614,27 @@ fn run_m5_rehydration_gates(
         rune_sl_elf_mod,
         &mut sl_manifest,
     );
-    if sl_manifest.abi
-        != ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size: 32,
+    let (sl_frame_bytes, sl_schema_hash) = match sl_manifest.abi.flavour {
+        ExecFlavour::Stackless {
+            frame_bytes,
             initial_state: 0,
-        })
-        || validate_manifest(&sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default()).is_err()
-    {
-        abort_step(137, 1);
+            schema_hash,
+        } if sl_manifest.abi.substrate == RuntimeSubstrate::HalosRune
+            && frame_bytes == 160
+            && schema_hash != [0u8; 32] =>
+        {
+            (frame_bytes, schema_hash)
+        }
+        _ => abort_step(137, 1),
+    };
+    if validate_manifest(&sl_manifest, &ECHO_BUDGET, &CorePolicyBounds::v0_6_default()).is_err() {
+        abort_step(137, 2);
     }
 
     ctx.ensure_domain(RUNE_SL_DOMAIN, WORKER_DOMAIN_POLICY);
     ctx.create_bridged_ep(RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
     ctx.create_bridged_ep(RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
-    let (sl_send_e1, sl_recv_e1) = ctx.spawn_rehydrated_elf(
+    let (sl_send_e1, sl_recv_e1) = ctx.spawn_rune_stackless(
         &SpawnParams {
             pid: RUNE_SL_PID,
             epoch: Epoch::INITIAL,
@@ -2406,98 +2645,42 @@ fn run_m5_rehydration_gates(
             reply_ep: RUNE_SL_REPLY_EP,
             elf_mod_id: rune_sl_elf_mod,
         },
+        counter_unit_mod,
         0x4000_0000,
         None,
     );
 
-    let sl_unit_e1 = CapSlot(3);
-    ctx.rebind_mutations(
-        RUNE_SL_PID,
-        Epoch::INITIAL,
-        &[SlotMutation {
-            target_slot: sl_unit_e1,
-            op: SlotOp::Replace(CapGrantSpec::MintImageRead {
-                module_id: counter_unit_mod,
-            }),
-        }],
-    );
-    if let Err(st) =
-        syscall_send(sl_send_e1, RUNE_STEP_ONCE_TAG, &sl_unit_e1.0.to_le_bytes(), None, 0)
-    {
-        abort_step(138, st as u64);
-    }
-    let mut sl_rx = [0u8; 32];
-    let s1_meta = match syscall_recv(sl_recv_e1, RecvMode::Blocking, &mut sl_rx) {
-        Ok(m) => m,
-        Err(st) => abort_step(139, st as u64),
-    };
-    let s1_len = s1_meta.len as usize;
-    if s1_meta.tag != RUNE_SL_REPLY_TAG || s1_len < 24 {
-        abort_step(139, ((s1_meta.tag as u64) << 32) | (s1_len as u64));
-    }
-    let s1_status = read_u32_le(&sl_rx, 0);
-    let s1_init_state = read_u32_le(&sl_rx, 4);
-    let s1_new_state = read_u32_le(&sl_rx, 8);
-    let s1_suspends = read_u32_le(&sl_rx, 12);
-    let s1_result = read_u64_le(&sl_rx, 16) as i64;
-    if s1_status != 0
-        || s1_init_state != 0
-        || s1_new_state != 1
-        || s1_suspends != 1
-        || s1_result != 0
-    {
-        abort_step(
-            140,
-            ((s1_status as u64) << 32)
-                | ((s1_init_state as u64) << 16)
-                | (s1_new_state as u64),
-        );
+    // Step 1 in Epoch(1): CMD_ADD(w0=0, w1=7) -> counter=15, step=12, parks cleanly in QuiescentAwait!
+    let (r1_counter, r1_step) = rune_sl_send_add(sl_send_e1, sl_recv_e1, 0, 7, 138);
+    if r1_counter != 15 || r1_step != 12 {
+        abort_step(140, ((r1_counter as u64) << 16) | (r1_step as u64 & 0xFFFF));
     }
 
-    ctx.cmd_suspend_process(RUNE_SL_PID, Epoch::INITIAL);
-    let mut rune_frame_block = [0u8; VFS_FILE_BLOCK_SIZE];
-    let rune_cap_len = match syscall_capture_frame(
+    // Capture strictly in `QuiescentAwait` (ZERO `SuspendProcess`!) using canonical 56B `CapturedFrameHeader` v2.
+    let mut rune_frame = [0u8; 512];
+    let (rune_cap_len, rune_hdr_e1) = capture_quiescent_frame(
         ctx.auth,
         RUNE_SL_PID,
         Epoch::INITIAL,
-        &mut rune_frame_block[..32],
-    ) {
-        Ok(n) => n,
-        Err(st) => abort_step(141, st as u64),
-    };
-    let rune_state_e1 = read_u32_le(&rune_frame_block, 0);
-    let rune_hoisted_counter = read_u64_le(&rune_frame_block, 16) as i64;
-    let rune_hoisted_step = read_u64_le(&rune_frame_block, 24) as i64;
-    if rune_cap_len != 32
-        || rune_state_e1 != 1
-        || rune_hoisted_counter != 10
-        || rune_hoisted_step != 5
-    {
-        abort_step(
-            142,
-            ((rune_cap_len as u64) << 32)
-                | ((rune_state_e1 as u64) << 16)
-                | (rune_hoisted_counter as u64 & 0xFFFF),
-        );
+        &sl_schema_hash,
+        sl_frame_bytes,
+        &mut rune_frame,
+        141,
+    );
+    if rune_hdr_e1.resume_state != 1 {
+        abort_step(142, rune_hdr_e1.resume_state as u64);
     }
     trace_info(
         TRACE_M5_RUNE_CAPTURED,
         &[
             rune_cap_len as u64,
-            rune_state_e1 as u64,
-            rune_hoisted_counter as u64,
-            rune_hoisted_step as u64,
+            rune_hdr_e1.resume_state as u64,
+            r1_counter as u64,
+            r1_step as u64,
         ],
     );
 
-    let _ = send_vfs_cmd(
-        vfs_send,
-        vfs_recv,
-        &VfsClientCmd::WriteFile {
-            file_id: 43,
-            data: rune_frame_block,
-        },
-    );
+    vfs_write_frame_chunks(vfs_send, vfs_recv, 44, &rune_frame[..rune_cap_len]);
 
     ctx.cmd_destroy_process(RUNE_SL_PID, Epoch::INITIAL);
     ctx.close_ep(RUNE_SL_CMD_EP);
@@ -2505,13 +2688,20 @@ fn run_m5_rehydration_gates(
     ctx.create_bridged_ep(RUNE_SL_CMD_EP, RUNE_SL_DOMAIN, CORE_DOMAIN);
     ctx.create_bridged_ep(RUNE_SL_REPLY_EP, CORE_DOMAIN, RUNE_SL_DOMAIN);
 
-    let vfs_rune_read = send_vfs_cmd(vfs_send, vfs_recv, &VfsClientCmd::ReadFile { file_id: 43 });
-    if vfs_rune_read.file_data[..32] != rune_frame_block[..32] {
+    let mut rune_frame_restored = [0u8; 512];
+    vfs_read_frame_chunks(
+        vfs_send,
+        vfs_recv,
+        44,
+        &mut rune_frame_restored[..rune_cap_len],
+    );
+    if rune_frame_restored[..rune_cap_len] != rune_frame[..rune_cap_len] {
         abort_step(143, 1);
     }
 
+    // Rehydrate into Epoch(2) at distinct ASLR base `0x4030_0000` with mandatory Slot 3 `counter.unit`!
     sl_manifest.epoch = epc(2);
-    let (sl_send_e2, sl_recv_e2) = ctx.spawn_rehydrated_elf(
+    let (sl_send_e2, sl_recv_e2) = ctx.spawn_rune_stackless(
         &SpawnParams {
             pid: RUNE_SL_PID,
             epoch: epc(2),
@@ -2522,62 +2712,30 @@ fn run_m5_rehydration_gates(
             reply_ep: RUNE_SL_REPLY_EP,
             elf_mod_id: rune_sl_elf_mod,
         },
+        counter_unit_mod,
         0x4030_0000,
-        Some(&vfs_rune_read.file_data[..32]),
+        Some(&rune_frame_restored[..rune_cap_len]),
     );
 
-    let sl_unit_e2 = CapSlot(3);
-    ctx.rebind_mutations(
-        RUNE_SL_PID,
-        epc(2),
-        &[SlotMutation {
-            target_slot: sl_unit_e2,
-            op: SlotOp::Replace(CapGrantSpec::MintImageRead {
-                module_id: counter_unit_mod,
-            }),
-        }],
-    );
-    if let Err(st) = syscall_send(
-        sl_send_e2,
-        RUNE_RESUME_TO_DONE_TAG,
-        &sl_unit_e2.0.to_le_bytes(),
-        None,
-        0,
-    ) {
-        abort_step(144, st as u64);
+    // Step 2 in Epoch(2): CMD_ADD(w0=12, w1=0) -> counter = 15 + 12 + 12 = 39, step = 12!
+    let (r2_counter, r2_step) = rune_sl_send_add(sl_send_e2, sl_recv_e2, 12, 0, 144);
+    if r2_counter != 39 || r2_step != 12 {
+        abort_step(146, ((r2_counter as u64) << 16) | (r2_step as u64 & 0xFFFF));
     }
-    let s2_meta = match syscall_recv(sl_recv_e2, RecvMode::Blocking, &mut sl_rx) {
-        Ok(m) => m,
-        Err(st) => abort_step(145, st as u64),
-    };
-    let s2_len = s2_meta.len as usize;
-    if s2_meta.tag != RUNE_SL_REPLY_TAG || s2_len < 24 {
-        abort_step(145, ((s2_meta.tag as u64) << 32) | (s2_len as u64));
+    if let Err(st) = syscall_send(sl_send_e2, RUNE_SL_CMD_STOP_TAG, &[], None, 0) {
+        abort_step(146, 0x1000 | (st as u64));
     }
-    let s2_status = read_u32_le(&sl_rx, 0);
-    let s2_init_state = read_u32_le(&sl_rx, 4);
-    let s2_final_state = read_u32_le(&sl_rx, 8);
-    let s2_rem_suspends = read_u32_le(&sl_rx, 12);
-    let s2_result = read_u64_le(&sl_rx, 16) as i64;
-    if s2_status != 0
-        || s2_init_state != 1
-        || s2_final_state != u32::MAX
-        || s2_rem_suspends != 1
-        || s2_result != 39
-    {
-        abort_step(
-            146,
-            ((s2_status as u64) << 32)
-                | ((s2_init_state as u64) << 16)
-                | (s2_result as u64 & 0xFFFF),
-        );
+    let s2_exit = wait_for_exit_event(ctx.auth, RUNE_SL_PID, epc(2));
+    if s2_exit != 39 {
+        abort_step(146, 0x2000 | (s2_exit as u32 as u64));
     }
+    let s2_result = s2_exit as i64;
     trace_info(
         TRACE_M5_RUNE_REHYDRATED_OK,
         &[
-            s2_init_state as u64,
-            s2_final_state as u64,
-            s2_rem_suspends as u64,
+            rune_hdr_e1.resume_state as u64,
+            r1_counter as u64,
+            r2_counter as u64,
             s2_result as u64,
         ],
     );
@@ -3074,13 +3232,16 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         abort_step(1, 0);
     };
-    let Some(_core_entry_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(core_entry_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         abort_step(2, 0);
     };
     let Some(core_auth_slot) = find_handle_nth(start_info.handles(), HandleKind::Authority, 0)
     else {
         abort_step(3, 0);
     };
+    if core_auth_slot != SLOT_CORE_AUTH.slot() || core_entry_ep != SLOT_CORE_ENTRY.slot() {
+        abort_step(3, 1);
+    }
 
     let snap_buf = SNAP_BUF.claim_or_abort().into_mut();
     let count = match syscall_query_process_table(core_auth_slot, snap_buf) {
@@ -3104,7 +3265,8 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
     let mut ctx = CoreCtx {
         auth: core_auth_slot,
         core_epoch: my_epoch,
-        next_ep_slot: 5,
+        next_send_slot: CORE_SEND_POOL_START,
+        next_recv_slot: CORE_RECV_POOL_START,
         topo: TOPOLOGY.claim_or_abort().into_mut(),
         wire_tx: WIRE_TX.claim_or_abort().into_mut(),
         wire_rx: WIRE_RX.claim_or_abort().into_mut(),

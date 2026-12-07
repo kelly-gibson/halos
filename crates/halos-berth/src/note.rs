@@ -1,61 +1,43 @@
-//! `.note.halos` (`PT_NOTE` / `SHT_NOTE`) parser and `ProgramAbi` descriptor decoder.
+//! `.note.halos` v2 (`PT_NOTE` / `SHT_NOTE`) parser for orthogonal [`ProgramAbi`]
+//! (`HALOS_NOTE_TYPE_ABI_V2 = 0x4841_0002`) and declarative [`CSpaceLayout`]
+//! (`HALOS_NOTE_TYPE_CSPACE_SCHEMA = 0x4841_0003`) (`EXEC-MODEL-SPEC §2.2`,
+//! `SENTINEL-SPEC §3.4`, `ARCH-QA-LOG QA-018`).
 //!
-//! # Fixed Binary `.note.halos` ABI Descriptor Layout
-//!
-//! A `.note.halos` ELF64 note carries:
-//! - Owner name: [`HALOS_NOTE_NAME`] (`b"HALOS\0"`, `n_namesz = 6`, padded to 8 bytes)
-//! - Note type: [`HALOS_NOTE_TYPE_ABI`] (`0x4841_0001`)
-//! - Descriptor payload: exactly 12 little-endian bytes (`n_descsz = 12`):
-//!
-//! | Offset | Type | Field     | Meaning |
-//! |--------|------|-----------|---------|
-//! | `0..4` | `u32` | `arm_tag` | Selects the [`ProgramAbi`] arm |
-//! | `4..8` | `u32` | `arg0`    | `root_frame_size` for stackless arms; must be `0` for stackful arms |
-//! | `8..12`| `u32` | `arg1`    | `initial_state` for stackless arms; must be `0` for stackful arms |
-//!
-//! Valid `arm_tag` values:
-//! - `0` ([`HALOS_NOTE_ABI_TAG_NATIVE`]): [`ProgramAbi::HalosNative`]
-//!   (requires `root_frame_size as usize >= size_of::<FrameHeader>()`)
-//! - `1` ([`HALOS_NOTE_ABI_TAG_RUNE_STACKLESS`]): [`ProgramAbi::HalosRune`]`(`[`RuneMode::Stackless`]`)`
-//!   (requires `root_frame_size as usize >= size_of::<FrameHeader>()`)
-//! - `2` ([`HALOS_NOTE_ABI_TAG_RUNE_STACKFUL`]): [`ProgramAbi::HalosRune`]`(`[`RuneMode::Stackful`]`)`
-//!   (requires `arg0 == 0 && arg1 == 0`)
-//! - `3` ([`HALOS_NOTE_ABI_TAG_SYSV_AMD64`]): [`ProgramAbi::SystemVAmd64`]
-//!   (requires `arg0 == 0 && arg1 == 0`)
+//! Legacy v0.5.0 `HALOS_NOTE_TYPE_ABI = 0x4841_0001` binaries fail closed with
+//! [`ParseError::UnsupportedAbi`].
 
-use core::mem::size_of;
-
-use halos_abi::memory::FrameHeader;
-use halos_abi::privileged::{ParseError, ProgramAbi, RuneMode};
-use halos_abi::types::{HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI};
+use halos_abi::cap::{CSPACE_SLOT_SPEC_WIRE_SIZE, CSpaceLayout, CSpaceSlotSpec};
+use halos_abi::memory::{
+    ExecFlavour, HALOS_ABI_DESC_V2_SIZE, HalosAbiDescV2, MAX_FRAME_BYTES, ProgramAbi,
+    RuntimeSubstrate,
+};
+use halos_abi::privileged::ParseError;
+use halos_abi::types::{
+    HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, MAX_CSPACE_SLOTS,
+};
 
 use crate::elf::{align4_u32, read_u32_le};
-
-/// Exact byte length of a `.note.halos` ABI descriptor payload (3 × `u32` LE).
-pub const HALOS_NOTE_ABI_DESC_SIZE: usize = 12;
-
-/// `.note.halos` `arm_tag` for [`ProgramAbi::HalosNative`].
-pub const HALOS_NOTE_ABI_TAG_NATIVE: u32 = 0;
-
-/// `.note.halos` `arm_tag` for [`ProgramAbi::HalosRune`]`(`[`RuneMode::Stackless`]`)`.
-pub const HALOS_NOTE_ABI_TAG_RUNE_STACKLESS: u32 = 1;
-
-/// `.note.halos` `arm_tag` for [`ProgramAbi::HalosRune`]`(`[`RuneMode::Stackful`]`)`.
-pub const HALOS_NOTE_ABI_TAG_RUNE_STACKFUL: u32 = 2;
-
-/// `.note.halos` `arm_tag` for [`ProgramAbi::SystemVAmd64`].
-pub const HALOS_NOTE_ABI_TAG_SYSV_AMD64: u32 = 3;
 
 /// Size of an ELF64 note record header (`n_namesz`, `n_descsz`, `n_type`).
 const NOTE_HEADER_SIZE: usize = 12;
 
+/// Parsed `.note.halos` v2 pair collected across note segments/sections.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub(crate) struct ParsedHalosNotes {
+    pub abi: Option<ProgramAbi>,
+    pub cspace: Option<CSpaceLayout>,
+}
+
 /// Walk a slice of 4-byte-aligned ELF64 note records (from `PT_NOTE` or
-/// `SHT_NOTE`), decoding any matching `.note.halos` ABI note into `found_abi`.
+/// `SHT_NOTE`), decoding `.note.halos` v2 ABI (`0x4841_0002`) and CSpace schema
+/// (`0x4841_0003`) notes into `notes`.
 ///
-/// Rejects truncated/overflowing note records and duplicate `.note.halos` notes.
+/// - Rejects legacy v0.5.0 `0x4841_0001` notes fail-closed with [`ParseError::UnsupportedAbi`].
+/// - Rejects duplicate `0x4841_0002` or `0x4841_0003` notes with [`ParseError::InvalidHalosNote`].
+/// - Rejects truncated or overflowing ELF note headers with [`ParseError::InvalidElf`].
 pub(crate) fn parse_note_records(
     note_bytes: &[u8],
-    found_abi: &mut Option<ProgramAbi>,
+    notes: &mut ParsedHalosNotes,
 ) -> Result<(), ParseError> {
     let mut pos: usize = 0;
 
@@ -105,11 +87,25 @@ pub(crate) fn parse_note_records(
         let name = &note_bytes[name_start..name_end];
         let desc = &note_bytes[desc_start..desc_end];
 
-        if name == HALOS_NOTE_NAME && n_type == HALOS_NOTE_TYPE_ABI {
-            if found_abi.is_some() {
-                return Err(ParseError::InvalidElf);
+        if name == HALOS_NOTE_NAME {
+            match n_type {
+                HALOS_NOTE_TYPE_ABI_V2 => {
+                    if notes.abi.is_some() {
+                        return Err(ParseError::InvalidHalosNote);
+                    }
+                    notes.abi = Some(decode_halos_abi_v2_desc(desc)?);
+                }
+                HALOS_NOTE_TYPE_CSPACE_SCHEMA => {
+                    if notes.cspace.is_some() {
+                        return Err(ParseError::InvalidHalosNote);
+                    }
+                    notes.cspace = Some(decode_cspace_schema_desc(desc)?);
+                }
+                // Fail closed on any legacy v0.5.0 or unknown HALOS note type (`EXEC-MODEL §2.2`).
+                _ => {
+                    return Err(ParseError::UnsupportedAbi);
+                }
             }
-            *found_abi = Some(decode_halos_abi_desc(desc)?);
         }
 
         pos = next_pos;
@@ -118,49 +114,83 @@ pub(crate) fn parse_note_records(
     Ok(())
 }
 
-/// Decode the fixed 12-byte `.note.halos` ABI descriptor payload.
-pub(crate) fn decode_halos_abi_desc(desc: &[u8]) -> Result<ProgramAbi, ParseError> {
-    if desc.len() != HALOS_NOTE_ABI_DESC_SIZE {
-        return Err(ParseError::InvalidElf);
+/// Decode the frozen 44-byte `.note.halos` v2 ABI descriptor payload (`0x4841_0002`,
+/// `EXEC-MODEL-SPEC §2.2`, `QA-018`).
+pub(crate) fn decode_halos_abi_v2_desc(desc: &[u8]) -> Result<ProgramAbi, ParseError> {
+    let raw: &[u8; HALOS_ABI_DESC_V2_SIZE] = desc
+        .try_into()
+        .map_err(|_| ParseError::InvalidHalosNote)?;
+    let v2 = HalosAbiDescV2::from_le_bytes(raw);
+
+    if v2.flags != 0 {
+        return Err(ParseError::InvalidHalosNote);
     }
 
-    let arm_tag = read_u32_le(desc, 0).ok_or(ParseError::InvalidElf)?;
-    let arg0 = read_u32_le(desc, 4).ok_or(ParseError::InvalidElf)?;
-    let arg1 = read_u32_le(desc, 8).ok_or(ParseError::InvalidElf)?;
+    let substrate = RuntimeSubstrate::from_u8(v2.substrate).ok_or(ParseError::UnsupportedAbi)?;
 
-    let min_frame_size = size_of::<FrameHeader>();
-
-    match arm_tag {
-        HALOS_NOTE_ABI_TAG_NATIVE => {
-            if (arg0 as usize) < min_frame_size {
-                return Err(ParseError::InvalidElf);
+    match v2.flavour {
+        HalosAbiDescV2::FLAVOUR_STACKLESS => {
+            if substrate == RuntimeSubstrate::SystemVAmd64 {
+                return Err(ParseError::UnsupportedAbi);
             }
-            Ok(ProgramAbi::HalosNative {
-                root_frame_size: arg0,
-                initial_state: arg1,
+            let frame_bytes = v2.size_param;
+            if frame_bytes == 0
+                || (frame_bytes as usize) > MAX_FRAME_BYTES
+                || !(frame_bytes as usize).is_multiple_of(8)
+            {
+                return Err(ParseError::InvalidHalosNote);
+            }
+            if v2.schema_hash == [0u8; 32] {
+                return Err(ParseError::InvalidHalosNote);
+            }
+            Ok(ProgramAbi {
+                substrate,
+                flavour: ExecFlavour::Stackless {
+                    frame_bytes,
+                    initial_state: v2.initial_state,
+                    schema_hash: v2.schema_hash,
+                },
             })
         }
-        HALOS_NOTE_ABI_TAG_RUNE_STACKLESS => {
-            if (arg0 as usize) < min_frame_size {
-                return Err(ParseError::InvalidElf);
+        HalosAbiDescV2::FLAVOUR_STACKFUL => {
+            let stack_pages = v2.size_param;
+            if stack_pages == 0 || v2.initial_state != 0 || v2.schema_hash != [0u8; 32] {
+                return Err(ParseError::InvalidHalosNote);
             }
-            Ok(ProgramAbi::HalosRune(RuneMode::Stackless {
-                root_frame_size: arg0,
-                initial_state: arg1,
-            }))
-        }
-        HALOS_NOTE_ABI_TAG_RUNE_STACKFUL => {
-            if arg0 != 0 || arg1 != 0 {
-                return Err(ParseError::InvalidElf);
-            }
-            Ok(ProgramAbi::HalosRune(RuneMode::Stackful))
-        }
-        HALOS_NOTE_ABI_TAG_SYSV_AMD64 => {
-            if arg0 != 0 || arg1 != 0 {
-                return Err(ParseError::InvalidElf);
-            }
-            Ok(ProgramAbi::SystemVAmd64)
+            Ok(ProgramAbi {
+                substrate,
+                flavour: ExecFlavour::Stackful { stack_pages },
+            })
         }
         _ => Err(ParseError::UnsupportedAbi),
     }
+}
+
+/// Decode and validate the `.note.halos` declarative `CSpaceLayout` payload
+/// (`0x4841_0003`, `SENTINEL-SPEC §3.4`, `QA-018`).
+///
+/// Payload must consist of `K` packed 4-byte [`CSpaceSlotSpec`] entries
+/// (`1 <= K <= MAX_CSPACE_SLOTS`, `desc.len() == 4 * K`), strictly sorted by
+/// `slot`, beginning with `CapSlot(0) == HeapGrant(ReadWrite, flags = 0)`.
+pub(crate) fn decode_cspace_schema_desc(desc: &[u8]) -> Result<CSpaceLayout, ParseError> {
+    if desc.is_empty() || !desc.len().is_multiple_of(CSPACE_SLOT_SPEC_WIRE_SIZE) {
+        return Err(ParseError::InvalidHalosNote);
+    }
+    let count = desc.len() / CSPACE_SLOT_SPEC_WIRE_SIZE;
+    if count > MAX_CSPACE_SLOTS {
+        return Err(ParseError::InvalidHalosNote);
+    }
+
+    let mut layout = CSpaceLayout::empty();
+    for i in 0..count {
+        let off = i * CSPACE_SLOT_SPEC_WIRE_SIZE;
+        let rec = [desc[off], desc[off + 1], desc[off + 2], desc[off + 3]];
+        let spec = CSpaceSlotSpec::from_le_bytes(rec).ok_or(ParseError::InvalidHalosNote)?;
+        layout.push(spec).map_err(|_| ParseError::InvalidHalosNote)?;
+    }
+
+    if !layout.is_valid() {
+        return Err(ParseError::InvalidHalosNote);
+    }
+    Ok(layout)
 }

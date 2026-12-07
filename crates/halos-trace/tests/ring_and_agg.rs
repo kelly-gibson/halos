@@ -433,3 +433,138 @@ fn agg_entry_strict_wire_decoding_rejects_corrupt_invariants() {
     assert!(AggEntry::decode_summary(&bad_brange).is_some());
     assert_eq!(AggEntry::decode_full(&bad_brange), None);
 }
+
+#[test]
+fn agg_v2_all_four_kinds_wire_roundtrip_and_conflict_rejection() {
+    use core::num::NonZeroU64;
+    use halos_trace::{
+        AGG_V2_FULL_WIRE_SIZE, AGG_V2_SUMMARY_WIRE_SIZE, AggEntryV2, AggKey, AggKind,
+        AggregationTableV2, MAX_AGG_ENTRIES, ProbeOutcome, lquantize_bucket,
+    };
+
+    assert_eq!(AGG_V2_SUMMARY_WIRE_SIZE, 80);
+    assert_eq!(AGG_V2_FULL_WIRE_SIZE, 592);
+    assert_eq!(ProbeOutcome::from_u8(0), Some(ProbeOutcome::FilterOut));
+    assert_eq!(ProbeOutcome::from_u8(1), Some(ProbeOutcome::RecordRawEvent));
+    assert_eq!(ProbeOutcome::KEEP, ProbeOutcome::RecordRawEvent);
+    assert_eq!(ProbeOutcome::from_u8(2), None);
+
+    // lquantize bucket math (underflow, interior, overflow, huge-base overflow-free).
+    let step = NonZeroU64::new(500).unwrap();
+    assert_eq!(lquantize_bucket(0, 100, step, 10), 0);
+    assert_eq!(lquantize_bucket(99, 100, step, 10), 0);
+    assert_eq!(lquantize_bucket(100, 100, step, 10), 1);
+    assert_eq!(lquantize_bucket(599, 100, step, 10), 1);
+    assert_eq!(lquantize_bucket(600, 100, step, 10), 2);
+    assert_eq!(lquantize_bucket(5099, 100, step, 10), 10);
+    assert_eq!(lquantize_bucket(5100, 100, step, 10), 11);
+    assert_eq!(lquantize_bucket(u64::MAX, u64::MAX - 10, NonZeroU64::new(100).unwrap(), 62), 1);
+
+    let mut tbl = AggregationTableV2::new();
+    let k_count = AggKey::new(10, 1);
+    let k_scalar = AggKey::new(10, 2);
+    let k_quant = AggKey::new(10, 3);
+    let k_lquant = AggKey::new(10, 4);
+
+    assert!(tbl.record_count(0, k_count, 5));
+    assert!(tbl.record_count(0, k_count, 3));
+    let ec = *tbl.get(0, k_count).unwrap();
+    assert_eq!(ec.agg_kind, AggKind::Count);
+    assert_eq!((ec.count, ec.sum, ec.min, ec.max), (8, 8, 1, 8));
+
+    assert!(tbl.record_scalar(1, k_scalar, 20));
+    assert!(tbl.record_scalar(1, k_scalar, 40));
+    let es = *tbl.get(1, k_scalar).unwrap();
+    assert_eq!(es.agg_kind, AggKind::ScalarStats);
+    assert_eq!((es.count, es.sum, es.min, es.max), (2, 60, 20, 40));
+
+    assert!(tbl.record_quantize(2, k_quant, 0));
+    assert!(tbl.record_quantize(2, k_quant, 15));
+    assert!(tbl.record_quantize(2, k_quant, 1024));
+    let eq = *tbl.get(2, k_quant).unwrap();
+    assert_eq!(eq.agg_kind, AggKind::QuantizeLog2);
+    assert_eq!((eq.count, eq.sum, eq.min, eq.max), (3, 1039, 0, 1024));
+    assert_eq!(eq.buckets[0], 1);
+    assert_eq!(eq.buckets[4], 1);
+    assert_eq!(eq.buckets[11], 1);
+
+    assert!(tbl.record_lquantize(3, k_lquant, 50, 100, step, 10));
+    assert!(tbl.record_lquantize(3, k_lquant, 150, 100, step, 10));
+    assert!(tbl.record_lquantize(3, k_lquant, 9999, 100, step, 10));
+    let el = *tbl.get(3, k_lquant).unwrap();
+    assert_eq!(el.agg_kind, AggKind::LquantizeLinear);
+    assert_eq!(el.buckets[0], 1);
+    assert_eq!(el.buckets[1], 1);
+    assert_eq!(el.buckets[11], 1);
+
+    // Kind and lquantize parameter conflicts increment dropped_keys without corrupting!
+    assert!(!tbl.record_quantize(0, k_count, 99));
+    assert!(!tbl.record_lquantize(3, k_lquant, 150, 200, step, 10));
+    assert_eq!(tbl.dropped_keys(), 2);
+    assert_eq!(*tbl.get(0, k_count).unwrap(), ec);
+    assert_eq!(*tbl.get(3, k_lquant).unwrap(), el);
+
+    // 80 B summary & 592 B full wire round-trips + fail-closed corruption checks.
+    let mut full = [0u8; AGG_V2_FULL_WIRE_SIZE];
+    for entry in [ec, es, eq, el] {
+        assert_eq!(entry.encode_full(&mut full), Some(AGG_V2_FULL_WIRE_SIZE));
+        assert_eq!(AggEntryV2::decode_full(&full), Some(entry));
+        let sum_dec = AggEntryV2::decode_summary(&full[..AGG_V2_SUMMARY_WIRE_SIZE]).unwrap();
+        assert_eq!(sum_dec.count, entry.count);
+        assert_eq!(sum_dec.key, entry.key);
+    }
+
+    // Reject non-zero reserved byte or non-zero bucket on Count/ScalarStats or trailing lquantize bucket.
+    assert_eq!(ec.encode_full(&mut full), Some(AGG_V2_FULL_WIRE_SIZE));
+    full[0x03] = 1;
+    assert_eq!(AggEntryV2::decode_summary(&full), None);
+    assert_eq!(ec.encode_full(&mut full), Some(AGG_V2_FULL_WIRE_SIZE));
+    full[AGG_V2_SUMMARY_WIRE_SIZE] = 1;
+    assert_eq!(AggEntryV2::decode_full(&full), None);
+
+    assert_eq!(el.encode_full(&mut full), Some(AGG_V2_FULL_WIRE_SIZE));
+    let trailing_off = AGG_V2_SUMMARY_WIRE_SIZE + 12 * 8;
+    full[trailing_off..trailing_off + 8].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(AggEntryV2::decode_full(&full), None);
+
+    // Capacity bound MAX_AGG_ENTRIES (128).
+    let mut cap_tbl = AggregationTableV2::new();
+    for i in 0..MAX_AGG_ENTRIES as u64 {
+        assert!(cap_tbl.record_count(0, AggKey::one_d(i), 1));
+    }
+    assert_eq!(cap_tbl.len(), MAX_AGG_ENTRIES);
+    assert!(!cap_tbl.record_count(0, AggKey::one_d(9999), 1));
+    assert_eq!(cap_tbl.dropped_keys(), 1);
+}
+
+#[test]
+fn scratch_map_crud_and_capacity_drops() {
+    use halos_trace::ScratchMap;
+
+    let mut m: ScratchMap<4> = ScratchMap::new();
+    assert!(m.is_empty());
+    assert!(m.set(10, 100));
+    assert!(m.set(20, 200));
+    assert!(m.set(30, 300));
+    assert!(m.set(40, 400));
+    assert_eq!(m.len(), 4);
+
+    // Updating an existing key succeeds even at capacity.
+    assert!(m.set(20, 222));
+    assert_eq!(m.get(20), Some(222));
+    assert_eq!(m.drops(), 0);
+
+    // Inserting a new key at capacity fails and increments drops.
+    assert!(!m.set(50, 500));
+    assert_eq!(m.drops(), 1);
+
+    // Take frees a slot so a new key fits.
+    assert_eq!(m.take(20), Some(222));
+    assert_eq!(m.get(20), None);
+    assert_eq!(m.len(), 3);
+    assert!(m.set(50, 500));
+    assert_eq!(m.get(50), Some(500));
+    assert!(m.delete(10));
+    assert!(!m.delete(10));
+    assert_eq!(m.len(), 3);
+}

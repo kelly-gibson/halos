@@ -3,19 +3,18 @@
 //! teardown (`HALOS-MEMORY-SPEC-v0_6_0.md §4.3–§4.4, §5.2, §7`).
 
 use halos_abi::{
-    CapSlot, Epoch, ExecModel, FRAME_SIZE, MAX_REGIONS, MemoryGrant, PageRange, ProcessId,
-    Protection, RegionAttrs, RegionBacking, RegionId, ResumeContext, VirtAddr,
+    CAPTURED_FRAME_HEADER_SIZE, CapSlot, CapturedFrameHeader, Epoch, FRAME_SIZE, MAX_FRAME_BYTES,
+    MAX_REGIONS, MemoryGrant, PageRange, ProcessId, Protection, RegionAttrs, RegionBacking,
+    RegionId, VirtAddr,
 };
 use halos_cap::{CSpace, CapError, DomainHandle, DomainTable};
 use halos_kmem::{FrameAllocator, FrameState, align_up};
 
-use crate::constructor::{
-    FRAME_HEADER_BYTES, MAX_CAPTURED_FRAME_BYTES, decode_frame_header_bytes,
-};
 use crate::error::MemError;
+use crate::exec::{ExecState, FrameMeta};
 use crate::mapper::{PageMapper, read_virt_bytes};
-use crate::region::{ProcessStack, Region};
-use crate::slice::{ValidatedUserSlice, ValidatedUserSliceMut};
+use crate::region::Region;
+use crate::slice::{ActivePollStackFrames, ValidatedUserSlice, ValidatedUserSliceMut};
 
 const _: () = {
     assert!(MAX_REGIONS.is_power_of_two());
@@ -291,14 +290,8 @@ pub struct ProcessMemory<R> {
     pub heap_range: PageRange,
     /// Initial bump-allocator start address inside `heap_range`.
     pub heap_bump_start: usize,
-    pub exec: ExecModel,
-    pub resume: ResumeContext,
-    /// Optional pre-M3 in-region stackless poll stack (`QA-012`; `None` for
-    /// stackful processes and `v0.6-M3+` Option B `CorePollStack`).
-    pub poll_stack: Option<ProcessStack>,
-    /// Kernel-authoritative root continuation frame byte size (`Some(size)` for
-    /// stackless processes, `None` for stackful processes).
-    pub root_frame_size: Option<u32>,
+    /// Authoritative kernel execution state (`Stackful` or `Stackless(FrameMeta)`).
+    pub exec: ExecState,
     /// Per-process region budget from `ResourceBudget.max_regions` (`<= MAX_REGIONS`).
     pub max_regions: u32,
     /// Total active physical frames (UserRam + PageTable + DmaPinned) currently
@@ -309,6 +302,38 @@ pub struct ProcessMemory<R> {
 }
 
 impl<R> ProcessMemory<R> {
+    /// Returns `true` iff this process uses the Option B stackless `CorePollStack` model.
+    #[inline]
+    pub const fn is_stackless(&self) -> bool {
+        self.exec.is_stackless()
+    }
+
+    /// Returns `true` iff this process uses a persistent per-process stack.
+    #[inline]
+    pub const fn is_stackful(&self) -> bool {
+        self.exec.is_stackful()
+    }
+
+    /// Borrow the stackless [`FrameMeta`], or `None` for stackful processes.
+    #[inline]
+    pub const fn frame_meta(&self) -> Option<&FrameMeta> {
+        self.exec.frame_meta()
+    }
+
+    /// Mutably borrow the stackless [`FrameMeta`], or `None` for stackful processes.
+    #[inline]
+    pub const fn frame_meta_mut(&mut self) -> Option<&mut FrameMeta> {
+        self.exec.frame_meta_mut()
+    }
+
+    /// Usable bump-allocator capacity in bytes (`heap_range.end() - heap_bump_start`).
+    #[inline]
+    pub const fn arena_capacity(&self) -> usize {
+        self.heap_range
+            .end()
+            .as_usize()
+            .saturating_sub(self.heap_bump_start)
+    }
     /// Number of active regions in this process's region table.
     #[inline]
     pub const fn region_count(&self) -> usize {
@@ -441,16 +466,6 @@ impl<R> ProcessMemory<R> {
         self.find_region(id)
     }
 
-    /// Top virtual address (initial 16-byte-aligned `RSP`) of the pre-M3
-    /// in-region stackless poll stack, if synthesized (`QA-012`).
-    #[inline]
-    pub const fn poll_stack_top(&self) -> Option<VirtAddr> {
-        match self.poll_stack {
-            Some(ps) => Some(VirtAddr(ps.base)),
-            None => None,
-        }
-    }
-
     /// Linearly convert the inner page-table root (`StagingRoot` → `PublishedRoot`),
     /// returning `Self` intact on error (`QA-011`).
     #[allow(clippy::result_large_err)]
@@ -466,9 +481,6 @@ impl<R> ProcessMemory<R> {
             heap_range,
             heap_bump_start,
             exec,
-            resume,
-            poll_stack,
-            root_frame_size,
             max_regions,
             charged_frames,
             regions,
@@ -483,9 +495,6 @@ impl<R> ProcessMemory<R> {
                 heap_range,
                 heap_bump_start,
                 exec,
-                resume,
-                poll_stack,
-                root_frame_size,
                 max_regions,
                 charged_frames,
                 regions,
@@ -501,9 +510,6 @@ impl<R> ProcessMemory<R> {
                     heap_range,
                     heap_bump_start,
                     exec,
-                    resume,
-                    poll_stack,
-                    root_frame_size,
                     max_regions,
                     charged_frames,
                     regions,
@@ -514,9 +520,7 @@ impl<R> ProcessMemory<R> {
     }
 
     /// Validate a read-only user virtual byte slice `[va, va + len)` against
-    /// `self.regions` and `mapper.lookup_published`, accepting ONLY a single
-    /// readable [`RegionBacking::Ram`] region (or safe zero-length slice)
-    /// (`HALOS-MEMORY §4.5`, `QA-013`).
+    /// `self.regions` and `mapper.lookup_published` (persistent regions only).
     #[inline]
     pub fn validate_user_read<'space, M: PageMapper<PublishedRoot = R>>(
         &'space self,
@@ -527,10 +531,22 @@ impl<R> ProcessMemory<R> {
         ValidatedUserSlice::validate(self, mapper, va, len)
     }
 
+    /// Validate a read-only user virtual byte slice `[va, va + len)`, optionally
+    /// accepting slices wholly within the active core-local Option B `CorePollStack`
+    /// when `poll_stack.is_some() && self.is_stackless()` (`QA-018` §4).
+    #[inline]
+    pub fn validate_user_read_with_poll_stack<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+        poll_stack: Option<&ActivePollStackFrames>,
+    ) -> Result<ValidatedUserSlice<'space>, MemError> {
+        ValidatedUserSlice::validate_with_poll_stack(self, mapper, va, len, poll_stack)
+    }
+
     /// Validate a writable user virtual byte slice `[va, va + len)` against
-    /// `self.regions` and `mapper.lookup_published`, accepting ONLY a single
-    /// writable [`RegionBacking::Ram`] region (or safe zero-length slice)
-    /// (`HALOS-MEMORY §4.5`, `QA-013`).
+    /// `self.regions` and `mapper.lookup_published` (persistent regions only).
     #[inline]
     pub fn validate_user_write<'space, M: PageMapper<PublishedRoot = R>>(
         &'space self,
@@ -541,65 +557,113 @@ impl<R> ProcessMemory<R> {
         ValidatedUserSliceMut::validate(self, mapper, va, len)
     }
 
+    /// Validate a writable user virtual byte slice `[va, va + len)`, optionally
+    /// accepting slices wholly within the active core-local Option B `CorePollStack`
+    /// (which cannot be parked via `try_into_parked`, `QA-018` §4).
+    #[inline]
+    pub fn validate_user_write_with_poll_stack<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+        poll_stack: Option<&ActivePollStackFrames>,
+    ) -> Result<ValidatedUserSliceMut<'space>, MemError> {
+        ValidatedUserSliceMut::validate_with_poll_stack(self, mapper, va, len, poll_stack)
+    }
+
     /// Simultaneously validate two disjoint writable user output slices
-    /// (e.g. `EndpointRecv` `(dst_payload, dst_meta)` or `TRACE_SESSION_DRAIN`
-    /// `(dst_buf, out_missed)`), rejecting overlapping non-empty slices with
-    /// [`MemError::OverlappingUserSlices`] (`QA-013` rule 2).
+    /// (persistent regions only).
     pub fn validate_user_write_pair<'space, M: PageMapper<PublishedRoot = R>>(
         &'space self,
         mapper: &M,
         a: (VirtAddr, usize),
         b: (VirtAddr, usize),
     ) -> Result<(ValidatedUserSliceMut<'space>, ValidatedUserSliceMut<'space>), MemError> {
-        let sa = self.validate_user_write(mapper, a.0, a.1)?;
-        let sb = self.validate_user_write(mapper, b.0, b.1)?;
+        self.validate_user_write_pair_with_poll_stack(mapper, a, b, None)
+    }
+
+    /// Simultaneously validate two disjoint writable user output slices,
+    /// optionally allowing active `CorePollStack` slices (`QA-018` §4).
+    pub fn validate_user_write_pair_with_poll_stack<'space, M: PageMapper<PublishedRoot = R>>(
+        &'space self,
+        mapper: &M,
+        a: (VirtAddr, usize),
+        b: (VirtAddr, usize),
+        poll_stack: Option<&ActivePollStackFrames>,
+    ) -> Result<(ValidatedUserSliceMut<'space>, ValidatedUserSliceMut<'space>), MemError> {
+        let sa = self.validate_user_write_with_poll_stack(mapper, a.0, a.1, poll_stack)?;
+        let sb = self.validate_user_write_with_poll_stack(mapper, b.0, b.1, poll_stack)?;
         if sa.overlaps(&sb) {
             return Err(MemError::OverlappingUserSlices);
         }
         Ok((sa, sb))
     }
 
-    /// Capture the live stackless continuation `Frame` (`FrameHeader` + hoisted
-    /// body bytes) from this process's synthesized `HEAP` region into `out`.
+    /// Capture the live stackless continuation frame from an explicit Ring-0
+    /// authoritative [`FrameMeta`] (e.g., `LiveProcBody.exec` as the single
+    /// runtime source of truth) into `out` as the canonical 56-byte
+    /// [`CapturedFrameHeader`] followed by `frame_bytes` payload bytes read
+    /// from `frame_va` (`EXEC-MODEL-SPEC §4.5`, `QA-018` §2).
+    ///
+    /// Performs **zero** reads of any user-space header; Ring 0 is the sole
+    /// authority for `prior_epoch`, `resume_state`, `frame_bytes`, and `schema_hash`.
+    /// Callers MUST additionally enforce `LivePhase::QuiescentAwait` via
+    /// `halos_ipc::KernelRuntime::capture_frame`.
+    pub fn capture_frame_with_meta<M: PageMapper<PublishedRoot = R>>(
+        &self,
+        meta: &FrameMeta,
+        mapper: &M,
+        out: &mut [u8],
+    ) -> Result<usize, MemError> {
+        let frame_bytes = meta.frame_bytes as usize;
+        if frame_bytes == 0 || frame_bytes > MAX_FRAME_BYTES || !frame_bytes.is_multiple_of(8) {
+            return Err(MemError::InvalidRootFrame);
+        }
+        let frame_va_usize = meta.frame_va.as_usize();
+        let frame_end = frame_va_usize
+            .checked_add(frame_bytes)
+            .ok_or(MemError::AddressOverflow)?;
+        if frame_va_usize < self.heap_range.start.as_usize()
+            || frame_end > self.heap_range.end().as_usize()
+        {
+            return Err(MemError::InvalidRootFrame);
+        }
+        let total_len = CAPTURED_FRAME_HEADER_SIZE + frame_bytes;
+        if out.len() < total_len {
+            return Err(MemError::FrameBufferTooSmall);
+        }
+
+        let header = CapturedFrameHeader::new(
+            self.epoch,
+            meta.resume_state,
+            meta.frame_bytes,
+            meta.schema_hash,
+        );
+        if !header.is_valid() {
+            return Err(MemError::InvalidRootFrame);
+        }
+        out[..CAPTURED_FRAME_HEADER_SIZE].copy_from_slice(&header.to_le_bytes());
+        read_virt_bytes(
+            mapper,
+            &self.space.root,
+            frame_va_usize as u64,
+            &mut out[CAPTURED_FRAME_HEADER_SIZE..total_len],
+        )?;
+        Ok(total_len)
+    }
+
+    /// Capture the live stackless continuation frame using `self.exec` as the
+    /// [`FrameMeta`] source (for standalone `halos-mem` callers without a
+    /// surrounding `LiveProcBody`).
     pub fn capture_frame<M: PageMapper<PublishedRoot = R>>(
         &self,
         mapper: &M,
         out: &mut [u8],
     ) -> Result<usize, MemError> {
-        let ExecModel::Stackless { frame } = self.exec else {
+        let ExecState::Stackless(ref meta) = self.exec else {
             return Err(MemError::InvalidRootFrame);
         };
-        let expected_u32 = self.root_frame_size.ok_or(MemError::InvalidRootFrame)?;
-        let expected = expected_u32 as usize;
-        if !(FRAME_HEADER_BYTES..=MAX_CAPTURED_FRAME_BYTES).contains(&expected) {
-            return Err(MemError::InvalidRootFrame);
-        }
-        let frame_end = frame
-            .offset
-            .checked_add(expected)
-            .ok_or(MemError::AddressOverflow)?;
-        if frame_end > self.heap_range.len {
-            return Err(MemError::InvalidRootFrame);
-        }
-        if out.len() < expected {
-            return Err(MemError::FrameBufferTooSmall);
-        }
-        let frame_va = self
-            .heap_range
-            .start
-            .as_usize()
-            .checked_add(frame.offset)
-            .ok_or(MemError::AddressOverflow)? as u64;
-
-        let mut header_raw = [0u8; FRAME_HEADER_BYTES];
-        read_virt_bytes(mapper, &self.space.root, frame_va, &mut header_raw)?;
-        let header = decode_frame_header_bytes(&header_raw);
-        if header.size != expected_u32 {
-            return Err(MemError::InvalidRootFrame);
-        }
-
-        read_virt_bytes(mapper, &self.space.root, frame_va, &mut out[..expected])?;
-        Ok(expected)
+        self.capture_frame_with_meta(meta, mapper, out)
     }
 
     /// Locate the first region carrying all attribute bits in `attr`.
@@ -613,17 +677,15 @@ impl<R> ProcessMemory<R> {
         self.find_region_with_attr(RegionAttrs::HEAP)
     }
 
-    /// Synthesized `STACK` region (present for `ExecModel::Stackful` processes,
-    /// or stackless processes constructed with
-    /// [`crate::StacklessPollStackSpec::PreM3PerProcess`]).
+    /// Synthesized `STACK` region (present exclusively for `ExecFlavour::Stackful`
+    /// processes; stackless processes execute on the per-CPU Option B `CorePollStack`).
     #[inline]
     pub fn stack_region(&self) -> Option<&Region> {
         self.find_region_with_attr(RegionAttrs::STACK)
     }
 
-    /// Synthesized `GUARD` region (present for `ExecModel::Stackful` processes,
-    /// or stackless processes constructed with
-    /// [`crate::StacklessPollStackSpec::PreM3PerProcess`]).
+    /// Synthesized `GUARD` region (present exclusively for `ExecFlavour::Stackful`
+    /// processes; stackless processes use `CorePollStack`'s lower/upper guard pages).
     #[inline]
     pub fn guard_region(&self) -> Option<&Region> {
         self.find_region_with_attr(RegionAttrs::GUARD)

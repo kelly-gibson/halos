@@ -11,13 +11,15 @@ use halos_abi::privileged::{
 };
 use halos_abi::{
     CapGrantSpec, CapSlot, DefineRestartScopeBuf, DomainId, EdgeKind, EndpointId, EpRights, Epoch,
-    FaultKind, FaultNotification, GroupId, KernelEvent, LifecycleState, LinkProcesses, MAX_REGIONS,
-    MonitorProcess, ProcessExit, ProcessId, ProposeRestart, ResourceBudget, SentinelFaultEvent,
-    SlotMutation, SlotOp, TopologyRequest,
+    FaultKind, FaultNotification, GroupId, KernelEvent, LifecycleState, LinkProcesses,
+    LogicActionReply, LogicVmStatus, MAX_CSPACE_SLOTS, MAX_REBIND_MUTATIONS, MAX_REGIONS,
+    ModuleId, MonitorProcess, PlacementHint, PolicyEventKind, ProcessExit, ProcessId,
+    ResourceBudget, RestartMode, SentinelFaultEvent, SlotMutation, SlotOp, TopologyAction,
+    TopologyActionBatch, TopologyRequest,
 };
 use halos_sentinel_core::{
-    CoreAction, CoreController, CoreError, CoreFactEvent, Edge, MAX_EDGES, MAX_GROUP_MEMBERS,
-    MAX_NODES, Topology, TopologyError, is_valid_transition,
+    AppliedActionBatch, CoreAction, CoreController, CoreError, CoreFactEvent, Edge, MAX_EDGES,
+    MAX_GROUP_MEMBERS, MAX_NODES, Topology, TopologyError, is_valid_transition,
 };
 
 fn pid(v: u64) -> ProcessId {
@@ -43,7 +45,7 @@ fn epoch(v: u64) -> Epoch {
 fn default_budget() -> ResourceBudget {
     ResourceBudget {
         arena_bytes: 64 * 1024,
-        stack_bytes: 64 * 1024,
+        stack_bytes: 0,
         max_regions: MAX_REGIONS as u32,
         poll_quota_tsc: 0,
     }
@@ -53,12 +55,10 @@ fn minimal_manifest(p: ProcessId, e: Epoch) -> ManifestBuf {
     let mut m = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, [0x5A; 32]),
         0x0040_1000,
     );
+    m.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 0x1000,
@@ -147,10 +147,23 @@ fn stale_epoch_fault_and_image_parsed_are_rejected_without_mutation() {
         timestamp: 100,
     }))
     .unwrap();
-    ctrl.handle_topology_request(&TopologyRequest::ProposeRestart(ProposeRestart {
-        target: pid_b,
-        reason_hint: 1,
-    }))
+    let mut rbatch = TopologyActionBatch::empty();
+    rbatch
+        .push(TopologyAction::RestartProcess {
+            target: pid_b,
+            mode: RestartMode::Cold,
+            reason_hint: 1,
+        })
+        .unwrap();
+    let mut applied = AppliedActionBatch::empty();
+    ctrl.validate_and_apply_action_batch(
+        &LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 1000,
+            batch: rbatch,
+        },
+        &mut applied,
+    )
     .unwrap();
     let epoch1 = epoch0.checked_next().unwrap();
     ctrl.on_construct_committed(pid_b, epoch1).unwrap();
@@ -689,5 +702,477 @@ fn on_berth_image_parsed_into_populates_in_place_and_preserves_out_on_error() {
         ctrl.topology().get_node(p).unwrap().state,
         LifecycleState::Validated
     );
+    assert_eq!(ctrl.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn core_controller_policy_event_group_members_and_atomic_batch_rollback() {
+    let mut ctrl = CoreController::with_default_policy();
+    let d = dom(1);
+    ctrl.topology_mut().create_domain(d, false).unwrap();
+
+    let (p1, _e1) = spawn_running_process(&mut ctrl, d);
+    let (p2, e2) = spawn_running_process(&mut ctrl, d);
+    let (p3, _e3) = spawn_running_process(&mut ctrl, d);
+
+    let mut scope = DefineRestartScopeBuf::new(77);
+    scope.push_member(p1).unwrap();
+    scope.push_member(p2).unwrap();
+    scope.push_member(p3).unwrap();
+    ctrl.handle_topology_request(&TopologyRequest::DefineRestartScope(scope))
+        .unwrap();
+
+    // Fault p2 and verify build_policy_event carries exact ordered group_members [p1, p2, p3].
+    ctrl.on_kernel_event(&KernelEvent::Fault(FaultNotification {
+        pid: p2,
+        epoch: e2,
+        fault: FaultKind::PageFault,
+        instruction_pointer: 0x40_1000,
+        timestamp: 55_000,
+    }))
+    .unwrap();
+    let pev = ctrl
+        .build_policy_event(PolicyEventKind::Fault, p2, FaultKind::PageFault as u32, 55_000)
+        .unwrap();
+    assert_eq!(pev.group_member_count, 3);
+    assert_eq!(pev.group_members(), &[Some(p1), Some(p2), Some(p3)]);
+
+    // 1. Non-Ok LogicVmStatus rejects entire batch without mutating topology.
+    let mut batch = TopologyActionBatch::empty();
+    batch
+        .push(TopologyAction::RestartProcess {
+            target: p2,
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 0x3002,
+        })
+        .unwrap();
+    let snap = ctrl.topology().clone();
+    let mut applied = AppliedActionBatch::empty();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::FuelExhausted,
+                fuel_remaining: 0,
+                batch,
+            },
+            &mut applied,
+        ),
+        Err(CoreError::LogicVmFailed(LogicVmStatus::FuelExhausted))
+    );
+    assert!(applied.is_empty());
+    assert_eq!(ctrl.topology().get_node(p2).unwrap().state, LifecycleState::Crashed);
+
+    // 2. Partial batch failure (action 1 valid, action 2 touches immutable CapSlot(0)) rolls back ALL!
+    let mut bad_batch = batch;
+    let mut muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    muts[0] = SlotMutation {
+        target_slot: CapSlot(0),
+        op: SlotOp::Revoke,
+    };
+    bad_batch
+        .push(TopologyAction::RebindSlots {
+            target: p3,
+            mutation_count: 1,
+            mutations: muts,
+        })
+        .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 500,
+                batch: bad_batch,
+            },
+            &mut applied,
+        ),
+        Err(CoreError::ImmutableHeapSlot)
+    );
+    assert!(applied.is_empty());
+    assert_eq!(
+        ctrl.topology().get_node(p2).unwrap().state,
+        snap.get_node(p2).unwrap().state
+    );
+    assert_eq!(
+        ctrl.topology().get_node(p2).unwrap().epoch,
+        snap.get_node(p2).unwrap().epoch
+    );
+
+    // 3. Valid rest_for_one batch (restart p2 + restart p3) commits atomically!
+    let mut good_batch = TopologyActionBatch::empty();
+    good_batch
+        .push(TopologyAction::RestartProcess {
+            target: p2,
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 0x3002,
+        })
+        .unwrap();
+    good_batch
+        .push(TopologyAction::RestartProcess {
+            target: p3,
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 0x3002,
+        })
+        .unwrap();
+    ctrl.validate_and_apply_action_batch(
+        &LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 400,
+            batch: good_batch,
+        },
+        &mut applied,
+    )
+    .unwrap();
+    assert_eq!(applied.len(), 2);
+    assert_eq!(ctrl.topology().get_node(p1).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(p2).unwrap().state, LifecycleState::Restarting);
+    assert_eq!(ctrl.topology().get_node(p3).unwrap().state, LifecycleState::Restarting);
+    assert_eq!(ctrl.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn rebind_slots_malformed_validation_rolls_back_preceding_start_restart_teardown() {
+    let mut ctrl = CoreController::with_default_policy();
+    let d = dom(1);
+    ctrl.topology_mut().create_domain(d, false).unwrap();
+
+    let (p1, _e1) = spawn_running_process(&mut ctrl, d);
+    let (p2, e2) = spawn_running_process(&mut ctrl, d);
+    let (p3, _e3) = spawn_running_process(&mut ctrl, d);
+
+    let mut scope = DefineRestartScopeBuf::new(88);
+    scope.push_member(p1).unwrap();
+    scope.push_member(p2).unwrap();
+    scope.push_member(p3).unwrap();
+    ctrl.handle_topology_request(&TopologyRequest::DefineRestartScope(scope))
+        .unwrap();
+
+    // Crash p2 so we can precede each malformed RebindSlots with RestartProcess(p2),
+    // TeardownProcess(p1), AND StartProgram(d, Some(grp(88))) to test full undo-log rollback!
+    ctrl.on_kernel_event(&KernelEvent::Fault(FaultNotification {
+        pid: p2,
+        epoch: e2,
+        fault: FaultKind::IllegalInstruction,
+        instruction_pointer: 0x40_1000,
+        timestamp: 1000,
+    }))
+    .unwrap();
+
+    let base_prefix = || {
+        let mut b = TopologyActionBatch::empty();
+        b.push(TopologyAction::RestartProcess {
+            target: p2,
+            mode: RestartMode::Cold,
+            reason_hint: 1,
+        })
+        .unwrap();
+        b.push(TopologyAction::TeardownProcess {
+            target: p1,
+            reason_hint: 2,
+        })
+        .unwrap();
+        b.push(TopologyAction::StartProgram {
+            module_id: ModuleId::new(42).unwrap(),
+            domain_id: d,
+            group_id: Some(grp(88)),
+            budget: default_budget(),
+            placement: PlacementHint::default(),
+        })
+        .unwrap();
+        b
+    };
+
+    let assert_unchanged = |ctrl: &CoreController, out: &AppliedActionBatch| {
+        assert!(out.is_empty());
+        assert_eq!(ctrl.topology().node_count(), 3);
+        assert_eq!(ctrl.topology().get_node(p1).unwrap().state, LifecycleState::Running);
+        assert_eq!(ctrl.topology().get_node(p2).unwrap().state, LifecycleState::Crashed);
+        assert_eq!(ctrl.topology().get_node(p2).unwrap().epoch, e2);
+        assert_eq!(ctrl.topology().get_node(p3).unwrap().state, LifecycleState::Running);
+        assert_eq!(
+            ctrl.topology().group_members(grp(88)),
+            Ok(&[Some(p1), Some(p2), Some(p3)][..])
+        );
+        assert_eq!(ctrl.verify_invariants(), Ok(()));
+    };
+
+    let mut out = AppliedActionBatch::empty();
+
+    // Case 1: mcount == 0 -> InvalidActionBatch + full rollback
+    let mut b0 = base_prefix();
+    b0.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: 0,
+        mutations: [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS],
+    })
+    .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b0,
+            },
+            &mut out,
+        ),
+        Err(CoreError::InvalidActionBatch)
+    );
+    assert_unchanged(&ctrl, &out);
+
+    // Case 2: mcount > MAX_REBIND_MUTATIONS -> TooManyMutations + full rollback
+    let mut b1 = base_prefix();
+    b1.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: (MAX_REBIND_MUTATIONS as u32) + 1,
+        mutations: [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS],
+    })
+    .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b1,
+            },
+            &mut out,
+        ),
+        Err(CoreError::TooManyMutations {
+            count: MAX_REBIND_MUTATIONS + 1,
+            max: MAX_REBIND_MUTATIONS,
+        })
+    );
+    assert_unchanged(&ctrl, &out);
+
+    // Case 3: target_slot >= MAX_CSPACE_SLOTS -> InvalidActionBatch + full rollback
+    let mut b2 = base_prefix();
+    let mut oob_muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    oob_muts[0] = SlotMutation {
+        target_slot: CapSlot(MAX_CSPACE_SLOTS as u32),
+        op: SlotOp::Revoke,
+    };
+    b2.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: 1,
+        mutations: oob_muts,
+    })
+    .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b2,
+            },
+            &mut out,
+        ),
+        Err(CoreError::InvalidActionBatch)
+    );
+    assert_unchanged(&ctrl, &out);
+
+    // Case 4: duplicate target_slot -> InvalidActionBatch + full rollback
+    let mut b3 = base_prefix();
+    let mut dup_muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    dup_muts[0] = SlotMutation {
+        target_slot: CapSlot(3),
+        op: SlotOp::Revoke,
+    };
+    dup_muts[1] = SlotMutation {
+        target_slot: CapSlot(3),
+        op: SlotOp::Revoke,
+    };
+    b3.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: 2,
+        mutations: dup_muts,
+    })
+    .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b3,
+            },
+            &mut out,
+        ),
+        Err(CoreError::InvalidActionBatch)
+    );
+    assert_unchanged(&ctrl, &out);
+
+    // Case 5: SlotOp::Keep (placeholder no-op from SlotMutation::EMPTY) inside mutations[..mcount] -> InvalidActionBatch + full rollback
+    let mut b4 = base_prefix();
+    let mut empty_op_muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    empty_op_muts[0] = SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Revoke,
+    };
+    empty_op_muts[1] = SlotMutation {
+        target_slot: CapSlot(4),
+        op: SlotOp::Keep,
+    };
+    b4.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: 2,
+        mutations: empty_op_muts,
+    })
+    .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b4,
+            },
+            &mut out,
+        ),
+        Err(CoreError::InvalidActionBatch)
+    );
+    assert_unchanged(&ctrl, &out);
+
+    // Case 6: Valid RebindSlots after the same prefix commits atomically (and next_pid was preserved across rollbacks!)
+    let mut b_ok = base_prefix();
+    let mut valid_muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    valid_muts[0] = SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Revoke,
+    };
+    valid_muts[1] = SlotMutation {
+        target_slot: CapSlot(5),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: ep(9),
+            rights: EpRights::Send,
+        }),
+    };
+    b_ok.push(TopologyAction::RebindSlots {
+        target: p3,
+        mutation_count: 2,
+        mutations: valid_muts,
+    })
+    .unwrap();
+    ctrl.validate_and_apply_action_batch(
+        &LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 100,
+            batch: b_ok,
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out.len(), 4);
+    // StartProgram got PID 4 (proving next_pid rolled back cleanly on all 5 prior errors!).
+    assert_eq!(ctrl.topology().node_count(), 4);
+    assert!(ctrl.topology().get_node(pid(4)).is_some());
+    assert_eq!(ctrl.topology().get_node(p1).unwrap().state, LifecycleState::Dead);
+    assert_eq!(ctrl.topology().get_node(p2).unwrap().state, LifecycleState::Restarting);
+    assert_eq!(ctrl.verify_invariants(), Ok(()));
+}
+
+#[test]
+fn conflicting_lifecycle_actions_and_unconstructed_rebind_roll_back_atomically() {
+    let mut ctrl = CoreController::with_default_policy();
+    let d1 = dom(1);
+    ctrl.topology_mut().create_domain(d1, false).unwrap();
+    let (p1, _e1) = spawn_running_process(&mut ctrl, d1);
+    let (p2, _e2) = spawn_running_process(&mut ctrl, d1);
+    let p3 = pid(99);
+    ctrl.topology_mut()
+        .create_node_with_priority(p3, Epoch::INITIAL, d1, default_budget(), None, 0)
+        .unwrap();
+    // p3 remains in `Loading` (unconstructed).
+
+    let mut out = AppliedActionBatch::empty();
+    let mut valid_muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    valid_muts[0] = SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Revoke,
+    };
+
+    // Case 1: [RestartProcess(p1), TeardownProcess(p1)] conflicts on p1 -> atomic rollback!
+    let mut b_conflict = TopologyActionBatch::empty();
+    b_conflict
+        .push(TopologyAction::RestartProcess {
+            target: p1,
+            mode: RestartMode::Cold,
+            reason_hint: 0x10,
+        })
+        .unwrap();
+    b_conflict
+        .push(TopologyAction::TeardownProcess {
+            target: p1,
+            reason_hint: 0x20,
+        })
+        .unwrap();
+    assert_eq!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b_conflict,
+            },
+            &mut out,
+        ),
+        Err(CoreError::InvalidActionBatch)
+    );
+    assert_eq!(out.len(), 0);
+    assert_eq!(ctrl.topology().get_node(p1).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(p1).unwrap().epoch, Epoch::INITIAL);
+
+    // Case 2: [RestartProcess(p2), RebindSlots(p2)] rejects RebindSlots on Restarting node!
+    let mut b_rebind_restarting = TopologyActionBatch::empty();
+    b_rebind_restarting
+        .push(TopologyAction::RestartProcess {
+            target: p2,
+            mode: RestartMode::Cold,
+            reason_hint: 0x30,
+        })
+        .unwrap();
+    b_rebind_restarting
+        .push(TopologyAction::RebindSlots {
+            target: p2,
+            mutation_count: 1,
+            mutations: valid_muts,
+        })
+        .unwrap();
+    assert!(matches!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b_rebind_restarting,
+            },
+            &mut out,
+        ),
+        Err(CoreError::Topology(TopologyError::InvalidTransition {
+            from: LifecycleState::Restarting,
+            to: LifecycleState::Restarting,
+        }))
+    ));
+    assert_eq!(out.len(), 0);
+    assert_eq!(ctrl.topology().get_node(p2).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(p2).unwrap().epoch, Epoch::INITIAL);
+
+    // Case 3: RebindSlots on Loading (unconstructed) node p3 is rejected cleanly!
+    let mut b_rebind_loading = TopologyActionBatch::empty();
+    b_rebind_loading
+        .push(TopologyAction::RebindSlots {
+            target: p3,
+            mutation_count: 1,
+            mutations: valid_muts,
+        })
+        .unwrap();
+    assert!(matches!(
+        ctrl.validate_and_apply_action_batch(
+            &LogicActionReply {
+                vm_status: LogicVmStatus::Ok,
+                fuel_remaining: 100,
+                batch: b_rebind_loading,
+            },
+            &mut out,
+        ),
+        Err(CoreError::Topology(TopologyError::InvalidTransition {
+            from: LifecycleState::Loading,
+            to: LifecycleState::Loading,
+        }))
+    ));
+    assert_eq!(out.len(), 0);
     assert_eq!(ctrl.verify_invariants(), Ok(()));
 }

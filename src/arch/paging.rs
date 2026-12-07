@@ -22,12 +22,16 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
 
-use halos_abi::{FRAME_SIZE, PageRange, Protection, USER_SPACE_VA_LIMIT, VirtAddr};
+use halos_abi::{
+    CORE_POLL_GUARD_LOWER_VA, CORE_POLL_STACK_PAGES, CORE_POLL_STACK_PML4_IDX,
+    CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, FRAME_SIZE, PageRange, Protection,
+    USER_SPACE_VA_LIMIT, VirtAddr,
+};
 use halos_kmem::{
     FRAME_LIST_END, FrameAllocator, FrameMeta, FrameState, OnceInit, OwnedFrameChain,
     OwnedPhysFrame, PhysFrameId,
 };
-use halos_mem::{CacheMode, MemError, PageMapper, USER_VA_MIN};
+use halos_mem::{ActivePollStackFrames, CacheMode, MemError, PageMapper, USER_VA_MIN};
 use x86_64::PhysAddr;
 use x86_64::VirtAddr as X86VirtAddr;
 use x86_64::instructions::tlb;
@@ -1271,6 +1275,191 @@ impl X86PublishedRoot {
     }
 }
 
+/// Per-CPU Option B `CorePollStack` (`PML4[255]`, `HALOS-MEMORY-SPEC §4.7–§4.8`, `QA-020`).
+///
+/// Allocates `7 × 4 KiB` static physical frames per online CPU at boot/SMP bring-up:
+/// - 3 private page-table frames (`pdpt`, `pd`, `pt`), and
+/// - 4 transient stack RAM frames (`stack_frames[0..4]`) mapped exclusively at
+///   `[CORE_POLL_STACK_VA, CORE_POLL_STACK_TOP_VA)` (`PT[1..=4]`, `PRESENT | WRITABLE |
+///   USER_ACCESSIBLE | NO_EXECUTE`, `GLOBAL = 0`), with `PT[0]` (lower guard
+///   `CORE_POLL_GUARD_LOWER_VA`) and `PT[5]` (upper guard `CORE_POLL_STACK_TOP_VA`)
+///   permanently NOT PRESENT.
+#[derive(Copy, Clone, Debug)]
+pub struct CorePollStack {
+    pub core_id: u32,
+    pub pdpt_phys: u64,
+    pub pd_phys: u64,
+    pub pt_phys: u64,
+    pub stack_frames: [PhysFrameId; CORE_POLL_STACK_PAGES],
+}
+
+impl CorePollStack {
+    /// Allocate and initialize one per-core `CorePollStack` (`7 × 4 KiB` `KernelStatic` frames).
+    pub fn alloc(phys_alloc: &'static FrameAllocator, core_id: u32) -> Self {
+        const _: () = {
+            assert!(((CORE_POLL_GUARD_LOWER_VA >> 39) & 0x1FF) == CORE_POLL_STACK_PML4_IDX);
+            assert!(((CORE_POLL_GUARD_LOWER_VA >> 30) & 0x1FF) == 0);
+            assert!(((CORE_POLL_GUARD_LOWER_VA >> 21) & 0x1FF) == 0);
+            assert!(((CORE_POLL_GUARD_LOWER_VA >> 12) & 0x1FF) == 0);
+            assert!(((CORE_POLL_STACK_VA >> 12) & 0x1FF) == 1);
+            assert!(((CORE_POLL_STACK_TOP_VA >> 12) & 0x1FF) == 1 + CORE_POLL_STACK_PAGES);
+        };
+
+        let alloc_zeroed = |cid: usize| -> (PhysFrameId, u64) {
+            let frame = phys_alloc
+                .alloc_frame_from(cid, FrameState::KernelStatic)
+                .expect("out of physical frames while allocating per-CPU CorePollStack");
+            let phys = frame.phys_addr();
+            let id = PhysFrameId(phys / (FRAME_SIZE as u64));
+            unsafe {
+                ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
+            }
+            let _ = frame.leak_static();
+            (id, phys)
+        };
+
+        let cid = core_id as usize;
+        let (_pdpt_id, pdpt_phys) = alloc_zeroed(cid);
+        let (_pd_id, pd_phys) = alloc_zeroed(cid);
+        let (_pt_id, pt_phys) = alloc_zeroed(cid);
+
+        let mut stack_frames = [PhysFrameId(0); CORE_POLL_STACK_PAGES];
+        let mut stack_phys = [0u64; CORE_POLL_STACK_PAGES];
+        for k in 0..CORE_POLL_STACK_PAGES {
+            let (id, phys) = alloc_zeroed(cid);
+            stack_frames[k] = id;
+            stack_phys[k] = phys;
+        }
+
+        let upper_flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        let leaf_flags = PageTableFlags::PRESENT
+            | PageTableFlags::WRITABLE
+            | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::NO_EXECUTE;
+
+        unsafe {
+            let pdpt = &mut *phys_to_mut_ptr::<PageTable>(pdpt_phys);
+            pdpt[0].set_addr(PhysAddr::new(pd_phys), upper_flags);
+
+            let pd = &mut *phys_to_mut_ptr::<PageTable>(pd_phys);
+            pd[0].set_addr(PhysAddr::new(pt_phys), upper_flags);
+
+            let pt = &mut *phys_to_mut_ptr::<PageTable>(pt_phys);
+            // PT[0] (lower guard) and PT[5] (upper guard) stay strictly NOT PRESENT.
+            for (k, &phys) in stack_phys.iter().enumerate() {
+                pt[k + 1].set_addr(PhysAddr::new(phys), leaf_flags);
+            }
+        }
+        fence(Ordering::Release);
+
+        Self {
+            core_id,
+            pdpt_phys,
+            pd_phys,
+            pt_phys,
+            stack_frames,
+        }
+    }
+
+    /// Snapshot the 4 physical RAM frame IDs for `UserIpcServices.poll_stack` /
+    /// `ValidatedUserSlice*::validate_with_poll_stack`.
+    #[inline]
+    pub const fn active_frames(&self) -> ActivePollStackFrames {
+        ActivePollStackFrames {
+            frames: self.stack_frames,
+        }
+    }
+
+    /// Graft this CPU's private `CorePollStack` PDPT into `target_root.pml4[255]`
+    /// immediately before entering a `RunningMode::StacklessPolling` poll on this CPU.
+    ///
+    /// Asserts unconditionally in release builds that `target_root.pml4[255]` is empty
+    /// and that `target_root.active_cpus() == 0` (zero cross-core sharing, 0 IPIs).
+    ///
+    /// # Safety
+    /// Caller must hold `KERNEL_STATE` on `self.core_id` and must pair every graft
+    /// with [`Self::ungraft_and_scrub`] on every exit path from `StacklessPolling`.
+    pub unsafe fn graft(&self, target_root: &X86PublishedRoot) {
+        assert_eq!(
+            target_root.active_cpus(),
+            0,
+            "cannot graft CorePollStack onto root active on another CPU (active_cpus={:#x})",
+            target_root.active_cpus()
+        );
+        let pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(target_root.pml4_phys()) };
+        assert!(
+            pml4[CORE_POLL_STACK_PML4_IDX].is_unused(),
+            "target_root.pml4[255] must be 0 before grafting CorePollStack (core {})",
+            self.core_id
+        );
+        let flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        pml4[CORE_POLL_STACK_PML4_IDX].set_addr(PhysAddr::new(self.pdpt_phys), flags);
+        fence(Ordering::Release);
+    }
+
+    /// Unmap `target_root.pml4[255]`, zero every dirty 4 KiB stack page (checking
+    /// BOTH hardware `PTE.D` and Ring-0 `PHYS_MAP_BASE` `kernel_dirty_mask` per `QA-020`),
+    /// clear `PTE.A | PTE.D`, and flush this CPU's local TLB/paging-structure caches
+    /// for `target_root.pcid()` (`0` remote IPIs).
+    ///
+    /// Returns the number of 4 KiB `CorePollStack` pages scrubbed (`0..=4`).
+    ///
+    /// # Safety
+    /// Caller must be executing on `self.core_id` with `IF = 0` and must have
+    /// previously grafted `self` onto `target_root`.
+    pub unsafe fn ungraft_and_scrub(
+        &self,
+        target_root: &X86PublishedRoot,
+        kernel_dirty_mask: u8,
+    ) -> usize {
+        let pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(target_root.pml4_phys()) };
+        let entry = &mut pml4[CORE_POLL_STACK_PML4_IDX];
+        assert!(
+            entry.flags().contains(PageTableFlags::PRESENT)
+                && entry.addr().as_u64() == self.pdpt_phys,
+            "target_root.pml4[255] mismatch during ungraft_and_scrub on core {}",
+            self.core_id
+        );
+
+        // 1. Disconnect PML4[255] with full barrier before scrubbing.
+        entry.set_unused();
+        fence(Ordering::SeqCst);
+
+        // 2. Inspect hardware PTE.D (`bit 6`) OR Ring-0 `PHYS_MAP_BASE` dirty mask (`QA-020`),
+        //    zero every touched 4 KiB frame via `PHYS_MAP_BASE`, and clear `PTE.A | PTE.D`.
+        let dirty_bit = PageTableFlags::DIRTY.bits();
+        let clear_ad_mask = !(PageTableFlags::ACCESSED.bits() | dirty_bit);
+        let pt_raw = phys_to_mut_ptr::<u64>(self.pt_phys);
+        let mut scrubbed = 0usize;
+        for (k, &frame_id) in self.stack_frames.iter().enumerate() {
+            let pte_ptr = unsafe { pt_raw.add(k + 1) };
+            let raw_pte = unsafe { ptr::read_volatile(pte_ptr) };
+            let hw_dirty = (raw_pte & dirty_bit) != 0;
+            let kern_dirty = (kernel_dirty_mask & (1u8 << k)) != 0;
+            if hw_dirty || kern_dirty {
+                let frame_phys = frame_id.0 * (FRAME_SIZE as u64);
+                unsafe {
+                    ptr::write_bytes(phys_to_mut_ptr::<u8>(frame_phys), 0, FRAME_SIZE);
+                }
+                scrubbed += 1;
+            }
+            let cleaned_pte = raw_pte & clear_ad_mask;
+            if cleaned_pte != raw_pte {
+                unsafe {
+                    ptr::write_volatile(pte_ptr, cleaned_pte);
+                }
+            }
+        }
+        fence(Ordering::SeqCst);
+
+        // 3. Local-only TLB & paging-structure cache flush for `target_root.pcid()` (0 IPIs!).
+        crate::arch::tlb::flush_local_pcid(target_root.pcid());
+        scrubbed
+    }
+}
+
 /// Real x86_64 4-level hardware [`PageMapper`] backed by PVH physical RAM frames
 /// accessed through the higher-half direct-map (`PHYS_MAP_BASE`).
 pub struct X86PageMapper {
@@ -1712,6 +1901,10 @@ impl PageMapper for X86PageMapper {
             active_cr3_phys(),
             root.pml4_phys(),
             "cannot destroy active CR3"
+        );
+        assert!(
+            !is_pml4_entry_present(root.pml4_phys(), CORE_POLL_STACK_PML4_IDX),
+            "cannot destroy X86PublishedRoot while CorePollStack PML4[255] is still grafted"
         );
 
         // At most 1 batched targeted shootdown strictly to ever_loaded_cpus \ {local_cpu}

@@ -1,147 +1,331 @@
-//! ELF64 `.note.halos` (`PT_NOTE`) ABI descriptor struct and declarative macros.
+//! ELF64 `.note.halos` v2 (`PT_NOTE`) ABI & `CSpaceLayout` schema descriptors
+//! and declarative macros (`EXEC-MODEL-SPEC v0.6.0 §2.2`, `SENTINEL-SPEC §3.4`,
+//! `ARCH-QA-LOG QA-018 §2`).
 //!
-//! Matches `halos-berth`'s normative `.note.halos` binary layout (`SENTINEL §5.4`):
-//! - `n_namesz = 6` (`b"HALOS\0"`)
-//! - `n_descsz = 12` (`3 × u32` little-endian: `[arm_tag, arg0, arg1]`)
-//! - `n_type   = HALOS_NOTE_TYPE_ABI` (`0x4841_0001`)
-//! - `name     = *b"HALOS\0\0\0"` (4-byte padded)
-//! - `desc     = [arm_tag, arg0, arg1]`
+//! Every HALOS v0.6.0 `HalosNative` and `HalosRune` binary embeds two `PT_NOTE`
+//! records under owner `b"HALOS\0"` in `.note.halos`:
+//! 1. [`HalosAbiNoteV2`] (`HALOS_NOTE_TYPE_ABI_V2 = 0x4841_0002`, 64 bytes total:
+//!    20-byte ELF note header + 44-byte [`HalosAbiDescV2`]).
+//! 2. [`CSpaceSchemaNote`] (`HALOS_NOTE_TYPE_CSPACE_SCHEMA = 0x4841_0003`,
+//!    `20 + 4 * N` bytes: 20-byte ELF note header + `N` packed 4-byte
+//!    [`CSpaceSlotSpec`] entries).
 //!
-//! Valid `arm_tag` discriminants:
-//! - `0`: `ProgramAbi::HalosNative { root_frame_size: arg0, initial_state: arg1 }`
-//! - `1`: `ProgramAbi::HalosRune(RuneMode::Stackless { root_frame_size: arg0, initial_state: arg1 })`
-//! - `2`: `ProgramAbi::HalosRune(RuneMode::Stackful)` (`arg0 == 0, arg1 == 0`)
-//! - `3`: `ProgramAbi::SystemVAmd64` (`arg0 == 0, arg1 == 0`)
+//! Legacy v0.5.0 `0x4841_0001` (`HalosAbiNote` / `NOTE_ABI_TAG_*`) types have
+//! been permanently deleted in v0.6-M3.
 
-use halos_abi::{HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI};
+use core::mem::{align_of, size_of};
 
-/// `.note.halos` `arm_tag` for `ProgramAbi::HalosNative` (stackless).
-pub const NOTE_ABI_TAG_NATIVE: u32 = 0;
+use halos_abi::{
+    CSpaceLayout, CSpaceSlotSpec, ExecFlavour, HALOS_ABI_DESC_V2_SIZE, HALOS_NOTE_NAME,
+    HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2, MAX_CSPACE_SLOTS,
+    ProgramAbi, RuntimeSubstrate,
+};
 
-/// `.note.halos` `arm_tag` for `ProgramAbi::HalosRune(RuneMode::Stackless)`.
-pub const NOTE_ABI_TAG_RUNE_STACKLESS: u32 = 1;
+use crate::pod::PodContinuation;
 
-/// `.note.halos` `arm_tag` for `ProgramAbi::HalosRune(RuneMode::Stackful)`.
-pub const NOTE_ABI_TAG_RUNE_STACKFUL: u32 = 2;
-
-/// `.note.halos` `arm_tag` for `ProgramAbi::SystemVAmd64`.
-pub const NOTE_ABI_TAG_SYSV_AMD64: u32 = 3;
-
-/// Exact 32-byte ELF64 `.note.halos` record matching `halos-berth`'s `PT_NOTE` parser.
+/// Exact 64-byte ELF64 `.note.halos` v2 ABI record (`0x4841_0002`) matching
+/// `halos-berth`'s `PT_NOTE` parser (`EXEC-MODEL-SPEC §2.2`, `QA-018 §2`).
 #[repr(C, align(4))]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct HalosAbiNote {
+pub struct HalosAbiNoteV2 {
     pub namesz: u32,
     pub descsz: u32,
     pub note_type: u32,
     pub name: [u8; 8],
-    pub desc: [u32; 3],
+    pub desc: HalosAbiDescV2,
 }
 
-impl HalosAbiNote {
-    /// Construct a `.note.halos` record with explicit `[arm_tag, arg0, arg1]`.
+const _: () = {
+    assert!(size_of::<HalosAbiNoteV2>() == 64);
+    assert!(align_of::<HalosAbiNoteV2>() == 4);
+};
+
+impl HalosAbiNoteV2 {
+    /// Construct a validated `.note.halos` v2 record from an orthogonal [`ProgramAbi`].
+    ///
+    /// Panics at compile time (in `const` / `static` items) if `abi` is not
+    /// well-formed (for example, `(SystemVAmd64, Stackless)`, zero `stack_pages`,
+    /// zero `schema_hash`, or out-of-range/unaligned `frame_bytes`).
     #[inline]
-    pub const fn new(arm_tag: u32, arg0: u32, arg1: u32) -> Self {
+    pub const fn from_program_abi(abi: ProgramAbi) -> Self {
+        assert!(abi.is_well_formed(), "invalid .note.halos v2 ProgramAbi");
         Self {
             namesz: HALOS_NOTE_NAME.len() as u32,
-            descsz: 12,
-            note_type: HALOS_NOTE_TYPE_ABI,
+            descsz: HALOS_ABI_DESC_V2_SIZE as u32,
+            note_type: HALOS_NOTE_TYPE_ABI_V2,
             name: *b"HALOS\0\0\0",
-            desc: [arm_tag, arg0, arg1],
+            desc: HalosAbiDescV2::from_program_abi(abi),
         }
     }
 
-    /// Construct a `ProgramAbi::HalosNative` (stackless) note descriptor.
+    /// Construct a `HalosNative + Stackless` note directly from a [`PodContinuation`] type.
     #[inline]
-    pub const fn native(root_frame_size: u32, initial_state: u32) -> Self {
-        Self::new(NOTE_ABI_TAG_NATIVE, root_frame_size, initial_state)
+    pub const fn stackless_pod<S: PodContinuation>() -> Self {
+        Self::stackless_native(size_of::<S>() as u32, S::INITIAL_STATE, S::SCHEMA_HASH)
     }
 
-    /// Construct a `ProgramAbi::HalosRune(RuneMode::Stackless)` note descriptor.
+    /// Construct a `HalosNative + Stackless` note with explicit frame metadata.
     #[inline]
-    pub const fn rune_stackless(root_frame_size: u32, initial_state: u32) -> Self {
-        Self::new(NOTE_ABI_TAG_RUNE_STACKLESS, root_frame_size, initial_state)
+    pub const fn stackless_native(
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self::from_program_abi(ProgramAbi {
+            substrate: RuntimeSubstrate::HalosNative,
+            flavour: ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            },
+        })
     }
 
-    /// Construct a stackful HALOS service note descriptor (`RuneMode::Stackful`),
-    /// accepted by the kernel constructor under default `allow_systemv_amd64 = false`.
+    /// Construct a `HalosRune + Stackless` note with explicit `HRNEUNIT` v2 schema metadata.
     #[inline]
-    pub const fn stackful() -> Self {
-        Self::new(NOTE_ABI_TAG_RUNE_STACKFUL, 0, 0)
+    pub const fn stackless_rune(
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self::from_program_abi(ProgramAbi {
+            substrate: RuntimeSubstrate::HalosRune,
+            flavour: ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            },
+        })
     }
 
-    /// Construct an explicit `ProgramAbi::SystemVAmd64` note descriptor.
+    /// Construct a stackful note for any valid [`RuntimeSubstrate`] and `stack_pages > 0`.
     #[inline]
-    pub const fn sysv_amd64() -> Self {
-        Self::new(NOTE_ABI_TAG_SYSV_AMD64, 0, 0)
+    pub const fn stackful(substrate: RuntimeSubstrate, stack_pages: u32) -> Self {
+        Self::from_program_abi(ProgramAbi {
+            substrate,
+            flavour: ExecFlavour::Stackful { stack_pages },
+        })
+    }
+
+    /// Construct a `HalosNative + Stackful` note (canonical for native Ring-3 services).
+    #[inline]
+    pub const fn stackful_native(stack_pages: u32) -> Self {
+        Self::stackful(RuntimeSubstrate::HalosNative, stack_pages)
+    }
+
+    /// Construct a `HalosRune + Stackful` note.
+    #[inline]
+    pub const fn stackful_rune(stack_pages: u32) -> Self {
+        Self::stackful(RuntimeSubstrate::HalosRune, stack_pages)
+    }
+
+    /// Construct an explicit policy-gated `SystemVAmd64 + Stackful` note.
+    #[inline]
+    pub const fn stackful_sysv(stack_pages: u32) -> Self {
+        Self::stackful(RuntimeSubstrate::SystemVAmd64, stack_pages)
     }
 }
 
-/// Emit a `.note.halos` ELF64 `PT_NOTE` declaring a `ProgramAbi::HalosNative`
-/// stackless process with `(root_frame_size, initial_state)`.
+/// Validate a fixed-size `[CSpaceSlotSpec; N]` array at compile time using
+/// [`CSpaceLayout::is_valid`].
+pub const fn validate_cspace_specs<const N: usize>(specs: &[CSpaceSlotSpec; N]) -> bool {
+    if N == 0 || N > MAX_CSPACE_SLOTS {
+        return false;
+    }
+    let mut layout = CSpaceLayout::empty();
+    let mut i = 0usize;
+    while i < N {
+        layout.slots[i] = specs[i];
+        i += 1;
+    }
+    layout.count = N as u32;
+    layout.is_valid()
+}
+
+/// Exact `(20 + 4 * N)`-byte ELF64 `.note.halos` `CSpaceLayout` schema record
+/// (`HALOS_NOTE_TYPE_CSPACE_SCHEMA = 0x4841_0003`, `SENTINEL-SPEC §3.4`, `QA-018 §2`).
+#[repr(C, align(4))]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct CSpaceSchemaNote<const N: usize> {
+    pub namesz: u32,
+    pub descsz: u32,
+    pub note_type: u32,
+    pub name: [u8; 8],
+    pub specs: [CSpaceSlotSpec; N],
+}
+
+impl<const N: usize> CSpaceSchemaNote<N> {
+    /// Construct a compile-time-validated `.note.halos` `CSpaceSchemaNote`.
+    ///
+    /// Panics at compile time if `specs` violates any `CSpaceLayout` invariant
+    /// (empty, `> 64`, missing `CapSlot(0)` `HeapGrant`, unsorted/duplicate
+    /// slots, invalid `rights_mask`, or invalid `SLOT_FLAG_LEASE_TARGET`).
+    #[inline]
+    pub const fn new(specs: [CSpaceSlotSpec; N]) -> Self {
+        assert!(
+            validate_cspace_specs(&specs),
+            "invalid .note.halos CSpaceLayout schema (must start with CapSlot(0) HeapGrant, sorted unique slots, valid rights/flags)"
+        );
+        Self {
+            namesz: HALOS_NOTE_NAME.len() as u32,
+            descsz: (N * size_of::<CSpaceSlotSpec>()) as u32,
+            note_type: HALOS_NOTE_TYPE_CSPACE_SCHEMA,
+            name: *b"HALOS\0\0\0",
+            specs,
+        }
+    }
+
+    /// Materialize the validated [`CSpaceLayout`] corresponding to this note.
+    #[inline]
+    pub const fn to_layout(&self) -> CSpaceLayout {
+        let mut layout = CSpaceLayout::empty();
+        let mut i = 0usize;
+        while i < N {
+            layout.slots[i] = self.specs[i];
+            i += 1;
+        }
+        layout.count = N as u32;
+        layout
+    }
+}
+
+/// Emit a `.note.halos` v2 (`0x4841_0002`) record from an explicit [`ProgramAbi`].
 #[macro_export]
-macro_rules! halos_note_native {
-    ($root_frame_size:expr, $initial_state:expr) => {
+macro_rules! halos_note_abi_v2 {
+    ($abi:expr) => {
         #[used]
         #[unsafe(link_section = ".note.halos")]
-        static __HALOS_ABI_NOTE: $crate::note::HalosAbiNote =
-            $crate::note::HalosAbiNote::native($root_frame_size, $initial_state);
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::from_program_abi($abi);
     };
 }
 
-/// Emit a `.note.halos` ELF64 `PT_NOTE` declaring a
-/// `ProgramAbi::HalosRune(RuneMode::Stackless)` process with
-/// `(root_frame_size, initial_state)`.
-#[macro_export]
-macro_rules! halos_note_rune_stackless {
-    ($root_frame_size:expr, $initial_state:expr) => {
-        #[used]
-        #[unsafe(link_section = ".note.halos")]
-        static __HALOS_ABI_NOTE: $crate::note::HalosAbiNote =
-            $crate::note::HalosAbiNote::rune_stackless($root_frame_size, $initial_state);
-    };
-}
-
-/// Emit a `.note.halos` ELF64 `PT_NOTE` declaring a stackful HALOS process
-/// (`ProgramAbi::HalosRune(RuneMode::Stackful)`).
+/// Emit a `.note.halos` v2 (`0x4841_0002`) record for a stackful HALOS binary.
+///
+/// - `halos_note_stackful!(stack_pages)` emits `HalosNative + Stackful { stack_pages }`.
+/// - `halos_note_stackful!(substrate, stack_pages)` emits `substrate + Stackful { stack_pages }`.
 #[macro_export]
 macro_rules! halos_note_stackful {
-    () => {
+    ($stack_pages:expr) => {
         #[used]
         #[unsafe(link_section = ".note.halos")]
-        static __HALOS_ABI_NOTE: $crate::note::HalosAbiNote =
-            $crate::note::HalosAbiNote::stackful();
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::stackful_native($stack_pages);
+    };
+    ($substrate:expr, $stack_pages:expr) => {
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::stackful($substrate, $stack_pages);
+    };
+}
+
+/// Emit a `.note.halos` v2 (`0x4841_0002`) record for a stackless HALOS binary.
+///
+/// - `halos_note_stackless!(StateType)` emits `HalosNative + Stackless` derived
+///   from `<StateType as PodContinuation>`.
+/// - `halos_note_stackless!(substrate, frame_bytes, initial_state, schema_hash)`
+///   emits an explicit stackless descriptor (e.g., for `HalosRune + Stackless`).
+#[macro_export]
+macro_rules! halos_note_stackless {
+    ($state_ty:ty) => {
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::stackless_pod::<$state_ty>();
+    };
+    ($substrate:expr, $frame_bytes:expr, $initial_state:expr, $schema_hash:expr) => {
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::from_program_abi($crate::ProgramAbi {
+                substrate: $substrate,
+                flavour: $crate::ExecFlavour::Stackless {
+                    frame_bytes: $frame_bytes,
+                    initial_state: $initial_state,
+                    schema_hash: $schema_hash,
+                },
+            });
+    };
+}
+
+/// Emit a compile-time-validated `.note.halos` `CSpaceLayout` schema record
+/// (`HALOS_NOTE_TYPE_CSPACE_SCHEMA = 0x4841_0003`, `SENTINEL-SPEC §3.4`).
+#[macro_export]
+macro_rules! halos_note_cspace_schema {
+    ([$($spec:expr),+ $(,)?]) => {
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_CSPACE_SCHEMA_NOTE: $crate::note::CSpaceSchemaNote<
+            { [$($spec),+].len() },
+        > = $crate::note::CSpaceSchemaNote::new([$($spec),+]);
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::mem::{align_of, size_of};
+    use halos_abi::{CapSlot, ExpectedCapKind, Protection, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL};
 
     #[test]
-    fn halos_abi_note_matches_berth_pt_note_layout() {
-        assert_eq!(size_of::<HalosAbiNote>(), 32);
-        assert_eq!(align_of::<HalosAbiNote>(), 4);
+    fn halos_abi_note_v2_and_cspace_schema_note_layouts_match_spec() {
+        assert_eq!(size_of::<HalosAbiNoteV2>(), 64);
+        assert_eq!(align_of::<HalosAbiNoteV2>(), 4);
 
-        let native = HalosAbiNote::native(256, 0);
-        assert_eq!(native.namesz, 6);
-        assert_eq!(native.descsz, 12);
-        assert_eq!(native.note_type, HALOS_NOTE_TYPE_ABI);
-        assert_eq!(&native.name[..6], HALOS_NOTE_NAME);
-        assert_eq!(&native.name[6..], &[0, 0]);
-        assert_eq!(native.desc, [NOTE_ABI_TAG_NATIVE, 256, 0]);
+        let schema_hash = [0xABu8; 32];
+        let native_sl = HalosAbiNoteV2::stackless_native(256, 0, schema_hash);
+        assert_eq!(native_sl.namesz, 6);
+        assert_eq!(native_sl.descsz, 44);
+        assert_eq!(native_sl.note_type, HALOS_NOTE_TYPE_ABI_V2);
+        assert_eq!(&native_sl.name[..6], HALOS_NOTE_NAME);
+        assert_eq!(&native_sl.name[6..], &[0, 0]);
+        assert_eq!(native_sl.desc.substrate, RuntimeSubstrate::HalosNative as u8);
+        assert_eq!(native_sl.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKLESS);
+        assert_eq!(native_sl.desc.flags, 0);
+        assert_eq!(native_sl.desc.size_param, 256);
+        assert_eq!(native_sl.desc.initial_state, 0);
+        assert_eq!(native_sl.desc.schema_hash, schema_hash);
 
-        let rune_stackless = HalosAbiNote::rune_stackless(128, 0);
+        let native_sf = HalosAbiNoteV2::stackful_native(16);
+        assert_eq!(native_sf.desc.substrate, RuntimeSubstrate::HalosNative as u8);
+        assert_eq!(native_sf.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKFUL);
+        assert_eq!(native_sf.desc.size_param, 16);
+        assert_eq!(native_sf.desc.initial_state, 0);
+        assert_eq!(native_sf.desc.schema_hash, [0u8; 32]);
+
+        let rune_sf = HalosAbiNoteV2::stackful_rune(8);
+        assert_eq!(rune_sf.desc.substrate, RuntimeSubstrate::HalosRune as u8);
+        assert_eq!(rune_sf.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKFUL);
+
+        let sysv_sf = HalosAbiNoteV2::stackful_sysv(4);
+        assert_eq!(sysv_sf.desc.substrate, RuntimeSubstrate::SystemVAmd64 as u8);
+
+        let cspace_note = CSpaceSchemaNote::new([
+            CSpaceSlotSpec::SELF_HEAP,
+            CSpaceSlotSpec {
+                slot: 1,
+                expected_kind: ExpectedCapKind::EndpointRecv,
+                rights_mask: 0,
+                flags: 0,
+            },
+            CSpaceSlotSpec {
+                slot: 4,
+                expected_kind: ExpectedCapKind::ImageRead,
+                rights_mask: 0,
+                flags: SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET,
+            },
+        ]);
+        assert_eq!(size_of::<CSpaceSchemaNote<3>>(), 20 + 12);
+        assert_eq!(align_of::<CSpaceSchemaNote<3>>(), 4);
+        assert_eq!(cspace_note.namesz, 6);
+        assert_eq!(cspace_note.descsz, 12);
+        assert_eq!(cspace_note.note_type, HALOS_NOTE_TYPE_CSPACE_SCHEMA);
+        let layout = cspace_note.to_layout();
+        assert!(layout.is_valid());
+        assert_eq!(layout.count, 3);
         assert_eq!(
-            rune_stackless.desc,
-            [NOTE_ABI_TAG_RUNE_STACKLESS, 128, 0]
+            layout.find_slot(CapSlot(0)).unwrap().rights_mask,
+            Protection::ReadWrite as u8
         );
-
-        let stackful = HalosAbiNote::stackful();
-        assert_eq!(stackful.desc, [NOTE_ABI_TAG_RUNE_STACKFUL, 0, 0]);
-
-        let sysv = HalosAbiNote::sysv_amd64();
-        assert_eq!(sysv.desc, [NOTE_ABI_TAG_SYSV_AMD64, 0, 0]);
     }
 }

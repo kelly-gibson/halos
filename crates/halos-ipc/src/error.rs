@@ -47,8 +47,8 @@ pub enum IpcError {
     StaleEpoch,
     /// Process is not in a legal state for the requested lifecycle transition.
     InvalidStateTransition,
-    /// `ExecModel` and `ResumeContext` arms disagree (mixed state forbidden).
-    ExecModelMismatch,
+    /// Execution flavour (`ExecState::Stackful` vs `ExecState::Stackless`) disagrees with the operation.
+    ExecFlavourMismatch,
     /// Process has already faulted; duplicate fault notification suppressed
     /// (`SENTINEL §6.3` exact-once guarantee).
     AlreadyFaulted,
@@ -94,7 +94,7 @@ impl IpcError {
             Self::OutOfFrames => SyscallStatus::OutOfMemory,
             Self::MessageTooLarge
             | Self::AlreadyParked
-            | Self::ExecModelMismatch
+            | Self::ExecFlavourMismatch
             | Self::InvalidArgument => SyscallStatus::InvalidArgument,
             Self::EndpointTableFull
             | Self::MailboxFull
@@ -127,7 +127,7 @@ pub enum InvariantError {
     ProcessDomainNotLive(ProcessId),
     /// Cached live process count diverges from occupied non-empty slots.
     LiveProcessCountDrift,
-    /// Process state does not match its `ExecModel` / `ResumeContext` metadata.
+    /// Process state does not match its `ExecState` / `FrameMeta` metadata.
     InvalidProcessMetadata(ProcessId),
     /// An active endpoint waiter references a non-existent endpoint.
     WaiterEndpointNotFound(EndpointId),

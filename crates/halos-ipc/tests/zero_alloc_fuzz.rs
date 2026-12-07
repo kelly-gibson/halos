@@ -2,13 +2,16 @@
 //! deterministic LCG fuzz test for `halos-ipc` v0.6.0.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use halos_abi::{
-    CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExecModel,
-    FaultKind, FrameRef, IoClass, MountRights, PciBdf, ProcessId, ProcessSnapshotRecord, RecvMode,
-    RegionId, ResumeContext, SlotMutation, SlotOp, TraceClass, TraceScope, VolumeId,
+    CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, FaultKind, IoClass,
+    MountRights, PciBdf, ProcessId, ProcessSnapshotRecord, RecvMode, RegionId, SlotMutation,
+    SlotOp, TraceClass, TraceScope, VirtAddr, VolumeId,
 };
+use halos_mem::ExecState;
+use halos_mem::exec::FrameMeta;
 use halos_cap::{
     CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, KernelCap, OwnedVfsMount,
     TraceSessionHandle, VfsMountHandle,
@@ -18,6 +21,7 @@ use halos_ipc::{
     Priority, SendRequest, WaitTimeout,
 };
 
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -88,6 +92,7 @@ impl CapReclaimer for NoopReclaimer {
 
 #[test]
 fn hot_path_operations_zero_allocations() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = Box::new(KernelRuntime::new());
     let mut reclaimer = NoopReclaimer;
 
@@ -132,13 +137,16 @@ fn hot_path_operations_zero_allocations() {
             CommitConstructedSpec {
                 pid: p1,
                 epoch: Epoch::INITIAL,
-                exec: ExecModel::Stackful { stack: RegionId(1) },
-                resume: ResumeContext::Stackful {
-                    stack: RegionId(1),
-                    entry_ip: 0x3000,
-                    entry_sp: 0x7000,
+                exec: ExecState::Stackful {
+                    stack_region: RegionId(1),
+                    guard_region: RegionId(0),
+                    entry_ip: VirtAddr(0x3000),
+                    initial_sp: VirtAddr(0x7000),
                 },
                 heap_region: Some(RegionId(0)),
+                arena_capacity: 4096,
+                is_rehydrated: false,
+                cspace_layout: None,
                 caller: None,
                 mutations: &[],
                 mem: (),
@@ -195,13 +203,16 @@ fn hot_path_operations_zero_allocations() {
             CommitConstructedSpec {
                 pid: p2,
                 epoch: Epoch::INITIAL,
-                exec: ExecModel::Stackful { stack: RegionId(2) },
-                resume: ResumeContext::Stackful {
-                    stack: RegionId(2),
-                    entry_ip: 0x4000,
-                    entry_sp: 0x8000,
+                exec: ExecState::Stackful {
+                    stack_region: RegionId(2),
+                    guard_region: RegionId(1),
+                    entry_ip: VirtAddr(0x4000),
+                    initial_sp: VirtAddr(0x8000),
                 },
                 heap_region: Some(RegionId(0)),
+                arena_capacity: 4096,
+                is_rehydrated: false,
+                cspace_layout: None,
                 caller: None,
                 mutations: &[],
                 mem: (),
@@ -278,6 +289,7 @@ fn hot_path_operations_zero_allocations() {
 
 #[test]
 fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
+    let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut rt = Box::new(KernelRuntime::new());
     let mut reclaimer = NoopReclaimer;
 
@@ -381,17 +393,23 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                 1 => {
                     if let Some(cur_epoch) = Epoch::new(pid_epoch[pid_idx]) {
                         if (rng & 1) == 0 {
-                            let frame = FrameRef {
-                                region: RegionId((1 + (pid.get() % 20)) as u16),
-                                offset: 0,
-                            };
+                            let exec = ExecState::Stackless(FrameMeta {
+                                schema_hash: [0x42; 32],
+                                frame_bytes: 128,
+                                resume_state: 0,
+                                arena_bump_off: 0,
+                                poll_entry: VirtAddr(0x401000),
+                                frame_va: VirtAddr(0x4000_00A0),
+                            });
                             let _ = rt.commit_constructed(
                                 CommitConstructedSpec {
                                     pid,
                                     epoch: cur_epoch,
-                                    exec: ExecModel::Stackless { frame },
-                                    resume: ResumeContext::Stackless { frame },
+                                    exec,
                                     heap_region: Some(RegionId(0)),
+                                    arena_capacity: 4096,
+                                    is_rehydrated: false,
+                                    cspace_layout: None,
                                     caller: None,
                                     mutations: &[],
                                     mem: (),
@@ -406,13 +424,16 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                                 CommitConstructedSpec {
                                     pid,
                                     epoch: cur_epoch,
-                                    exec: ExecModel::Stackful { stack },
-                                    resume: ResumeContext::Stackful {
-                                        stack,
-                                        entry_ip: 0x4000,
-                                        entry_sp: 0x8000,
+                                    exec: ExecState::Stackful {
+                                        stack_region: stack,
+                                        guard_region: RegionId(1),
+                                        entry_ip: VirtAddr(0x4000),
+                                        initial_sp: VirtAddr(0x8000),
                                     },
                                     heap_region: Some(RegionId(0)),
+                                    arena_capacity: 4096,
+                                    is_rehydrated: false,
+                                    cspace_layout: None,
                                     caller: None,
                                     mutations: &[],
                                     mem: (),
@@ -528,7 +549,7 @@ fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
                 _ => {
                     if let Some(cur_epoch) = Epoch::new(pid_epoch[pid_idx]) {
                         if (rng & 4) == 0 {
-                            let _ = rt.poll_park(pid, cur_epoch);
+                            let _ = rt.poll_park_mask(pid, cur_epoch, 1u64 << 1);
                         } else {
                             let _ = rt.resume_quiescent(pid, cur_epoch);
                         }

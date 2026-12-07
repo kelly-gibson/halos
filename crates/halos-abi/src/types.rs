@@ -44,14 +44,30 @@ pub const ELFOSABI_SYSV: u8 = 0x00;
 /// NUL-terminated owner name in `.note.halos` (`PT_NOTE` / `SHT_NOTE`) records.
 pub const HALOS_NOTE_NAME: &[u8] = b"HALOS\0";
 
-/// `.note.halos` ABI note type (retained through `v0.6-M2` per `QA-005`).
-pub const HALOS_NOTE_TYPE_ABI: u32 = 0x4841_0001;
-
 /// `.note.halos` v2 orthogonal `ProgramAbi` note type (`EXEC-MODEL §2.2`, `v0.6-M3`).
 pub const HALOS_NOTE_TYPE_ABI_V2: u32 = 0x4841_0002;
 
+/// `.note.halos` v2 ABI schema version (`EXEC-MODEL §2.2`).
+pub const HALOS_NOTE_ABI_V2_VERSION: u32 = 2;
+
 /// `.note.halos` v2 declarative `CSpaceLayout` note type (`SENTINEL §3.4`, `v0.6-M3`).
 pub const HALOS_NOTE_TYPE_CSPACE_SCHEMA: u32 = 0x4841_0003;
+
+/// Constant-time equality comparison for 32-byte cryptographic digests / schema
+/// hashes (`SENTINEL-SPEC §5.3.2`, `QA-018`).
+///
+/// Accumulates XOR differences across all 32 bytes without data-dependent early
+/// returns and passes the final accumulator through `core::hint::black_box`.
+#[inline]
+pub fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    core::hint::black_box(diff) == 0
+}
 
 /// Error returned when appending to a fixed-capacity ABI buffer that is full.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

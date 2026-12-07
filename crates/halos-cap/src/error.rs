@@ -55,6 +55,9 @@ pub enum CapError {
     InvalidGrantSpec,
     /// Target domain's `DomainPolicy.max_memory_frames` ceiling was exceeded.
     MemoryBudgetExceeded,
+    /// Capability kind, rights, or lease flag violates the process's bound
+    /// [`halos_abi::CSpaceLayout`] (`SENTINEL-SPEC §5.3.2`, `QA-018`).
+    SchemaMismatch,
 }
 
 impl CapError {
@@ -84,6 +87,7 @@ impl CapError {
             Self::DomainNotFound => SyscallStatus::NotFound,
             Self::DuplicateMutationSlot | Self::InvalidGrantSpec => SyscallStatus::InvalidArgument,
             Self::MemoryBudgetExceeded => SyscallStatus::OutOfMemory,
+            Self::SchemaMismatch => SyscallStatus::SchemaMismatch,
         }
     }
 }

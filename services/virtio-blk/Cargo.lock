@@ -7,6 +7,10 @@ name = "halos-abi"
 version = "0.6.0"
 
 [[package]]
+name = "halos-hash"
+version = "0.5.0"
+
+[[package]]
 name = "halos-kmem"
 version = "0.6.0"
 
@@ -15,8 +19,14 @@ name = "halos-rt"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
  "halos-kmem",
+ "halos-rt-macros",
 ]
+
+[[package]]
+name = "halos-rt-macros"
+version = "0.6.0"
 
 [[package]]
 name = "halos-virtio-blk-svc"

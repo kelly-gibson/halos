@@ -1,5 +1,5 @@
 //! CLI driver for `halos-runec`: compiles a `.rn` source file ahead-of-time
-//! into a canonical, BLAKE3-verified `HRNEUNIT` binary (`.unit`).
+//! into a canonical 96-byte domain-separated BLAKE3-verified `HRNEUNIT` v2 binary.
 //!
 //! Usage: `halos-runec --in <file.rn> --out <file.unit>`
 
@@ -90,14 +90,15 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "halos-runec: compiled {} -> {} ({:?}, {} bytes, frame={}B/{} slots, globals={}, blake3={})",
+        "halos-runec: compiled {} -> {} ({:?}, {} bytes, frame={}B/{} slots, globals={}, cspace={}, blake3={})",
         in_path.display(),
         out_path.display(),
         compiled.kind,
         compiled.bytes.len(),
-        compiled.root_frame_size,
+        compiled.frame_bytes,
         compiled.frame_slots,
         compiled.global_slots,
+        compiled.cspace_slot_count,
         format_hex(&compiled.blake3),
     );
     ExitCode::SUCCESS

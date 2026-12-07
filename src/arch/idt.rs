@@ -121,15 +121,29 @@ pub extern "C" fn halos_trap_entry(tf: &mut TrapFrame) {
         v if v == apic::IPI_WORK_WAKE_VECTOR as u64 => {
             apic::eoi();
             // If a Ring-3 process was interrupted and another core requested eviction
-            // (`pending_teardown` or scheduler stop), preempt immediately (`QA-017` rule 2)!
-            if tf.is_from_ring3() && cpu.resched_pending.swap(false, Ordering::AcqRel) {
+            // (`pending_teardown` or scheduler stop), preempt immediately (`QA-017` rule 2),
+            // EXCEPT while executing a non-preemptible `StacklessPolling` poll (`QA-020` rule 3)!
+            if tf.is_from_ring3()
+                && !cpu.is_in_stackless_poll()
+                && cpu.resched_pending.swap(false, Ordering::AcqRel)
+            {
                 crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
             }
         }
         v if v == apic::TIMER_IRQ_VECTOR as u64 => {
             apic::eoi();
             if tf.is_from_ring3() {
-                crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
+                if cpu.is_in_stackless_poll() {
+                    // Authoritative xAPIC one-shot PollTimeout watchdog (`QA-020` rule 1).
+                    let remaining = apic::timer_current_count();
+                    if remaining == 0 {
+                        crate::kernel::scheduler::handle_stackless_poll_timeout_trap(cpu, tf);
+                    } else {
+                        apic::arm_timer_oneshot(remaining);
+                    }
+                } else {
+                    crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
+                }
             }
         }
         3 => {

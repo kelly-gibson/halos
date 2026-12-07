@@ -6,11 +6,12 @@
 #![forbid(unsafe_code)]
 
 use halos_abi::{
-    CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExecModel,
-    FrameRef, IoClass, MountRights, PciBdf, ProcessId, RECV_NO_LEASED_SLOT, RecvFlags, RegionId,
-    ResumeContext, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceLevel, TraceRecord,
-    TraceScope, VolumeId,
+    CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, IoClass,
+    MountRights, PciBdf, ProcessId, RECV_NO_LEASED_SLOT, RecvFlags, RegionId, SlotMutation, SlotOp,
+    SyscallStatus, TraceClass, TraceLevel, TraceRecord, TraceScope, VirtAddr, VolumeId,
 };
+use halos_mem::ExecState;
+use halos_mem::exec::FrameMeta;
 use halos_cap::{
     CSpaceSlotEntry, CapError, CapReclaimer, KernelCap, OwnedVfsMount, TraceSessionHandle,
     VfsMountHandle,
@@ -304,17 +305,23 @@ fn kernel_runtime_smoke_works_in_no_std() {
         .unwrap();
     assert_eq!(proc_handle.epoch(), Epoch::INITIAL);
 
-    let frame = FrameRef {
-        region: RegionId(10),
-        offset: 0,
-    };
+    let exec = ExecState::Stackless(FrameMeta {
+        schema_hash: [0x42; 32],
+        frame_bytes: 128,
+        resume_state: 0,
+        arena_bump_off: 0,
+        poll_entry: VirtAddr(0x401000),
+        frame_va: VirtAddr(0x4000_00A0),
+    });
     rt.commit_constructed(
         CommitConstructedSpec {
             pid,
             epoch: Epoch::INITIAL,
-            exec: ExecModel::Stackless { frame },
-            resume: ResumeContext::Stackless { frame },
+            exec,
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),

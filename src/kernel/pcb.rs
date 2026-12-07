@@ -9,10 +9,9 @@
 use core::cell::Cell;
 
 use halos_abi::{
-    CapClass, CapGrantSpec, DomainId, DomainPolicy, EndpointId, Epoch, FaultKind,
-    FaultNotification, IoClass, KernelEvent, MAX_SLOT_MUTATIONS, ModuleId, MountRights, PciBdf,
-    ProcessId, ResumeContext, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope,
-    VirtAddr, VolumeId,
+    CORE_POLL_STACK_TOP_VA, CapClass, CapGrantSpec, DomainId, DomainPolicy, EndpointId, Epoch,
+    FaultKind, FaultNotification, IoClass, KernelEvent, MAX_SLOT_MUTATIONS, ModuleId, MountRights,
+    PciBdf, ProcessId, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope, VolumeId,
 };
 use halos_cap::{
     AuthorityScope, BootImageHandle, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle,
@@ -22,11 +21,11 @@ use halos_cap::{
 use halos_ipc::{
     CommitConstructedSpec, CreateProcessShellSpec, EvictedWaiters, FaultReport, InvariantError,
     IpcError, KernelReclaimers, KernelRuntime, MemReclaimer, Priority, ProcessSlotState,
-    ProcessSnapshot, ProcessState, WakeReason, WokenWaiters,
+    ProcessSnapshot, WakeReason, WokenWaiters,
 };
 use halos_kmem::FrameAllocator;
 use halos_mem::{
-    ConstructRequest, MemError, ProcessMemory, read_frame_header, reclaim_published_memory,
+    ConstructRequest, ExecState, MemError, ProcessMemory, reclaim_published_memory,
     reclaim_published_root_and_frames, stage_address_space_standalone,
 };
 
@@ -642,27 +641,24 @@ impl ResolvedGrantTable {
 
 /// Build the initial Ring-3 [`SavedProcessCtx`] directly from a published
 /// [`ProcessMemory<X86PublishedRoot>`] (`Stackful` or `Stackless`).
-fn build_initial_ctx(
-    mem: &ProcessMemory<X86PublishedRoot>,
-    mapper: &X86PageMapper,
-) -> Result<SavedProcessCtx, MemError> {
-    let mut ctx = match mem.resume {
-        ResumeContext::Stackful {
-            entry_ip, entry_sp, ..
-        } => SavedProcessCtx::new_user(entry_ip as u64, entry_sp as u64),
-        ResumeContext::Stackless { frame } => {
-            let poll_sp = mem
-                .poll_stack_top()
-                .ok_or(MemError::InvalidStackSize)?
-                .as_usize() as u64;
-            let heap_start = mem.heap_range.start.as_usize();
-            let frame_va = heap_start
-                .checked_add(frame.offset)
-                .ok_or(MemError::AddressOverflow)?;
-            let hdr = read_frame_header(mapper, &mem.space.root, VirtAddr(frame_va))?;
-            let mut c = SavedProcessCtx::new_user(hdr.poll_entry as u64, poll_sp);
-            c.regs.rdi = heap_start as u64;
-            c.regs.rsi = frame_va as u64;
+///
+/// For `ExecState::Stackless`, `scheduler_loop_entry` synthesizes fresh
+/// `_halos_poll_entry` registers on every dispatch; we still validate
+/// `meta.poll_entry` here so non-canonical entry points fail closed at construct time.
+fn build_initial_ctx(mem: &ProcessMemory<X86PublishedRoot>) -> Result<SavedProcessCtx, MemError> {
+    let mut ctx = match mem.exec {
+        ExecState::Stackful {
+            entry_ip,
+            initial_sp,
+            ..
+        } => SavedProcessCtx::new_user(entry_ip.as_usize() as u64, initial_sp.as_usize() as u64),
+        ExecState::Stackless(meta) => {
+            let mut c = SavedProcessCtx::new_user(
+                meta.poll_entry.as_usize() as u64,
+                (CORE_POLL_STACK_TOP_VA - 8) as u64,
+            );
+            c.regs.rdi = mem.heap_range.start.as_usize() as u64;
+            c.regs.rsi = meta.frame_va.as_usize() as u64;
             c
         }
     };
@@ -1068,7 +1064,7 @@ impl KernelCoordinator {
         caller: Option<(ProcessId, Epoch)>,
         hw: (&mut X86PageMapper, &FrameAllocator),
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
-    ) -> Result<ResumeContext, KernelError> {
+    ) -> Result<ExecState, KernelError> {
         self.construct_process_with_rehydration(req, (None, caller), hw, resolve_grant)
     }
 
@@ -1080,7 +1076,7 @@ impl KernelCoordinator {
         caller: Option<(ProcessId, Epoch)>,
         hw: (&mut X86PageMapper, &FrameAllocator),
         out: &mut Option<ProcessMemory<X86PublishedRoot>>,
-    ) -> Result<(halos_abi::RegionId, halos_abi::ExecModel), KernelError> {
+    ) -> Result<(halos_abi::RegionId, ExecState, u32), KernelError> {
         let (mapper, frame_alloc) = hw;
         let staged = {
             let (domains, _target_domain, target_cspace, caller_cspace) = self
@@ -1095,28 +1091,34 @@ impl KernelCoordinator {
         };
         let heap_region_id = staged.heap_region_id();
         let exec = staged.exec();
+        let arena_capacity = u32::try_from(staged.arena_capacity()).unwrap_or(u32::MAX);
         *out = Some(staged.publish_into_memory(mapper, frame_alloc, self.runtime.domains_mut())?);
-        Ok((heap_region_id, exec))
+        Ok((heap_region_id, exec, arena_capacity))
     }
 
     #[inline(never)]
     fn commit_published_into_runtime(
         &mut self,
         req: &ConstructRequest<'_>,
-        meta: (halos_abi::RegionId, halos_abi::ExecModel, Option<(ProcessId, Epoch)>),
+        meta: (
+            halos_abi::RegionId,
+            ExecState,
+            u32,
+            bool,
+            Option<(ProcessId, Epoch)>,
+        ),
         published_slot: &mut Option<ProcessMemory<X86PublishedRoot>>,
         hw: (&mut X86PageMapper, &FrameAllocator),
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
-    ) -> Result<ResumeContext, KernelError> {
-        let (heap_region_id, exec, caller) = meta;
+    ) -> Result<ExecState, KernelError> {
+        let (heap_region_id, exec, arena_capacity, is_rehydrated, caller) = meta;
         let (mapper, frame_alloc) = hw;
         let published = published_slot
             .take()
             .expect("stage_and_publish_into populated published_slot");
-        let resume = published.resume;
 
         // Build initial SavedProcessCtx inline (reclaiming `published` cleanly on error).
-        let ctx = match build_initial_ctx(&published, mapper) {
+        let ctx = match build_initial_ctx(&published) {
             Ok(c) => c,
             Err(err) => {
                 reclaim_published_memory(published, mapper, frame_alloc, self.runtime.domains_mut());
@@ -1124,8 +1126,9 @@ impl KernelCoordinator {
             }
         };
 
-        // Phase 3: Atomically commit CSpace mutations, self-HEAP CapSlot(0),
+        // Phase 3: Atomically commit CSpace mutations, self-HEAP CapSlot(0), CSpaceLayout,
         // `ProcessMemory<X86PublishedRoot>`, and `SavedProcessCtx` into single-root slot!
+        let cspace_layout = req.manifest.validated_cspace_layout();
         let reset_log = ResetOutcomeLog::new();
         let commit_res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
@@ -1140,8 +1143,10 @@ impl KernelCoordinator {
                     pid: req.pid,
                     epoch: req.epoch,
                     exec,
-                    resume,
                     heap_region: Some(heap_region_id),
+                    arena_capacity,
+                    is_rehydrated,
+                    cspace_layout,
                     caller,
                     mutations: req.install_mutations,
                     mem: published,
@@ -1153,7 +1158,12 @@ impl KernelCoordinator {
         };
         reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
         commit_res?;
-        Ok(resume)
+        if let Ok(slot) = self.runtime.processes_mut().get_live_mut(req.pid, req.epoch)
+            && let Some(body) = slot.body_mut()
+        {
+            body.poll_quota_tsc = req.budget.poll_quota_tsc;
+        }
+        Ok(exec)
     }
 
     /// Atomically construct a process address space with optional stackless
@@ -1166,7 +1176,7 @@ impl KernelCoordinator {
         context: (Option<&[u8]>, Option<(ProcessId, Epoch)>),
         hw: (&mut X86PageMapper, &FrameAllocator),
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
-    ) -> Result<ResumeContext, KernelError> {
+    ) -> Result<ExecState, KernelError> {
         let (initial_frame, caller) = context;
         let (mapper, frame_alloc) = hw;
         // Validate shell precondition before allocating any physical frames.
@@ -1179,7 +1189,7 @@ impl KernelCoordinator {
         // X86PublishedRoot BEFORE mutating CSpace. Keeping `commit_published_into_runtime`
         // separate ensures staging and commit stack frames never overlap on Ring-0 stacks.
         let mut published_slot: Option<ProcessMemory<X86PublishedRoot>> = None;
-        let (heap_region_id, exec) = self.stage_and_publish_into(
+        let (heap_region_id, exec, arena_capacity) = self.stage_and_publish_into(
             req,
             initial_frame,
             caller,
@@ -1188,15 +1198,22 @@ impl KernelCoordinator {
         )?;
         self.commit_published_into_runtime(
             req,
-            (heap_region_id, exec, caller),
+            (
+                heap_region_id,
+                exec,
+                arena_capacity,
+                initial_frame.is_some(),
+                caller,
+            ),
             &mut published_slot,
             (mapper, frame_alloc),
             resolve_grant,
         )
     }
 
-    /// Capture the live stackless `Frame` bytes of a quiescent `(pid, epoch)`
-    /// process into `out`.
+    /// Capture the live stackless continuation (`56`-byte `CapturedFrameHeader` +
+    /// `frame_bytes`) of a strictly `QuiescentAwait` `(pid, epoch)` process into `out`
+    /// (`EXEC-MODEL-SPEC §7`, `QA-018`).
     pub fn capture_process_frame(
         &self,
         pid: ProcessId,
@@ -1204,17 +1221,7 @@ impl KernelCoordinator {
         mapper: &X86PageMapper,
         out: &mut [u8],
     ) -> Result<usize, KernelError> {
-        let slot = self.runtime.processes().get_live(pid, epoch)?;
-        if !matches!(
-            slot.summary_state(),
-            ProcessState::QuiescentAwait
-                | ProcessState::ParkedOnEndpoint(_)
-                | ProcessState::Suspended
-        ) {
-            return Err(KernelError::Ipc(IpcError::InvalidStateTransition));
-        }
-        let pm = self.runtime.proc_mem(pid, epoch)?;
-        Ok(pm.capture_frame(mapper, out)?)
+        Ok(self.runtime.capture_frame(pid, epoch, mapper, out)?)
     }
 
     /// Activate a constructed process on the O(1) `BitmapRunQueue` at `priority`.
@@ -1237,8 +1244,9 @@ impl KernelCoordinator {
     }
 
     /// Pop the highest-priority runnable process in O(1) from `BitmapRunQueue`,
-    /// stamping any pending [`WakeReason`] onto its inline `SavedProcessCtx` `(RAX, RDX)`.
-    pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+    /// stamping any pending [`WakeReason`] onto its inline `SavedProcessCtx` `(RAX, RDX)`
+    /// for stackful processes.
+    pub fn dispatch_next(&mut self) -> Option<(ProcessId, Epoch, ExecState, bool)> {
         let dispatched = self.runtime.dispatch_next()?;
         self.finalize_dispatched_ctx(dispatched);
         Some(dispatched)
@@ -1246,14 +1254,15 @@ impl KernelCoordinator {
 
     /// Transition a specific `Runnable` slot popped/stolen from `PerCpu[c].local_runq`
     /// into `LivePhase::Running { core, mode }` under `KERNEL_STATE`, stamping any
-    /// pending [`WakeReason`] onto its inline `SavedProcessCtx` (`QA-017` rule 1).
+    /// pending [`WakeReason`] onto its inline `SavedProcessCtx` for stackful processes
+    /// (`QA-017` rule 1).
     pub fn dispatch_slot_on_core(
         &mut self,
         slot_idx: usize,
         expected_epoch: Epoch,
         core: u32,
         deadline_tsc: u64,
-    ) -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+    ) -> Option<(ProcessId, Epoch, ExecState, bool)> {
         let dispatched =
             self.runtime
                 .dispatch_slot_on_core(slot_idx, expected_epoch, core, deadline_tsc)?;
@@ -1261,8 +1270,9 @@ impl KernelCoordinator {
         Some(dispatched)
     }
 
-    fn finalize_dispatched_ctx(&mut self, dispatched: (ProcessId, Epoch, ResumeContext, bool)) {
-        let (pid, epoch, _, is_stackless) = dispatched;
+    fn finalize_dispatched_ctx(&mut self, dispatched: (ProcessId, Epoch, ExecState, bool)) {
+        let (pid, epoch, exec, _is_proactive_state0) = dispatched;
+        let is_stackless = matches!(exec, ExecState::Stackless(_));
 
         if let Ok(Some(reason)) = self.runtime.take_wake_result(pid, epoch) {
             let (rax, status) = match reason {
@@ -1277,7 +1287,8 @@ impl KernelCoordinator {
                 WakeReason::EndpointWaitTimedOut => (0, SyscallStatus::WouldBlock),
                 WakeReason::QuiescentReady { ready_mask } => (ready_mask, SyscallStatus::Ok),
             };
-            if let Ok(slot) = self.runtime.processes_mut().get_live_mut(pid, epoch)
+            if !is_stackless
+                && let Ok(slot) = self.runtime.processes_mut().get_live_mut(pid, epoch)
                 && let Some(body) = slot.body_mut()
             {
                 body.ctx.regs.rax = rax;

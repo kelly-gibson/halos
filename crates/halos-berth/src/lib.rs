@@ -20,9 +20,11 @@ mod reloc;
 #[cfg(test)]
 mod tests;
 
+use halos_abi::cap::CSpaceSlotSpec;
+use halos_abi::memory::{ExecFlavour, ProgramAbi, RuntimeSubstrate};
 use halos_abi::privileged::{
-    BerthEvent, ImageParsed, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, ProgramAbi,
-    Segment, SegmentPerms, StackRequest, TlsTemplate,
+    BerthEvent, ImageParsed, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, Segment,
+    SegmentPerms, StackRequest, TlsTemplate,
 };
 use halos_abi::types::{ELFOSABI_SYSV, Epoch, MAX_REGIONS, ProcessId};
 use halos_abi::wire::{WireCodec, WireError, WireWriter};
@@ -32,16 +34,17 @@ use crate::elf::{
     PT_LOAD, PT_NOTE, PT_TLS, SHDR64_SIZE, SHT_NOTE, checked_slice, page_ceil, page_floor,
     read_u32_le, read_u64_le,
 };
-use crate::note::parse_note_records;
+use crate::note::{ParsedHalosNotes, parse_note_records};
 
-pub use crate::note::{
-    HALOS_NOTE_ABI_DESC_SIZE, HALOS_NOTE_ABI_TAG_NATIVE, HALOS_NOTE_ABI_TAG_RUNE_STACKFUL,
-    HALOS_NOTE_ABI_TAG_RUNE_STACKLESS, HALOS_NOTE_ABI_TAG_SYSV_AMD64,
-};
+pub use halos_abi::cap::CSPACE_SLOT_SPEC_WIRE_SIZE as HALOS_NOTE_CSPACE_SLOT_SIZE;
+pub use halos_abi::memory::HALOS_ABI_DESC_V2_SIZE as HALOS_NOTE_ABI_V2_DESC_SIZE;
 
-/// Default stack size (64 KiB) for stackful images when `PT_GNU_STACK` is
-/// absent or carries `p_memsz == 0` (SENTINEL §5.4).
+/// Default stack size (64 KiB) for foreign System V AMD64 images when
+/// `PT_GNU_STACK` is absent or carries `p_memsz == 0` (SENTINEL §5.4).
 pub const DEFAULT_STACK_SIZE: u64 = 64 * 1024;
+
+/// Default stack page count matching [`DEFAULT_STACK_SIZE`] (`16` pages = 64 KiB).
+pub const DEFAULT_STACK_PAGES: u32 = (DEFAULT_STACK_SIZE / PAGE_SIZE) as u32;
 
 /// Exclusive upper bound of per-process persistent user-space virtual addresses
 /// (`0x0000_0000_0000_1000..0x0000_7F80_0000_0000`, `PML4[0..255]`, reserving
@@ -94,11 +97,12 @@ pub const fn synthesized_regions(abi: ProgramAbi, has_tls: bool) -> usize {
 }
 
 /// Parse and validate an ELF64 program image directly into a caller-supplied
-/// [`ManifestBuf`] without heap allocation, unsafe code, or a 7.4 KiB stack
+/// [`ManifestBuf`] without heap allocation, unsafe code, or a large stack
 /// return copy.
 ///
-/// On error, resets `out.segment_count` and `out.relocation_count` to `0` so
-/// failed parses never leave dirty partial records in `out`.
+/// On error, resets `out.segment_count`, `out.relocation_count`, and
+/// `out.cspace_slot_count` to `0` so failed parses never leave dirty partial
+/// records in `out`.
 pub fn parse_elf64_into(
     pid: ProcessId,
     epoch: Epoch,
@@ -110,6 +114,8 @@ pub fn parse_elf64_into(
         out.load_bias = 0;
         out.segment_count = 0;
         out.relocation_count = 0;
+        out.cspace_slot_count = 0;
+        out.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
         out.tls = None;
     }
     res
@@ -125,20 +131,22 @@ fn parse_elf64_inner(
 
     out.pid = pid;
     out.epoch = epoch;
-    out.abi = ProgramAbi::SystemVAmd64;
+    out.abi = ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES);
     out.entry_point = ehdr.e_entry;
     out.load_bias = 0;
     out.segment_count = 0;
     out.relocation_count = 0;
+    out.cspace_slot_count = 0;
+    out.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
     out.stack = StackRequest { size: 0 };
     out.tls = None;
 
     let mut seg_pages = [(0u64, 0u64); MAX_SEGMENTS];
     let mut seen_gnu_stack = false;
-    let mut stack_size = DEFAULT_STACK_SIZE;
+    let mut gnu_stack_size = DEFAULT_STACK_SIZE;
     let mut tls: Option<TlsTemplate> = None;
     let mut relro: Option<GnuRelroSpec> = None;
-    let mut found_abi: Option<ProgramAbi> = None;
+    let mut notes = ParsedHalosNotes::default();
 
     // Single-pass PHDR scan.
     let ph_stride = usize::from(PHDR64_SIZE);
@@ -167,7 +175,7 @@ fn parse_elf64_inner(
                 }
                 seen_gnu_stack = true;
                 if p_memsz != 0 {
-                    stack_size = p_memsz;
+                    gnu_stack_size = p_memsz;
                 }
             }
             PT_GNU_RELRO => {
@@ -222,7 +230,7 @@ fn parse_elf64_inner(
             PT_NOTE => {
                 let note_bytes =
                     checked_slice(image, p_offset, p_filesz).ok_or(ParseError::InvalidElf)?;
-                parse_note_records(note_bytes, &mut found_abi)?;
+                parse_note_records(note_bytes, &mut notes)?;
             }
             PT_LOAD => {
                 if p_memsz == 0 || p_filesz > p_memsz {
@@ -271,7 +279,7 @@ fn parse_elf64_inner(
     }
 
     // Fallback to `SHT_NOTE` sections only if no `PT_NOTE` yielded `.note.halos`.
-    if found_abi.is_none() && ehdr.e_shnum > 0 {
+    if notes.abi.is_none() && notes.cspace.is_none() && ehdr.e_shnum > 0 {
         let sh_stride = usize::from(SHDR64_SIZE);
         for idx in 0..usize::from(ehdr.e_shnum) {
             let base = ehdr
@@ -286,24 +294,57 @@ fn parse_elf64_inner(
             let sh_size = read_u64_le(image, base + 32).ok_or(ParseError::InvalidElf)?;
             let note_bytes =
                 checked_slice(image, sh_offset, sh_size).ok_or(ParseError::InvalidElf)?;
-            parse_note_records(note_bytes, &mut found_abi)?;
+            parse_note_records(note_bytes, &mut notes)?;
         }
     }
 
-    // Resolve final ProgramAbi against `EI_OSABI` policy.
-    let abi = match found_abi {
-        Some(abi) => abi,
-        None if ehdr.osabi == ELFOSABI_SYSV => ProgramAbi::SystemVAmd64,
-        None => return Err(ParseError::UnsupportedAbi),
+    // Resolve final orthogonal ProgramAbi + CSpaceLayout against `EI_OSABI` policy (`QA-018`).
+    let abi = match notes.abi {
+        Some(abi) => {
+            if abi.is_forbidden_combination() {
+                return Err(ParseError::UnsupportedAbi);
+            }
+            abi
+        }
+        None if ehdr.osabi == ELFOSABI_SYSV => {
+            let aligned = page_ceil(gnu_stack_size).ok_or(ParseError::MalformedSegments)?;
+            let pages = u32::try_from(aligned / PAGE_SIZE).map_err(|_| ParseError::MalformedSegments)?;
+            if pages == 0 {
+                return Err(ParseError::MalformedSegments);
+            }
+            ProgramAbi::systemv_amd64(pages)
+        }
+        None => return Err(ParseError::InvalidHalosNote),
     };
+
+    // Mandatory `HALOS_NOTE_TYPE_CSPACE_SCHEMA` (`0x4841_0003`) for all `HalosNative`
+    // and `HalosRune` binaries (`QA-018` §2). Permitted absent ONLY for `SystemVAmd64`.
+    if abi.substrate != RuntimeSubstrate::SystemVAmd64 {
+        let layout = notes.cspace.ok_or(ParseError::InvalidHalosNote)?;
+        out.set_cspace_layout(&layout);
+    } else if let Some(layout) = notes.cspace {
+        out.set_cspace_layout(&layout);
+    }
 
     // Normative `PT_TLS` prohibition on stackless images (`SENTINEL-SPEC §5.4`, `QA-005`).
     if abi.is_stackless() && tls.is_some() {
         return Err(ParseError::TlsForbiddenInStackless);
     }
 
+    // Normative `StackRequest` bijection (`QA-018` §2):
+    // - Stackless: `stack.size == 0`
+    // - Stackful: `stack.size == (stack_pages as u64) * PAGE_SIZE`
+    let final_stack_size = match abi.flavour {
+        ExecFlavour::Stackless { .. } => 0,
+        ExecFlavour::Stackful { stack_pages } => (stack_pages as u64)
+            .checked_mul(PAGE_SIZE)
+            .ok_or(ParseError::InvalidHalosNote)?,
+    };
+
     out.abi = abi;
-    out.stack = StackRequest { size: stack_size };
+    out.stack = StackRequest {
+        size: final_stack_size,
+    };
     out.tls = tls;
 
     // Cross-segment invariants before RELRO splitting.
@@ -429,7 +470,12 @@ fn parse_elf64_inner(
 /// Parse and validate an ELF64 program image into a fixed-capacity
 /// [`ManifestBuf`] without heap allocation or unsafe code.
 pub fn parse_elf64(pid: ProcessId, epoch: Epoch, image: &[u8]) -> Result<ManifestBuf, ParseError> {
-    let mut manifest = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0);
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES),
+        0,
+    );
     parse_elf64_into(pid, epoch, image, &mut manifest)?;
     Ok(manifest)
 }
@@ -459,7 +505,12 @@ pub fn parse_image_to_wire(
     image: &[u8],
     out: &mut [u8],
 ) -> Result<usize, WireError> {
-    let mut manifest = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0);
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES),
+        0,
+    );
     let mut w = WireWriter::new(out);
     match parse_elf64_into(pid, epoch, image, &mut manifest) {
         Ok(()) => {

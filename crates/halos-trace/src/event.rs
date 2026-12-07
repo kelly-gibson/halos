@@ -8,6 +8,44 @@ use halos_abi::{DomainId, ProcessId, TraceScope};
 
 use crate::provider::ProbeProvider;
 
+/// Outcome returned by a `UnitKind::TraceProbe` (`on_probe(p: ProbeEvent) -> ProbeOutcome`)
+/// unit (`SENTINELPROC-CONTRACT §3.5`, `HTRACE-SPEC §5.2`, `QA-019 §1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum ProbeOutcome {
+    /// Drop the raw [`ProbeEvent`] after committing any staged aggregations / scratch ops.
+    #[default]
+    FilterOut = 0,
+    /// Record the raw [`ProbeEvent`] into the output `ProbeEventBatch` stream in addition
+    /// to committing staged aggregations / scratch ops.
+    RecordRawEvent = 1,
+}
+
+impl ProbeOutcome {
+    /// `.rn` surface alias for [`ProbeOutcome::RecordRawEvent`].
+    pub const KEEP: Self = Self::RecordRawEvent;
+
+    /// Decode a `u8` discriminant (`0 | 1`) into a [`ProbeOutcome`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::FilterOut),
+            1 => Some(Self::RecordRawEvent),
+            _ => None,
+        }
+    }
+
+    /// Decode an `i64` VM return value (`0 | 1`) into a [`ProbeOutcome`].
+    #[inline]
+    pub const fn from_i64(raw: i64) -> Option<Self> {
+        match raw {
+            0 => Some(Self::FilterOut),
+            1 => Some(Self::RecordRawEvent),
+            _ => None,
+        }
+    }
+}
+
 /// Exact little-endian wire size of one [`ProbeEvent`] record in bytes (one x86_64 cache line).
 pub const PROBE_EVENT_WIRE_SIZE: usize = 64;
 

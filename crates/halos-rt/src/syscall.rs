@@ -411,6 +411,29 @@ pub fn syscall_exit(exit_code: i32) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
+/// Terminal unwind epilogue invoked by `halos_entry_stackless!` after
+/// `poll_step` returns (`EXEC-MODEL-SPEC v0.6.0 §4.2`).
+#[inline]
+pub fn finish_stackless_poll(disp: crate::pod::PollDisposition, arena_bump_off: u32) -> ! {
+    match disp {
+        crate::pod::PollDisposition::WaitEndpoints { mask, next_state } => {
+            let _ = syscall_poll_park(next_state, mask, arena_bump_off);
+            // SAFETY: `OpSelector::PollPark` unmaps `CorePollStack` and does not
+            // resume inline on success; trap cleanly if a broken contract returns.
+            unsafe { asm!("ud2", options(noreturn)) }
+        }
+        crate::pod::PollDisposition::Exit(code) => syscall_exit(code),
+    }
+}
+
+/// Architectural trap invoked by `halos_entry_stackless!` if `StartRecord`
+/// validation, `PollKind` decoding, or `PodContinuation::validate_bytes` fails.
+#[inline]
+pub fn trap_invalid_poll() -> ! {
+    // SAFETY: Intentional fail-closed trap prior to forming invalid references.
+    unsafe { asm!("ud2", options(noreturn)) }
+}
+
 /// Invoke a privileged wire-command Sentinel-Core kernel primitive
 /// (`CreateProcess`, `ConstructAddressSpace`, `RebindCapabilities`, `ManageDomain`;
 /// Table 5.2a: `RDI=auth_slot, RSI=cmd_ptr, RDX=cmd_len`).

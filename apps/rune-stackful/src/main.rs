@@ -1,15 +1,17 @@
-//! Unprivileged Ring-3 **`ProgramAbi::HalosRune(RuneMode::Stackful)`**
-//! Rune worker application (`rune-stackful`).
+//! Unprivileged Ring-3 **`(HalosRune, Stackful { stack_pages: 16 })`**
+//! Rune worker application (`apps/rune-stackful`).
 //!
-//! Demonstrates (`M3 Exit Gate #6`):
-//! - `.note.halos` `HalosRune(Stackful)` running on a persistent guard-bounded
-//!   `ProcessStack` in its own isolated `CR3`
+//! Demonstrates (`M3 Exit Gate #6`, `SENTINELPROC-CONTRACT v0.6.0 §5`):
+//! - `.note.halos` v2 (`0x4841_0002` + `0x4841_0003`) emitting `(HalosRune, Stackful { stack_pages: 16 })`
+//!   and declarative `CSpaceLayout` matching `worker.rn` (`SLOT_WORKER_IMG = 2`)
 //! - System V `auxv` parsing (`parse_stackful_auxv`) + `ArenaRecycler`
 //!   initialization (`init_process_recycler`) over its `HEAP` region
 //! - Loading AOT-compiled BLAKE3-verified `worker.unit` via `halos_rt::read_image_cap`
-//! - Executing `vm.run_stackful(&unit, &mut host, 5_000)` where `worker.rn`
-//!   invokes real kernel `OpSelector::CapInvoke` (`IMAGE_READ_LEN`) on CSpace slot `2`
-//!   and emits real `OpSelector::Trace` records via `Ring3StackfulHost`.
+//!   into the mandatory `halos_rune_host::StackfulEngine` choke point (which verifies
+//!   `UnitKind::Stackful` and cross-checks `worker.unit`'s `cspace_layout` against the
+//!   host ELF's `CSpaceLayout`)
+//! - Typed `(i64, u32)` `NativeCapInvoke` handling (zero `-1i64` sentinel!) and
+//!   post-commit USDT trace flushing.
 
 #![no_std]
 #![no_main]
@@ -18,20 +20,45 @@ use core::arch::asm;
 use core::panic::PanicInfo;
 
 use halos_abi::{
-    CapSlot, HandleKind, ProcessId, RecvMode, SyscallStatus, TraceLevel, TraceRecord,
+    CSpaceLayout, CSpaceSlotSpec, CapSlot, HandleKind, RecvMode, RuntimeSubstrate, SyscallStatus,
+    TraceLevel, TraceRecord,
 };
 use halos_rt::{
-    ArenaRecycler, ClaimOnceStatic, find_handle_nth, init_process_recycler, parse_stackful_auxv,
-    read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace, syscall_exit, syscall_recv,
-    syscall_send, syscall_trace, syscall_yield,
+    ArenaRecycler, CSpaceSchemaNote, ClaimOnceStatic, EndpointRecvRole, EndpointSendRole,
+    ImageReadRole, TYPED_SLOT_HEAP, TypedSlot, find_handle_nth, init_process_recycler,
+    parse_stackful_auxv, read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace,
+    syscall_exit, syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
-use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
-use halos_rune_vm::{Unit, UnitKind, Vm};
+use halos_rune_host::{
+    HostLoadError, HostUnitError, RuneCapInvokeHost, StackfulEngine, TraceSink,
+};
 
-halos_rt::halos_note_stackful!();
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `RUNE_SF_CMD_EP` (`EndpointRecv`)
+/// - Slot 2: `WORKER_IMG` (`ImageRead`, matches `worker.rn` `slot WORKER_IMG: ImageRead = 2;`)
+/// - Slot 3: `RUNE_SF_REPLY_EP` (`EndpointSend`)
+const SLOT_CMD_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_WORKER_IMG: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(2));
+const SLOT_REPLY_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(3));
+
+const HOST_CSPACE_SPECS: [CSpaceSlotSpec; 4] = [
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_CMD_RECV.default_spec(),
+    SLOT_WORKER_IMG.default_spec(),
+    SLOT_REPLY_SEND.default_spec(),
+];
+
+const HOST_CSPACE_LAYOUT: CSpaceLayout = CSpaceSchemaNote::new(HOST_CSPACE_SPECS).to_layout();
+
+halos_rt::halos_note_stackful!(RuntimeSubstrate::HalosRune, 16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_CMD_RECV.default_spec(),
+    SLOT_WORKER_IMG.default_spec(),
+    SLOT_REPLY_SEND.default_spec(),
+]);
 halos_rt::halos_entry_stackful!(rune_stackful_main);
-
-const _: () = assert!(BOUND_NATIVE_EXPORTS.len() == 4);
 
 const RUNE_SF_RUN_TAG: u32 = 0xC011;
 const RUNE_SF_REPLY_TAG: u32 = 0xC012;
@@ -42,7 +69,8 @@ const TRACE_RUNE_SF_DONE: u32 = 0xB101;
 const MAX_UNIT_BYTES: usize = 8_192;
 
 static RECYCLER_SLOT: ClaimOnceStatic<Option<ArenaRecycler>> = ClaimOnceStatic::new(None);
-static VM_SLOT: ClaimOnceStatic<Vm> = ClaimOnceStatic::new(Vm::new());
+static ENGINE_SLOT: ClaimOnceStatic<StackfulEngine<MAX_UNIT_BYTES>> =
+    ClaimOnceStatic::new(StackfulEngine::new());
 static UNIT_BUF: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
     ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
 static RX_BUF: ClaimOnceStatic<[u8; 64]> = ClaimOnceStatic::new([0u8; 64]);
@@ -53,12 +81,12 @@ fn panic(_info: &PanicInfo) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
-struct Ring3StackfulHost {
+struct Ring3StackfulBridge {
     last_cap_status: u32,
     cap_invokes: u32,
 }
 
-impl Ring3StackfulHost {
+impl Ring3StackfulBridge {
     const fn new() -> Self {
         Self {
             last_cap_status: u32::MAX,
@@ -67,19 +95,18 @@ impl Ring3StackfulHost {
     }
 }
 
-impl BoundNativeHost for Ring3StackfulHost {
-    fn propose_restart(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn propose_teardown(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn cap_invoke(&mut self, slot: u32, selector: u32, args: &[u64]) -> (u64, u32) {
-        self.cap_invokes += 1;
-        let (val, status) = syscall_bound_cap_invoke(slot, selector, args);
+impl RuneCapInvokeHost for Ring3StackfulBridge {
+    fn cap_invoke(&mut self, slot: u16, selector: u32, args: &[u64]) -> (i64, u32) {
+        self.cap_invokes = self.cap_invokes.saturating_add(1);
+        let (val_u64, status) = syscall_bound_cap_invoke(slot as u32, selector, args);
         self.last_cap_status = status;
-        (val, status)
+        (val_u64 as i64, status)
     }
+}
 
-    fn trace(&mut self, record: &TraceRecord) {
+impl TraceSink for Ring3StackfulBridge {
+    #[inline]
+    fn emit_trace(&mut self, record: &TraceRecord) {
         syscall_bound_trace(record);
     }
 }
@@ -114,18 +141,25 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
         }
     }
 
-    let Some(entry_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(entry_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let default_reply_ep = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1);
+    let Some(reply_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+        unsafe { asm!("ud2", options(noreturn)) }
+    };
+    if entry_raw != SLOT_CMD_RECV.slot() || reply_raw != SLOT_REPLY_SEND.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let entry_ep = SLOT_CMD_RECV;
+    let reply_ep = SLOT_REPLY_SEND;
 
     let _ = syscall_trace(&TraceRecord::new(
         TRACE_RUNE_SF_READY,
         TraceLevel::Info,
         0,
         &[
-            entry_ep.0 as u64,
-            default_reply_ep.map_or(0, |s| s.0 as u64),
+            entry_ep.raw() as u64,
+            reply_ep.raw() as u64,
             start_info.heap_start,
             start_info.heap_len,
         ],
@@ -134,10 +168,10 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
     let rx_buf = RX_BUF.claim_or_abort().into_mut();
     let tx_buf = TX_BUF.claim_or_abort().into_mut();
     let unit_buf = UNIT_BUF.claim_or_abort().into_mut();
-    let vm = VM_SLOT.claim_or_abort().into_mut();
+    let engine = ENGINE_SLOT.claim_or_abort().into_mut();
 
     loop {
-        let meta = match syscall_recv(entry_ep, RecvMode::Blocking, rx_buf) {
+        let meta = match syscall_recv(entry_ep.slot(), RecvMode::Blocking, rx_buf) {
             Ok(m) => m,
             Err(
                 SyscallStatus::NotFound
@@ -155,39 +189,32 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
         }
 
         let unit_slot = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
-        let explicit_reply_slot = if len >= 8 {
-            u32::from_le_bytes([rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7]])
-        } else {
-            0
-        };
-        let reply_ep = if explicit_reply_slot != 0 {
-            CapSlot(explicit_reply_slot)
-        } else if let Some(ep) = default_reply_ep {
-            ep
-        } else {
-            continue;
-        };
-
-        let Ok(unit_len) = read_image_cap(CapSlot(unit_slot), unit_buf) else {
+        if unit_slot != SLOT_WORKER_IMG.raw() {
             let n = encode_reply(tx_buf, 1, u32::MAX, 0, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
-            continue;
-        };
-
-        let Ok(unit) = Unit::parse(&unit_buf[..unit_len]) else {
-            let n = encode_reply(tx_buf, 2, u32::MAX, unit_len as u64, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
-            continue;
-        };
-        if unit.kind() != UnitKind::Stackful {
-            let n = encode_reply(tx_buf, 3, u32::MAX, unit_len as u64, 0);
-            let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
+            let _ = syscall_send(reply_ep.slot(), RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
             continue;
         }
 
-        let mut host = Ring3StackfulHost::new();
-        let (status_code, result) = match vm.run_stackful(&unit, &mut host, 5_000) {
-            Ok(val) => (0u32, val),
+        let Ok(unit_len) = read_image_cap(SLOT_WORKER_IMG.slot(), unit_buf) else {
+            let n = encode_reply(tx_buf, 1, u32::MAX, 0, 0);
+            let _ = syscall_send(reply_ep.slot(), RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
+            continue;
+        };
+
+        if let Err(err) = engine.load_unit(&unit_buf[..unit_len], &HOST_CSPACE_LAYOUT) {
+            let code = match err {
+                HostLoadError::Unit(HostUnitError::InvalidKind) => 3,
+                HostLoadError::CSpaceSchemaMismatch { .. } => 5,
+                _ => 2,
+            };
+            let n = encode_reply(tx_buf, code, u32::MAX, unit_len as u64, 0);
+            let _ = syscall_send(reply_ep.slot(), RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
+            continue;
+        }
+
+        let mut bridge = Ring3StackfulBridge::new();
+        let (status_code, result) = match engine.run_main(5_000, &mut bridge) {
+            Ok(val) => (0u32, val as i64),
             Err(_) => (4u32, 0i64),
         };
 
@@ -197,7 +224,7 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
             0,
             &[
                 status_code as u64,
-                host.last_cap_status as u64,
+                bridge.last_cap_status as u64,
                 unit_len as u64,
                 result as u64,
             ],
@@ -206,10 +233,10 @@ extern "C" fn rune_stackful_main(initial_sp: *const u64) -> ! {
         let n = encode_reply(
             tx_buf,
             status_code,
-            host.last_cap_status,
+            bridge.last_cap_status,
             unit_len as u64,
             result,
         );
-        let _ = syscall_send(reply_ep, RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
+        let _ = syscall_send(reply_ep.slot(), RUNE_SF_REPLY_TAG, &tx_buf[..n], None, 0);
     }
 }

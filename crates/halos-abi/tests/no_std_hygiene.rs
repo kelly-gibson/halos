@@ -10,7 +10,7 @@ use halos_abi::{
     AT_PAGESZ, CAP_SLOT_HEAP, CapClass, CapSlot, CapacityError, DMA_GRANT_INFO_WIRE_SIZE,
     DefineRestartScopeBuf, DmaGrantInfo, DmaPerm, DomainId, DomainPolicy, EndpointId, EpRights,
     Epoch, ExpectedCapKind, FRAME_SIZE, FaultKind, GroupId, HALOS_ELF_OSABI, HALOS_NOTE_NAME,
-    HALOS_NOTE_TYPE_ABI, HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HandleKind,
+    HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HandleKind,
     IO_QUEUE_BUF_SEG_WIRE_SIZE, IO_QUEUE_CHAIN_HEADER_WIRE_SIZE, IO_QUEUE_CQE_WIRE_SIZE,
     IO_QUEUE_SETUP_INFO_WIRE_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoClass, IoQueueBufSeg,
     IoQueueChainHeader, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq, IoVa, MAX_CSPACE_SLOTS,
@@ -96,7 +96,6 @@ fn normative_constants_and_unified_hex_selectors_match_qa000() {
     assert_eq!(USER_SPACE_VA_LIMIT, 0x0000_7F80_0000_0000);
     assert_eq!(HALOS_ELF_OSABI, 0x53);
     assert_eq!(HALOS_NOTE_NAME, b"HALOS\0");
-    assert_eq!(HALOS_NOTE_TYPE_ABI, 0x4841_0001);
     assert_eq!(HALOS_NOTE_TYPE_ABI_V2, 0x4841_0002);
     assert_eq!(HALOS_NOTE_TYPE_CSPACE_SCHEMA, 0x4841_0003);
 
@@ -349,10 +348,7 @@ fn segment_perms_relro_and_manifest_load_bias() {
     let mut m = ManifestBuf::new(
         ProcessId::new(1).unwrap(),
         Epoch::new(2).unwrap(),
-        ProgramAbi::HalosNative {
-            root_frame_size: 256,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(256, 0, [0x42; 32]),
         0x40_0000,
     );
     m.load_bias = 0x10_0000;

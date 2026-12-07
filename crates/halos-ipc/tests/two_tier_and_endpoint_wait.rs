@@ -18,16 +18,18 @@
 
 #![forbid(unsafe_code)]
 
-use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use halos_abi::cap::CSpaceLayout;
 use halos_abi::privileged::{ManifestBuf, ProgramAbi, Segment, SegmentPerms, StackRequest};
 use halos_abi::{
-    CAP_SLOT_HEAP, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainId, DomainPolicy,
-    EndpointId, EpRights, Epoch, ExecModel, FRAME_SIZE, FaultKind, FrameRef, IoClass, MountRights,
-    PciBdf, ProcessId, RECV_META_WIRE_SIZE, RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode,
-    RegionId, ResourceBudget, ResumeContext, RightsAttenuation, SlotMutation, SlotOp,
-    SyscallStatus, TraceClass, TraceScope, VirtAddr, VolumeId, WireCodec,
+    CAP_SLOT_HEAP, CAPTURED_FRAME_HEADER_SIZE, CORE_POLL_GUARD_LOWER_VA, CORE_POLL_STACK_PAGES,
+    CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, CapGrantSpec, CapSlot, CapTransfer,
+    CapTransferMode, CapturedFrameHeader, DomainId, DomainPolicy, EndpointId, EpRights, Epoch,
+    FRAME_SIZE, FaultKind, IoClass, MountRights, PciBdf, PollKind, ProcessId, RECV_META_WIRE_SIZE,
+    RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionId, ResourceBudget,
+    RightsAttenuation, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope, VirtAddr,
+    VolumeId, WireCodec,
 };
 use halos_cap::{
     CSpace, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, KernelCap, MAX_DOMAINS,
@@ -37,15 +39,16 @@ use halos_ipc::{
     BitmapRunQueue, CommitConstructedSpec, CreateProcessShellSpec, DEFAULT_ENDPOINT_BULK_QUOTA,
     EndpointWaitOutcome, FaultReport, IpcError, KernelReclaimers, KernelRuntime, MAX_BULK_BYTES,
     MAX_BULK_FRAMES, MAX_MSG_BYTES, MemReclaimer, NoopMemReclaimer, OwnedIpcPayload,
-    OwnedSendRequest, ParkRecvRequest, Priority, ProcessState, RecvOutcome, RunEntry, SendOutcome,
-    SendRequest, UserIpcServices, UserRecvOutcome, UserVaRecvRequest, UserVaSendRequest,
-    WaitTimeout, WakeReason,
+    OwnedSendRequest, ParkRecvRequest, PollParkOutcome, PollParkRequest, Priority, ProcessState,
+    RecvOutcome, RunEntry, SendOutcome, SendRequest, UserIpcServices, UserRecvOutcome,
+    UserVaRecvRequest, UserVaSendRequest, WaitTimeout, WakeReason,
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState};
+use halos_mem::exec::FrameMeta as ExecFrameMeta;
 use halos_mem::{
-    ConstructRequest, DEFAULT_SYNTH_VA_BASE, ProcessMemory, SoftwarePageMapper,
-    SoftwarePublishedRoot, StacklessPollStackSpec, USER_SPACE_VA_LIMIT, reclaim_published_memory,
-    stage_address_space_standalone,
+    ActivePollStackFrames, ConstructRequest, DEFAULT_SYNTH_VA_BASE, ExecState, MemError,
+    PageMapper, ProcessMemory, SoftwarePageMapper, SoftwarePublishedRoot, USER_SPACE_VA_LIMIT,
+    reclaim_published_memory, stage_address_space_standalone, write_virt_bytes,
 };
 
 #[derive(Default, Debug)]
@@ -133,7 +136,7 @@ fn make_frame_pool(
 }
 
 fn stackful_manifest(p: ProcessId, e: Epoch, stack_pages: u32) -> ManifestBuf {
-    let mut m = ManifestBuf::new(p, e, ProgramAbi::SystemVAmd64, 0x0040_1000);
+    let mut m = ManifestBuf::new(p, e, ProgramAbi::systemv_amd64(stack_pages), 0x0040_1000);
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 64,
@@ -152,12 +155,10 @@ fn stackless_manifest(p: ProcessId, e: Epoch) -> ManifestBuf {
     let mut m = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, [0x42; 32]),
         0x0040_1000,
     );
+    m.set_cspace_layout(&CSpaceLayout::heap_only());
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 64,
@@ -217,13 +218,16 @@ fn spawn_simple_stackful(
         CommitConstructedSpec {
             pid: p,
             epoch,
-            exec: ExecModel::Stackful { stack: RegionId(2) },
-            resume: ResumeContext::Stackful {
-                stack: RegionId(2),
-                entry_ip: 0x4000,
-                entry_sp: 0x8000,
+            exec: ExecState::Stackful {
+                stack_region: RegionId(2),
+                guard_region: RegionId(1),
+                entry_ip: VirtAddr(0x4000),
+                initial_sp: VirtAddr(0x8000),
             },
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -731,7 +735,6 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let staged = stage_address_space_standalone(
             &req,
@@ -747,7 +750,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
         assert_eq!(mapper.published_shootdowns(), 0);
         let heap_base = published_mem.heap_range.start;
         let exec = published_mem.exec;
-        let resume = published_mem.resume;
+        let arena_capacity = published_mem.arena_capacity() as u32;
 
         let mut commit_mem_rec = PublishedMemReclaimer {
             mapper: &mut *mapper,
@@ -759,8 +762,10 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 pid: p,
                 epoch: ep(1),
                 exec,
-                resume,
                 heap_region: Some(RegionId(1)),
+                arena_capacity,
+                is_rehydrated: false,
+                cspace_layout: None,
                 caller: None,
                 mutations: &[],
                 mem: published_mem,
@@ -821,6 +826,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap(),
@@ -847,6 +853,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap();
@@ -918,6 +925,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap(),
@@ -949,6 +957,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap();
@@ -994,6 +1003,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap()
@@ -1020,6 +1030,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 mapper: &mut *mapper,
                 frame_alloc: &alloc,
                 reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
             },
         )
         .unwrap()
@@ -1207,10 +1218,14 @@ fn endpoint_wait_full_qa014_contract() {
     );
 
     // Stackless process (pid 3) with Recv on e1 to verify blocking rejection upfront!
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
+    let sl_exec = ExecState::Stackless(ExecFrameMeta {
+        schema_hash: [0x42; 32],
+        frame_bytes: 128,
+        resume_state: 0,
+        arena_bump_off: 0,
+        poll_entry: VirtAddr(0x401000),
+        frame_va: VirtAddr(0x4000_00A0),
+    });
     rt.create_process_shell(
         CreateProcessShellSpec {
             pid: pid(3),
@@ -1242,9 +1257,11 @@ fn endpoint_wait_full_qa014_contract() {
         CommitConstructedSpec {
             pid: pid(3),
             epoch: ep(1),
-            exec: ExecModel::Stackless { frame },
-            resume: ResumeContext::Stackless { frame },
+            exec: sl_exec,
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -1277,7 +1294,11 @@ fn endpoint_wait_full_qa014_contract() {
         rt.endpoint_wait(pid(3), ep(1), 1u64 << 1, WaitTimeout::NonBlockingProbe),
         Ok(EndpointWaitOutcome::WouldBlock)
     );
-    rt.poll_park(pid(3), ep(1)).unwrap();
+    assert_eq!(
+        rt.poll_park_mask(pid(3), ep(1), 1u64 << 1),
+        Ok(PollParkOutcome::Parked)
+    );
+    rt.suspend_process(pid(3), ep(1)).unwrap();
 
     // 2. Dispatch stackful waiter (pid 1): test all validation error paths!
     let (p_w, _, _, _) = rt.dispatch_next().unwrap();
@@ -1543,21 +1564,21 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
     let e = ep_id(1);
     let _ = rt.create_endpoint(e, root_dom, ep(1)).unwrap();
 
-    let budget = ResourceBudget {
-        arena_bytes: 16 * 1024,
-        stack_bytes: 8 * 1024,
-        max_regions: 16,
-        poll_quota_tsc: 0,
-    };
     let image = [0xC3u8; 64];
 
-    // Spawn 4 processes (including a stackless process with PreM3PerProcess 4-page poll stack!).
+    // Spawn 4 processes (including a stackless process with zero per-process stack frames).
     for (p_num, dom, stackless) in [
         (1u64, root_dom, true),
         (2u64, root_dom, false),
         (3u64, root_dom, false),
         (4u64, child_dom, false),
     ] {
+        let budget = ResourceBudget {
+            arena_bytes: 16 * 1024,
+            stack_bytes: if stackless { 0 } else { 8 * 1024 },
+            max_regions: 16,
+            poll_quota_tsc: 0,
+        };
         let p = pid(p_num);
         rt.create_process_shell(
             CreateProcessShellSpec {
@@ -1577,13 +1598,6 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
         } else {
             stackful_manifest(p, ep(1), 2)
         };
-        let poll_stack = if stackless {
-            StacklessPollStackSpec::PreM3PerProcess {
-                pages: NonZeroU8::new(4).unwrap(),
-            }
-        } else {
-            StacklessPollStackSpec::OptionBCoreLocal
-        };
         let empty_cs = CSpace::new();
         let req = ConstructRequest {
             pid: p,
@@ -1599,7 +1613,6 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: poll_stack,
         };
         let staged = stage_address_space_standalone(
             &req,
@@ -1612,10 +1625,11 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
             .publish_into_memory(&mut *mapper, &alloc, rt.domains_mut())
             .unwrap();
         if stackless {
-            assert!(published_mem.poll_stack_top().is_some());
+            assert!(published_mem.is_stackless());
+            assert!(published_mem.stack_region().is_none());
         }
         let exec = published_mem.exec;
-        let resume = published_mem.resume;
+        let arena_capacity = published_mem.arena_capacity() as u32;
         let mut commit_mem_rec = PublishedMemReclaimer {
             mapper: &mut *mapper,
             alloc: &alloc,
@@ -1626,8 +1640,10 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
                 pid: p,
                 epoch: ep(1),
                 exec,
-                resume,
                 heap_region: Some(RegionId(1)),
+                arena_capacity,
+                is_rehydrated: false,
+                cspace_layout: None,
                 caller: None,
                 mutations: &[],
                 mem: published_mem,
@@ -1934,7 +1950,6 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let staged = stage_address_space_standalone(
             &req,
@@ -1948,7 +1963,7 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
             .unwrap()
     };
 
-    // Case 1: ExecModelMismatch -> MUST reclaim mem (0 frames / 0 domain quota leaked)!
+    // Case 1: SchemaMismatch on commit -> MUST reclaim mem (0 frames / 0 domain quota leaked)!
     rt.create_process_shell(
         CreateProcessShellSpec {
             pid: pid(1),
@@ -1971,19 +1986,23 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
             alloc: &alloc,
             reclaimed_spaces: 0,
         };
+        let exec1 = mem1.exec;
+        let arena1 = mem1.arena_capacity() as u32;
+        let strict_layout = CSpaceLayout::from_validated_slice(&[
+            halos_abi::CSpaceSlotSpec::SELF_HEAP,
+            halos_abi::CSpaceSlotSpec::new(1, halos_abi::ExpectedCapKind::EndpointRecv, 0, 0),
+        ])
+        .unwrap();
         assert_eq!(
             rt.commit_constructed_with(
                 CommitConstructedSpec {
                     pid: pid(1),
                     epoch: ep(1),
-                    exec: ExecModel::Stackful { stack: RegionId(2) },
-                    resume: ResumeContext::Stackless {
-                        frame: FrameRef {
-                            region: RegionId(0),
-                            offset: 0,
-                        },
-                    },
+                    exec: exec1,
                     heap_region: Some(RegionId(1)),
+                    arena_capacity: arena1,
+                    is_rehydrated: false,
+                    cspace_layout: Some(strict_layout),
                     caller: None,
                     mutations: &[],
                     mem: mem1,
@@ -1996,7 +2015,7 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
                     frames: Some(&alloc),
                 },
             ),
-            Err(IpcError::ExecModelMismatch)
+            Err(IpcError::Cap(CapError::SchemaMismatch))
         );
         assert_eq!(mem_rec.reclaimed_spaces, 1);
     }
@@ -2017,15 +2036,17 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
             reclaimed_spaces: 0,
         };
         let exec = mem2.exec;
-        let resume = mem2.resume;
+        let arena2 = mem2.arena_capacity() as u32;
         assert_eq!(
             rt.commit_constructed_with(
                 CommitConstructedSpec {
                     pid: pid(1),
                     epoch: ep(1),
                     exec,
-                    resume,
                     heap_region: Some(RegionId(1)),
+                    arena_capacity: arena2,
+                    is_rehydrated: false,
+                    cspace_layout: None,
                     caller: None,
                     mutations: &[],
                     mem: mem2,
@@ -2070,15 +2091,17 @@ fn commit_constructed_with_reclaims_mem_on_every_error_branch() {
             reclaimed_spaces: 0,
         };
         let exec = mem3.exec;
-        let resume = mem3.resume;
+        let arena3 = mem3.arena_capacity() as u32;
         assert_eq!(
             rt.commit_constructed_with(
                 CommitConstructedSpec {
                     pid: pid(2),
                     epoch: ep(1),
                     exec,
-                    resume,
                     heap_region: Some(RegionId(1)),
+                    arena_capacity: arena3,
+                    is_rehydrated: false,
+                    cspace_layout: None,
                     caller: None,
                     mutations: &[],
                     mem: mem3,
@@ -2190,7 +2213,6 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let staged = stage_address_space_standalone(
             &req,
@@ -2204,7 +2226,7 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
             .unwrap();
         heap_bases[idx] = published.heap_range.start;
         let exec = published.exec;
-        let resume = published.resume;
+        let arena_cap = published.arena_capacity() as u32;
         let mut mem_rec = PublishedMemReclaimer {
             mapper: &mut *mapper,
             alloc: &alloc,
@@ -2215,8 +2237,10 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
                 pid: p,
                 epoch: ep(1),
                 exec,
-                resume,
                 heap_region: Some(RegionId(1)),
+                arena_capacity: arena_cap,
+                is_rehydrated: false,
+                cspace_layout: None,
                 caller: None,
                 mutations: &[],
                 mem: published,
@@ -2242,15 +2266,18 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
         let sp = pm
             .validate_user_write(&*mapper, heap_bases[0], 64)
             .unwrap()
-            .into_parked();
+            .try_into_parked()
+            .unwrap();
         let sm = pm
             .validate_user_write(&*mapper, VirtAddr(heap_bases[0].as_usize() + 128), 16)
             .unwrap()
-            .into_parked();
+            .try_into_parked()
+            .unwrap();
         let op = pm
             .validate_user_write(&*mapper, heap_bases[0], 1024)
             .unwrap()
-            .into_parked();
+            .try_into_parked()
+            .unwrap();
         let om = pm
             .validate_user_write(
                 &*mapper,
@@ -2258,7 +2285,8 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
                 RECV_META_WIRE_SIZE,
             )
             .unwrap()
-            .into_parked();
+            .try_into_parked()
+            .unwrap();
         (sp, sm, op, om)
     };
     assert_eq!(
@@ -2567,15 +2595,26 @@ fn activate_process_resumes_suspended_preserving_proactive_state0() {
         .unwrap();
     let e1 = ep_id(1);
     let e2 = ep_id(2);
-    let _ = rt.create_endpoint(e1, root_dom, ep(1)).unwrap();
+    let eh1 = rt.create_endpoint(e1, root_dom, ep(1)).unwrap();
     let _ = rt.create_endpoint(e2, root_dom, ep(1)).unwrap();
 
     // 1. Stackless process: Activated -> Suspended BEFORE first dispatch -> ActivateProcess
     //    MUST preserve proactive_state0_pending == true and update entry_endpoint!
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
+    let sl_exec = ExecState::Stackless(ExecFrameMeta {
+        schema_hash: [0x42; 32],
+        frame_bytes: 128,
+        resume_state: 0,
+        arena_bump_off: 0,
+        poll_entry: VirtAddr(0x401000),
+        frame_va: VirtAddr(0x4000_00A0),
+    });
+    let ep_mut = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: e1,
+            rights: EpRights::Recv,
+        }),
+    }];
     rt.create_process_shell(
         CreateProcessShellSpec {
             pid: pid(1),
@@ -2583,9 +2622,17 @@ fn activate_process_resumes_suspended_preserving_proactive_state0() {
             domain: root_dom,
             priority: Priority::DEFAULT,
             caller: None,
-            initial_mutations: &[],
+            initial_mutations: &ep_mut,
         },
-        |_, _| Err(CapError::InvalidGrantSpec),
+        |_, _| {
+            Ok(CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::Endpoint {
+                    ep: eh1,
+                    rights: EpRights::Recv,
+                },
+            ))
+        },
         &mut reclaimer,
     )
     .unwrap();
@@ -2593,9 +2640,11 @@ fn activate_process_resumes_suspended_preserving_proactive_state0() {
         CommitConstructedSpec {
             pid: pid(1),
             epoch: ep(1),
-            exec: ExecModel::Stackless { frame },
-            resume: ResumeContext::Stackless { frame },
+            exec: sl_exec,
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -2632,8 +2681,20 @@ fn activate_process_resumes_suspended_preserving_proactive_state0() {
     assert_eq!(p_first, pid(1));
     assert!(is_state0_first);
 
-    // Now suspend AFTER state-0 has run, resume via ActivateProcess -> proactive_state0_pending MUST stay false!
+    // Deferred suspend during StacklessPolling: stays Running until PollPark parks it into Suspended!
     rt.suspend_process(pid(1), ep(1)).unwrap();
+    assert_eq!(
+        rt.processes().get(pid(1)).unwrap().summary_state(),
+        ProcessState::Running
+    );
+    assert_eq!(
+        rt.poll_park_mask(pid(1), ep(1), 1u64 << 1),
+        Ok(PollParkOutcome::Suspended)
+    );
+    assert_eq!(
+        rt.processes().get(pid(1)).unwrap().summary_state(),
+        ProcessState::Suspended
+    );
     rt.activate_process(pid(1), ep(1), e1).unwrap();
     assert_eq!(
         rt.processes().get(pid(1)).unwrap().summary_state(),
@@ -2699,10 +2760,14 @@ fn pending_teardown_park_wake_and_pop_never_orphans_runnable_slot() {
         rt.set_enqueued_core(p.slot_index(), Some(0));
     }
 
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
+    let sl_exec = ExecState::Stackless(ExecFrameMeta {
+        schema_hash: [0x42; 32],
+        frame_bytes: 128,
+        resume_state: 0,
+        arena_bump_off: 0,
+        poll_entry: VirtAddr(0x401000),
+        frame_va: VirtAddr(0x4000_00A0),
+    });
     rt.create_process_shell(
         CreateProcessShellSpec {
             pid: pid(4),
@@ -2720,9 +2785,11 @@ fn pending_teardown_park_wake_and_pop_never_orphans_runnable_slot() {
         CommitConstructedSpec {
             pid: pid(4),
             epoch: ep(1),
-            exec: ExecModel::Stackless { frame },
-            resume: ResumeContext::Stackless { frame },
+            exec: sl_exec,
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -2797,7 +2864,10 @@ fn pending_teardown_park_wake_and_pop_never_orphans_runnable_slot() {
     assert_eq!(e4.slot, pid(4).slot_index());
     assert!(rt.dispatch_slot_on_core(e4.slot, e4.epoch, 3, 0).is_some());
     assert_eq!(rt.mark_pending_teardown(pid(4), ep(1)), Ok(Some(3)));
-    assert_eq!(rt.poll_park_mask(pid(4), ep(1), 1u64 << 1), Ok(()));
+    assert_eq!(
+        rt.poll_park_mask(pid(4), ep(1), 1u64 << 1),
+        Ok(PollParkOutcome::Suspended)
+    );
     assert_eq!(
         rt.processes().get(pid(4)).unwrap().summary_state(),
         ProcessState::Suspended
@@ -2836,4 +2906,789 @@ fn pending_teardown_park_wake_and_pop_never_orphans_runnable_slot() {
     verify_ext(&rt, &ext_rq);
 
     rt.drain_all_for_teardown(&mut reclaimer);
+}
+
+
+#[test]
+fn quiescent_await_only_capture_frame_and_atomic_poll_park_matrix() {
+    const TOTAL_FRAMES: usize = 32;
+    static BM: [AtomicU64; 1] = [AtomicU64::new(0)];
+    static META: [FrameMeta; TOTAL_FRAMES] =
+        [const { FrameMeta::new(FrameState::Free) }; TOTAL_FRAMES];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+
+    static MAPPER_M3: std::sync::Mutex<SoftwarePageMapper<TOTAL_FRAMES, 32>> =
+        std::sync::Mutex::new(SoftwarePageMapper::new());
+    static RT_M3: std::sync::Mutex<KernelRuntime<ProcessMemory<SoftwarePublishedRoot<32>>, ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+
+    let alloc = make_frame_pool(&BM, &META, &HINTS, TOTAL_FRAMES);
+    let mut mapper_guard = MAPPER_M3.lock().unwrap();
+    let mapper = &mut *mapper_guard;
+    let mut rt = RT_M3.lock().unwrap();
+    let mut cap_reclaimer = CountingReclaimer::default();
+
+    let root_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let e_req = ep_id(10);
+    let e_closed = ep_id(11);
+    let eh_req = rt.create_endpoint(e_req, root_dom, ep(1)).unwrap();
+    let eh_closed = rt.create_endpoint(e_closed, root_dom, ep(1)).unwrap();
+
+    // Build a stackless process with ProcessMemory<SoftwarePublishedRoot<32>>.
+    let p = pid(1);
+    let mut manifest = stackless_manifest(p, ep(1));
+    let layout = CSpaceLayout::from_validated_slice(&[
+        halos_abi::CSpaceSlotSpec::SELF_HEAP,
+        halos_abi::CSpaceSlotSpec::new(1, halos_abi::ExpectedCapKind::EndpointRecv, 0, 0),
+        halos_abi::CSpaceSlotSpec::new(2, halos_abi::ExpectedCapKind::EndpointSend, 0, 0),
+        halos_abi::CSpaceSlotSpec::new(3, halos_abi::ExpectedCapKind::EndpointRecv, 0, 0),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&layout);
+
+    let init_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e_req,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e_req,
+                rights: EpRights::Send,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e_closed,
+                rights: EpRights::Recv,
+            }),
+        },
+    ];
+    rt.create_process_shell(
+        CreateProcessShellSpec {
+            pid: p,
+            epoch: ep(1),
+            domain: root_dom,
+            priority: Priority::DEFAULT,
+            caller: None,
+            initial_mutations: &init_muts,
+        },
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { endpoint, rights } => {
+                let h = if *endpoint == e_req { eh_req } else { eh_closed };
+                Ok(CSpaceSlotEntry::new(
+                    root_dom,
+                    KernelCap::Endpoint {
+                        ep: h,
+                        rights: *rights,
+                    },
+                ))
+            }
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut cap_reclaimer,
+    )
+    .unwrap();
+
+    let image = [0x90u8; 64];
+    let budget = ResourceBudget {
+        arena_bytes: (2 * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: 8,
+        poll_quota_tsc: 0,
+    };
+    let req = ConstructRequest {
+        pid: p,
+        epoch: ep(1),
+        target_domain: root_dom,
+        grant_domain: root_dom,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_mutations: &[],
+        allow_systemv_amd64: false,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    let empty_cs = CSpace::new();
+    let staged = stage_address_space_standalone(
+        &req,
+        None,
+        (&mut *mapper, &alloc, rt.domains_mut()),
+        (&empty_cs, None),
+    )
+    .unwrap();
+    let published = staged
+        .publish_into_memory(&mut *mapper, &alloc, rt.domains_mut())
+        .unwrap();
+    let exec = published.exec;
+    let arena_cap = published.arena_capacity() as u32;
+    let frame_va = published.frame_meta().unwrap().frame_va;
+
+    {
+        let mut mem_rec = PublishedMemReclaimer {
+            mapper: &mut *mapper,
+            alloc: &alloc,
+            reclaimed_spaces: 0,
+        };
+        rt.commit_constructed_with(
+            CommitConstructedSpec {
+                pid: p,
+                epoch: ep(1),
+                exec,
+                heap_region: Some(RegionId(1)),
+                arena_capacity: arena_cap,
+                is_rehydrated: false,
+                cspace_layout: Some(layout),
+                caller: None,
+                mutations: &[],
+                mem: published,
+                ctx: (),
+            },
+            |_, _| Err(CapError::InvalidGrantSpec),
+            &mut KernelReclaimers {
+                cap: &mut cap_reclaimer,
+                mem: &mut mem_rec,
+                frames: Some(&alloc),
+            },
+        )
+        .unwrap();
+    }
+
+    let mut cap_buf = [0u8; CAPTURED_FRAME_HEADER_SIZE + 128];
+
+    // 1. capture_frame MUST fail with InvalidStateTransition in Constructed, Runnable, Running!
+    assert_eq!(
+        rt.capture_frame(p, ep(1), mapper, &mut cap_buf),
+        Err(IpcError::InvalidStateTransition)
+    );
+    rt.activate_process(p, ep(1), e_req).unwrap();
+    assert_eq!(
+        rt.capture_frame(p, ep(1), mapper, &mut cap_buf),
+        Err(IpcError::InvalidStateTransition)
+    );
+
+    let (dp, de, _, proactive) = rt.dispatch_next().unwrap();
+    assert_eq!((dp, de, proactive), (p, ep(1), true));
+    let dispatch0 = rt
+        .processes()
+        .get(p)
+        .unwrap()
+        .body()
+        .unwrap()
+        .last_poll_dispatch()
+        .unwrap();
+    assert_eq!(dispatch0.poll_kind, PollKind::Initial);
+    assert_eq!(dispatch0.resume_state, 0);
+    assert_eq!(dispatch0.ready_ep_mask, 0);
+
+    // Running -> capture_frame MUST fail!
+    assert_eq!(
+        rt.capture_frame(p, ep(1), mapper, &mut cap_buf),
+        Err(IpcError::InvalidStateTransition)
+    );
+
+    // 2. PollPark validation failures leave process Running:
+    //    - wait_ep_mask == 0 -> InvalidArgument
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 1,
+                wait_ep_mask: 0,
+                arena_bump_off: 0,
+            }
+        ),
+        Err(IpcError::InvalidArgument)
+    );
+    //    - arena_bump_off > arena_cap -> InvalidArgument
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 1,
+                wait_ep_mask: 1u64 << 1,
+                arena_bump_off: arena_cap + 1,
+            }
+        ),
+        Err(IpcError::InvalidArgument)
+    );
+    //    - Send-only slot 2 -> InvalidRights
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 1,
+                wait_ep_mask: 1u64 << 2,
+                arena_bump_off: 0,
+            }
+        ),
+        Err(IpcError::Cap(CapError::InvalidRights))
+    );
+
+    // 3. Write payload to frame_va, commit PollPark(next_state=7, mask=slot 1, bump=64) -> Parked!
+    {
+        let pm = &rt.processes().get(p).unwrap().body().unwrap().mem;
+        write_virt_bytes(mapper, &pm.space.root, frame_va.as_usize() as u64, b"POD-STATE-7").unwrap();
+    }
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 7,
+                wait_ep_mask: 1u64 << 1,
+                arena_bump_off: 64,
+            }
+        ),
+        Ok(PollParkOutcome::Parked)
+    );
+    assert_eq!(
+        rt.processes().get(p).unwrap().summary_state(),
+        ProcessState::QuiescentAwait
+    );
+    // MUST-FIX-1 SSOT check: body.exec is the sole runtime authority; even if
+    // body.mem.exec still holds initial resume_state == 0, capture_frame MUST
+    // emit body.exec's committed resume_state == 7 and exact mutated frame_bytes!
+    assert_eq!(
+        rt.processes()
+            .get(p)
+            .unwrap()
+            .body()
+            .unwrap()
+            .mem
+            .frame_meta()
+            .unwrap()
+            .resume_state,
+        0
+    );
+    assert_eq!(
+        rt.processes()
+            .get(p)
+            .unwrap()
+            .body()
+            .unwrap()
+            .exec
+            .frame_meta()
+            .unwrap()
+            .resume_state,
+        7
+    );
+
+    // 4. capture_frame SUCCEEDS ONLY in QuiescentAwait!
+    let n = rt
+        .capture_frame(p, ep(1), mapper, &mut cap_buf)
+        .expect("capture_frame succeeds in QuiescentAwait");
+    assert_eq!(n, CAPTURED_FRAME_HEADER_SIZE + 128);
+    let hdr = CapturedFrameHeader::from_le_bytes(
+        cap_buf[..CAPTURED_FRAME_HEADER_SIZE].try_into().unwrap(),
+    )
+    .expect("valid header");
+    assert_eq!(hdr.prior_epoch, ep(1));
+    assert_eq!(hdr.resume_state, 7);
+    assert_eq!(hdr.frame_bytes, 128);
+    assert_eq!(hdr.schema_hash, [0x42; 32]);
+    assert_eq!(&cap_buf[CAPTURED_FRAME_HEADER_SIZE..CAPTURED_FRAME_HEADER_SIZE + 11], b"POD-STATE-7");
+
+    // 5. Suspending from QuiescentAwait -> Suspended { was_quiescent: true } -> capture_frame MUST FAIL!
+    rt.suspend_process(p, ep(1)).unwrap();
+    assert_eq!(
+        rt.processes().get(p).unwrap().summary_state(),
+        ProcessState::Suspended
+    );
+    let err_susp = rt.capture_frame(p, ep(1), mapper, &mut cap_buf).unwrap_err();
+    assert_eq!(err_susp, IpcError::InvalidStateTransition);
+    assert_eq!(err_susp.to_syscall_status(), SyscallStatus::InvalidState);
+
+    // 6. Resume -> dispatch -> send message onto e_req -> atomic check-then-park returns ReadyImmediate!
+    rt.resume_suspended(p, ep(1)).unwrap();
+    rt.dispatch_next().unwrap();
+    let _ = rt
+        .send_message(
+            p,
+            ep(1),
+            SendRequest {
+                slot: CapSlot(2),
+                tag: 1,
+                payload: b"ping",
+                cap_transfer: None,
+            },
+            &mut cap_reclaimer,
+        )
+        .unwrap();
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 8,
+                wait_ep_mask: 1u64 << 1,
+                arena_bump_off: 128,
+            }
+        ),
+        Ok(PollParkOutcome::ReadyImmediate {
+            ready_mask: 1u64 << 1
+        })
+    );
+    assert_eq!(
+        rt.processes().get(p).unwrap().summary_state(),
+        ProcessState::Runnable
+    );
+
+    // Dispatch observes PollKind::Ready, resume_state == 8, ready_ep_mask == 1 << 1!
+    rt.dispatch_next().unwrap();
+    let dispatch1 = rt
+        .processes()
+        .get(p)
+        .unwrap()
+        .body()
+        .unwrap()
+        .last_poll_dispatch()
+        .unwrap();
+    assert_eq!(dispatch1.poll_kind, PollKind::Ready);
+    assert_eq!(dispatch1.resume_state, 8);
+    assert_eq!(dispatch1.ready_ep_mask, 1u64 << 1);
+
+    // 7. Closed endpoint in wait_ep_mask -> immediate ReadyImmediate (PeerClosed)!
+    let _ = rt.close_endpoint_with(e_closed, &mut cap_reclaimer, Some(&alloc));
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 9,
+                wait_ep_mask: 1u64 << 3,
+                arena_bump_off: 128,
+            }
+        ),
+        Ok(PollParkOutcome::ReadyImmediate {
+            ready_mask: 1u64 << 3
+        })
+    );
+
+    // 8. QA-019 §2: POLL_PARK_SELF_WAKE_MASK (`1u64 << 0`, cooperative `await yield_state()`):
+    //    - Mixed mask `(POLL_PARK_SELF_WAKE_MASK | (1 << ep_slot))` MUST fail fail-closed.
+    //    - Pure `POLL_PARK_SELF_WAKE_MASK` re-enqueues immediately as `Runnable` with `ready_mask == 1`.
+    rt.dispatch_next().unwrap();
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 10,
+                wait_ep_mask: halos_abi::POLL_PARK_SELF_WAKE_MASK | (1u64 << 1),
+                arena_bump_off: 128,
+            }
+        ),
+        Err(IpcError::Cap(CapError::KindMismatch))
+    );
+    assert_eq!(
+        rt.poll_park_atomic(
+            p,
+            ep(1),
+            PollParkRequest {
+                next_state: 10,
+                wait_ep_mask: halos_abi::POLL_PARK_SELF_WAKE_MASK,
+                arena_bump_off: 128,
+            }
+        ),
+        Ok(PollParkOutcome::ReadyImmediate {
+            ready_mask: halos_abi::POLL_PARK_SELF_WAKE_MASK
+        })
+    );
+    assert_eq!(
+        rt.processes().get(p).unwrap().summary_state(),
+        ProcessState::Runnable
+    );
+    rt.dispatch_next().unwrap();
+    let dispatch2 = rt
+        .processes()
+        .get(p)
+        .unwrap()
+        .body()
+        .unwrap()
+        .last_poll_dispatch()
+        .unwrap();
+    assert_eq!(dispatch2.poll_kind, PollKind::Ready);
+    assert_eq!(dispatch2.resume_state, 10);
+    assert_eq!(dispatch2.ready_ep_mask, halos_abi::POLL_PARK_SELF_WAKE_MASK);
+
+    // Cleanup all frames cleanly.
+    let mut mem_rec = PublishedMemReclaimer {
+        mapper: &mut *mapper,
+        alloc: &alloc,
+        reclaimed_spaces: 0,
+    };
+    rt.drain_all_for_teardown_with(&mut KernelReclaimers {
+        cap: &mut cap_reclaimer,
+        mem: &mut mem_rec,
+        frames: Some(&alloc),
+    });
+    assert_eq!(alloc.free_frame_count(), TOTAL_FRAMES);
+}
+
+#[test]
+fn stackless_user_va_ipc_with_active_poll_stack_and_fail_closed_park() {
+    const TOTAL_FRAMES: usize = 48;
+    static BM: [AtomicU64; 1] = [AtomicU64::new(0)];
+    static META: [FrameMeta; TOTAL_FRAMES] =
+        [const { FrameMeta::new(FrameState::Free) }; TOTAL_FRAMES];
+    static HINTS: [AtomicUsize; 1] = [AtomicUsize::new(0)];
+
+    static MAPPER_PS: std::sync::Mutex<SoftwarePageMapper<TOTAL_FRAMES, 32>> =
+        std::sync::Mutex::new(SoftwarePageMapper::new());
+    static RT_PS: std::sync::Mutex<KernelRuntime<ProcessMemory<SoftwarePublishedRoot<32>>, ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+
+    let alloc = make_frame_pool(&BM, &META, &HINTS, TOTAL_FRAMES);
+    let mut mapper_guard = MAPPER_PS.lock().unwrap();
+    let mapper = &mut *mapper_guard;
+    let mut rt = RT_PS.lock().unwrap();
+    let mut cap_reclaimer = CountingReclaimer::default();
+
+    let root_dom = rt
+        .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let e_ch = ep_id(20);
+    let eh_ch = rt.create_endpoint(e_ch, root_dom, ep(1)).unwrap();
+
+    // Allocate 4 physical frames for core 0's active Option B CorePollStack.
+    assert_eq!(CORE_POLL_STACK_PAGES, 4);
+    let owned_ps = [
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+    ];
+    let ps_frames = [
+        owned_ps[0].id(),
+        owned_ps[1].id(),
+        owned_ps[2].id(),
+        owned_ps[3].id(),
+    ];
+    let active_ps = ActivePollStackFrames { frames: ps_frames };
+
+    // Construct a stackless process with Recv on slot 1 and Send on slot 2.
+    let p = pid(1);
+    let mut manifest = stackless_manifest(p, ep(1));
+    let layout = CSpaceLayout::from_validated_slice(&[
+        halos_abi::CSpaceSlotSpec::SELF_HEAP,
+        halos_abi::CSpaceSlotSpec::new(1, halos_abi::ExpectedCapKind::EndpointRecv, 0, 0),
+        halos_abi::CSpaceSlotSpec::new(2, halos_abi::ExpectedCapKind::EndpointSend, 0, 0),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&layout);
+    let init_muts = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e_ch,
+                rights: EpRights::Recv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: e_ch,
+                rights: EpRights::Send,
+            }),
+        },
+    ];
+    rt.create_process_shell(
+        CreateProcessShellSpec {
+            pid: p,
+            epoch: ep(1),
+            domain: root_dom,
+            priority: Priority::DEFAULT,
+            caller: None,
+            initial_mutations: &init_muts,
+        },
+        |spec, _| match spec {
+            CapGrantSpec::MintEndpoint { rights, .. } => Ok(CSpaceSlotEntry::new(
+                root_dom,
+                KernelCap::Endpoint {
+                    ep: eh_ch,
+                    rights: *rights,
+                },
+            )),
+            _ => Err(CapError::InvalidGrantSpec),
+        },
+        &mut cap_reclaimer,
+    )
+    .unwrap();
+
+    let image = [0x90u8; 64];
+    let budget = ResourceBudget {
+        arena_bytes: (2 * FRAME_SIZE) as u64,
+        stack_bytes: 0,
+        max_regions: 8,
+        poll_quota_tsc: 0,
+    };
+    let req = ConstructRequest {
+        pid: p,
+        epoch: ep(1),
+        target_domain: root_dom,
+        grant_domain: root_dom,
+        manifest: &manifest,
+        budget,
+        image_bytes: &image,
+        install_mutations: &[],
+        allow_systemv_amd64: false,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    let empty_cs = CSpace::new();
+    let staged = stage_address_space_standalone(
+        &req,
+        None,
+        (&mut *mapper, &alloc, rt.domains_mut()),
+        (&empty_cs, None),
+    )
+    .unwrap();
+    let published = staged
+        .publish_into_memory(&mut *mapper, &alloc, rt.domains_mut())
+        .unwrap();
+    let exec = published.exec;
+    let arena_cap = published.arena_capacity() as u32;
+    {
+        let mut mem_rec = PublishedMemReclaimer {
+            mapper: &mut *mapper,
+            alloc: &alloc,
+            reclaimed_spaces: 0,
+        };
+        rt.commit_constructed_with(
+            CommitConstructedSpec {
+                pid: p,
+                epoch: ep(1),
+                exec,
+                heap_region: Some(RegionId(1)),
+                arena_capacity: arena_cap,
+                is_rehydrated: false,
+                cspace_layout: Some(layout),
+                caller: None,
+                mutations: &[],
+                mem: published,
+                ctx: (),
+            },
+            |_, _| Err(CapError::InvalidGrantSpec),
+            &mut KernelReclaimers {
+                cap: &mut cap_reclaimer,
+                mem: &mut mem_rec,
+                frames: Some(&alloc),
+            },
+        )
+        .unwrap();
+    }
+    rt.activate_process(p, ep(1), e_ch).unwrap();
+    let (dp, _, _, _) = rt.dispatch_next().unwrap();
+    assert_eq!(dp, p);
+
+    // 1. Stackless EndpointSend reading directly from CorePollStack (straddling
+    //    pages 0 and 1 of CorePollStack) succeeds cleanly when poll_stack is Some!
+    let tx_va = VirtAddr(CORE_POLL_STACK_VA + FRAME_SIZE - 16);
+    let tx_msg = b"HALOS-V06-POLL-STACK-STRADDLE-PAYLOAD!!";
+    mapper
+        .write_frame(ps_frames[0], FRAME_SIZE - 16, &tx_msg[..16])
+        .unwrap();
+    mapper
+        .write_frame(ps_frames[1], 0, &tx_msg[16..])
+        .unwrap();
+
+    // Without poll_stack, CorePollStack VA MUST fail with InvalidVirtualAddress -> InvalidArgument.
+    let err_no_ps = rt
+        .send_user_va_message(
+            p,
+            ep(1),
+            UserVaSendRequest {
+                slot: CapSlot(2),
+                tag: 0xAA,
+                src_va: tx_va,
+                src_len: tx_msg.len(),
+                cap_transfer: None,
+                core: 0,
+            },
+            UserIpcServices {
+                mapper: &mut *mapper,
+                frame_alloc: &alloc,
+                reclaimer: &mut cap_reclaimer,
+                poll_stack: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_no_ps.to_syscall_status(), SyscallStatus::InvalidArgument);
+
+    // With active_ps, EndpointSend succeeds cleanly!
+    let (send_out, _) = rt
+        .send_user_va_message(
+            p,
+            ep(1),
+            UserVaSendRequest {
+                slot: CapSlot(2),
+                tag: 0xAB,
+                src_va: tx_va,
+                src_len: tx_msg.len(),
+                cap_transfer: None,
+                core: 0,
+            },
+            UserIpcServices {
+                mapper: &mut *mapper,
+                frame_alloc: &alloc,
+                reclaimer: &mut cap_reclaimer,
+                poll_stack: Some(&active_ps),
+            },
+        )
+        .unwrap();
+    assert_eq!(send_out, SendOutcome::Enqueued { queued_len: 1 });
+
+    // Guard pages (lower, upper, and straddling top) MUST fail with InvalidArgument!
+    for bad_va in [
+        VirtAddr(CORE_POLL_GUARD_LOWER_VA + 0x100),
+        VirtAddr(CORE_POLL_STACK_TOP_VA),
+        VirtAddr(CORE_POLL_STACK_TOP_VA - 4),
+    ] {
+        let err_send = rt
+            .send_user_va_message(
+                p,
+                ep(1),
+                UserVaSendRequest {
+                    slot: CapSlot(2),
+                    tag: 0xAD,
+                    src_va: bad_va,
+                    src_len: 16,
+                    cap_transfer: None,
+                    core: 0,
+                },
+                UserIpcServices {
+                    mapper: &mut *mapper,
+                    frame_alloc: &alloc,
+                    reclaimer: &mut cap_reclaimer,
+                    poll_stack: Some(&active_ps),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_send.to_syscall_status(), SyscallStatus::InvalidArgument);
+    }
+
+    // 2. Stackless RecvMode::NonBlocking EndpointRecv into CorePollStack succeeds!
+    let rx_va = VirtAddr(CORE_POLL_STACK_VA + 2 * FRAME_SIZE + 64);
+    let meta_va = VirtAddr(CORE_POLL_STACK_VA + 3 * FRAME_SIZE + 128);
+    let UserRecvOutcome::Delivered(meta) = rt
+        .park_on_recv_user_va(
+            p,
+            ep(1),
+            UserVaRecvRequest {
+                slot: CapSlot(1),
+                mode: RecvMode::NonBlocking,
+                dst_va: rx_va,
+                dst_cap: 128,
+                meta_va,
+            },
+            UserIpcServices {
+                mapper: &mut *mapper,
+                frame_alloc: &alloc,
+                reclaimer: &mut cap_reclaimer,
+                poll_stack: Some(&active_ps),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Delivered into CorePollStack");
+    };
+    assert_eq!(meta.tag, 0xAB);
+    assert_eq!(meta.len as usize, tx_msg.len());
+    let mut got_payload = [0u8; 64];
+    mapper
+        .read_frame(ps_frames[2], 64, &mut got_payload[..tx_msg.len()])
+        .unwrap();
+    assert_eq!(&got_payload[..tx_msg.len()], tx_msg);
+    let mut got_meta_wire = [0u8; RECV_META_WIRE_SIZE];
+    mapper
+        .read_frame(ps_frames[3], 128, &mut got_meta_wire)
+        .unwrap();
+    let (decoded_meta, _) = RecvMeta::decode_from_slice(&got_meta_wire).unwrap();
+    assert_eq!(decoded_meta.tag, 0xAB);
+    assert_eq!(decoded_meta.len as usize, tx_msg.len());
+
+    // Guard page on recv dst_va or meta_va fails with InvalidArgument.
+    let err_rx_guard = rt
+        .park_on_recv_user_va(
+            p,
+            ep(1),
+            UserVaRecvRequest {
+                slot: CapSlot(1),
+                mode: RecvMode::NonBlocking,
+                dst_va: VirtAddr(CORE_POLL_GUARD_LOWER_VA + 8),
+                dst_cap: 16,
+                meta_va,
+            },
+            UserIpcServices {
+                mapper: &mut *mapper,
+                frame_alloc: &alloc,
+                reclaimer: &mut cap_reclaimer,
+                poll_stack: Some(&active_ps),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        err_rx_guard.to_syscall_status(),
+        SyscallStatus::InvalidArgument
+    );
+
+    // 3. Blocking EndpointRecv with a buffer inside CorePollStack MUST fail closed
+    //    via try_into_parked() -> MemError::CorePollStackCannotPark -> InvalidArgument!
+    let err_block_dst = rt
+        .park_on_recv_user_va(
+            p,
+            ep(1),
+            UserVaRecvRequest {
+                slot: CapSlot(1),
+                mode: RecvMode::Blocking,
+                dst_va: rx_va,
+                dst_cap: 128,
+                meta_va,
+            },
+            UserIpcServices {
+                mapper: &mut *mapper,
+                frame_alloc: &alloc,
+                reclaimer: &mut cap_reclaimer,
+                poll_stack: Some(&active_ps),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err_block_dst, IpcError::Mem(MemError::CorePollStackCannotPark));
+    assert_eq!(
+        err_block_dst.to_syscall_status(),
+        SyscallStatus::InvalidArgument
+    );
+    assert_eq!(rt.verify_invariants(), Ok(()));
+
+    // Teardown all process + poll-stack frames cleanly.
+    let mut mem_rec = PublishedMemReclaimer {
+        mapper: &mut *mapper,
+        alloc: &alloc,
+        reclaimed_spaces: 0,
+    };
+    rt.drain_all_for_teardown_with(&mut KernelReclaimers {
+        cap: &mut cap_reclaimer,
+        mem: &mut mem_rec,
+        frames: Some(&alloc),
+    });
+    for f in owned_ps {
+        alloc.free_frame(f, FrameState::UserRam);
+    }
+    assert_eq!(alloc.free_frame_count(), TOTAL_FRAMES);
 }

@@ -13,11 +13,14 @@
 use halos_abi::privileged::{
     ActivateProcess, BerthCommand, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess,
     ImageParsed, KernelCommand, ManifestBuf, ParseError, ParseFailed, ParseImage,
+    RebindCapabilitiesCmd,
 };
 use halos_abi::{
-    CapSlot, DomainId, EdgeKind, EndpointId, Epoch, FaultKind, GroupId, KernelEvent,
-    LifecycleState, LinkProcesses, MAX_SLOT_MUTATIONS, MonitorProcess, ProcessId, ProposeRestart,
-    ProposeTeardown, ResourceBudget, SlotMutation, TopologyRequest,
+    CAP_SLOT_HEAP, CapSlot, DomainId, EdgeKind, EndpointId, Epoch, FaultKind, GroupId, KernelEvent,
+    LifecycleState, LinkProcesses, LogicActionReply, LogicVmStatus, MAX_CSPACE_SLOTS,
+    MAX_GROUP_MEMBERS, MAX_REBIND_MUTATIONS, MAX_SLOT_MUTATIONS, MAX_TOPOLOGY_ACTIONS, ModuleId,
+    MonitorProcess, PlacementHint, PolicyEvent, PolicyEventKind, ProcessId, ResourceBudget,
+    RestartMode, SlotMutation, SlotOp, TopologyAction, TopologyRequest,
 };
 
 use crate::topology::{InvariantViolation, Topology, TopologyError};
@@ -46,6 +49,12 @@ pub enum CoreError {
         max: usize,
     },
     PidSpaceExhausted,
+    /// Sentinel-Logic reported non-`Ok` VM status; entire batch discarded (`SENTINEL-SPEC §4.2`).
+    LogicVmFailed(LogicVmStatus),
+    /// `TopologyAction::RebindSlots` attempted to mutate immutable `CapSlot(0)` (`HEAP`).
+    ImmutableHeapSlot,
+    /// Malformed [`halos_abi::TopologyActionBatch`] count or missing inline action entry.
+    InvalidActionBatch,
 }
 
 impl From<TopologyError> for CoreError {
@@ -116,26 +125,176 @@ pub enum CoreFactEvent {
 }
 
 /// Concrete outcome produced by [`CoreController::handle_topology_request`].
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum CoreAction {
     /// Pure topology update committed; no kernel lifecycle command required.
     TopologyUpdated(CoreFactEvent),
-    /// Approved restart: tear down the crashed generation and reserve the fresh-epoch shell.
+}
+
+/// Stack-lean committed action produced by [`CoreController::validate_and_apply_action_batch`].
+///
+/// Carries only the exact fields needed to construct the Ring-0 syscall commands
+/// (`DestroyProcess`, `CreateProcessCmd`, `RebindCapabilitiesCmd`) without
+/// embedding `MAX_TOPOLOGY_ACTIONS` copies of 5 KiB `ConstructAddressSpaceCmd`
+/// variants on the stack.
+#[allow(clippy::large_enum_variant)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum AppliedAction {
     RestartProcess {
         pid: ProcessId,
         old_epoch: Epoch,
         new_epoch: Epoch,
-        destroy_old: KernelCommand,
-        create_new: KernelCommand,
+        domain: DomainId,
+        priority: u8,
+        mode: RestartMode,
+        reason_hint: u32,
     },
-    /// Approved teardown: destroy the process and reclaim all regions in bulk.
     TeardownProcess {
         pid: ProcessId,
         epoch: Epoch,
-        destroy: KernelCommand,
+        reason_hint: u32,
+    },
+    StartProgram {
+        pid: ProcessId,
+        epoch: Epoch,
+        module_id: ModuleId,
+        domain_id: DomainId,
+        group_id: Option<GroupId>,
+        budget: ResourceBudget,
+        placement: PlacementHint,
+    },
+    RebindSlots {
+        pid: ProcessId,
+        epoch: Epoch,
+        mutation_count: u32,
+        mutations: [SlotMutation; MAX_REBIND_MUTATIONS],
     },
 }
+
+impl AppliedAction {
+    /// Build the [`DestroyProcess`] kernel command for `RestartProcess` or `TeardownProcess`.
+    pub const fn destroy_cmd(&self) -> Option<DestroyProcess> {
+        match *self {
+            Self::RestartProcess { pid, old_epoch, .. } => Some(DestroyProcess {
+                pid,
+                epoch: old_epoch,
+            }),
+            Self::TeardownProcess { pid, epoch, .. } => Some(DestroyProcess { pid, epoch }),
+            _ => None,
+        }
+    }
+
+    /// Build the [`CreateProcessCmd`] kernel command for `RestartProcess` or `StartProgram`.
+    pub const fn create_cmd(&self) -> Option<CreateProcessCmd> {
+        match *self {
+            Self::RestartProcess {
+                pid,
+                new_epoch,
+                domain,
+                priority,
+                ..
+            } => Some(CreateProcessCmd::new(pid, new_epoch, domain, priority)),
+            Self::StartProgram {
+                pid,
+                epoch,
+                domain_id,
+                ..
+            } => Some(CreateProcessCmd::new(pid, epoch, domain_id, 0)),
+            _ => None,
+        }
+    }
+
+    /// Build the [`RebindCapabilitiesCmd`] kernel command for `RebindSlots`.
+    pub fn rebind_cmd(&self) -> Option<RebindCapabilitiesCmd> {
+        match *self {
+            Self::RebindSlots {
+                pid,
+                epoch,
+                mutation_count,
+                mutations,
+            } => {
+                let mut cmd = RebindCapabilitiesCmd::new(pid, epoch);
+                let n = (mutation_count as usize).min(MAX_REBIND_MUTATIONS);
+                for &m in &mutations[..n] {
+                    let _ = cmd.push_mutation(m);
+                }
+                Some(cmd)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Atomic committed batch of [`AppliedAction`]s produced by
+/// [`CoreController::validate_and_apply_action_batch`].
+#[derive(Copy, Clone, Debug)]
+pub struct AppliedActionBatch {
+    pub count: usize,
+    pub actions: [Option<AppliedAction>; MAX_TOPOLOGY_ACTIONS],
+}
+
+impl AppliedActionBatch {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            actions: [None; MAX_TOPOLOGY_ACTIONS],
+        }
+    }
+
+    #[inline]
+    pub fn actions(&self) -> &[Option<AppliedAction>] {
+        let n = self.count.min(MAX_TOPOLOGY_ACTIONS);
+        &self.actions[..n]
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.actions.fill(None);
+        self.count = 0;
+    }
+}
+
+/// Bounded undo entry for stack-lean transactional rollback of
+/// [`CoreController::validate_and_apply_action_batch`] (zero `Topology` clone;
+/// `< 512 B` total undo log on Ring-3's 16 KiB stack).
+#[derive(Copy, Clone, Debug)]
+enum BatchUndoEntry {
+    Noop,
+    RestoreNode {
+        pid: ProcessId,
+        prev_state: LifecycleState,
+        prev_epoch: Epoch,
+    },
+    RemoveCreatedNode {
+        pid: ProcessId,
+    },
+}
+
+const _: () = {
+    assert!(
+        core::mem::size_of::<[BatchUndoEntry; MAX_TOPOLOGY_ACTIONS]>() <= 512,
+        "action-batch undo log must stay <= 512 B on Ring-3 stack"
+    );
+};
+
+impl PartialEq for AppliedActionBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.actions() == other.actions()
+    }
+}
+
+impl Eq for AppliedActionBatch {}
 
 /// Sentinel-Core privileged chokepoint controller.
 #[derive(Clone, Debug)]
@@ -588,9 +747,285 @@ impl CoreController {
         }
     }
 
-    /// Validate and execute a Sentinel-Logic [`TopologyRequest`] proposal.
+    /// Build a fact-only v0.6.0 [`PolicyEvent`] for `pid`, populating ordered
+    /// `group_members` directly from [`Topology`] so `sentinel-logic` can
+    /// implement `one_for_all` / `rest_for_one` with zero `pid + 1` arithmetic
+    /// (`SENTINEL-SPEC §4.2`, `ARCH-QA-LOG QA-019 §3`).
+    pub fn build_policy_event(
+        &self,
+        kind: PolicyEventKind,
+        pid: ProcessId,
+        reason_code: u32,
+        timestamp_tsc: u64,
+    ) -> Result<PolicyEvent, CoreError> {
+        let node = *self
+            .topology
+            .get_node(pid)
+            .ok_or(TopologyError::NodeNotFound(pid))?;
+        let mut ev = PolicyEvent::new(
+            kind,
+            node.pid,
+            node.epoch,
+            node.domain,
+            node.group,
+            reason_code,
+            timestamp_tsc,
+        );
+        if let Some(gid) = node.group
+            && let Some(group) = self.topology.get_group(gid)
+        {
+            let mut members = [node.pid; MAX_GROUP_MEMBERS];
+            let mut count = 0usize;
+            for maybe_pid in group.members() {
+                if let Some(member_pid) = *maybe_pid
+                    && count < MAX_GROUP_MEMBERS
+                {
+                    members[count] = member_pid;
+                    count += 1;
+                }
+            }
+            ev = ev
+                .with_group_members(&members[..count])
+                .map_err(|_| CoreError::InvalidActionBatch)?;
+        }
+        Ok(ev)
+    }
+
+    /// Atomically validate and apply a Sentinel-Logic [`LogicActionReply`] in place
+    /// using a bounded `<= 512 B` undo log and writing committed actions directly
+    /// into `out` (`SENTINEL-SPEC §4.2`, `QA-019 §3`).
     ///
-    /// On any invariant or lifecycle rejection, returns `Err(CoreError)` with zero
+    /// - Keeps stack usage `< 2 KiB` total (eliminating the `~16.9 KiB` `Topology`
+    ///   clone and `~5 KiB` by-value `AppliedActionBatch` return for Ring-3's
+    ///   16 KiB stack).
+    /// - If `reply.vm_status != LogicVmStatus::Ok`, discards `reply.batch` in full,
+    ///   clears `out`, and returns `Err(CoreError::LogicVmFailed(reply.vm_status))`.
+    /// - If ANY action in `reply.batch` violates topology, lifecycle, or
+    ///   `RebindSlots` invariants, rolls back all prior actions in reverse order
+    ///   with zero net mutation to `self.topology` or `self.next_pid`, and clears `out`.
+    #[inline(never)]
+    pub fn validate_and_apply_action_batch(
+        &mut self,
+        reply: &LogicActionReply,
+        out: &mut AppliedActionBatch,
+    ) -> Result<(), CoreError> {
+        out.clear();
+        if reply.vm_status != LogicVmStatus::Ok {
+            return Err(CoreError::LogicVmFailed(reply.vm_status));
+        }
+        let action_count = reply.batch.action_count as usize;
+        if action_count > MAX_TOPOLOGY_ACTIONS {
+            return Err(CoreError::InvalidActionBatch);
+        }
+
+        let saved_next_pid = self.next_pid;
+        let mut undo = [BatchUndoEntry::Noop; MAX_TOPOLOGY_ACTIONS];
+        let mut undo_len = 0usize;
+        let mut lifecycle_targets = [None::<ProcessId>; MAX_TOPOLOGY_ACTIONS];
+        let mut lifecycle_target_count = 0usize;
+
+        let apply_res: Result<(), CoreError> = (|| {
+            for idx in 0..action_count {
+                let action = reply.batch.actions[idx].ok_or(CoreError::InvalidActionBatch)?;
+                let applied_action = match action {
+                    TopologyAction::RestartProcess {
+                        target,
+                        mode,
+                        reason_hint,
+                    } => {
+                        if lifecycle_targets[..lifecycle_target_count].contains(&Some(target)) {
+                            return Err(CoreError::InvalidActionBatch);
+                        }
+                        lifecycle_targets[lifecycle_target_count] = Some(target);
+                        lifecycle_target_count += 1;
+                        let node = *self
+                            .topology
+                            .get_node(target)
+                            .ok_or(TopologyError::NodeNotFound(target))?;
+                        let old_epoch = node.epoch;
+                        let prev_state = node.state;
+                        // Record undo BEFORE mutating so even a failure on the
+                        // second transition (`Crashed -> Restarting`) restores
+                        // the exact prior `(state, epoch)`.
+                        undo[undo_len] = BatchUndoEntry::RestoreNode {
+                            pid: target,
+                            prev_state,
+                            prev_epoch: old_epoch,
+                        };
+                        undo_len += 1;
+                        // For `one_for_all` / `rest_for_one` sibling restarts, a live `Running` or
+                        // `Active` peer transitions cleanly `Running|Active -> Crashed -> Restarting`
+                        // before its `DestroyProcess(old_epoch)` + `CreateProcess(new_epoch)` commands.
+                        if matches!(prev_state, LifecycleState::Running | LifecycleState::Active) {
+                            self.topology
+                                .transition_state(target, LifecycleState::Crashed)?;
+                        }
+                        let new_epoch = self
+                            .topology
+                            .transition_state(target, LifecycleState::Restarting)?;
+                        AppliedAction::RestartProcess {
+                            pid: target,
+                            old_epoch,
+                            new_epoch,
+                            domain: node.domain,
+                            priority: node.priority,
+                            mode,
+                            reason_hint,
+                        }
+                    }
+                    TopologyAction::TeardownProcess {
+                        target,
+                        reason_hint,
+                    } => {
+                        if lifecycle_targets[..lifecycle_target_count].contains(&Some(target)) {
+                            return Err(CoreError::InvalidActionBatch);
+                        }
+                        lifecycle_targets[lifecycle_target_count] = Some(target);
+                        lifecycle_target_count += 1;
+                        let node = *self
+                            .topology
+                            .get_node(target)
+                            .ok_or(TopologyError::NodeNotFound(target))?;
+                        let epoch = node.epoch;
+                        let prev_state = node.state;
+                        self.topology
+                            .transition_state(target, LifecycleState::Dead)?;
+                        undo[undo_len] = BatchUndoEntry::RestoreNode {
+                            pid: target,
+                            prev_state,
+                            prev_epoch: epoch,
+                        };
+                        undo_len += 1;
+                        AppliedAction::TeardownProcess {
+                            pid: target,
+                            epoch,
+                            reason_hint,
+                        }
+                    }
+                    TopologyAction::StartProgram {
+                        module_id,
+                        domain_id,
+                        group_id,
+                        budget,
+                        placement,
+                    } => {
+                        let next_after = self
+                            .next_pid
+                            .checked_add(1)
+                            .ok_or(CoreError::PidSpaceExhausted)?;
+                        let pid =
+                            ProcessId::new(self.next_pid).ok_or(CoreError::PidSpaceExhausted)?;
+                        let epoch = Epoch::INITIAL;
+                        self.topology
+                            .create_node_with_priority(pid, epoch, domain_id, budget, None, 0)?;
+                        // Record undo immediately after node creation so a
+                        // failing `add_to_group` removes the created node cleanly.
+                        undo[undo_len] = BatchUndoEntry::RemoveCreatedNode { pid };
+                        undo_len += 1;
+                        if let Some(gid) = group_id {
+                            self.topology.add_to_group(pid, gid)?;
+                        }
+                        self.next_pid = next_after;
+                        AppliedAction::StartProgram {
+                            pid,
+                            epoch,
+                            module_id,
+                            domain_id,
+                            group_id,
+                            budget,
+                            placement,
+                        }
+                    }
+                    TopologyAction::RebindSlots {
+                        target,
+                        mutation_count,
+                        mutations,
+                    } => {
+                        let node = *self
+                            .topology
+                            .get_node(target)
+                            .ok_or(TopologyError::NodeNotFound(target))?;
+                        if !matches!(
+                            node.state,
+                            LifecycleState::Constructed
+                                | LifecycleState::Active
+                                | LifecycleState::Running
+                        ) {
+                            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                                from: node.state,
+                                to: node.state,
+                            }));
+                        }
+                        let mcount = mutation_count as usize;
+                        if mcount == 0 {
+                            return Err(CoreError::InvalidActionBatch);
+                        }
+                        if mcount > MAX_REBIND_MUTATIONS {
+                            return Err(CoreError::TooManyMutations {
+                                count: mcount,
+                                max: MAX_REBIND_MUTATIONS,
+                            });
+                        }
+                        let mut seen_slots = 0u64;
+                        for &m in &mutations[..mcount] {
+                            if m.target_slot == CAP_SLOT_HEAP {
+                                return Err(CoreError::ImmutableHeapSlot);
+                            }
+                            if m.target_slot.0 >= MAX_CSPACE_SLOTS as u32 {
+                                return Err(CoreError::InvalidActionBatch);
+                            }
+                            if matches!(m.op, SlotOp::Keep) {
+                                return Err(CoreError::InvalidActionBatch);
+                            }
+                            let bit = 1u64 << m.target_slot.0;
+                            if (seen_slots & bit) != 0 {
+                                return Err(CoreError::InvalidActionBatch);
+                            }
+                            seen_slots |= bit;
+                        }
+                        AppliedAction::RebindSlots {
+                            pid: target,
+                            epoch: node.epoch,
+                            mutation_count,
+                            mutations,
+                        }
+                    }
+                };
+                out.actions[idx] = Some(applied_action);
+                out.count += 1;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_res {
+            for entry in undo[..undo_len].iter().rev() {
+                match *entry {
+                    BatchUndoEntry::Noop => {}
+                    BatchUndoEntry::RestoreNode {
+                        pid,
+                        prev_state,
+                        prev_epoch,
+                    } => {
+                        self.topology
+                            .restore_node_state_and_epoch(pid, prev_state, prev_epoch);
+                    }
+                    BatchUndoEntry::RemoveCreatedNode { pid } => {
+                        let _ = self.topology.destroy_node(pid);
+                    }
+                }
+            }
+            self.next_pid = saved_next_pid;
+            out.clear();
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    /// Validate and execute a structural [`TopologyRequest`] (`LinkProcesses`,
+    /// `MonitorProcess`, `DefineRestartScope`).
+    ///
+    /// On any invariant rejection, returns `Err(CoreError)` with zero
     /// topology mutation.
     pub fn handle_topology_request(
         &mut self,
@@ -627,54 +1062,6 @@ impl CoreController {
                         member_count: group.member_count,
                     },
                 ))
-            }
-            TopologyRequest::ProposeRestart(ProposeRestart {
-                target,
-                reason_hint: _,
-            }) => {
-                let node = *self
-                    .topology
-                    .get_node(*target)
-                    .ok_or(TopologyError::NodeNotFound(*target))?;
-                let old_epoch = node.epoch;
-                let new_epoch = self
-                    .topology
-                    .transition_state(*target, LifecycleState::Restarting)?;
-                Ok(CoreAction::RestartProcess {
-                    pid: *target,
-                    old_epoch,
-                    new_epoch,
-                    destroy_old: KernelCommand::DestroyProcess(DestroyProcess {
-                        pid: *target,
-                        epoch: old_epoch,
-                    }),
-                    create_new: KernelCommand::CreateProcess(CreateProcessCmd::new(
-                        *target,
-                        new_epoch,
-                        node.domain,
-                        node.priority,
-                    )),
-                })
-            }
-            TopologyRequest::ProposeTeardown(ProposeTeardown {
-                target,
-                reason_hint: _,
-            }) => {
-                let node = *self
-                    .topology
-                    .get_node(*target)
-                    .ok_or(TopologyError::NodeNotFound(*target))?;
-                let epoch = node.epoch;
-                self.topology
-                    .transition_state(*target, LifecycleState::Dead)?;
-                Ok(CoreAction::TeardownProcess {
-                    pid: *target,
-                    epoch,
-                    destroy: KernelCommand::DestroyProcess(DestroyProcess {
-                        pid: *target,
-                        epoch,
-                    }),
-                })
             }
         }
     }

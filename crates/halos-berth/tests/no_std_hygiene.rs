@@ -15,8 +15,8 @@ use halos_abi::privileged::{
 use halos_abi::types::{ELFOSABI_SYSV, Epoch, ProcessId};
 use halos_abi::wire::WireCodec;
 use halos_berth::{
-    DEFAULT_STACK_SIZE, USER_VA_LIMIT, decode_perms, parse_elf64, parse_elf64_into,
-    parse_image_to_wire, synthesized_regions,
+    DEFAULT_STACK_PAGES, DEFAULT_STACK_SIZE, USER_VA_LIMIT, decode_perms, parse_elf64,
+    parse_elf64_into, parse_image_to_wire, synthesized_regions,
 };
 
 /// Build a tiny valid ELF64 image entirely on the stack (zero `std`, zero `alloc`).
@@ -61,14 +61,17 @@ fn no_std_parse_and_wire_roundtrip() {
     assert_eq!(USER_VA_LIMIT, 0x0000_7F80_0000_0000);
     assert_eq!(decode_perms(0x5), Ok(SegmentPerms::ReadExecute));
     assert_eq!(decode_perms(0x7), Err(ParseError::MalformedSegments));
-    assert_eq!(synthesized_regions(ProgramAbi::SystemVAmd64, false), 3);
+    assert_eq!(
+        synthesized_regions(ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES), false),
+        3
+    );
 
     let img = build_minimal_stack_elf();
     let pid = ProcessId::new(9).unwrap();
     let epoch = Epoch::new(2).unwrap();
 
     let manifest = parse_elf64(pid, epoch, &img).expect("no_std parse_elf64");
-    assert_eq!(manifest.abi, ProgramAbi::SystemVAmd64);
+    assert_eq!(manifest.abi, ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES));
     assert_eq!(manifest.entry_point, 0x0040_1000);
     assert_eq!(manifest.load_bias, 0);
     assert_eq!(manifest.segment_count, 1);
@@ -78,7 +81,7 @@ fn no_std_parse_and_wire_roundtrip() {
     let mut reused = ManifestBuf::new(
         ProcessId::new(99).unwrap(),
         Epoch::new(99).unwrap(),
-        ProgramAbi::SystemVAmd64,
+        ProgramAbi::systemv_amd64(DEFAULT_STACK_PAGES),
         0xDEAD,
     );
     reused.push_segment(Segment::EMPTY).unwrap();

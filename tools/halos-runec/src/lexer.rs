@@ -1,4 +1,4 @@
-//! Lexer for the HALOS v0.5.0 `.rn` source subset.
+//! Lexer for the HALOS v0.6.0 `.rn` language surface (`SENTINELPROC-CONTRACT §3`).
 
 /// Source location span for diagnostics.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -11,8 +11,11 @@ pub struct Span {
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum TokenKind {
     // Keywords
+    Pub,
     Const,
     State,
+    Cspace,
+    Slot,
     Fn,
     Async,
     Await,
@@ -21,48 +24,54 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Match,
     Return,
     True,
     False,
 
-    // Identifiers & integer literals (raw u64 magnitude + hex radix flag so
-    // `0xFFFF_FFFF_FFFF_FFFF` and `-9223372036854775808` (`i64::MIN`) parse cleanly).
+    // Identifiers & integer literals
     Ident(String),
     Int { value: u64, is_hex: bool },
 
     // Punctuation & delimiters
-    Hash,      // #
-    LParen,    // (
-    RParen,    // )
-    LBrace,    // {
-    RBrace,    // }
-    LBracket,  // [
-    RBracket,  // ]
-    Comma,     // ,
-    Semi,      // ;
-    Colon,     // :
-    ColonColon,// ::
-    Dot,       // .
-    Arrow,     // ->
+    Hash,       // #
+    LParen,     // (
+    RParen,     // )
+    LBrace,     // {
+    RBrace,     // }
+    LBracket,   // [
+    RBracket,   // ]
+    Comma,      // ,
+    Semi,       // ;
+    Colon,      // :
+    ColonColon, // ::
+    Dot,        // .
+    Arrow,      // ->
+    FatArrow,   // =>
 
     // Operators
-    Plus,      // +
-    Minus,     // -
-    Star,      // *
-    Slash,     // /
-    Percent,   // %
-    Bang,      // !
-    Eq,        // =
-    PlusEq,    // +=
-    MinusEq,   // -=
-    EqEq,      // ==
-    BangEq,    // !=
-    Lt,        // <
-    LtEq,      // <=
-    Gt,        // >
-    GtEq,      // >=
-    AndAnd,    // &&
-    OrOr,      // ||
+    Plus,    // +
+    Minus,   // -
+    Star,    // *
+    Slash,   // /
+    Percent, // %
+    Bang,    // !
+    Amp,     // &
+    Pipe,    // |
+    Caret,   // ^
+    Shl,     // <<
+    Shr,     // >>
+    Eq,      // =
+    PlusEq,  // +=
+    MinusEq, // -=
+    EqEq,    // ==
+    BangEq,  // !=
+    Lt,      // <
+    LtEq,    // <=
+    Gt,      // >
+    GtEq,    // >=
+    AndAnd,  // &&
+    OrOr,    // ||
 
     Eof,
 }
@@ -91,7 +100,6 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
 
     while i < bytes.len() {
         let b = bytes[i];
-        // Skip whitespace.
         if b.is_ascii_whitespace() {
             if b == b'\n' {
                 line += 1;
@@ -152,6 +160,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             let tok = match &two {
                 b"::" => Some(TokenKind::ColonColon),
                 b"->" => Some(TokenKind::Arrow),
+                b"=>" => Some(TokenKind::FatArrow),
                 b"+=" => Some(TokenKind::PlusEq),
                 b"-=" => Some(TokenKind::MinusEq),
                 b"==" => Some(TokenKind::EqEq),
@@ -160,6 +169,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 b">=" => Some(TokenKind::GtEq),
                 b"&&" => Some(TokenKind::AndAnd),
                 b"||" => Some(TokenKind::OrOr),
+                b"<<" => Some(TokenKind::Shl),
+                b">>" => Some(TokenKind::Shr),
                 _ => None,
             };
             if let Some(kind) = tok {
@@ -189,6 +200,9 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             b'/' => Some(TokenKind::Slash),
             b'%' => Some(TokenKind::Percent),
             b'!' => Some(TokenKind::Bang),
+            b'&' => Some(TokenKind::Amp),
+            b'|' => Some(TokenKind::Pipe),
+            b'^' => Some(TokenKind::Caret),
             b'=' => Some(TokenKind::Eq),
             b'<' => Some(TokenKind::Lt),
             b'>' => Some(TokenKind::Gt),
@@ -219,7 +233,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                         message: "empty hexadecimal integer literal".into(),
                     });
                 }
-                if raw.len() > 16 {
+                let trimmed = raw.trim_start_matches('0');
+                if trimmed.len() > 16 {
                     return Err(LexError {
                         span,
                         message: format!("hexadecimal literal `0x{raw}` exceeds 64 bits"),
@@ -266,8 +281,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
             }
             let ident = &src[start..i];
             let kind = match ident {
+                "pub" => TokenKind::Pub,
                 "const" => TokenKind::Const,
                 "state" => TokenKind::State,
+                "cspace" => TokenKind::Cspace,
+                "slot" => TokenKind::Slot,
                 "fn" => TokenKind::Fn,
                 "async" => TokenKind::Async,
                 "await" => TokenKind::Await,
@@ -276,6 +294,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "match" => TokenKind::Match,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,

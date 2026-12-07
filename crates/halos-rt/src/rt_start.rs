@@ -39,29 +39,95 @@ macro_rules! halos_entry_stackful {
     };
 }
 
-/// Emit the naked x86_64 `_start` entry shim for a `HalosNative` stackless Ring-3 binary.
+/// Emit the `.note.halos` v2 (`HalosAbiNoteV2`) descriptor and naked x86_64
+/// `_start` poll-entry shim for a `HalosNative + Stackless` Ring-3 binary
+/// (`EXEC-MODEL-SPEC v0.6.0 §4.1–§4.2`, `ARCH-QA-LOG QA-018 §1–§2`).
 ///
-/// Preserves `rdi = *const StartRecord` and `rsi = *mut FrameHeader`, enforces
-/// 16-byte stack alignment, and calls
-/// `$main: extern "C" fn(*const StartRecord, *mut FrameHeader) -> !`.
+/// Enforces at compile time:
+/// - `$state_ty: PodContinuation` (`#[derive(PodContinuation)]`, zero implicit padding)
+/// - `1 <= size_of::<$state_ty>() <= MAX_FRAME_BYTES` and `size_of::<$state_ty>() % 8 == 0`
+/// - `$poll_step: fn(&StartContext, &mut $state_ty, PollInput) -> PollDisposition`
+///
+/// Ring 0 enters `_start` on `CorePollStack` with:
+/// - `RDI = *const StartRecord`
+/// - `RSI = *mut u8` (`frame_va`, validated via `validate_bytes` before `&mut $state_ty`)
+/// - `RDX = ((PollKind as u64) << 32) | (resume_state as u64)`
+/// - `R8  = ready_ep_mask`
 #[macro_export]
-macro_rules! halos_entry_native {
-    ($main:path) => {
-        const _: extern "C" fn(*const $crate::StartRecord, *mut $crate::FrameHeader) -> ! = $main;
+macro_rules! halos_entry_stackless {
+    ($state_ty:ty, $poll_step:path) => {
+        $crate::halos_entry_stackless!(
+            $crate::RuntimeSubstrate::HalosNative,
+            $state_ty,
+            $poll_step
+        );
+    };
+    ($substrate:expr, $state_ty:ty, $poll_step:path) => {
+        const _: () = {
+            const fn __assert_pod_continuation<T: $crate::PodContinuation>() {}
+            __assert_pod_continuation::<$state_ty>();
+            assert!(
+                ::core::mem::size_of::<$state_ty>() > 0
+                    && ::core::mem::size_of::<$state_ty>() <= $crate::MAX_FRAME_BYTES
+                    && ::core::mem::size_of::<$state_ty>() % 8 == 0,
+                "Stackless PodContinuation frame must be 1..=4096 bytes and 8-byte aligned in size"
+            );
+        };
+
+        const _: $crate::PollStepFn<$state_ty> = $poll_step;
+
+        #[used]
+        #[unsafe(link_section = ".note.halos")]
+        static __HALOS_ABI_NOTE_V2: $crate::note::HalosAbiNoteV2 =
+            $crate::note::HalosAbiNoteV2::from_program_abi($crate::ProgramAbi {
+                substrate: $substrate,
+                flavour: $crate::ExecFlavour::Stackless {
+                    frame_bytes: ::core::mem::size_of::<$state_ty>() as u32,
+                    initial_state: <$state_ty as $crate::PodContinuation>::INITIAL_STATE,
+                    schema_hash: <$state_ty as $crate::PodContinuation>::SCHEMA_HASH,
+                },
+            });
+
+        static __HALOS_EPOCH_RUNTIME: $crate::EpochRuntime = $crate::EpochRuntime::new();
+
+        extern "C" fn __halos_poll_entry(
+            start_record: *const $crate::StartRecord,
+            frame_ptr: *mut u8,
+            packed_rdx: u64,
+            ready_ep_mask: u64,
+        ) -> ! {
+            // SAFETY: Entered exclusively by Ring 0 on `CorePollStack` with
+            // valid `StartRecord`, `frame_ptr`, and register arguments.
+            // `dispatch_ring3` checks `validate_bytes` before forming `&mut $state_ty`.
+            match unsafe {
+                __HALOS_EPOCH_RUNTIME.dispatch_ring3::<$state_ty>(
+                    start_record,
+                    frame_ptr,
+                    packed_rdx,
+                    ready_ep_mask,
+                    $poll_step,
+                )
+            } {
+                ::core::result::Result::Ok((disp, arena_bump_off)) => {
+                    $crate::finish_stackless_poll(disp, arena_bump_off)
+                }
+                ::core::result::Result::Err(_) => $crate::trap_invalid_poll(),
+            }
+        }
 
         /// # Safety
-        /// Must only be entered as the ELF64 process entry point by the HALOS
-        /// kernel constructor with valid `StartRecord` (`rdi`), `FrameHeader`
-        /// (`rsi`), and guard-bounded transient poll stack (`rsp`).
+        /// Must only be entered as the ELF64 stackless poll entry point by the
+        /// HALOS Ring-0 dispatcher on `CorePollStack`.
         #[unsafe(naked)]
         #[unsafe(no_mangle)]
         #[unsafe(link_section = ".text.start")]
         pub unsafe extern "C" fn _start() -> ! {
-            core::arch::naked_asm!(
+            ::core::arch::naked_asm!(
+                "mov rcx, r8",
                 "and rsp, -16",
-                "call {main}",
+                "call {entry}",
                 "ud2",
-                main = sym $main,
+                entry = sym __halos_poll_entry,
             );
         }
     };

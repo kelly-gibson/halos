@@ -1,48 +1,49 @@
-//! HALOS v0.5.0 Clean-Room Deterministic Rune VM (`halos-rune-vm`).
+//! HALOS v0.6.0 Clean-Room Transactional Deterministic Rune VM (`halos-rune-vm`).
 //!
-//! Implements the RFD-03 C-2 clean-room minimal native VM fallback per
-//! `EXEC-MODEL-SPEC v0.5.0 §5.1` and `SENTINEL-SPEC v0.5.0 §4.2, §4.4`:
-//! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`.
-//! - Zero external crates (depends solely on `halos-abi` and `halos-hash`).
-//! - Canonical little-endian BLAKE3-verified `HRNEUNIT` binary format (`unit`).
-//! - Fixed-width 8-byte deterministic stack/register bytecode ISA (`bytecode`).
-//! - Strictly fuel-bounded, fixed-stack VM supporting:
-//!   - `Policy` (`on_event(ev) -> Decision`) with persistent global slots,
-//!   - `#[sentinelproc]` stackless state machines over flat `FrameHeader` +
-//!     hoisted `i64` slots (`poll_sentinelproc`),
-//!   - `HalosRune(Stackful)` programs (`run_stackful`),
-//!   - Exhaustive 4-function [`BoundNativeHost`] surface (`SENTINEL §4.4`).
+//! Implements `SENTINELPROC-CONTRACT-v0_6_0.md`, `EXEC-MODEL-SPEC-v0_6_0.md §5`,
+//! `HTRACE-SPEC-v0_6_0.md §5`, and `ARCH-QA-LOG QA-019`:
+//! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`, zero external crates,
+//!   zero heap allocations.
+//! - Canonical 96-byte domain-separated BLAKE3-verified `HRNEUNIT` v2 binary format
+//!   with `init_globals`, sorted zero-padded `cspace_layout`, `consts`, and 8-byte
+//!   fixed-width `Opcode` stream (`unit`, `bytecode`).
+//! - Static `UnitKind` (`Policy`, `SentinelProcStackless`, `Stackful`, `TraceProbe`)
+//!   capability matrix, `CSpaceSlotSpec` immediate verification, and call-graph
+//!   acyclicity verification in `Unit::parse`.
+//! - Purely transactional `StepEffects` execution (`VM-STEP-ATOMICITY`): zero
+//!   eager mutation of globals, frame bytes, scratch maps, or aggregations on trap.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod bound_native;
 pub mod bytecode;
+pub mod effects;
 pub mod unit;
 pub mod vm;
 
-/// Exhaustive, normative list of bound native function exports (`SENTINEL §4.4`).
-///
-/// The entire privileged reach of any Rune program fits on one screen and is
-/// audited strictly against these four symbols.
-pub const BOUND_NATIVE_EXPORTS: [&str; 4] = [
-    "propose_restart",
-    "propose_teardown",
-    "cap_invoke",
-    "trace",
-];
+pub use halos_abi::{
+    PolicyEvent, PolicyEventKind, RestartMode, TopologyAction, TopologyActionBatch,
+};
+pub use halos_trace::{AggKey, ProbeEvent, ProbeOutcome, ScratchMap};
 
 pub use crate::bytecode::{
-    DECISION_ESCALATE, DECISION_IGNORE, DECISION_RESTART, DECISION_RESTART_GROUP,
-    DECISION_TEARDOWN, EVENT_FIELD_EPOCH, EVENT_FIELD_FAULT_KIND, EVENT_FIELD_GROUP_ID,
-    EVENT_FIELD_KIND, EVENT_FIELD_PID, EVENT_FIELD_TIMESTAMP, INSN_BYTES, Opcode,
+    INSN_BYTES, Opcode, POLICY_FIELD_DOMAIN_ID, POLICY_FIELD_EPOCH, POLICY_FIELD_GROUP_ID,
+    POLICY_FIELD_GROUP_LEN, POLICY_FIELD_KIND, POLICY_FIELD_PID, POLICY_FIELD_REASON_CODE,
+    POLICY_FIELD_TIMESTAMP_TSC, PROBE_FIELD_ARG0, PROBE_FIELD_ARG1, PROBE_FIELD_ARG2,
+    PROBE_FIELD_ARG3, PROBE_FIELD_CPU_ID, PROBE_FIELD_DOMAIN, PROBE_FIELD_FLAGS, PROBE_FIELD_PID,
+    PROBE_FIELD_PROBE_ID, PROBE_FIELD_PROVIDER, PROBE_FIELD_TSC, REBIND_SUB_ENDPOINT,
+    REBIND_SUB_REVOKE_SLOT, RESTART_MODE_COLD, RESTART_MODE_REHYDRATE, SCALAR_OP_STATS,
+};
+pub use crate::effects::{
+    MAX_FRAME_SLOTS, MAX_GLOBALS, MAX_LOCALS, MAX_STEP_EMISSIONS, MAX_STEP_SCRATCH_OPS,
+    MAX_STEP_TRACES, ProbeSampleEmission, ScratchOp, StepEffects,
 };
 pub use crate::unit::{
-    DEFAULT_MAX_CONSTS, DEFAULT_MAX_INSNS, OwnedUnit, UNIT_HEADER_SIZE, UNIT_MAGIC, UNIT_VERSION,
-    Unit, UnitBuilder, UnitError, UnitHeader, UnitKind, UnitView,
+    DEFAULT_MAX_CONSTS, DEFAULT_MAX_INSNS, MAX_UNIT_CONSTS, MAX_UNIT_CSPACE_SLOTS, OwnedUnit,
+    RUNE_FRAME_SCHEMA_DOMAIN, UNIT_HASH_DOMAIN, UNIT_HEADER_SIZE, UNIT_MAGIC, UNIT_VERSION, Unit,
+    UnitBuilder, UnitError, UnitHeader, UnitKind, UnitView, cspace_section_aligned_len,
 };
 pub use crate::vm::{
-    BoundNativeHost, Decision, EVENT_KIND_EXIT, EVENT_KIND_FAULT, EVENT_KIND_START,
-    EVENT_KIND_TICK, FRAME_HEADER_BYTES, MAX_CALL_DEPTH, MAX_CAP_INVOKE_ARGS, MAX_GLOBALS,
-    MAX_LOCALS, MAX_STACK, PolicyEvent, SentinelProcStatus, Vm, VmError,
+    CapInvokeHost, MAX_CALL_DEPTH, MAX_CAP_INVOKE_ARGS, MAX_STACK, SentinelProcOutcome,
+    SentinelProcStepInput, StagedIpcMsg, Vm, VmError,
 };

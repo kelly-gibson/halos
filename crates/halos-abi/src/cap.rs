@@ -6,7 +6,9 @@
 use crate::io::PciBdf;
 use crate::memory::Protection;
 use crate::trace::{TraceClass, TraceScope, TraceScopeCeiling};
-use crate::types::{CapSlot, DomainId, EndpointId, Epoch, ModuleId, VolumeId};
+use crate::types::{
+    CapSlot, CapacityError, DomainId, EndpointId, Epoch, MAX_CSPACE_SLOTS, ModuleId, VolumeId,
+};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 /// Maximum number of atomic [`SlotMutation`] entries carried in one
@@ -257,6 +259,298 @@ impl ExpectedCapKind {
         }
     }
 }
+
+/// Bit 0 of [`CSpaceSlotSpec::flags`]: slot may start empty at construction time
+/// (e.g., Berth's `LeaseUntilReply` slot or an optional runtime grant).
+pub const SLOT_FLAG_OPTIONAL: u8 = 0x01;
+
+/// Bit 1 of [`CSpaceSlotSpec::flags`]: slot exclusively accepts
+/// `CapTransferMode::LeaseUntilReply` `ImageRead` capabilities (`SENTINEL §3.4`).
+pub const SLOT_FLAG_LEASE_TARGET: u8 = 0x02;
+
+/// Mask of all defined [`CSpaceSlotSpec::flags`] bits.
+pub const SLOT_FLAGS_KNOWN: u8 = SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET;
+
+/// Fixed byte size of one [`CSpaceSlotSpec`] record inside `.note.halos`
+/// (`HALOS_NOTE_TYPE_CSPACE_SCHEMA = 0x4841_0003`) and `HRNEUNIT` v2.
+pub const CSPACE_SLOT_SPEC_WIRE_SIZE: usize = 4;
+
+/// 4-byte declarative capability slot contract entry inside `.note.halos`
+/// (`HALOS_NOTE_TYPE_CSPACE_SCHEMA`), `ManifestBuf.cspace_layout`, and
+/// `HRNEUNIT` v2 (`SENTINEL-SPEC §3.4`, `ARCH-QA-LOG QA-018`).
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct CSpaceSlotSpec {
+    pub slot: u8,
+    pub expected_kind: ExpectedCapKind,
+    pub rights_mask: u8,
+    pub flags: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<CSpaceSlotSpec>() == CSPACE_SLOT_SPEC_WIRE_SIZE);
+
+impl CSpaceSlotSpec {
+    /// Zero-initialized unused placeholder entry (not valid as an active schema slot).
+    pub const EMPTY: Self = Self {
+        slot: 0,
+        expected_kind: ExpectedCapKind::Empty,
+        rights_mask: 0,
+        flags: 0,
+    };
+
+    /// Mandatory `CapSlot(0)` self-HEAP specification (`SENTINEL-SPEC §3.4`, `QA-018`).
+    pub const SELF_HEAP: Self = Self {
+        slot: 0,
+        expected_kind: ExpectedCapKind::HeapGrant,
+        rights_mask: Protection::ReadWrite as u8,
+        flags: 0,
+    };
+
+    /// Construct a new [`CSpaceSlotSpec`].
+    #[inline]
+    pub const fn new(
+        slot: u8,
+        expected_kind: ExpectedCapKind,
+        rights_mask: u8,
+        flags: u8,
+    ) -> Self {
+        Self {
+            slot,
+            expected_kind,
+            rights_mask,
+            flags,
+        }
+    }
+
+    /// Returns `true` if `SLOT_FLAG_OPTIONAL` is set.
+    #[inline]
+    pub const fn is_optional(&self) -> bool {
+        (self.flags & SLOT_FLAG_OPTIONAL) != 0
+    }
+
+    /// Returns `true` if `SLOT_FLAG_LEASE_TARGET` is set.
+    #[inline]
+    pub const fn is_lease_target(&self) -> bool {
+        (self.flags & SLOT_FLAG_LEASE_TARGET) != 0
+    }
+
+    /// Validate this slot specification against the normative `QA-018` §3 matrix.
+    #[inline]
+    pub const fn is_well_formed(&self) -> bool {
+        if (self.slot as usize) >= MAX_CSPACE_SLOTS {
+            return false;
+        }
+        if (self.flags & !SLOT_FLAGS_KNOWN) != 0 {
+            return false;
+        }
+        let lease = self.is_lease_target();
+        let optional = self.is_optional();
+        match self.expected_kind {
+            ExpectedCapKind::Empty => false,
+            ExpectedCapKind::HeapGrant => {
+                self.slot == 0
+                    && self.rights_mask == Protection::ReadWrite as u8
+                    && self.flags == 0
+            }
+            ExpectedCapKind::EndpointSend
+            | ExpectedCapKind::EndpointRecv
+            | ExpectedCapKind::EndpointSendRecv => {
+                self.slot != 0 && self.rights_mask == 0 && !lease
+            }
+            ExpectedCapKind::ImageRead => {
+                self.slot != 0 && self.rights_mask == 0 && (!lease || optional)
+            }
+            ExpectedCapKind::SupervisorCore => {
+                if self.slot == 0 || lease {
+                    return false;
+                }
+                match CapClass::from_bits(self.rights_mask) {
+                    Some(cc) => !cc.is_empty() && cc.is_subset_of(CapClass::SENTINEL_CORE),
+                    None => false,
+                }
+            }
+            ExpectedCapKind::DeviceIo => {
+                if self.slot == 0 || lease {
+                    return false;
+                }
+                match IoClass::from_bits(self.rights_mask) {
+                    Some(io) => !io.is_empty(),
+                    None => false,
+                }
+            }
+            ExpectedCapKind::IoQueue => self.slot != 0 && self.rights_mask == 0 && !lease,
+            ExpectedCapKind::TraceSession => {
+                if self.slot == 0 || lease {
+                    return false;
+                }
+                match TraceClass::from_bits(self.rights_mask) {
+                    Some(tc) => !tc.is_empty(),
+                    None => false,
+                }
+            }
+            ExpectedCapKind::SystemShutdown => self.slot != 0 && self.rights_mask == 0 && !lease,
+            ExpectedCapKind::VfsMount => {
+                self.slot != 0 && !lease && MountRights::from_u8(self.rights_mask).is_some()
+            }
+        }
+    }
+
+    /// Encode this 4-byte spec directly to little-endian bytes.
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; CSPACE_SLOT_SPEC_WIRE_SIZE] {
+        [
+            self.slot,
+            self.expected_kind as u8,
+            self.rights_mask,
+            self.flags,
+        ]
+    }
+
+    /// Decode a 4-byte `.note.halos` / `HRNEUNIT` v2 slot record fail-closed.
+    #[inline]
+    pub const fn from_le_bytes(bytes: [u8; CSPACE_SLOT_SPEC_WIRE_SIZE]) -> Option<Self> {
+        let Some(expected_kind) = ExpectedCapKind::from_u8(bytes[1]) else {
+            return None;
+        };
+        if (bytes[3] & !SLOT_FLAGS_KNOWN) != 0 {
+            return None;
+        }
+        let spec = Self {
+            slot: bytes[0],
+            expected_kind,
+            rights_mask: bytes[2],
+            flags: bytes[3],
+        };
+        if spec.is_well_formed() {
+            Some(spec)
+        } else {
+            None
+        }
+    }
+}
+
+/// Validated declarative `CSpaceLayout` contract embedded in `.note.halos`
+/// (`0x4841_0003`), `ManifestBuf`, and `halos-cap::CSpace` (`SENTINEL-SPEC §3.4`,
+/// `ARCH-QA-LOG QA-018`).
+#[derive(Copy, Clone, Debug)]
+pub struct CSpaceLayout {
+    pub count: u32,
+    pub slots: [CSpaceSlotSpec; MAX_CSPACE_SLOTS],
+}
+
+impl CSpaceLayout {
+    /// Construct a minimal valid layout declaring only mandatory `CapSlot(0)` `HeapGrant`.
+    #[inline]
+    pub const fn heap_only() -> Self {
+        let mut slots = [CSpaceSlotSpec::EMPTY; MAX_CSPACE_SLOTS];
+        slots[0] = CSpaceSlotSpec::SELF_HEAP;
+        Self { count: 1, slots }
+    }
+
+    /// Construct an empty (unpopulated) layout buffer (`count = 0`).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            slots: [CSpaceSlotSpec::EMPTY; MAX_CSPACE_SLOTS],
+        }
+    }
+
+    /// Construct and validate a [`CSpaceLayout`] from a slice of [`CSpaceSlotSpec`]s.
+    pub fn from_validated_slice(src: &[CSpaceSlotSpec]) -> Option<Self> {
+        if src.is_empty() || src.len() > MAX_CSPACE_SLOTS {
+            return None;
+        }
+        let mut layout = Self::empty();
+        layout.slots[..src.len()].copy_from_slice(src);
+        layout.count = src.len() as u32;
+        if layout.is_valid() {
+            Some(layout)
+        } else {
+            None
+        }
+    }
+
+    /// Append a slot specification to this layout buffer.
+    pub fn push(&mut self, spec: CSpaceSlotSpec) -> Result<(), CapacityError> {
+        let idx = self.count as usize;
+        if idx >= MAX_CSPACE_SLOTS {
+            return Err(CapacityError);
+        }
+        self.slots[idx] = spec;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Active slice of declared slot specifications, clamped to [`MAX_CSPACE_SLOTS`].
+    #[inline]
+    pub fn slots(&self) -> &[CSpaceSlotSpec] {
+        let n = (self.count as usize).min(MAX_CSPACE_SLOTS);
+        &self.slots[..n]
+    }
+
+    /// Checked active slice of declared slot specifications.
+    #[inline]
+    pub fn try_slots(&self) -> Option<&[CSpaceSlotSpec]> {
+        let n = self.count as usize;
+        if n <= MAX_CSPACE_SLOTS {
+            Some(&self.slots[..n])
+        } else {
+            None
+        }
+    }
+
+    /// Validate full normative `CSpaceLayout` invariants (`SENTINEL-SPEC §3.4`, `QA-018`):
+    /// - `1 <= count <= MAX_CSPACE_SLOTS`
+    /// - `slots[0] == CSpaceSlotSpec::SELF_HEAP`
+    /// - strictly ascending unique `slot` indices (`< MAX_CSPACE_SLOTS`)
+    /// - every entry satisfies [`CSpaceSlotSpec::is_well_formed`]
+    pub const fn is_valid(&self) -> bool {
+        let n = self.count as usize;
+        if n == 0 || n > MAX_CSPACE_SLOTS {
+            return false;
+        }
+        let first = self.slots[0];
+        if first.slot != 0
+            || !matches!(first.expected_kind, ExpectedCapKind::HeapGrant)
+            || first.rights_mask != Protection::ReadWrite as u8
+            || first.flags != 0
+        {
+            return false;
+        }
+        let mut prev_slot = 0u8;
+        let mut i = 1usize;
+        while i < n {
+            let spec = self.slots[i];
+            if spec.slot <= prev_slot || !spec.is_well_formed() {
+                return false;
+            }
+            prev_slot = spec.slot;
+            i += 1;
+        }
+        true
+    }
+
+    /// Look up the declared [`CSpaceSlotSpec`] for `slot` using binary search
+    /// over the sorted `slots` table.
+    #[inline]
+    pub fn find_slot(&self, slot: CapSlot) -> Option<&CSpaceSlotSpec> {
+        let target = u8::try_from(slot.0).ok()?;
+        let active = self.slots();
+        active
+            .binary_search_by_key(&target, |s| s.slot)
+            .ok()
+            .map(|idx| &active[idx])
+    }
+}
+
+impl PartialEq for CSpaceLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.slots() == other.slots()
+    }
+}
+
+impl Eq for CSpaceLayout {}
 
 /// Endpoint capability rights (`SENTINEL-SPEC §3.5`, `QA-004`).
 #[repr(u8)]
@@ -552,6 +846,46 @@ impl WireCodec for ExpectedCapKind {
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let raw = r.read_u8()?;
         Self::from_u8(raw).ok_or(WireError::InvalidDiscriminant(u32::from(raw)))
+    }
+}
+
+impl WireCodec for CSpaceSlotSpec {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        if (self.flags & !SLOT_FLAGS_KNOWN) != 0 {
+            return Err(WireError::InvalidFlags(u32::from(self.flags)));
+        }
+        w.write_u8(self.slot)?;
+        self.expected_kind.encode(w)?;
+        w.write_u8(self.rights_mask)?;
+        w.write_u8(self.flags)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let slot = r.read_u8()?;
+        let expected_kind = ExpectedCapKind::decode(r)?;
+        let rights_mask = r.read_u8()?;
+        let flags = r.read_u8()?;
+        if (flags & !SLOT_FLAGS_KNOWN) != 0 {
+            return Err(WireError::InvalidFlags(u32::from(flags)));
+        }
+        Ok(Self {
+            slot,
+            expected_kind,
+            rights_mask,
+            flags,
+        })
+    }
+}
+
+impl WireCodec for CSpaceLayout {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_bounded_slice(&self.slots, self.count, MAX_CSPACE_SLOTS)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let mut out = Self::empty();
+        out.count = r.read_bounded_array(&mut out.slots)?;
+        Ok(out)
     }
 }
 

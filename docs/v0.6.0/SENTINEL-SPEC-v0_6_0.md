@@ -270,10 +270,11 @@ pub struct TypedSlot<R: CapRole> {
 }
 ```
 
-**Construction & Rebind Verification Rule:**
-- Slot 0 MUST be declared as `CSpaceSlotSpec { slot: 0, expected_kind: ExpectedCapKind::HeapGrant, rights_mask: Protection::ReadWrite as u8, flags: 0 }`.
-- During `ConstructAddressSpace`, Ring 0 verifies that every non-optional `CSpaceSlotSpec` in `ManifestBuf.cspace_layout` is satisfied by the installed `SlotMutation` set and that no capability is installed into an undeclared slot or with mismatched `ExpectedCapKind`/`rights_mask` (`SyscallStatus::SchemaMismatch`).
-- During `RebindCapabilities`, Ring 0 verifies every `SlotMutation` against the target process's stored `CSpaceLayout` (`SyscallStatus::SchemaMismatch` on kind mismatch; `SyscallStatus::PermissionDenied` if `target_slot == CapSlot(0)`).
+**Construction, Rebind, & IPC Transfer Verification Rule (`Option<CSpaceLayout>` in `halos-cap::CSpace`, `ARCH-QA-LOG QA-018`):**
+- `HALOS_NOTE_TYPE_CSPACE_SCHEMA` (`0x4841_0003`) carries `K` packed 4-byte `CSpaceSlotSpec` records (`n_descsz == 4 * K`, `1 <= K <= 64`, sorted strictly ascending by `slot`, `(flags & !0x03) == 0`). Every `HalosNative` and `HalosRune` binary MUST carry both `0x4841_0002` and `0x4841_0003` (`cspace_slot_count == 0` is permitted solely for `SystemVAmd64`).
+- Slot 0 MUST be declared as `CSpaceSlotSpec { slot: 0, expected_kind: ExpectedCapKind::HeapGrant, rights_mask: Protection::ReadWrite as u8, flags: 0 }`; `EndpointSend`/`EndpointRecv`/`EndpointSendRecv`, `ImageRead`, `IoQueue`, and `SystemShutdown` carry `rights_mask == 0` (exact endpoint `EpRights` match; `ImageRead` matches `lease_reply_ep.is_some() == ((flags & SLOT_FLAG_LEASE_TARGET) != 0)`, where `SLOT_FLAG_LEASE_TARGET` requires `SLOT_FLAG_OPTIONAL` and `slot != 0`); `SupervisorCore` (`CapClass`), `DeviceIo` (`IoClass`), `TraceSession` (`TraceClass`), and `VfsMount` (`MountRights`) carry non-empty required rights satisfied via `req.is_subset_of(cap_rights)`.
+- Validated `Option<CSpaceLayout>` lives directly inside `halos_cap::CSpace` (bound atomically during `ConstructAddressSpace`), verifying that every non-optional `CSpaceSlotSpec` is occupied and every installed capability matches its declared `CSpaceSlotSpec` (`SyscallStatus::SchemaMismatch`).
+- Once bound, `RebindCapabilities` rejects `CapSlot(0)` (`SyscallStatus::PermissionDenied`), permits `SlotOp::Revoke` on `slot in 1..64`, and checks `SlotOp::Replace` against `CSpaceLayout` (`SyscallStatus::SchemaMismatch`), while IPC `CapTransfer` enforces `CSpaceLayout` compatibility (including `SLOT_FLAG_LEASE_TARGET` on `LeaseUntilReply`) as a non-retryable security check prior to `SlotOccupied` (`QA-007`, `QA-018`).
 
 ### 3.5 Atomic `SlotMutation` & `CapTransferMode::LeaseUntilReply`
 

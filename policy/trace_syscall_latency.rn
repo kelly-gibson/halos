@@ -1,64 +1,57 @@
-// HALOS v0.5.0 HTrace Probe Script v1 (policy/trace_syscall_latency.rn)
+// HALOS v0.6.0 HTrace Probe Script v1 (policy/trace_syscall_latency.rn)
 //
-// AOT-compiled into BLAKE3-verified `trace_v1.unit` via `tools/halos-runec`
-// and executed strictly inside Ring-3 `services/trace-svc` (`halos-rune-vm`).
+// AOT-compiled into a BLAKE3-verified 96-byte `HRNEUNIT` v2 `UnitKind::TraceProbe`
+// via `tools/halos-runec` and executed transactionally inside Ring-3 `services/trace-svc`
+// (`halos-rune-host::TraceProbeEngine`).
 //
-// Focus: SYSCALL exit latency (`RDTSC` cycles) & Ring-3 USDT probes.
-// Non-matching providers (IPC, CAP, LIFECYCLE, SCHED, FAULT) and internal
-// HTrace summary events (`event_id >= 0x8100`) return `< 0` and are skipped.
+// Focus: Paired `syscall:entry` (0x0100) + `syscall:exit` (0x0101) RDTSC latency
+// using transactional `ScratchMap` correlation and 2-D `(pid, selector)` DTrace
+// aggregations (`agg_quantize` + `agg_lquantize`), plus Ring-3 USDT probes (0x0700).
 
 const PROVIDER_SYSCALL: i64 = 1;
 const PROVIDER_USDT: i64 = 64;
+const PROBE_SYSCALL_ENTRY: i64 = 0x0100;
 const PROBE_SYSCALL_EXIT: i64 = 0x0101;
 const PROBE_USDT_USER: i64 = 0x0700;
-const HTRACE_INTERNAL_BASE: i64 = 0x8100;
-const HTRACE_SAMPLE_RECORD_V1: i64 = 0x9001;
-const TRACE_LEVEL_INFO: i64 = 2;
 
 state matched_v1: i64 = 0;
 
-fn probe_metric(provider: i64, probe_id: i64, pid: i64, arg0: i64, arg1: i64, arg2: i64) {
+#[trace_probe]
+pub fn on_probe(p: ProbeEvent) -> ProbeOutcome {
+    let pid: i64 = probe_pid();
     if pid <= 0 {
-        return -1;
+        return ProbeOutcome::FilterOut;
     }
-    if provider == PROVIDER_SYSCALL && probe_id == PROBE_SYSCALL_EXIT {
-        if arg2 > 0 {
-            return arg2;
-        }
-        return 1;
-    }
-    if provider == PROVIDER_USDT && probe_id == PROBE_USDT_USER {
-        if arg0 >= HTRACE_INTERNAL_BASE {
-            return -1;
-        }
-        if arg1 > 0 {
-            return arg1;
-        }
-        return 1;
-    }
-    return -1;
-}
 
-fn on_event(ev) {
-    // ProbeEvent -> PolicyEvent field mapping inside Ring-3 `trace-svc`:
-    //   ev.kind       = provider
-    //   ev.fault_kind = probe_id
-    //   ev.pid        = pid
-    //   ev.epoch      = arg0
-    //   ev.group_id   = arg1
-    //   ev.timestamp  = arg2
-    let metric = probe_metric(
-        ev.kind,
-        ev.fault_kind,
-        ev.pid,
-        ev.epoch,
-        ev.group_id,
-        ev.timestamp
-    );
-    if metric >= 0 {
-        matched_v1 += 1;
-        trace(HTRACE_SAMPLE_RECORD_V1, TRACE_LEVEL_INFO, ev.fault_kind, metric, ev.kind, matched_v1);
-        return Decision::Restart(ev.fault_kind, 1);
+    let provider: i64 = probe_provider();
+    let id: i64 = probe_id();
+
+    if provider == PROVIDER_SYSCALL {
+        let scratch_key: i64 = (pid << 16) | probe_cpu();
+        if id == PROBE_SYSCALL_ENTRY {
+            let _ = scratch_set(0, scratch_key, probe_tsc());
+            return ProbeOutcome::FilterOut;
+        }
+        if id == PROBE_SYSCALL_EXIT {
+            let (t0, ok) = scratch_take(0, scratch_key);
+            if ok == 1 && probe_tsc() >= t0 {
+                let delta: i64 = probe_tsc() - t0;
+                let selector: i64 = probe_arg(0);
+                matched_v1 += 1;
+                agg_quantize(0, pid, selector, delta);
+                agg_lquantize(1, pid, selector, delta, 0, 500, 50);
+                return ProbeOutcome::RecordRawEvent;
+            }
+            return ProbeOutcome::FilterOut;
+        }
     }
-    return Decision::Ignore;
+
+    if provider == PROVIDER_USDT && id == PROBE_USDT_USER {
+        let event_id: i64 = probe_arg(0);
+        matched_v1 += 1;
+        agg_count(2, pid, event_id, 1);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    return ProbeOutcome::FilterOut;
 }

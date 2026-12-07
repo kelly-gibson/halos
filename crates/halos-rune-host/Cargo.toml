@@ -2,9 +2,10 @@
 name = "halos-rune-host"
 version = "0.6.0"
 edition = "2024"
-description = "HALOS v0.5.0 normative 4-function Rune bound_native host module and compile-time CSpace-checked invoke! macro"
+description = "HALOS v0.6.0 mandatory unified Rune host choke point (PolicyEngine, StacklessProcEngine, StackfulEngine, TraceProbeEngine)"
 
 [dependencies]
 halos-abi = { path = "../halos-abi" }
 halos-cap = { path = "../halos-cap" }
 halos-rune-vm = { path = "../halos-rune-vm" }
+halos-trace = { path = "../halos-trace" }

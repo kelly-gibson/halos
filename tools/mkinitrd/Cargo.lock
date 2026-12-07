@@ -23,6 +23,14 @@ version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",
+ "halos-trace",
+]
+
+[[package]]
+name = "halos-trace"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
 ]
 
 [[package]]

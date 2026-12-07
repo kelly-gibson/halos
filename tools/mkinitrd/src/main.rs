@@ -1,4 +1,4 @@
-//! Zero-dependency host packager for HALOS v0.5.0 PVH initrd `HALOS_BUNDLE` archives.
+//! Zero-dependency host packager for HALOS v0.6.0 PVH initrd `HALOS_BUNDLE` archives.
 //!
 //! Usage:
 //! ```text
@@ -22,7 +22,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use halos_abi::privileged::{ManifestBuf, ParseError, ProgramAbi};
+use halos_abi::privileged::{ManifestBuf, ProgramAbi, RuntimeSubstrate};
 use halos_abi::{
     BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
     BundleEntry, BundleHeader, BundleKind, BundleView, ELFOSABI_SYSV, Epoch, HALOS_ELF_OSABI,
@@ -165,7 +165,8 @@ fn process_and_validate_elf(
     }
 
     let template_pid = ProcessId::new(1).expect("1 is non-zero");
-    let mut manifest = ManifestBuf::new(template_pid, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+    let mut manifest =
+        ManifestBuf::new(template_pid, Epoch::INITIAL, ProgramAbi::systemv_amd64(1), 0);
 
     if force_stamp {
         bytes[7] = HALOS_ELF_OSABI;
@@ -174,23 +175,11 @@ fn process_and_validate_elf(
         return Ok((bytes, manifest));
     }
 
-    if bytes[7] == ELFOSABI_SYSV {
-        // Probe with HALOS_ELF_OSABI: Berth succeeds iff a valid `.note.halos` is present.
-        bytes[7] = HALOS_ELF_OSABI;
-        match parse_elf64_into(template_pid, Epoch::INITIAL, &bytes, &mut manifest) {
-            Ok(()) => return Ok((bytes, manifest)),
-            Err(ParseError::UnsupportedAbi) => {
-                // No `.note.halos` present: restore SysV EI_OSABI and validate normally.
-                bytes[7] = ELFOSABI_SYSV;
-            }
-            Err(other) => {
-                return Err(format!("Berth rejected ELF '{name}': {other:?}"));
-            }
-        }
-    }
-
     parse_elf64_into(template_pid, Epoch::INITIAL, &bytes, &mut manifest)
         .map_err(|e| format!("Berth rejected ELF '{name}': {e:?}"))?;
+    if bytes[7] == ELFOSABI_SYSV && manifest.abi.substrate != RuntimeSubstrate::SystemVAmd64 {
+        bytes[7] = HALOS_ELF_OSABI;
+    }
     Ok((bytes, manifest))
 }
 
@@ -377,12 +366,15 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halos_abi::{HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI};
-    use halos_berth::HALOS_NOTE_ABI_TAG_NATIVE;
+    use halos_abi::{
+        CSpaceSlotSpec, ExecFlavour, HALOS_ABI_DESC_V2_SIZE, HALOS_NOTE_NAME,
+        HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2, RuntimeSubstrate,
+    };
 
     fn make_minimal_native_elf(osabi: u8) -> Vec<u8> {
-        // 64B Ehdr + 2 * 56B Phdrs (PT_LOAD RX + PT_NOTE) + padding to 4096 + 32B code + 32B note
-        let mut img = vec![0u8; 4096 + 64];
+        // 64B Ehdr + 2 * 56B Phdrs (PT_LOAD RX + PT_NOTE) + padding to 4096 + 32B code + 88B notes
+        // Notes = 64B HalosAbiNoteV2 (20B hdr + 44B desc) + 24B CSpaceSchemaNote<1> (20B hdr + 4B spec)
+        let mut img = vec![0u8; 4096 + 32 + 88];
         img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
         img[4] = 2; // ELFCLASS64
         img[5] = 1; // ELFDATA2LSB
@@ -407,27 +399,50 @@ mod tests {
         img[p0 + 40..p0 + 48].copy_from_slice(&32u64.to_le_bytes()); // p_memsz
         img[p0 + 48..p0 + 56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
 
-        // PHDR 1: PT_NOTE at offset 4096 + 32, size 32
+        // PHDR 1: PT_NOTE at offset 4096 + 32, size 88
         let p1 = 64 + 56;
         img[p1..p1 + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
         img[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
         img[p1 + 8..p1 + 16].copy_from_slice(&(4096u64 + 32).to_le_bytes()); // p_offset
-        img[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes()); // p_filesz
-        img[p1 + 40..p1 + 48].copy_from_slice(&32u64.to_le_bytes()); // p_memsz
+        img[p1 + 32..p1 + 40].copy_from_slice(&88u64.to_le_bytes()); // p_filesz
+        img[p1 + 40..p1 + 48].copy_from_slice(&88u64.to_le_bytes()); // p_memsz
         img[p1 + 48..p1 + 56].copy_from_slice(&4u64.to_le_bytes()); // p_align
 
         // Code: ud2
         img[4096..4098].copy_from_slice(&[0x0F, 0x0B]);
 
-        // .note.halos (32 bytes)
+        // .note.halos v2 record 1: HALOS_NOTE_TYPE_ABI_V2 (64 bytes)
         let n = 4096 + 32;
+        let desc = HalosAbiDescV2::from_program_abi(ProgramAbi {
+            substrate: RuntimeSubstrate::HalosNative,
+            flavour: ExecFlavour::Stackless {
+                frame_bytes: 64,
+                initial_state: 0,
+                schema_hash: [0x5A; 32],
+            },
+        });
         img[n..n + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
-        img[n + 4..n + 8].copy_from_slice(&12u32.to_le_bytes());
-        img[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI.to_le_bytes());
+        img[n + 4..n + 8].copy_from_slice(&(HALOS_ABI_DESC_V2_SIZE as u32).to_le_bytes());
+        img[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI_V2.to_le_bytes());
         img[n + 12..n + 18].copy_from_slice(HALOS_NOTE_NAME);
-        img[n + 20..n + 24].copy_from_slice(&HALOS_NOTE_ABI_TAG_NATIVE.to_le_bytes());
-        img[n + 24..n + 28].copy_from_slice(&64u32.to_le_bytes());
-        img[n + 28..n + 32].copy_from_slice(&0u32.to_le_bytes());
+        img[n + 20] = desc.substrate;
+        img[n + 21] = desc.flavour;
+        img[n + 22..n + 24].copy_from_slice(&desc.flags.to_le_bytes());
+        img[n + 24..n + 28].copy_from_slice(&desc.size_param.to_le_bytes());
+        img[n + 28..n + 32].copy_from_slice(&desc.initial_state.to_le_bytes());
+        img[n + 32..n + 64].copy_from_slice(&desc.schema_hash);
+
+        // .note.halos v2 record 2: HALOS_NOTE_TYPE_CSPACE_SCHEMA (24 bytes)
+        let c = n + 64;
+        let spec = CSpaceSlotSpec::SELF_HEAP;
+        img[c..c + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
+        img[c + 4..c + 8].copy_from_slice(&4u32.to_le_bytes());
+        img[c + 8..c + 12].copy_from_slice(&HALOS_NOTE_TYPE_CSPACE_SCHEMA.to_le_bytes());
+        img[c + 12..c + 18].copy_from_slice(HALOS_NOTE_NAME);
+        img[c + 20] = spec.slot;
+        img[c + 21] = spec.expected_kind as u8;
+        img[c + 22] = spec.rights_mask;
+        img[c + 23] = spec.flags;
         img
     }
 
@@ -501,5 +516,42 @@ mod tests {
         assert_eq!(u_entry.kind, BundleKind::RuneUnit);
         assert_eq!(u_bytes, unit_bytes.as_slice());
         assert!(Unit::parse(u_bytes).is_ok());
+    }
+
+    #[test]
+    fn mkinitrd_accepts_sysv_elf_without_note_halos_and_preserves_osabi() {
+        // Minimal valid ELF64 ET_EXEC with EI_OSABI = ELFOSABI_SYSV (0),
+        // 1 PT_LOAD RX segment, and NO `.note.halos` section.
+        let phdr_off = 64u64;
+        let code_off = 0x1000u64;
+        let mut img = vec![0u8; 0x2000];
+        img[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        img[4] = 2; // ELFCLASS64
+        img[5] = 1; // ELFDATA2LSB
+        img[6] = 1; // EV_CURRENT
+        img[7] = ELFOSABI_SYSV;
+        img[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        img[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        img[20..24].copy_from_slice(&1u32.to_le_bytes());
+        img[24..32].copy_from_slice(&0x0040_0000u64.to_le_bytes()); // e_entry
+        img[32..40].copy_from_slice(&phdr_off.to_le_bytes());
+        img[52..54].copy_from_slice(&64u16.to_le_bytes());
+        img[54..56].copy_from_slice(&56u16.to_le_bytes());
+        img[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+
+        let p0 = phdr_off as usize;
+        img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+        img[p0 + 8..p0 + 16].copy_from_slice(&code_off.to_le_bytes());
+        img[p0 + 16..p0 + 24].copy_from_slice(&0x0040_0000u64.to_le_bytes());
+        img[p0 + 32..p0 + 40].copy_from_slice(&0x100u64.to_le_bytes());
+        img[p0 + 40..p0 + 48].copy_from_slice(&0x100u64.to_le_bytes());
+        img[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+        let (out_bytes, manifest) = process_and_validate_elf("foreign-sysv", img, false)
+            .expect("valid ELFOSABI_SYSV binary without .note.halos must succeed");
+        assert_eq!(out_bytes[7], ELFOSABI_SYSV);
+        assert_eq!(manifest.abi.substrate, RuntimeSubstrate::SystemVAmd64);
+        assert_eq!(manifest.cspace_slot_count, 0);
     }
 }

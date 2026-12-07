@@ -1,6 +1,8 @@
-//! Recursive-descent parser for the HALOS v0.5.0 `.rn` language subset.
+//! Recursive-descent parser for the HALOS v0.6.0 `.rn` language surface.
 
-use crate::ast::{BinOp, ConstDecl, DecisionExpr, Expr, FnDecl, Module, StateDecl, Stmt, UnOp};
+use crate::ast::{
+    BinOp, CSpaceSlotDecl, ConstDecl, Expr, FnDecl, InvokeExpr, Module, StateDecl, Stmt, UnOp,
+};
 use crate::lexer::{Span, Token, TokenKind};
 
 /// Parse error with source coordinates.
@@ -44,6 +46,7 @@ impl<'a> Parser<'a> {
     fn leave_depth(&mut self) {
         self.depth -= 1;
     }
+
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -95,13 +98,15 @@ impl<'a> Parser<'a> {
     fn parse_module(&mut self) -> Result<Module, ParseError> {
         let mut consts = Vec::new();
         let mut states = Vec::new();
+        let mut cspace = Vec::new();
         let mut functions = Vec::new();
 
         while !matches!(self.peek_kind(), TokenKind::Eof) {
             match self.peek_kind() {
                 TokenKind::Const => consts.push(self.parse_const_decl()?),
                 TokenKind::State => states.push(self.parse_state_decl()?),
-                TokenKind::Hash | TokenKind::Async | TokenKind::Fn => {
+                TokenKind::Cspace => self.parse_cspace_block(&mut cspace)?,
+                TokenKind::Hash | TokenKind::Pub | TokenKind::Async | TokenKind::Fn => {
                     functions.push(self.parse_fn_decl()?)
                 }
                 _ => {
@@ -109,7 +114,7 @@ impl<'a> Parser<'a> {
                     return Err(ParseError {
                         span: tok.span,
                         message: format!(
-                            "unexpected token `{:?}` at top level (expected `const`, `state`, `fn`, or `#[sentinelproc]`)",
+                            "unexpected token `{:?}` at top level (expected `const`, `state`, `cspace`, `fn`, `#[sentinelproc]`, or `#[trace_probe]`)",
                             tok.kind
                         ),
                     });
@@ -120,6 +125,7 @@ impl<'a> Parser<'a> {
         Ok(Module {
             consts,
             states,
+            cspace,
             functions,
         })
     }
@@ -129,7 +135,7 @@ impl<'a> Parser<'a> {
         let (name, _) = self.expect_ident()?;
         if matches!(self.peek_kind(), TokenKind::Colon) {
             self.advance();
-            let _ = self.expect_ident()?; // e.g. `i64`
+            let _ = self.expect_ident()?;
         }
         self.expect(&TokenKind::Eq)?;
         let value = self.parse_expr()?;
@@ -150,23 +156,52 @@ impl<'a> Parser<'a> {
         Ok(StateDecl { name, init, span })
     }
 
+    fn parse_cspace_block(&mut self, out: &mut Vec<CSpaceSlotDecl>) -> Result<(), ParseError> {
+        self.expect(&TokenKind::Cspace)?;
+        self.expect(&TokenKind::LBrace)?;
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let span = self.expect(&TokenKind::Slot)?;
+            let (name, _) = self.expect_ident()?;
+            self.expect(&TokenKind::Colon)?;
+            let (kind_name, _) = self.expect_ident()?;
+            self.expect(&TokenKind::Eq)?;
+            let slot_expr = self.parse_expr()?;
+            self.expect(&TokenKind::Semi)?;
+            out.push(CSpaceSlotDecl {
+                name,
+                kind_name,
+                slot_expr,
+                span,
+            });
+        }
+        self.expect(&TokenKind::RBrace)?;
+        Ok(())
+    }
+
     fn parse_fn_decl(&mut self) -> Result<FnDecl, ParseError> {
         let start_span = self.peek().span;
         let mut is_sentinelproc = false;
+        let mut is_trace_probe = false;
 
         while matches!(self.peek_kind(), TokenKind::Hash) {
             self.advance();
             self.expect(&TokenKind::LBracket)?;
             let (attr, attr_span) = self.expect_ident()?;
             self.expect(&TokenKind::RBracket)?;
-            if attr == "sentinelproc" {
-                is_sentinelproc = true;
-            } else {
-                return Err(ParseError {
-                    span: attr_span,
-                    message: format!("unsupported attribute `#[{attr}]`"),
-                });
+            match attr.as_str() {
+                "sentinelproc" => is_sentinelproc = true,
+                "trace_probe" => is_trace_probe = true,
+                _ => {
+                    return Err(ParseError {
+                        span: attr_span,
+                        message: format!("unsupported attribute `#[{attr}]`"),
+                    });
+                }
             }
+        }
+
+        if matches!(self.peek_kind(), TokenKind::Pub) {
+            self.advance();
         }
 
         let is_async = if matches!(self.peek_kind(), TokenKind::Async) {
@@ -182,7 +217,6 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !matches!(self.peek_kind(), TokenKind::RParen) {
             let (p, _) = self.expect_ident()?;
-            // Optional parameter type annotation `: i64`.
             if matches!(self.peek_kind(), TokenKind::Colon) {
                 self.advance();
                 let _ = self.expect_ident()?;
@@ -196,15 +230,21 @@ impl<'a> Parser<'a> {
         }
         self.expect(&TokenKind::RParen)?;
 
-        // Optional return type annotation `-> i64` / `-> Decision`.
+        // Optional return type annotation (`-> i32`, `-> i64`, `-> ProbeOutcome`, `-> ()`).
         if matches!(self.peek_kind(), TokenKind::Arrow) {
             self.advance();
-            let _ = self.expect_ident()?;
+            if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.advance();
+                self.expect(&TokenKind::RParen)?;
+            } else {
+                let _ = self.expect_ident()?;
+            }
         }
 
         let body = self.parse_block()?;
         Ok(FnDecl {
             is_sentinelproc,
+            is_trace_probe,
             is_async,
             name,
             params,
@@ -236,42 +276,40 @@ impl<'a> Parser<'a> {
             TokenKind::Let => self.parse_let_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
+            TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Await => self.parse_await_stmt(),
-            TokenKind::Ident(_) => {
-                // Check for `x = expr;`, `x += expr;`, `x -= expr;`.
-                match self.peek_nth_kind(1) {
-                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq => {
-                        let (name, span) = self.expect_ident()?;
-                        let op_tok = self.advance().kind;
-                        let rhs = self.parse_expr()?;
-                        self.expect(&TokenKind::Semi)?;
-                        let value = match op_tok {
-                            TokenKind::Eq => rhs,
-                            TokenKind::PlusEq => Expr::Binary {
-                                op: BinOp::Add,
-                                lhs: Box::new(Expr::Var(name.clone(), span)),
-                                rhs: Box::new(rhs),
-                                span,
-                            },
-                            TokenKind::MinusEq => Expr::Binary {
-                                op: BinOp::Sub,
-                                lhs: Box::new(Expr::Var(name.clone(), span)),
-                                rhs: Box::new(rhs),
-                                span,
-                            },
-                            _ => unreachable!(),
-                        };
-                        Ok(Stmt::Assign { name, value, span })
-                    }
-                    _ => {
-                        let expr = self.parse_expr()?;
-                        let span = expr.span();
-                        self.expect(&TokenKind::Semi)?;
-                        Ok(Stmt::Expr { expr, span })
-                    }
+            TokenKind::Ident(_) => match self.peek_nth_kind(1) {
+                TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq => {
+                    let (name, span) = self.expect_ident()?;
+                    let op_tok = self.advance().kind;
+                    let rhs = self.parse_expr()?;
+                    self.expect(&TokenKind::Semi)?;
+                    let value = match op_tok {
+                        TokenKind::Eq => rhs,
+                        TokenKind::PlusEq => Expr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var(name.clone(), span)),
+                            rhs: Box::new(rhs),
+                            span,
+                        },
+                        TokenKind::MinusEq => Expr::Binary {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Var(name.clone(), span)),
+                            rhs: Box::new(rhs),
+                            span,
+                        },
+                        _ => unreachable!(),
+                    };
+                    Ok(Stmt::Assign { name, value, span })
                 }
-            }
+                _ => {
+                    let expr = self.parse_expr()?;
+                    let span = expr.span();
+                    self.expect(&TokenKind::Semi)?;
+                    Ok(Stmt::Expr { expr, span })
+                }
+            },
             _ => {
                 let expr = self.parse_expr()?;
                 let span = expr.span();
@@ -283,6 +321,35 @@ impl<'a> Parser<'a> {
 
     fn parse_let_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::Let)?;
+        if matches!(self.peek_kind(), TokenKind::LParen) {
+            self.advance();
+            let mut bindings = Vec::new();
+            while !matches!(self.peek_kind(), TokenKind::RParen) {
+                let mutable = if matches!(self.peek_kind(), TokenKind::Mut) {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
+                let (name, _) = self.expect_ident()?;
+                bindings.push((name, mutable));
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::Eq)?;
+            let init = self.parse_expr()?;
+            self.expect(&TokenKind::Semi)?;
+            return Ok(Stmt::LetTuple {
+                bindings,
+                init,
+                span,
+            });
+        }
+
         let mutable = if matches!(self.peek_kind(), TokenKind::Mut) {
             self.advance();
             true
@@ -334,6 +401,162 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While { cond, body, span })
     }
 
+    fn parse_match_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.expect(&TokenKind::Match)?;
+        let scrutinee = self.parse_expr()?;
+        self.expect(&TokenKind::LBrace)?;
+
+        match scrutinee {
+            Expr::InvokeMacro(invoke) => {
+                let mut ok_arm: Option<(String, Vec<Stmt>)> = None;
+                let mut err_arm: Option<(String, Vec<Stmt>)> = None;
+
+                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                    let (pat, pspan) = self.expect_ident()?;
+                    self.expect(&TokenKind::LParen)?;
+                    let (var, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::FatArrow)?;
+                    let body = self.parse_match_arm_body()?;
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                    }
+                    match pat.as_str() {
+                        "Ok" => {
+                            if ok_arm.is_some() {
+                                return Err(ParseError {
+                                    span: pspan,
+                                    message: "duplicate `Ok` arm in match invoke!".into(),
+                                });
+                            }
+                            ok_arm = Some((var, body));
+                        }
+                        "Err" => {
+                            if err_arm.is_some() {
+                                return Err(ParseError {
+                                    span: pspan,
+                                    message: "duplicate `Err` arm in match invoke!".into(),
+                                });
+                            }
+                            err_arm = Some((var, body));
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                span: pspan,
+                                message: format!(
+                                    "match invoke! expects `Ok(v)` and `Err(status)` arms, found `{pat}`"
+                                ),
+                            });
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                let (Some((ok_var, ok_body)), Some((err_var, err_body))) = (ok_arm, err_arm) else {
+                    return Err(ParseError {
+                        span,
+                        message: "match invoke! requires both `Ok(...)` and `Err(...)` arms".into(),
+                    });
+                };
+                Ok(Stmt::MatchInvoke {
+                    invoke,
+                    ok_var,
+                    ok_body,
+                    err_var,
+                    err_body,
+                    span,
+                })
+            }
+            Expr::Call {
+                ref name, ref args, ..
+            } if matches!(name.as_str(), "scratch_take_opt" | "scratch_get_opt") => {
+                if args.len() != 2 {
+                    return Err(ParseError {
+                        span,
+                        message: format!("`{name}` expects 2 arguments (map_id, key)"),
+                    });
+                }
+                let take = name == "scratch_take_opt";
+                let map_id = args[0].clone();
+                let key = args[1].clone();
+                let mut some_arm: Option<(String, Vec<Stmt>)> = None;
+                let mut none_arm: Option<Vec<Stmt>> = None;
+
+                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+                    let (pat, pspan) = self.expect_ident()?;
+                    match pat.as_str() {
+                        "Some" => {
+                            if some_arm.is_some() {
+                                return Err(ParseError {
+                                    span: pspan,
+                                    message: format!("duplicate `Some` arm in match `{name}`"),
+                                });
+                            }
+                            self.expect(&TokenKind::LParen)?;
+                            let (var, _) = self.expect_ident()?;
+                            self.expect(&TokenKind::RParen)?;
+                            self.expect(&TokenKind::FatArrow)?;
+                            let body = self.parse_match_arm_body()?;
+                            some_arm = Some((var, body));
+                        }
+                        "None" => {
+                            if none_arm.is_some() {
+                                return Err(ParseError {
+                                    span: pspan,
+                                    message: format!("duplicate `None` arm in match `{name}`"),
+                                });
+                            }
+                            self.expect(&TokenKind::FatArrow)?;
+                            let body = self.parse_match_arm_body()?;
+                            none_arm = Some(body);
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                span: pspan,
+                                message: format!(
+                                    "match `{name}` expects `Some(v)` and `None` arms, found `{pat}`"
+                                ),
+                            });
+                        }
+                    }
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                    }
+                }
+                self.expect(&TokenKind::RBrace)?;
+                let (Some((some_var, some_body)), Some(none_body)) = (some_arm, none_arm) else {
+                    return Err(ParseError {
+                        span,
+                        message: "match scratch_*_opt requires both `Some(...)` and `None` arms"
+                            .into(),
+                    });
+                };
+                Ok(Stmt::MatchScratch {
+                    map_id,
+                    key,
+                    take,
+                    some_var,
+                    some_body,
+                    none_body,
+                    span,
+                })
+            }
+            _ => Err(ParseError {
+                span,
+                message: "`match` is supported on `invoke!(...)`, `scratch_take_opt(...)`, and `scratch_get_opt(...)`".into(),
+            }),
+        }
+    }
+
+    fn parse_match_arm_body(&mut self) -> Result<Vec<Stmt>, ParseError> {
+        if matches!(self.peek_kind(), TokenKind::LBrace) {
+            self.parse_block()
+        } else {
+            let expr = self.parse_expr()?;
+            let span = expr.span();
+            Ok(vec![Stmt::Expr { expr, span }])
+        }
+    }
+
     fn parse_return_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::Return)?;
         let value = if matches!(self.peek_kind(), TokenKind::Semi) {
@@ -351,7 +574,7 @@ impl<'a> Parser<'a> {
         if callee != "yield_state" {
             return Err(ParseError {
                 span: cspan,
-                message: format!("only `await yield_state();` is supported, found `{callee}`"),
+                message: "statement `await` only supports `await yield_state();` (use `let (pid, tag, w0, w1, w2, w3) = await ipc_recv(SLOT);` for IPC)".to_string(),
             });
         }
         self.expect(&TokenKind::LParen)?;
@@ -421,13 +644,78 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_comparison(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_additive()?;
+        let mut lhs = self.parse_bitor()?;
         loop {
             let op = match self.peek_kind() {
                 TokenKind::Lt => BinOp::Lt,
                 TokenKind::LtEq => BinOp::Le,
                 TokenKind::Gt => BinOp::Gt,
                 TokenKind::GtEq => BinOp::Ge,
+                _ => break,
+            };
+            let span = self.advance().span;
+            let rhs = self.parse_bitor()?;
+            lhs = Expr::Binary {
+                op,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_bitxor()?;
+        while matches!(self.peek_kind(), TokenKind::Pipe) {
+            let span = self.advance().span;
+            let rhs = self.parse_bitxor()?;
+            lhs = Expr::Binary {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek_kind(), TokenKind::Caret) {
+            let span = self.advance().span;
+            let rhs = self.parse_bitand()?;
+            lhs = Expr::Binary {
+                op: BinOp::BitXor,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_shift()?;
+        while matches!(self.peek_kind(), TokenKind::Amp) {
+            let span = self.advance().span;
+            let rhs = self.parse_shift()?;
+            lhs = Expr::Binary {
+                op: BinOp::BitAnd,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_shift(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_additive()?;
+        loop {
+            let op = match self.peek_kind() {
+                TokenKind::Shl => BinOp::Shl,
+                TokenKind::Shr => BinOp::Shr,
                 _ => break,
             };
             let span = self.advance().span;
@@ -560,25 +848,62 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RParen)?;
                 Ok(expr)
             }
+            TokenKind::Await => {
+                self.advance();
+                let (callee, cspan) = self.expect_ident()?;
+                if callee != "ipc_recv" {
+                    return Err(ParseError {
+                        span: cspan,
+                        message: format!(
+                            "expression `await` only supports `await ipc_recv(SLOT)`, found `{callee}`"
+                        ),
+                    });
+                }
+                let mut args = self.parse_arg_list()?;
+                if args.len() != 1 {
+                    return Err(ParseError {
+                        span: cspan,
+                        message: "`await ipc_recv(SLOT)` expects exactly 1 slot argument".into(),
+                    });
+                }
+                Ok(Expr::AwaitIpcRecv {
+                    slot: Box::new(args.remove(0)),
+                    span: tok.span,
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
-                // `Decision::Variant(...)`
-                if name == "Decision" && matches!(self.peek_kind(), TokenKind::ColonColon) {
+                // `EnumName::Variant`
+                if matches!(self.peek_kind(), TokenKind::ColonColon) {
                     self.advance();
-                    return self.parse_decision_expr(tok.span);
+                    let (variant, _) = self.expect_ident()?;
+                    return Ok(Expr::PathConst {
+                        enum_name: name,
+                        variant,
+                        span: tok.span,
+                    });
                 }
-                // `invoke!(slot, selector, arg0, ...)`
+                // `invoke!(SLOT, selector, arg0, ...)`
                 if name == "invoke" && matches!(self.peek_kind(), TokenKind::Bang) {
                     self.advance();
-                    return self.parse_invoke_macro(tok.span);
+                    return Ok(Expr::InvokeMacro(self.parse_invoke_macro(tok.span)?));
                 }
-                // `ev.field`
+                // `base.field` or `base.method(args...)`
                 if matches!(self.peek_kind(), TokenKind::Dot) {
                     self.advance();
-                    let (field, _) = self.expect_ident()?;
+                    let (member, _) = self.expect_ident()?;
+                    if matches!(self.peek_kind(), TokenKind::LParen) {
+                        let args = self.parse_arg_list()?;
+                        return Ok(Expr::MethodCall {
+                            base: name,
+                            method: member,
+                            args,
+                            span: tok.span,
+                        });
+                    }
                     return Ok(Expr::FieldAccess {
                         base: name,
-                        field,
+                        field: member,
                         span: tok.span,
                     });
                 }
@@ -600,86 +925,17 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_decision_expr(&mut self, span: Span) -> Result<Expr, ParseError> {
-        let (variant, vspan) = self.expect_ident()?;
-        let decision = match variant.as_str() {
-            "Ignore" => {
-                if matches!(self.peek_kind(), TokenKind::LParen) {
-                    self.advance();
-                    self.expect(&TokenKind::RParen)?;
-                }
-                DecisionExpr::Ignore
-            }
-            "Restart" => {
-                let mut args = self.parse_arg_list()?;
-                if args.len() != 2 {
-                    return Err(ParseError {
-                        span: vspan,
-                        message: "Decision::Restart expects 2 arguments (pid, reason)".into(),
-                    });
-                }
-                let reason = Box::new(args.pop().unwrap());
-                let pid = Box::new(args.pop().unwrap());
-                DecisionExpr::Restart { pid, reason }
-            }
-            "RestartGroup" => {
-                let mut args = self.parse_arg_list()?;
-                if args.len() != 2 {
-                    return Err(ParseError {
-                        span: vspan,
-                        message: "Decision::RestartGroup expects 2 arguments (group_id, reason)"
-                            .into(),
-                    });
-                }
-                let reason = Box::new(args.pop().unwrap());
-                let group_id = Box::new(args.pop().unwrap());
-                DecisionExpr::RestartGroup { group_id, reason }
-            }
-            "Teardown" => {
-                let mut args = self.parse_arg_list()?;
-                if args.len() != 2 {
-                    return Err(ParseError {
-                        span: vspan,
-                        message: "Decision::Teardown expects 2 arguments (pid, reason)".into(),
-                    });
-                }
-                let reason = Box::new(args.pop().unwrap());
-                let pid = Box::new(args.pop().unwrap());
-                DecisionExpr::Teardown { pid, reason }
-            }
-            "Escalate" => {
-                let mut args = self.parse_arg_list()?;
-                if args.len() != 2 {
-                    return Err(ParseError {
-                        span: vspan,
-                        message: "Decision::Escalate expects 2 arguments (group_id, reason)".into(),
-                    });
-                }
-                let reason = Box::new(args.pop().unwrap());
-                let group_id = Box::new(args.pop().unwrap());
-                DecisionExpr::Escalate { group_id, reason }
-            }
-            _ => {
-                return Err(ParseError {
-                    span: vspan,
-                    message: format!("unknown Decision variant `Decision::{variant}`"),
-                });
-            }
-        };
-        Ok(Expr::Decision { decision, span })
-    }
-
-    fn parse_invoke_macro(&mut self, span: Span) -> Result<Expr, ParseError> {
+    fn parse_invoke_macro(&mut self, span: Span) -> Result<InvokeExpr, ParseError> {
         let mut raw_args = self.parse_arg_list()?;
         if raw_args.len() < 2 {
             return Err(ParseError {
                 span,
-                message: "invoke! requires at least (slot, selector)".into(),
+                message: "invoke! requires at least (SLOT, selector)".into(),
             });
         }
         let slot = Box::new(raw_args.remove(0));
         let selector = Box::new(raw_args.remove(0));
-        Ok(Expr::InvokeMacro {
+        Ok(InvokeExpr {
             slot,
             selector,
             args: raw_args,

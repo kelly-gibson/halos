@@ -780,6 +780,24 @@ impl Topology {
         Ok(new_epoch)
     }
 
+    /// Internal rollback helper restoring a node's exact prior `(state, epoch)`
+    /// during transactional action-batch unwind (avoids cloning `Topology` on
+    /// Ring-3's 16 KiB stack).
+    #[inline]
+    pub(crate) fn restore_node_state_and_epoch(
+        &mut self,
+        pid: ProcessId,
+        state: LifecycleState,
+        epoch: Epoch,
+    ) {
+        if let Some(idx) = self.node_slot(pid)
+            && let Some(n) = self.nodes[idx].as_mut()
+        {
+            n.state = state;
+            n.epoch = epoch;
+        }
+    }
+
     // ── Transactional multi-step operations (SENTINEL §7) ──
 
     /// Transactionally install symmetric [`EdgeKind::Link`] edges `(a -> b)` and `(b -> a)`.

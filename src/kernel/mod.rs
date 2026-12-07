@@ -12,7 +12,7 @@ pub use core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, RecoveredCore, recover_sentinel_core,
 };
 pub use io_caps::IoResourceTracker;
-pub use ipc_bridge::{PRE_M3_STACKLESS_POLL_PAGES, encode_process_snapshot_record};
+pub use ipc_bridge::encode_process_snapshot_record;
 pub use pcb::{
     DeferredMemReclaimer, DeferredMemSlot, KernelCoordinator, KernelError, ResetOutcomeLog,
     ResolvedGrantTable, Ring0CapReclaimer, Ring0MemReclaimer, Ring0Runtime,

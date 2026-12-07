@@ -4,11 +4,13 @@
 
 use halos_abi::{
     CAP_SLOT_HEAP, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainId,
-    DomainPolicy, EndpointId, EpRights, Epoch, ExecModel, FaultKind, FrameRef, IoClass,
-    KernelEvent, ModuleId, MountRights, PciBdf, ProcessId, ProcessSnapshotRecord,
-    RECV_NO_LEASED_SLOT, RecvFlags, RecvMode, RegionId, ResumeContext, RightsAttenuation,
-    SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope, VolumeId,
+    DomainPolicy, EndpointId, EpRights, Epoch, FaultKind, IoClass, KernelEvent, ModuleId,
+    MountRights, PciBdf, ProcessId, ProcessSnapshotRecord, RECV_NO_LEASED_SLOT, RecvFlags, RecvMode,
+    RegionId, RightsAttenuation, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope,
+    VirtAddr, VolumeId,
 };
+use halos_mem::ExecState;
+use halos_mem::exec::FrameMeta;
 use halos_cap::{
     AuthorityScope, BootImageTag, CSpaceSlotEntry, CapError, CapReclaimer, KernelCap,
     MAX_DOMAINS, OwnedDeviceGrant, OwnedVfsMount, TableMinter, TraceSessionHandle, VfsMountHandle,
@@ -109,13 +111,16 @@ fn spawn_stackful(
         CommitConstructedSpec {
             pid: p,
             epoch,
-            exec: ExecModel::Stackful { stack: RegionId(2) },
-            resume: ResumeContext::Stackful {
-                stack: RegionId(2),
-                entry_ip: 0x4000,
-                entry_sp: 0x8000,
+            exec: ExecState::Stackful {
+                stack_region: RegionId(2),
+                guard_region: RegionId(1),
+                entry_ip: VirtAddr(0x4000),
+                initial_sp: VirtAddr(0x8000),
             },
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -1115,12 +1120,23 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
         .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
         .unwrap();
     let e = ep_id(60);
-    let _ = rt.create_endpoint(e, dom, ep(1)).unwrap();
+    let eh = rt.create_endpoint(e, dom, ep(1)).unwrap();
 
-    let frame = FrameRef {
-        region: RegionId(1),
-        offset: 0,
-    };
+    let sl_exec = ExecState::Stackless(FrameMeta {
+        schema_hash: [0x42; 32],
+        frame_bytes: 128,
+        resume_state: 0,
+        arena_bump_off: 0,
+        poll_entry: VirtAddr(0x401000),
+        frame_va: VirtAddr(0x4000_00A0),
+    });
+    let sl_muts = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: e,
+            rights: EpRights::Recv,
+        }),
+    }];
     rt.create_process_shell(
         CreateProcessShellSpec {
             pid: pid(1),
@@ -1128,9 +1144,17 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
             domain: dom,
             priority: Priority::DEFAULT,
             caller: None,
-            initial_mutations: &[],
+            initial_mutations: &sl_muts,
         },
-        |_, _| Err(CapError::InvalidGrantSpec),
+        |_, _| {
+            Ok(CSpaceSlotEntry::new(
+                dom,
+                KernelCap::Endpoint {
+                    ep: eh,
+                    rights: EpRights::Recv,
+                },
+            ))
+        },
         &mut reclaimer,
     )
     .unwrap();
@@ -1138,9 +1162,11 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
         CommitConstructedSpec {
             pid: pid(1),
             epoch: ep(1),
-            exec: ExecModel::Stackless { frame },
-            resume: ResumeContext::Stackless { frame },
+            exec: sl_exec,
             heap_region: Some(RegionId(0)),
+            arena_capacity: 4096,
+            is_rehydrated: false,
+            cspace_layout: None,
             caller: None,
             mutations: &[],
             mem: (),
@@ -1177,7 +1203,10 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
     let (p1, e1, _, proactive) = rt.dispatch_next().unwrap();
     assert_eq!((p1, e1, proactive), (pid(1), ep(1), true));
     // Stackless PollPark transitions Running -> QuiescentAwait.
-    rt.poll_park(pid(1), ep(1)).unwrap();
+    assert_eq!(
+        rt.poll_park_mask(pid(1), ep(1), 1u64 << 1),
+        Ok(halos_ipc::PollParkOutcome::Parked)
+    );
     assert_eq!(
         rt.processes().get(pid(1)).unwrap().summary_state(),
         ProcessState::QuiescentAwait
@@ -1188,7 +1217,7 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
     let (p2, _, _, proactive2) = rt.dispatch_next().unwrap();
     assert_eq!((p2, proactive2), (pid(2), false));
     assert_eq!(
-        rt.poll_park(pid(2), ep(1)),
+        rt.poll_park_mask(pid(2), ep(1), 1u64 << 1),
         Err(IpcError::InvalidStateTransition)
     );
     rt.exit_process(pid(2), ep(1), 0, &mut reclaimer).unwrap();

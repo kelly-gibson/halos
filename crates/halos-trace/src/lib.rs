@@ -1,4 +1,4 @@
-//! HALOS v0.5.0 HTrace Observability Core (`halos-trace`).
+//! HALOS v0.6.0 HTrace Observability Core (`halos-trace`).
 //!
 //! Zero-dependency (beyond `halos-abi`), `#![no_std]`, `#![forbid(unsafe_code)]`
 //! capability-scoped DTrace-inspired observability primitives shared across
@@ -13,9 +13,13 @@
 //! - **Wait-Free / Lock-Free Per-CPU Seqlock Ring** (`ring`):
 //!   non-destructive, multi-consumer cursor-based `PerCpuTraceRing<SLOTS>`
 //!   with exact overwrite drop accounting and zero `unsafe`.
-//! - **DTrace-Style `AggregationTable`** (`agg`): fixed-capacity per-key
-//!   `count`/`sum`/`min`/`max` + 64-bucket power-of-2 log2 `quantize`
-//!   histograms with deterministic `merge`, `reset`, and compact wire helpers.
+//! - **DTrace-Style `AggregationTable` & `AggregationTableV2`** (`agg`):
+//!   fixed-capacity per-key `Count`, 64-bucket log2 `Quantize`, linear
+//!   `LQuantize`, and `Scalar` (`sum`/`min`/`max`/`avg`) aggregations with
+//!   deterministic `merge`, `reset`, and compact wire helpers.
+//! - **Bounded Associative `ScratchMap`** (`scratch`): fixed-capacity
+//!   `[ScratchMap<256>; 4]` tables for paired entry/exit correlation in
+//!   `UnitKind::TraceProbe`.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -24,6 +28,7 @@ pub mod agg;
 pub mod event;
 pub mod provider;
 pub mod ring;
+pub mod scratch;
 
 pub use halos_abi::{TraceClass, TraceScope};
 
@@ -31,3 +36,4 @@ pub use agg::*;
 pub use event::*;
 pub use provider::*;
 pub use ring::*;
+pub use scratch::*;

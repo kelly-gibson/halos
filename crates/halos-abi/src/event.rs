@@ -244,27 +244,11 @@ impl PartialEq for DefineRestartScopeBuf {
 
 impl Eq for DefineRestartScopeBuf {}
 
-/// Proposal from Sentinel-Logic asking Core to restart `target`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ProposeRestart {
-    pub target: ProcessId,
-    pub reason_hint: u32,
-}
-
-/// Proposal from Sentinel-Logic asking Core to tear down `target`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct ProposeTeardown {
-    pub target: ProcessId,
-    pub reason_hint: u32,
-}
-
-/// Logic-to-Core supervision proposal.
+/// Topology graph configuration request (purely structural links, monitors, and scopes).
 #[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TopologyRequest {
     LinkProcesses(LinkProcesses),
     MonitorProcess(MonitorProcess),
     DefineRestartScope(DefineRestartScopeBuf),
-    ProposeRestart(ProposeRestart),
-    ProposeTeardown(ProposeTeardown),
 }

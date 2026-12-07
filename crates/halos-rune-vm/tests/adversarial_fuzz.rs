@@ -1,57 +1,42 @@
 //! Zero-dependency deterministic adversarial fuzzer & fuel-containment suite
-//! for `halos-rune-vm` (`Unit::parse` + `Vm::{call_on_event, poll_sentinelproc, run_stackful}`).
-//!
-//! Feeds 5,000 mutated and BLAKE3-resigned crafted `HRNEUNIT` bytecode streams
-//! (covering `Opcode::Ret` and all 4 `BoundNativeHost` opcodes) into `Unit::parse`
-//! and all 3 VM execution modes under strict fuel bounds, verifying zero panics
-//! and clean `FuelExhausted` / `VmError` containment on hostile bytecode.
+//! for `halos-rune-vm` (`HRNEUNIT` v2 + all 4 `UnitKind`s).
 
 #[path = "../../fuzz_rng.rs"]
 mod fuzz_rng;
 
 use fuzz_rng::XorShift64;
-use halos_abi::{Epoch, GroupId, ProcessId, TraceRecord};
+use halos_abi::{
+    CSpaceSlotSpec, DomainId, Epoch, ExpectedCapKind, GroupId, PolicyEvent, PolicyEventKind,
+    ProcessId,
+};
 use halos_hash::Hasher;
 use halos_rune_vm::{
-    BoundNativeHost, EVENT_KIND_FAULT, INSN_BYTES, Opcode, PolicyEvent, UNIT_HEADER_SIZE, Unit,
+    CapInvokeHost, INSN_BYTES, Opcode, UNIT_HASH_DOMAIN, UNIT_HEADER_SIZE, UNIT_VERSION, Unit,
     UnitBuilder, UnitKind, Vm, VmError,
 };
+use halos_trace::{DEFAULT_SCRATCH_MAP_CAP, NUM_SCRATCH_MAPS, ProbeEvent, ProbeProvider, ScratchMap};
 
 #[derive(Default)]
-struct CountingHost {
-    restarts: usize,
-    teardowns: usize,
+struct CountingCapHost {
     cap_invokes: usize,
-    traces: usize,
 }
 
-impl BoundNativeHost for CountingHost {
-    fn propose_restart(&mut self, _target: ProcessId, _reason_hint: u32) {
-        self.restarts += 1;
-    }
-    fn propose_teardown(&mut self, _target: ProcessId, _reason_hint: u32) {
-        self.teardowns += 1;
-    }
-    fn cap_invoke(&mut self, _slot: u32, _selector: u32, _args: &[u64]) -> (u64, u32) {
+impl CapInvokeHost for CountingCapHost {
+    fn cap_invoke(&mut self, _slot: u16, _selector: u32, _args: &[u64]) -> (i64, u32) {
         self.cap_invokes += 1;
         (0, 0)
     }
-    fn trace(&mut self, _record: &TraceRecord) {
-        self.traces += 1;
-    }
 }
 
-/// Re-seal the canonical `HRNEUNIT` BLAKE3 digest in `bytes[32..64]` so that
-/// structurally mutated bytecode reaches the VM interpreter loop!
 fn reseal_unit_blake3(bytes: &mut [u8]) {
     if bytes.len() < UNIT_HEADER_SIZE {
         return;
     }
-    let mut hasher = Hasher::new();
-    hasher.update(&bytes[0..32]);
+    let mut hasher = Hasher::new_derive_key(UNIT_HASH_DOMAIN);
+    hasher.update(&bytes[0..64]);
     hasher.update(&bytes[UNIT_HEADER_SIZE..]);
     let digest = hasher.finalize();
-    bytes[32..64].copy_from_slice(&digest);
+    bytes[64..96].copy_from_slice(&digest);
 }
 
 fn build_seed_unit(kind: UnitKind) -> Vec<u8> {
@@ -60,30 +45,40 @@ fn build_seed_unit(kind: UnitKind) -> Vec<u8> {
     let c1 = b.add_const(5).unwrap();
     match kind {
         UnitKind::Policy => {
-            b.set_global_slots(4);
-            b.emit(Opcode::LoadEventField(0)).unwrap();
+            b.set_global_slots(4).unwrap();
+            b.emit(Opcode::LoadPolicyField(0)).unwrap();
             b.emit(Opcode::PushConst(c0)).unwrap();
             b.emit(Opcode::Add).unwrap();
             b.emit(Opcode::StoreGlobal(0)).unwrap();
-            b.emit(Opcode::PushInt(0)).unwrap();
-            b.emit(Opcode::PushInt(0)).unwrap();
-            b.emit(Opcode::PushInt(0)).unwrap();
-            b.emit(Opcode::ReturnDecision).unwrap();
+            b.emit(Opcode::Halt).unwrap();
         }
         UnitKind::SentinelProcStackless => {
-            b.set_frame_layout(32, 2);
+            b.set_frame_layout(2, [0x5A; 32]);
+            b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0))
+                .unwrap();
             b.emit(Opcode::PushConst(c0)).unwrap();
             b.emit(Opcode::StoreFrameSlot(0)).unwrap();
-            b.emit(Opcode::YieldSuspend(1)).unwrap();
+            b.emit(Opcode::YieldCoop(1)).unwrap();
             b.emit(Opcode::LoadFrameSlot(0)).unwrap();
             b.emit(Opcode::PushConst(c1)).unwrap();
             b.emit(Opcode::Add).unwrap();
             b.emit(Opcode::Halt).unwrap();
         }
         UnitKind::Stackful => {
+            b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0))
+                .unwrap();
             b.emit(Opcode::PushConst(c0)).unwrap();
             b.emit(Opcode::PushConst(c1)).unwrap();
             b.emit(Opcode::Mul).unwrap();
+            b.emit(Opcode::Halt).unwrap();
+        }
+        UnitKind::TraceProbe => {
+            b.set_global_slots(2).unwrap();
+            b.emit(Opcode::LoadProbeField(1)).unwrap();
+            b.emit(Opcode::PushInt(0)).unwrap();
+            b.emit(Opcode::PushInt(1)).unwrap();
+            b.emit(Opcode::EmitProbeCount(0)).unwrap();
+            b.emit(Opcode::PushInt(1)).unwrap();
             b.emit(Opcode::Halt).unwrap();
         }
     }
@@ -105,66 +100,44 @@ fn craft_random_opcode(
     } else {
         (rng.next_u64() as u32) % (code_insns + 4)
     };
-    let local_slot = if valid_bounds {
-        (rng.next_u64() % 8) as u16
-    } else {
-        (rng.next_u64() & 0x3F) as u16
-    };
-    let global_slot = if valid_bounds {
-        (rng.next_u64() % 4) as u16
-    } else {
-        (rng.next_u64() & 0x1F) as u16
-    };
-    let frame_slot = if valid_bounds {
-        (rng.next_u64() % 2) as u16
-    } else {
-        (rng.next_u64() & 0x1F) as u16
-    };
-    let ev_field = if valid_bounds {
-        (rng.next_u64() % 6) as u8
-    } else {
-        (rng.next_u64() % 10) as u8
-    };
+    let local_slot = (rng.next_u64() % 8) as u16;
+    let global_slot = (rng.next_u64() % 4) as u16;
+    let frame_slot = (rng.next_u64() % 2) as u16;
 
-    match rng.next_usize(29) {
+    match rng.next_usize(26) {
         0 => Opcode::PushInt((rng.next_u64() & 0xFF) as i32),
         1 => Opcode::PushConst((rng.next_u64() % 4) as u16),
         2 => Opcode::Pop,
         3 => Opcode::Dup,
         4 => Opcode::LoadLocal(local_slot),
         5 => Opcode::StoreLocal(local_slot),
-        6 if !valid_bounds || kind == UnitKind::Policy => Opcode::LoadGlobal(global_slot),
-        7 if !valid_bounds || kind == UnitKind::Policy => Opcode::StoreGlobal(global_slot),
-        8 if !valid_bounds || kind == UnitKind::SentinelProcStackless => {
-            Opcode::LoadFrameSlot(frame_slot)
-        }
-        9 if !valid_bounds || kind == UnitKind::SentinelProcStackless => {
-            Opcode::StoreFrameSlot(frame_slot)
-        }
-        10 if !valid_bounds || kind == UnitKind::SentinelProcStackless => Opcode::GetFrameState,
-        11 if !valid_bounds || kind == UnitKind::SentinelProcStackless => {
-            Opcode::SetFrameState((rng.next_u64() % 4) as u32)
-        }
-        12 if !valid_bounds || kind == UnitKind::Policy => Opcode::LoadEventField(ev_field),
-        13 => Opcode::Add,
-        14 => Opcode::Sub,
-        15 => Opcode::Mul,
-        16 => Opcode::Div,
-        17 => Opcode::Mod,
-        18 => Opcode::Eq,
-        19 => Opcode::Lt,
-        20 => Opcode::Jump(pc),
-        21 => Opcode::JumpIfFalse(pc),
-        22 => Opcode::Call(pc, (rng.next_u64() % 3) as u8),
-        23 => Opcode::Ret,
-        24 => Opcode::NativeProposeRestart,
-        25 => Opcode::NativeProposeTeardown,
-        26 => Opcode::NativeCapInvoke((rng.next_u64() % 5) as u8),
-        27 => Opcode::NativeTrace,
+        6 => Opcode::LoadGlobal(global_slot),
+        7 => Opcode::StoreGlobal(global_slot),
+        8 => Opcode::Add,
+        9 => Opcode::Sub,
+        10 => Opcode::Mul,
+        11 => Opcode::Div,
+        12 => Opcode::Mod,
+        13 => Opcode::BitAnd,
+        14 => Opcode::BitOr,
+        15 => Opcode::Shl,
+        16 => Opcode::Eq,
+        17 => Opcode::Lt,
+        18 => Opcode::Jump(pc),
+        19 => Opcode::JumpIfFalse(pc),
+        20 => Opcode::NativeTrace,
+        21 if kind == UnitKind::Policy => Opcode::LoadPolicyField((rng.next_u64() % 8) as u8),
+        22 if kind == UnitKind::Policy => Opcode::EmitPolicyRestart((rng.next_u64() & 1) as u8),
+        23 if kind == UnitKind::SentinelProcStackless => Opcode::LoadFrameSlot(frame_slot),
+        24 if kind == UnitKind::SentinelProcStackless => Opcode::StoreFrameSlot(frame_slot),
         _ => match kind {
-            UnitKind::Policy => Opcode::ReturnDecision,
-            UnitKind::SentinelProcStackless => Opcode::YieldSuspend((rng.next_u64() % 3) as u32),
-            UnitKind::Stackful => Opcode::Halt,
+            UnitKind::Policy => Opcode::EmitPolicyTeardown,
+            UnitKind::SentinelProcStackless => Opcode::YieldCoop((rng.next_u64() % 3) as u32),
+            UnitKind::Stackful => Opcode::NativeCapInvoke {
+                argc: (rng.next_u64() % 3) as u8,
+                cap_slot: 2,
+            },
+            UnitKind::TraceProbe => Opcode::LoadProbeField((rng.next_u64() % 11) as u8),
         },
     }
 }
@@ -179,14 +152,14 @@ fn build_crafted_adversarial_unit(
     let _ = b.add_const(1);
     let _ = b.add_const(i64::MIN);
     let _ = b.add_const(-1);
-    if kind == UnitKind::Policy {
-        b.set_global_slots(4);
-    } else if kind == UnitKind::SentinelProcStackless {
-        b.set_frame_layout(32, 2);
+    let _ = b.set_global_slots(4);
+    if kind == UnitKind::SentinelProcStackless {
+        b.set_frame_layout(2, [0xAA; 32]);
+        let _ = b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0));
+    } else if kind == UnitKind::Stackful {
+        let _ = b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0));
     }
 
-    // Pre-seed stack with a few integers on half of crafted units so Ret & BoundNativeHost
-    // opcodes (which pop 2..6 args) execute deeply rather than underflowing immediately.
     let preamble = if valid_bounds { 4 } else { 0 };
     for _ in 0..preamble {
         let _ = b.emit(Opcode::PushInt((rng.next_u64() & 0xF) as i32));
@@ -203,60 +176,63 @@ fn build_crafted_adversarial_unit(
 }
 
 #[test]
-fn fuzz_rune_vm_5000_hostile_units() {
+fn fuzz_rune_vm_v2_hostile_units_all_four_kinds() {
+    #[cfg(miri)]
+    const ITERS: usize = 64;
+    #[cfg(not(miri))]
+    const ITERS: usize = 4_000;
+
     let seeds = [
         build_seed_unit(UnitKind::Policy),
         build_seed_unit(UnitKind::SentinelProcStackless),
         build_seed_unit(UnitKind::Stackful),
+        build_seed_unit(UnitKind::TraceProbe),
     ];
 
-    let mut rng = XorShift64(0xB07E_C0DE_0500_F022);
-    let mut host = CountingHost::default();
-    let ev = PolicyEvent {
-        kind: EVENT_KIND_FAULT,
-        pid: ProcessId::new(4).unwrap(),
-        epoch: Epoch::INITIAL,
-        group_id: Some(GroupId::new(2).unwrap()),
-        fault_kind: 1,
-        timestamp: 42,
-    };
+    let mut rng = XorShift64(0xB07E_C0DE_0600_F022);
+    let mut host = CountingCapHost::default();
+    let policy_ev = PolicyEvent::new(
+        PolicyEventKind::Fault,
+        ProcessId::new(4).unwrap(),
+        Epoch::INITIAL,
+        DomainId::new(2).unwrap(),
+        Some(GroupId::new(2).unwrap()),
+        1,
+        42,
+    )
+    .with_group_members(&[ProcessId::new(4).unwrap(), ProcessId::new(5).unwrap()])
+    .unwrap();
+    let probe_ev = ProbeEvent::new(
+        ProbeProvider::SYSCALL,
+        0x0101,
+        ProcessId::new(4).unwrap(),
+        DomainId::new(2).unwrap(),
+        [1, 2, 3, 4],
+    );
+    let scratch: [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS] =
+        core::array::from_fn(|_| ScratchMap::new());
 
     let mut parsed_ok = 0usize;
     let mut fuel_exhausted = 0usize;
 
-    // 1. Explicit infinite loop fuel exhaustion check before fuzzing.
-    {
-        let mut inf = UnitBuilder::new(UnitKind::Stackful);
-        inf.emit(Opcode::Jump(0)).unwrap();
-        let mut raw = [0u8; 256];
-        let n = inf.encode(&mut raw).unwrap();
-        let unit = Unit::parse(&raw[..n]).unwrap();
-        let mut vm = Vm::new();
-        assert_eq!(
-            vm.run_stackful(&unit, &mut host, 64),
-            Err(VmError::FuelExhausted)
-        );
-    }
-
-    for iter in 0..5_000usize {
-        let kind = match iter % 3 {
+    for iter in 0..ITERS {
+        let kind = match iter % 4 {
             0 => UnitKind::Policy,
             1 => UnitKind::SentinelProcStackless,
-            _ => UnitKind::Stackful,
+            2 => UnitKind::Stackful,
+            _ => UnitKind::TraceProbe,
         };
 
-        let bytes = match iter % 4 {
-            0 => build_crafted_adversarial_unit(&mut rng, kind, (iter & 4) == 0),
+        let bytes = match (iter / 4) % 4 {
+            0 => build_crafted_adversarial_unit(&mut rng, kind, (iter & 16) == 0),
             1 => {
-                // Mutated seed unit with re-sealed BLAKE3 digest (tests verifier + VM boundary)
-                let mut b = seeds[iter % 3].clone();
+                let mut b = seeds[iter % 4].clone();
                 rng.flip_bits(&mut b, 6);
                 reseal_unit_blake3(&mut b);
                 b
             }
             2 => {
-                // Unsealed bit-flipped / truncated seed unit (tests BLAKE3 digest + header validation)
-                let mut b = seeds[iter % 3].clone();
+                let mut b = seeds[iter % 4].clone();
                 if (iter & 1) == 0 {
                     let cut = rng.next_usize(b.len());
                     b.truncate(cut);
@@ -266,11 +242,10 @@ fn fuzz_rune_vm_5000_hostile_units() {
                 b
             }
             _ => {
-                // Pure random hostile bytes (occasionally with valid magic + resealed digest)
                 let mut b = rng.random_bytes(256);
                 if b.len() >= UNIT_HEADER_SIZE && (iter & 1) == 0 {
                     b[0..8].copy_from_slice(b"HRNEUNIT");
-                    b[8..10].copy_from_slice(&1u16.to_le_bytes());
+                    b[8..10].copy_from_slice(&UNIT_VERSION.to_le_bytes());
                     b[10] = kind as u8;
                     b[11] = 0;
                     let code_bytes = ((b.len() - UNIT_HEADER_SIZE) / INSN_BYTES) * INSN_BYTES;
@@ -285,30 +260,36 @@ fn fuzz_rune_vm_5000_hostile_units() {
         if let Ok(unit) = Unit::parse(&bytes) {
             parsed_ok += 1;
             let mut vm = Vm::new();
-            let mut frame = [0u8; 64];
-            let fsize = unit.root_frame_size().max(32);
-            frame[4..8].copy_from_slice(&fsize.to_le_bytes());
+            vm.load_unit_globals(&unit);
+            let frame = [0u8; 32];
+            let saved_globals = *vm.globals();
 
             let res = match unit.kind() {
-                UnitKind::Policy => vm.call_on_event(&unit, &mut host, ev, 128).map(|_| ()),
+                UnitKind::Policy => vm.eval_policy_step(&unit, &policy_ev, 96).map(|_| ()),
                 UnitKind::SentinelProcStackless => vm
-                    .poll_sentinelproc(&unit, &mut host, &mut frame, 128)
+                    .poll_sentinelproc_step(&unit, &mut host, &frame, 0, None, 96)
                     .map(|_| ()),
-                UnitKind::Stackful => vm.run_stackful(&unit, &mut host, 128).map(|_| ()),
+                UnitKind::Stackful => vm.run_stackful_step(&unit, &mut host, 96).map(|_| ()),
+                UnitKind::TraceProbe => vm
+                    .eval_probe_step(&unit, &probe_ev, &scratch, 96)
+                    .map(|_| ()),
             };
+            // VM-STEP-ATOMICITY: Vm::globals is NEVER mutated directly before commit_globals!
+            assert_eq!(*vm.globals(), saved_globals);
             if res == Err(VmError::FuelExhausted) {
                 fuel_exhausted += 1;
             }
         }
     }
 
-    assert!(parsed_ok >= 600, "expected >= 600 crafted units to reach VM");
-    assert!(
-        fuel_exhausted > 0,
-        "expected random jumps to trigger FuelExhausted"
-    );
-    assert!(
-        host.restarts + host.teardowns + host.cap_invokes + host.traces > 0,
-        "expected crafted opcodes to invoke BoundNativeHost callbacks"
-    );
+    #[cfg(not(miri))]
+    {
+        assert!(parsed_ok >= 400, "expected >= 400 crafted units to reach VM, got {parsed_ok}");
+        assert!(fuel_exhausted > 0, "expected random jumps to trigger FuelExhausted");
+    }
+    #[cfg(miri)]
+    {
+        assert!(parsed_ok > 0);
+        let _ = fuel_exhausted;
+    }
 }

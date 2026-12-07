@@ -1,6 +1,6 @@
 [package]
 name = "halos-sentinel-core-svc"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Ring-3 HALOS Sentinel-Core supervisory service (zero ELF parsing)"
 

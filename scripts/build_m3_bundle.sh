@@ -108,21 +108,19 @@ if bad:
 
 print(f"  [OK] services/sentinel-logic/Cargo.lock: {len(pkgs)} local-only crates ({', '.join(pkgs)}), 0 external crates, 0 rune-modules")
 
-# 2. Check crates/halos-rune-vm/src/bound_native.rs: strictly the 4 normative functions,
-#    and confirm crates/halos-rune-host re-exports it verbatim.
+# 2. Check v0.6-M3 mandatory `halos-rune-host` 4-engine choke point (and confirm retired `bound_native.rs` is deleted).
 bn_path = root / "crates/halos-rune-vm/src/bound_native.rs"
-bn_text = bn_path.read_text(encoding="utf-8")
-exported_fns = re.findall(r'\bpub\s+(?:const\s+|unsafe\s+)?fn\s+([A-Za-z0-9_]+)', bn_text)
-expected = ["propose_restart", "propose_teardown", "cap_invoke", "trace"]
-if exported_fns != expected:
-    sys.exit(f"FAIL: bound_native exports {exported_fns}, expected strictly {expected}")
+if bn_path.exists():
+    sys.exit("FAIL: retired crates/halos-rune-vm/src/bound_native.rs must remain deleted in v0.6-M3")
 
 host_path = root / "crates/halos-rune-host/src/lib.rs"
 host_text = host_path.read_text(encoding="utf-8")
-if "bound_native" not in host_text or "halos_rune_vm" not in host_text:
-    sys.exit("FAIL: crates/halos-rune-host/src/lib.rs must re-export halos_rune_vm::bound_native")
+expected_engines = ["PolicyEngine", "StacklessProcEngine", "StackfulEngine", "TraceProbeEngine"]
+missing_engines = [e for e in expected_engines if f"pub struct {e}" not in host_text]
+if missing_engines:
+    sys.exit(f"FAIL: crates/halos-rune-host/src/lib.rs missing mandatory choke-point engines: {missing_engines}")
 
-print(f"  [OK] crates/halos-rune-vm::bound_native (re-exported by halos-rune-host): strictly 4 normative functions ({', '.join(exported_fns)})")
+print(f"  [OK] crates/halos-rune-host mandatory 4-engine choke point verified ({', '.join(expected_engines)}); retired bound_native.rs absent")
 PY
 
 echo ""

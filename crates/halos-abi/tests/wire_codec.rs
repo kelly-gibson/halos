@@ -13,11 +13,11 @@ use halos_abi::{
     IoQueueChainHeader, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq, IoVa, KernelEvent,
     LinkProcesses, MAX_REGIONS, MAX_SCOPE_MEMBERS, MAX_START_HANDLES, ModuleId, MonitorProcess,
     MountRights, PciBarMapInfo, PciBdf, PlacementHint, ProcessExit, ProcessId,
-    ProcessSnapshotRecord, ProcessState, ProposeRestart, ProposeTeardown, Protection,
-    RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RegionAttrs, RegionId, ResourceBudget,
-    RightsAttenuation, SentinelFaultEvent, SlotMutation, SlotOp, StartHandle, StartProgram,
-    StartRecord, SyscallStatus, TopologyRequest, TraceClass, TraceLevel, TraceRecord, TraceScope,
-    TraceScopeCeiling, VolumeId, WireCodec, WireError, WireReader, WireWriter,
+    ProcessSnapshotRecord, ProcessState, Protection, RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta,
+    RegionAttrs, RegionId, ResourceBudget, RightsAttenuation, SentinelFaultEvent, SlotMutation,
+    SlotOp, StartHandle, StartProgram, StartRecord, SyscallStatus, TopologyRequest, TraceClass,
+    TraceLevel, TraceRecord, TraceScope, TraceScopeCeiling, VolumeId, WireCodec, WireError,
+    WireReader, WireWriter,
 };
 
 fn assert_round_trip_and_truncation<T>(val: &T, scratch: &mut [u8])
@@ -558,14 +558,6 @@ fn round_trip_events_start_record_v2_and_topology_requests() {
             target: ProcessId::new(4).unwrap(),
         }),
         TopologyRequest::DefineRestartScope(scope),
-        TopologyRequest::ProposeRestart(ProposeRestart {
-            target: ProcessId::new(5).unwrap(),
-            reason_hint: 1,
-        }),
-        TopologyRequest::ProposeTeardown(ProposeTeardown {
-            target: ProcessId::new(6).unwrap(),
-            reason_hint: 2,
-        }),
     ] {
         assert_round_trip_and_truncation(&req, &mut buf);
     }
@@ -606,12 +598,10 @@ fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
     let mut manifest = ManifestBuf::new(
         pid,
         epoch,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, [0xAB; 32]),
         0x40_1000,
     );
+    manifest.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
     manifest.load_bias = 0x10_0000;
     manifest
         .push_segment(Segment {
@@ -713,15 +703,162 @@ fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
     assert_eq!(reused.segment_count, 2);
     assert_eq!(reused.relocation_count, 1);
 
-    let smaller = ManifestBuf::new(pid, epoch, ProgramAbi::SystemVAmd64, 0x50_0000);
+    let smaller = ManifestBuf::new(pid, epoch, ProgramAbi::systemv_amd64(16), 0x50_0000);
     let n = smaller.encode_to_slice(&mut buf).unwrap();
     reused.decode_exact_into(&buf[..n]).unwrap();
     assert_eq!(reused.segment_count, 0);
     assert_eq!(reused.relocation_count, 0);
+    assert_eq!(reused.cspace_slot_count, 0);
     assert_eq!(reused.segments[0], Segment::EMPTY);
     assert_eq!(reused.segments[1], Segment::EMPTY);
     assert_eq!(
         reused.relocations[0],
         halos_abi::privileged::Relocation::EMPTY
     );
+    assert_eq!(reused.cspace_layout[0], halos_abi::CSpaceSlotSpec::EMPTY);
+}
+
+#[test]
+fn round_trip_v06_m3_abi_v2_cspace_layout_captured_frame_and_logic_v2() {
+    use halos_abi::{
+        CAPTURED_FRAME_HEADER_SIZE, CSpaceLayout, CSpaceSlotSpec, CapturedFrameHeader, ExecFlavour,
+        ExpectedCapKind, HALOS_ABI_DESC_V2_SIZE, HalosAbiDescV2, LOGIC_ACTION_REPLY_TAG,
+        LogicActionReply, LogicPolicyReq, LogicVmStatus, MAX_REBIND_MUTATIONS,
+        POLL_PARK_SELF_WAKE_MASK, PolicyEvent, PolicyEventKind, PollKind, ProgramAbi, RestartMode,
+        RuntimeSubstrate, SELF_WAKE_IMMEDIATE, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
+        TopologyAction, TopologyActionBatch, ct_eq_32,
+    };
+
+    let mut buf = [0u8; 2048];
+    let hash_a = [0x11u8; 32];
+    let hash_b = [0x12u8; 32];
+    assert!(ct_eq_32(&hash_a, &hash_a));
+    assert!(!ct_eq_32(&hash_a, &hash_b));
+
+    // Orthogonal ProgramAbi variants + forbidden (SystemVAmd64, Stackless) rejection.
+    for abi in [
+        ProgramAbi::halos_native_stackless(64, 0, hash_a),
+        ProgramAbi::halos_native_stackful(16),
+        ProgramAbi::halos_rune_stackless(128, 1, hash_b),
+        ProgramAbi::halos_rune_stackful(32),
+        ProgramAbi::systemv_amd64(16),
+    ] {
+        assert!(abi.is_well_formed());
+        assert_round_trip_and_truncation(&abi, &mut buf);
+        let desc = HalosAbiDescV2::from_program_abi(abi);
+        let raw = desc.to_le_bytes();
+        assert_eq!(raw.len(), HALOS_ABI_DESC_V2_SIZE);
+        assert_eq!(HalosAbiDescV2::from_le_bytes(&raw), desc);
+    }
+
+    let forbidden = ProgramAbi {
+        substrate: RuntimeSubstrate::SystemVAmd64,
+        flavour: ExecFlavour::Stackless {
+            frame_bytes: 64,
+            initial_state: 0,
+            schema_hash: hash_a,
+        },
+    };
+    assert!(forbidden.is_forbidden_combination());
+    assert!(!forbidden.is_well_formed());
+    assert!(forbidden.encode_to_slice(&mut buf).is_err());
+
+    // CSpaceSlotSpec & CSpaceLayout validation + WireCodec.
+    let lease_spec = CSpaceSlotSpec::new(
+        3,
+        ExpectedCapKind::ImageRead,
+        0,
+        SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET,
+    );
+    assert!(lease_spec.is_well_formed());
+    let bad_lease_non_opt = CSpaceSlotSpec::new(
+        3,
+        ExpectedCapKind::ImageRead,
+        0,
+        SLOT_FLAG_LEASE_TARGET,
+    );
+    assert!(!bad_lease_non_opt.is_well_formed());
+    let layout = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+        CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+        lease_spec,
+    ])
+    .expect("valid CSpaceLayout");
+    assert_round_trip_and_truncation(&layout, &mut buf);
+
+    // 56-byte CapturedFrameHeader + PollKind packing.
+    let hdr = CapturedFrameHeader::new(Epoch::new(42).unwrap(), 7, 128, hash_a);
+    assert!(hdr.is_valid());
+    let hdr_bytes = hdr.to_le_bytes();
+    assert_eq!(hdr_bytes.len(), CAPTURED_FRAME_HEADER_SIZE);
+    assert_eq!(CapturedFrameHeader::from_le_bytes(&hdr_bytes), Some(hdr));
+    assert_round_trip_and_truncation(&hdr, &mut buf);
+
+    for kind in [PollKind::Initial, PollKind::Ready, PollKind::Rehydrated] {
+        let packed = kind.pack_rdx(0xCAFE_BABE);
+        assert_eq!(PollKind::unpack_rdx(packed), Some((kind, 0xCAFE_BABE)));
+        assert_round_trip_and_truncation(&kind, &mut buf);
+    }
+    assert_eq!(PollKind::unpack_rdx(3u64 << 32), None);
+
+    // PolicyEvent + LogicPolicyReq + TopologyActionBatch + LogicActionReply (`QA-018 §5`, `QA-019`).
+    assert_eq!(LOGIC_ACTION_REPLY_TAG, 0xD004);
+    assert_eq!(POLL_PARK_SELF_WAKE_MASK, 1);
+    assert_eq!(SELF_WAKE_IMMEDIATE, 1);
+    let members = [
+        ProcessId::new(2).unwrap(),
+        ProcessId::new(3).unwrap(),
+        ProcessId::new(4).unwrap(),
+    ];
+    let pev = PolicyEvent::new(
+        PolicyEventKind::Fault,
+        ProcessId::new(3).unwrap(),
+        Epoch::new(5).unwrap(),
+        DomainId::new(2).unwrap(),
+        Some(GroupId::new(9).unwrap()),
+        FaultKind::PollTimeout as u32,
+        1_234_567,
+    )
+    .with_group_members(&members)
+    .unwrap();
+    assert_round_trip_and_truncation(&pev, &mut buf);
+    let req = LogicPolicyReq {
+        event: pev,
+        fuel: 10_000,
+    };
+    assert_round_trip_and_truncation(&req, &mut buf);
+
+    let mut batch = TopologyActionBatch::empty();
+    batch
+        .push(TopologyAction::RestartProcess {
+            target: ProcessId::new(3).unwrap(),
+            mode: RestartMode::RehydrateIfAvailable,
+            reason_hint: 0x3002,
+        })
+        .unwrap();
+    batch
+        .push(TopologyAction::TeardownProcess {
+            target: ProcessId::new(4).unwrap(),
+            reason_hint: 0x3003,
+        })
+        .unwrap();
+    let mut muts = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+    muts[0] = SlotMutation {
+        target_slot: CapSlot(2),
+        op: SlotOp::Revoke,
+    };
+    batch
+        .push(TopologyAction::RebindSlots {
+            target: ProcessId::new(2).unwrap(),
+            mutation_count: 1,
+            mutations: muts,
+        })
+        .unwrap();
+    let reply = LogicActionReply {
+        vm_status: LogicVmStatus::Ok,
+        fuel_remaining: 4096,
+        batch,
+    };
+    assert_round_trip_and_truncation(&reply, &mut buf);
 }

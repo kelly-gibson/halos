@@ -19,7 +19,7 @@
 //!   fires `IPI_WORK_WAKE_VECTOR (0x41)`, and waits (servicing TLB shootdowns)
 //!   until the remote core leaves `active_cpus`.
 
-use core::num::NonZeroU8;
+use core::sync::atomic::Ordering;
 
 use halos_abi::privileged::{
     CreateProcessCmd, ManageDomainCmd, ManageDomainOp, ManifestBuf, RebindCapabilitiesCmd,
@@ -28,25 +28,26 @@ use halos_abi::privileged::{
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, cap_invoke};
 use halos_abi::{
     CAP_TRANSFER_WIRE_SIZE, CapClass, CapSlot, CapTransfer, DmaPerm, DomainId, EndpointId, Epoch,
-    FRAME_SIZE, IoClass, MAX_SLOT_MUTATIONS, OpSelector, ProcessId, RecvMode, ResourceBudget,
-    SlotMutation, SyscallStatus, TraceClass, USER_SPACE_VA_LIMIT, VirtAddr, WireCodec, WireError,
-    WireReader, WireWriter,
+    FRAME_SIZE, IoClass, MAX_SLOT_MUTATIONS, OpSelector, ProcessId, RECV_META_WIRE_SIZE, RecvMode,
+    ResourceBudget, SlotMutation, SyscallStatus, TraceClass, USER_SPACE_VA_LIMIT, VirtAddr,
+    WireCodec, WireError, WireReader, WireWriter,
 };
 use halos_cap::{AuthorityScope, DomainHandle, KernelCap, MAX_DOMAINS};
 use halos_ipc::{
-    CreateProcessShellSpec, EndpointWaitOutcome, MAX_BULK_BYTES, Priority, ProcessSnapshot,
-    UserIpcServices, UserRecvOutcome, UserVaRecvRequest, UserVaSendRequest, WaitTimeout,
+    CreateProcessShellSpec, EndpointWaitOutcome, LivePhase, MAX_BULK_BYTES, PollParkOutcome,
+    PollParkRequest, Priority, ProcessSlotState, ProcessSnapshot, RunningMode, UserIpcServices,
+    UserRecvOutcome, UserVaRecvRequest, UserVaSendRequest, WaitTimeout,
 };
 use halos_kmem::FrameAllocator;
 use halos_mem::{
-    ConstructRequest, DEFAULT_SYNTH_VA_BASE, StacklessPollStackSpec, USER_VA_MIN,
-    ValidatedUserSlice, ValidatedUserSliceMut,
+    ConstructRequest, DEFAULT_SYNTH_VA_BASE, USER_VA_MIN, ValidatedUserSlice,
+    ValidatedUserSliceMut,
 };
 use halos_trace::{PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, probe_id};
 
 use crate::arch::context::TrapFrame;
 use crate::arch::paging::{self, X86PageMapper};
-use crate::arch::percpu::{FRAME_SCRATCH_BYTES, PerCpu, WIRE_SCRATCH_BYTES};
+use crate::arch::percpu::{self, FRAME_SCRATCH_BYTES, PerCpu, WIRE_SCRATCH_BYTES};
 use crate::arch::syscall::{self, SyscallFrame};
 use crate::arch::{self, idt, pci, uaccess};
 use crate::kernel::KernelError;
@@ -59,12 +60,8 @@ use crate::kernel::scheduler::{
     GlobalKernelState, KERNEL_STATE, enqueue_runnable_under_lock, enqueue_woken_under_lock,
     evict_remote_running_core, finish_deferred_io_reclaim, finish_deferred_reclaim,
     remove_from_runq_under_lock, request_scheduler_stop, save_and_leave_running_under_lock,
-    send_wake_ipis,
+    send_wake_ipis, ungraft_stackless_if_active,
 };
-
-/// Number of 4 KiB pages reserved for each pre-M3 stackless process's synthesized
-/// guard-bounded transient poll stack (`StacklessPollStackSpec::PreM3PerProcess`).
-pub const PRE_M3_STACKLESS_POLL_PAGES: u8 = 4;
 
 /// Maximum single validated slice chunk copied per iteration of `IMAGE_READ_SLICE`
 /// (64 KiB = at most 17 pages <= `MAX_VALIDATED_SLICE_PAGES = 20`).
@@ -142,7 +139,11 @@ fn validate_caller_read<'a>(
         .runtime()
         .proc_mem(caller.pid, caller.epoch)
         .map_err(|_| SyscallStatus::InvalidState)?;
-    mem.validate_user_read(mapper, VirtAddr(va_usize), len)
+    let cpu = percpu::by_id(caller.core);
+    let poll_frames = cpu
+        .is_in_stackless_poll()
+        .then(|| cpu.core_poll_stack_active_frames());
+    mem.validate_user_read_with_poll_stack(mapper, VirtAddr(va_usize), len, poll_frames.as_ref())
         .map_err(|_| SyscallStatus::InvalidArgument)
 }
 
@@ -159,8 +160,17 @@ fn validate_caller_write<'a>(
         .runtime()
         .proc_mem(caller.pid, caller.epoch)
         .map_err(|_| SyscallStatus::InvalidState)?;
-    mem.validate_user_write(mapper, VirtAddr(va_usize), len)
-        .map_err(|_| SyscallStatus::InvalidArgument)
+    let cpu = percpu::by_id(caller.core);
+    let poll_frames = cpu
+        .is_in_stackless_poll()
+        .then(|| cpu.core_poll_stack_active_frames());
+    let slice = mem
+        .validate_user_write_with_poll_stack(mapper, VirtAddr(va_usize), len, poll_frames.as_ref())
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    if poll_frames.is_some() {
+        cpu.mark_poll_stack_dirty_range(user_va, len);
+    }
+    Ok(slice)
 }
 
 fn validate_caller_write_pair<'a>(
@@ -177,8 +187,23 @@ fn validate_caller_write_pair<'a>(
         .runtime()
         .proc_mem(caller.pid, caller.epoch)
         .map_err(|_| SyscallStatus::InvalidState)?;
-    mem.validate_user_write_pair(mapper, (VirtAddr(va1), first.1), (VirtAddr(va2), second.1))
-        .map_err(|_| SyscallStatus::InvalidArgument)
+    let cpu = percpu::by_id(caller.core);
+    let poll_frames = cpu
+        .is_in_stackless_poll()
+        .then(|| cpu.core_poll_stack_active_frames());
+    let pair = mem
+        .validate_user_write_pair_with_poll_stack(
+            mapper,
+            (VirtAddr(va1), first.1),
+            (VirtAddr(va2), second.1),
+            poll_frames.as_ref(),
+        )
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    if poll_frames.is_some() {
+        cpu.mark_poll_stack_dirty_range(first.0, first.1);
+        cpu.mark_poll_stack_dirty_range(second.0, second.1);
+    }
+    Ok(pair)
 }
 
 fn validate_caller_authority(
@@ -363,16 +388,30 @@ pub fn dispatch_syscall_smp(
         );
     let trace_syscall =
         !is_trace_meta_op && htrace::is_provider_enabled(ProbeProvider::SYSCALL);
-    let start_tsc = if trace_syscall { idt::read_tsc() } else { 0 };
+    let start_tsc = if trace_syscall {
+        let ts = idt::read_tsc();
+        let mut entry_evt = ProbeEvent::new_optional(
+            ProbeProvider::SYSCALL,
+            probe_id::SYSCALL_ENTRY,
+            Some(pid),
+            domain,
+            [frame.selector, frame.arg0, frame.arg1, frame.arg2],
+        );
+        entry_evt.timestamp_tsc = ts;
+        htrace::emit_probe(entry_evt);
+        ts
+    } else {
+        0
+    };
 
     let result = match selector {
-        OpSelector::EndpointSend => handle_endpoint_send(caller, &frame),
+        OpSelector::EndpointSend => handle_endpoint_send(cpu, caller, &frame),
         OpSelector::EndpointRecv => handle_endpoint_recv(cpu, caller, &frame, tf),
         OpSelector::EndpointWait => handle_endpoint_wait(cpu, caller, &frame, tf),
         OpSelector::CapInvoke => handle_cap_invoke(cpu, caller, &frame, tf),
         OpSelector::Trace => handle_trace(cpu, caller, &frame, tf),
         OpSelector::Yield => handle_yield(cpu, caller, tf),
-        OpSelector::PollPark => handle_poll_park(cpu, caller, &frame, tf),
+        OpSelector::PollPark => handle_poll_park(cpu, caller, &frame),
         OpSelector::ProcessExit => handle_process_exit(cpu, caller, &frame),
         OpSelector::QueryProcessTable => handle_query_process_table(cpu, caller, &frame),
         OpSelector::CaptureFrame => handle_capture_frame(cpu, caller, &frame),
@@ -423,7 +462,11 @@ pub fn dispatch_syscall_smp(
     result
 }
 
-fn handle_endpoint_send(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispatchResult {
+fn handle_endpoint_send(
+    cpu: &'static PerCpu,
+    caller: CallerCtx,
+    frame: &SyscallFrame,
+) -> SyscallDispatchResult {
     let Ok(slot_u32) = u32::try_from(frame.arg0) else {
         return ok_ret(0, SyscallStatus::InvalidCapability);
     };
@@ -465,6 +508,9 @@ fn handle_endpoint_send(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispa
             None
         };
 
+        let poll_frames = cpu
+            .is_in_stackless_poll()
+            .then(|| cpu.core_poll_stack_active_frames());
         let reset_log = ResetOutcomeLog::new();
         let send_res = {
             let (rt, io) = st.coord.split_mut();
@@ -484,6 +530,7 @@ fn handle_endpoint_send(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispa
                     mapper: &mut mapper,
                     frame_alloc: caller.phys_alloc,
                     reclaimer: &mut cap,
+                    poll_stack: poll_frames.as_ref(),
                 },
             )
         };
@@ -559,6 +606,17 @@ fn handle_endpoint_recv(
     }
 
     let mut deferred_io = DeferredIoReclaim::new();
+    let in_stackless = cpu.is_in_stackless_poll();
+    let poll_frames = in_stackless.then(|| cpu.core_poll_stack_active_frames());
+    // Mark CorePollStack write ranges dirty up front on synchronous non-blocking
+    // receives so cross-domain zero-scrubbing is structurally immune to any
+    // partial-write error path inside `park_on_recv_user_va` (`SIMPLIFY-1`).
+    if in_stackless && matches!(mode, RecvMode::NonBlocking) {
+        cpu.mark_poll_stack_dirty_range(frame.arg1, user_buf_cap);
+        if frame.arg4 != 0 {
+            cpu.mark_poll_stack_dirty_range(frame.arg4, RECV_META_WIRE_SIZE);
+        }
+    }
     let recv_res = {
         let mut st = KERNEL_STATE.lock();
         let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
@@ -580,6 +638,7 @@ fn handle_endpoint_recv(
                     mapper: &mut mapper,
                     frame_alloc: caller.phys_alloc,
                     reclaimer: &mut cap,
+                    poll_stack: poll_frames.as_ref(),
                 },
             )
         };
@@ -839,6 +898,11 @@ fn handle_trace(
 }
 
 fn handle_yield(cpu: &'static PerCpu, caller: CallerCtx, tf: &TrapFrame) -> SyscallDispatchResult {
+    // Stackless processes must yield cooperatively via `PollPark` (`POLL_PARK_SELF_WAKE_MASK`),
+    // never `OpSelector::Yield` (`EXEC-MODEL-SPEC §4.3`, `QA-019`).
+    if cpu.is_in_stackless_poll() {
+        return ok_ret(0, SyscallStatus::InvalidState);
+    }
     let n = syscall::record_yield();
     if htrace::is_provider_enabled(ProbeProvider::SCHED) {
         htrace::emit_probe(ProbeEvent::new_optional(
@@ -886,31 +950,65 @@ fn handle_poll_park(
     cpu: &'static PerCpu,
     caller: CallerCtx,
     frame: &SyscallFrame,
-    tf: &TrapFrame,
 ) -> SyscallDispatchResult {
-    // Table 5.2a (`SENTINEL-SPEC §5.2`): RDI=next_state(u32), RSI=wait_ep_mask(u64), RDX=arena_bump_off(u32).
-    let wait_ep_mask = frame.arg1;
+    // Table 5.2a (`SENTINEL-SPEC §5.2`, `QA-020` rule 2b):
+    // RDI = next_state (u32), RSI = wait_ep_mask (u64), RDX = arena_bump_off (u32),
+    // R10 | R8 | R9 == 0.
+    if (frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+        return ok_ret(0, SyscallStatus::InvalidArgument);
+    }
+    let Ok(next_state) = u32::try_from(frame.arg0) else {
+        return ok_ret(0, SyscallStatus::InvalidArgument);
+    };
+    let Ok(arena_bump_off) = u32::try_from(frame.arg2) else {
+        return ok_ret(0, SyscallStatus::InvalidArgument);
+    };
+    let req = PollParkRequest {
+        next_state,
+        wait_ep_mask: frame.arg1,
+        arena_bump_off,
+    };
+
+    let mut wake_mask = 0u64;
     let res = {
         let mut st = KERNEL_STATE.lock();
         let r = st
             .coord
             .runtime_mut()
-            .poll_park_mask(caller.pid, caller.epoch, wait_ep_mask);
-        if r.is_ok() {
-            save_and_leave_running_under_lock(
-                cpu,
-                &mut st,
-                caller.pid,
-                caller.epoch,
-                tf,
-                0,
-                SyscallStatus::Ok,
-            );
+            .poll_park_atomic(caller.pid, caller.epoch, req);
+        if let Ok(outcome) = r {
+            if let Ok(slot) = st
+                .coord
+                .runtime()
+                .processes()
+                .get_live(caller.pid, caller.epoch)
+                && let Some(body) = slot.body()
+            {
+                let prio = body.priority;
+                ungraft_stackless_if_active(cpu, &body.mem.space.root);
+                unsafe {
+                    body.mem.space.root.leave_published_root(caller.core);
+                }
+                if matches!(outcome, PollParkOutcome::ReadyImmediate { .. }) {
+                    wake_mask = enqueue_runnable_under_lock(
+                        &mut st,
+                        caller.pid.slot_index(),
+                        caller.epoch,
+                        prio,
+                    );
+                }
+            } else {
+                cpu.in_stackless_poll.store(false, Ordering::Release);
+            }
+            cpu.clear_current_proc();
         }
         r
     };
+    if wake_mask != 0 {
+        send_wake_ipis(wake_mask);
+    }
     match res {
-        Ok(()) => SyscallDispatchResult {
+        Ok(_) => SyscallDispatchResult {
             ret_val: 0,
             status: SyscallStatus::Ok,
             disposition: SyscallDisposition::Reschedule {
@@ -930,11 +1028,15 @@ fn handle_process_exit(
     let mut deferred = DeferredMemSlot::new();
     let res = {
         let mut st = KERNEL_STATE.lock();
-        // Switch CR3 back to master_pml4 and clear `active_cpus` + `current_proc` BEFORE extracting ProcessMemory.
+        // Ungraft + scrub `CorePollStack` (if stackless), switch CR3 back to master_pml4,
+        // and clear `active_cpus` + `current_proc` BEFORE extracting ProcessMemory.
         if let Ok(mem) = st.coord.runtime().proc_mem(caller.pid, caller.epoch) {
+            ungraft_stackless_if_active(cpu, &mem.space.root);
             unsafe {
                 mem.space.root.leave_published_root(caller.core);
             }
+        } else {
+            cpu.in_stackless_poll.store(false, Ordering::Release);
         }
         cpu.clear_current_proc();
         remove_from_runq_under_lock(&mut st, caller.pid.slot_index());
@@ -1611,7 +1713,7 @@ fn handle_capture_frame(
     let Ok(user_dst_cap) = usize::try_from(frame.arg4) else {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     };
-    if user_dst_cap == 0 {
+    if user_dst_cap == 0 || frame.arg5 != 0 {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     }
     let cap_len = user_dst_cap.min(FRAME_SCRATCH_BYTES);
@@ -1747,14 +1849,33 @@ fn handle_direct_lifecycle(
                         ) {
                             return ok_ret(0, status);
                         }
-                        match st
-                            .coord
-                            .runtime_mut()
-                            .mark_pending_teardown(target_pid, target_epoch)
-                        {
-                            Ok(Some(remote_core)) => Some(remote_core as usize),
-                            Ok(None) => None,
-                            Err(err) => return ok_ret(0, err.to_syscall_status()),
+                        // QA-020 rule 3 / EXEC-MODEL-SPEC §4.4 rule 4:
+                        // If target is actively `RunningMode::StacklessPolling`, do NOT call
+                        // `mark_pending_teardown` or `evict_remote_running_core` — fall straight
+                        // through to `runtime.suspend_process` (which latches `pending_suspend`
+                        // and defers transition until `PollPark` or `PollTimeout`).
+                        let target_is_stackless_polling = matches!(
+                            st.coord.runtime().processes().get_live(target_pid, target_epoch),
+                            Ok(ProcessSlotState::Live {
+                                phase: LivePhase::Running {
+                                    mode: RunningMode::StacklessPolling { .. },
+                                    ..
+                                },
+                                ..
+                            })
+                        );
+                        if target_is_stackless_polling {
+                            None
+                        } else {
+                            match st
+                                .coord
+                                .runtime_mut()
+                                .mark_pending_teardown(target_pid, target_epoch)
+                            {
+                                Ok(Some(remote_core)) => Some(remote_core as usize),
+                                Ok(None) => None,
+                                Err(err) => return ok_ret(0, err.to_syscall_status()),
+                            }
                         }
                     };
                     if let Some(remote_core) = remote_opt {
@@ -1819,7 +1940,8 @@ fn handle_direct_lifecycle(
                             [target_epoch.get(), 0, 0, 0],
                         ));
                     }
-                    let resched = (target_pid, target_epoch) == (caller.pid, caller.epoch);
+                    let resched = (target_pid, target_epoch) == (caller.pid, caller.epoch)
+                        && !cpu.is_in_stackless_poll();
                     if resched {
                         save_and_leave_running_under_lock(
                             cpu,
@@ -2213,12 +2335,6 @@ fn handle_construct_address_space_wire(
         Err(e) => return ok_ret(0, e.to_syscall_status()),
     };
 
-    let rehydrated_from_epoch = if initial_frame.is_some() {
-        Epoch::new(decoded.epoch.get().saturating_sub(1))
-    } else {
-        None
-    };
-
     let req = ConstructRequest {
         pid: decoded.pid,
         epoch: decoded.epoch,
@@ -2232,10 +2348,8 @@ fn handle_construct_address_space_wire(
         synth_va_base,
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: caller.core,
-        rehydrated_from_epoch,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(PRE_M3_STACKLESS_POLL_PAGES).unwrap(),
-        },
+        // `CapturedFrameHeader.prior_epoch` is authoritative when `initial_frame.is_some()`.
+        rehydrated_from_epoch: None,
     };
 
     match st.coord.construct_process_with_rehydration(

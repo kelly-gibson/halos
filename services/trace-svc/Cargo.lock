@@ -7,6 +7,13 @@ name = "halos-abi"
 version = "0.6.0"
 
 [[package]]
+name = "halos-cap"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+]
+
+[[package]]
 name = "halos-hash"
 version = "0.5.0"
 
@@ -19,7 +26,23 @@ name = "halos-rt"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
  "halos-kmem",
+ "halos-rt-macros",
+]
+
+[[package]]
+name = "halos-rt-macros"
+version = "0.6.0"
+
+[[package]]
+name = "halos-rune-host"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-cap",
+ "halos-rune-vm",
+ "halos-trace",
 ]
 
 [[package]]
@@ -28,6 +51,7 @@ version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",
+ "halos-trace",
 ]
 
 [[package]]
@@ -39,10 +63,10 @@ dependencies = [
 
 [[package]]
 name = "halos-trace-svc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-rt",
- "halos-rune-vm",
+ "halos-rune-host",
  "halos-trace",
 ]

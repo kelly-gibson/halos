@@ -25,10 +25,33 @@ use halos_abi::{
 };
 use halos_cap::{DomainHandle, DomainTable};
 use halos_kmem::{FrameAllocator, FrameState, OwnedFrameChain};
-use halos_mem::{CacheMode, PageMapper, ProcessMemory, Region};
+use halos_mem::{CacheMode, PageMapper, ProcessMemory, Region, ValidatedUserSliceMut};
 
 use crate::arch::paging::{X86PageMapper, X86PublishedRoot, direct_map_limit};
-use crate::arch::{pci, tlb, uaccess};
+use crate::arch::{self, pci, percpu, tlb, uaccess};
+
+/// Validate a writable caller buffer for I/O output structs, supporting active
+/// `CorePollStack` buffers and marking `poll_stack_kernel_dirty` uniformly with
+/// `ipc_bridge::validate_caller_write` (`NIT-1`).
+fn validate_io_user_write<'a>(
+    mem: &'a ProcessMemory<X86PublishedRoot>,
+    mapper: &X86PageMapper,
+    user_va: u64,
+    len: usize,
+) -> Result<ValidatedUserSliceMut<'a>, SyscallStatus> {
+    let va_usize = usize::try_from(user_va).map_err(|_| SyscallStatus::InvalidArgument)?;
+    let cpu = percpu::by_id(arch::core_id());
+    let poll_frames = cpu
+        .is_in_stackless_poll()
+        .then(|| cpu.core_poll_stack_active_frames());
+    let slice = mem
+        .validate_user_write_with_poll_stack(mapper, VirtAddr(va_usize), len, poll_frames.as_ref())
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    if poll_frames.is_some() {
+        cpu.mark_poll_stack_dirty_range(user_va, len);
+    }
+    Ok(slice)
+}
 
 /// Maximum 4 KiB DMA regions tracked per driver process.
 pub const MAX_IO_DMA_PAGES_PER_PROC: usize = 16;
@@ -312,14 +335,7 @@ impl IoResourceTracker {
         }
 
         // Pre-validate user output buffer before mutating page tables.
-        let Ok(info_va) = usize::try_from(user_info_ptr) else {
-            self.release_slot_if_unused(slot_idx, mem);
-            return Err(SyscallStatus::InvalidArgument);
-        };
-        if mem
-            .validate_user_write(mapper, VirtAddr(info_va), PCI_BAR_MAP_INFO_WIRE_SIZE)
-            .is_err()
-        {
+        if validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE).is_err() {
             self.release_slot_if_unused(slot_idx, mem);
             return Err(SyscallStatus::InvalidArgument);
         }
@@ -406,8 +422,7 @@ impl IoResourceTracker {
         };
         let mut wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
         let copy_ok = pci_info.encode_to_slice(&mut wire).is_ok()
-            && mem
-                .validate_user_write(mapper, VirtAddr(info_va), PCI_BAR_MAP_INFO_WIRE_SIZE)
+            && validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE)
                 .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok());
         if !copy_ok {
             let _ = mem.detach_region(region_id);
@@ -472,14 +487,7 @@ impl IoResourceTracker {
             return Err(SyscallStatus::CapacityExceeded);
         }
 
-        let Ok(out_va) = usize::try_from(user_out_ptr) else {
-            self.release_slot_if_unused(slot_idx, mem);
-            return Err(SyscallStatus::InvalidArgument);
-        };
-        if mem
-            .validate_user_write(mapper, VirtAddr(out_va), DMA_GRANT_INFO_WIRE_SIZE)
-            .is_err()
-        {
+        if validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE).is_err() {
             self.release_slot_if_unused(slot_idx, mem);
             return Err(SyscallStatus::InvalidArgument);
         }
@@ -604,8 +612,7 @@ impl IoResourceTracker {
         };
         let mut wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
         let copy_ok = info.encode_to_slice(&mut wire).is_ok()
-            && mem
-                .validate_user_write(mapper, VirtAddr(out_va), DMA_GRANT_INFO_WIRE_SIZE)
+            && validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE)
                 .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok());
         if !copy_ok {
             if let Ok(Some((pcid, ever))) =

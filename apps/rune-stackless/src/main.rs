@@ -1,355 +1,239 @@
-//! Unprivileged Ring-3 **`ProgramAbi::HalosRune(RuneMode::Stackless)`**
-//! `#[sentinelproc]` actor (`rune-stackless`).
+//! Unprivileged Ring-3 **`(HalosRune, Stackless)`** `#[sentinelproc]` actor
+//! (`apps/rune-stackless`).
 //!
-//! Demonstrates (`M3 Exit Gate #6`):
-//! - `.note.halos` `HalosRune(Stackless { root_frame_size: 32, initial_state: 0 })`
-//!   (`16 B FrameHeader + 2 hoisted i64 slots = 32 B`)
-//! - `StartRecord` parsing (`RDI`) and live `FrameHeader` + hoisted-slot slice
-//!   (`RSI`) residing directly inside the constructor-mapped `HEAP`
-//! - Loading AOT-compiled BLAKE3-verified `counter.unit` via `halos_rt::read_image_cap`
-//! - Repeatedly polling `Vm::new().poll_sentinelproc(&unit, &mut host, frame_slice, 5_000)`
-//!   across cooperative `await yield_state()` suspension points, proving flat-state
-//!   persistence purely in `FrameHeader` + hoisted body bytes.
+//! Demonstrates (`M3 Exit Gate #6`, `M5 Cross-ASLR Rehydration`, `QA-021 §1`):
+//! - `.note.halos` v2 (`0x4841_0002` + `0x4841_0003`) emitting `(HalosRune, Stackless)`
+//!   via `#[derive(PodContinuation)]` + 3-arg `halos_entry_stackless!` and declarative
+//!   `CSpaceLayout` matching `counter.rn` (`SLOT_CMD_RECV = 1`, `SLOT_REPLY_SEND = 2`)
+//!   plus mandatory `SLOT_UNIT_IMG = 3` (`ImageRead`)
+//! - One-time per-epoch load of BLAKE3-verified `counter.unit` via `IMAGE_READ` into
+//!   `PollScopedStatic<StacklessProcEngine<MAX_UNIT_BYTES>>` (ZERO per-message
+//!   `IMAGE_READ`!)
+//! - Two-layer schema verification: Ring 0 checks `RuneStacklessFrame::SCHEMA_HASH`,
+//!   and Ring 3 checks `unit_hdr.schema_hash` across cross-ASLR `Rehydrated` epochs
+//! - Genuine `QuiescentAwait` suspension via `await ipc_recv(CMD_RECV_EP)` ->
+//!   `OpSelector::PollPark (0x05)` with ZERO `FrameHeader.size` ping-ponging!
 
 #![no_std]
 #![no_main]
 
 use core::arch::asm;
+use core::mem::size_of_val;
 use core::panic::PanicInfo;
-use core::pin::pin;
 
-use halos_abi::{CapSlot, FrameHeader, HandleKind, ProcessId, StartRecord, TraceLevel, TraceRecord};
-use halos_rt::{
-    ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
-    parse_start_record, read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace,
-    syscall_send, syscall_trace, syscall_yield,
+use halos_abi::{
+    CSpaceLayout, CSpaceSlotSpec, CapSlot, HandleKind, RecvMode, RuntimeSubstrate, SyscallStatus,
+    TraceRecord, ct_eq_32,
 };
-use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
-use halos_rune_vm::{SentinelProcStatus, Unit, UnitKind, UnitView, Vm};
+use halos_rt::{
+    CSpaceSchemaNote, EndpointRecvRole, EndpointSendRole, ImageReadRole, PodContinuation,
+    PollDisposition, PollInput, PollScopedStatic, StartContext, TYPED_SLOT_HEAP, TypedSlot,
+    read_image_cap, syscall_bound_cap_invoke, syscall_bound_trace, syscall_recv, syscall_send,
+};
+use halos_rune_host::{
+    HostStagedIpcMsg, RuneCapInvokeHost, StacklessHostBridge, StacklessProcEngine, TraceSink,
+};
 
-halos_rt::halos_note_rune_stackless!(32, 0);
-halos_rt::halos_entry_native!(rune_stackless_main);
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `CMD_RECV_EP` (`EndpointRecv`, matches `counter.rn`)
+/// - Slot 2: `REPLY_SEND_EP` (`EndpointSend`, matches `counter.rn`)
+/// - Slot 3: `UNIT_IMG` (`ImageRead`, mandatory at `ConstructAddressSpace` for 1-time epoch load)
+const SLOT_CMD_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_REPLY_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_UNIT_IMG: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(3));
 
-const _: () = assert!(BOUND_NATIVE_EXPORTS.len() == 4);
+const HOST_CSPACE_SPECS: [CSpaceSlotSpec; 4] = [
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_CMD_RECV.default_spec(),
+    SLOT_REPLY_SEND.default_spec(),
+    SLOT_UNIT_IMG.default_spec(),
+];
 
-const RUNE_SL_RUN_TAG: u32 = 0xC001;
+const HOST_CSPACE_LAYOUT: CSpaceLayout = CSpaceSchemaNote::new(HOST_CSPACE_SPECS).to_layout();
+
+/// Flat, zero-padding `PodContinuation` wrapper (`160 B`, 8-byte aligned) carrying
+/// the `HRNEUNIT` v2 `schema_hash` + up to 16 hoisted `i64` continuation slots
+/// (`ARCH-QA-LOG QA-021 §1c`).
+#[repr(C)]
+#[derive(Copy, Clone, PodContinuation)]
+struct RuneStacklessFrame {
+    unit_schema_hash: [u8; 32],
+    slots: [i64; 16],
+}
+
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_CMD_RECV.default_spec(),
+    SLOT_REPLY_SEND.default_spec(),
+    SLOT_UNIT_IMG.default_spec(),
+]);
+halos_rt::halos_entry_stackless!(
+    RuntimeSubstrate::HalosRune,
+    RuneStacklessFrame,
+    rune_poll_step
+);
+
+const OP_ENDPOINT_SEND: u32 = 0x01;
 const RUNE_SL_REPLY_TAG: u32 = 0xC002;
-const RUNE_STEP_ONCE_TAG: u32 = 0xA002;
-const RUNE_RESUME_TO_DONE_TAG: u32 = 0xA003;
-
-const TRACE_RUNE_SL_READY: u32 = 0xA100;
-const TRACE_RUNE_SL_DONE: u32 = 0xA101;
-const TRACE_RUNE_SL_STEPPED: u32 = 0xA102;
-const TRACE_RUNE_SL_RESUMED: u32 = 0xA103;
-
-const ROOT_FRAME_BYTES: usize = 32;
 const MAX_UNIT_BYTES: usize = 8_192;
+const POLL_FUEL: u32 = 5_000;
 
-static UNIT_BUF: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
-    ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
-static RX_BUF: ClaimOnceStatic<[u8; 64]> = ClaimOnceStatic::new([0u8; 64]);
-static TX_BUF: ClaimOnceStatic<[u8; 32]> = ClaimOnceStatic::new([0u8; 32]);
+static ENGINE_CELL: PollScopedStatic<StacklessProcEngine<MAX_UNIT_BYTES>> =
+    PollScopedStatic::new(StacklessProcEngine::new());
+static LOAD_SCRATCH: PollScopedStatic<[u8; MAX_UNIT_BYTES]> =
+    PollScopedStatic::new([0u8; MAX_UNIT_BYTES]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
-struct Ring3StacklessHost;
+struct Ring3StacklessBridge;
 
-impl BoundNativeHost for Ring3StacklessHost {
-    fn propose_restart(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn propose_teardown(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn cap_invoke(&mut self, slot: u32, selector: u32, args: &[u64]) -> (u64, u32) {
-        syscall_bound_cap_invoke(slot, selector, args)
+impl RuneCapInvokeHost for Ring3StacklessBridge {
+    fn cap_invoke(&mut self, slot: u16, selector: u32, args: &[u64]) -> (i64, u32) {
+        if u32::from(slot) == SLOT_REPLY_SEND.raw() && selector == OP_ENDPOINT_SEND {
+            let count = args.len().min(4);
+            let mut payload = [0u8; 32];
+            for (i, &w) in args[..count].iter().enumerate() {
+                payload[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
+            }
+            let len = count * 8;
+            return match syscall_send(
+                SLOT_REPLY_SEND.slot(),
+                RUNE_SL_REPLY_TAG,
+                &payload[..len],
+                None,
+                0,
+            ) {
+                Ok(sent) => (sent as i64, SyscallStatus::Ok as u32),
+                Err(status) => (0, status as u32),
+            };
+        }
+        let (val_u64, status) = syscall_bound_cap_invoke(u32::from(slot), selector, args);
+        (val_u64 as i64, status)
     }
+}
 
-    fn trace(&mut self, record: &TraceRecord) {
+impl TraceSink for Ring3StacklessBridge {
+    #[inline]
+    fn emit_trace(&mut self, record: &TraceRecord) {
         syscall_bound_trace(record);
     }
 }
 
-fn encode_reply(
-    dst: &mut [u8],
-    status: u32,
-    final_state: u32,
-    suspend_count: u32,
-    frame_size: u32,
-    result: i64,
-) -> usize {
-    dst[0..4].copy_from_slice(&status.to_le_bytes());
-    dst[4..8].copy_from_slice(&final_state.to_le_bytes());
-    dst[8..12].copy_from_slice(&suspend_count.to_le_bytes());
-    dst[12..16].copy_from_slice(&frame_size.to_le_bytes());
-    dst[16..24].copy_from_slice(&result.to_le_bytes());
-    24
-}
-
-fn poll_to_completion(unit: &UnitView<'_>, frame_slice: &mut [u8]) -> (u32, u32, u32, i64) {
-    let mut host = Ring3StacklessHost;
-    let mut suspend_count: u32 = 0;
-    let mut status_code: u32 = 0;
-    let mut final_result: i64 = 0;
-    let mut completed = false;
-
-    for _ in 0..16 {
-        // Fresh `Vm::new()` on every poll proves 100% of continuation state
-        // lives exclusively inside the flat `FrameHeader` + hoisted slots.
-        let mut vm = Vm::new();
-        match vm.poll_sentinelproc(unit, &mut host, frame_slice, 5_000) {
-            Ok(SentinelProcStatus::Pending { next_state }) => {
-                suspend_count += 1;
-                if next_state == 0 || next_state == u32::MAX {
-                    status_code = 5;
-                    break;
-                }
-                let _ = syscall_yield();
-            }
-            Ok(SentinelProcStatus::Completed(val)) => {
-                final_result = val;
-                completed = true;
-                break;
-            }
-            Err(_) => {
-                status_code = 4;
-                break;
+impl StacklessHostBridge for Ring3StacklessBridge {
+    fn try_recv_nonblocking(&mut self, ep_slot: u16) -> Option<HostStagedIpcMsg> {
+        let mut rx = [0u8; 64];
+        let meta = syscall_recv(CapSlot(u32::from(ep_slot)), RecvMode::NonBlocking, &mut rx).ok()?;
+        let len = (meta.len as usize).min(rx.len());
+        let mut words = [0u64; 4];
+        for (i, w) in words.iter_mut().enumerate() {
+            let off = i * 8;
+            if off + 8 <= len {
+                *w = u64::from_le_bytes([
+                    rx[off],
+                    rx[off + 1],
+                    rx[off + 2],
+                    rx[off + 3],
+                    rx[off + 4],
+                    rx[off + 5],
+                    rx[off + 6],
+                    rx[off + 7],
+                ]);
             }
         }
+        Some(HostStagedIpcMsg {
+            ep_slot,
+            sender_pid: meta.sender_pid.get(),
+            msg_tag: meta.tag as u64,
+            words,
+        })
     }
-    if !completed && status_code == 0 {
-        status_code = 6;
-    }
-
-    let final_state = u32::from_le_bytes([
-        frame_slice[0],
-        frame_slice[1],
-        frame_slice[2],
-        frame_slice[3],
-    ]);
-    (status_code, final_state, suspend_count, final_result)
 }
 
-extern "C" fn rune_stackless_main(
-    start_record_ptr: *const StartRecord,
-    frame_ptr: *mut FrameHeader,
-) -> ! {
-    if start_record_ptr.is_null()
-        || frame_ptr.is_null()
-        || !start_record_ptr.is_aligned()
-        || !frame_ptr.is_aligned()
+fn rune_poll_step(
+    ctx: &StartContext,
+    state: &mut RuneStacklessFrame,
+    input: PollInput,
+) -> PollDisposition {
+    if ctx.find_handle(HandleKind::Endpoint, 0) != Some(SLOT_CMD_RECV.slot())
+        || ctx.find_handle(HandleKind::Endpoint, 1) != Some(SLOT_REPLY_SEND.slot())
+        || ctx.find_handle(HandleKind::ImageRead, 0) != Some(SLOT_UNIT_IMG.slot())
     {
-        unsafe { asm!("ud2", options(noreturn)) }
+        return PollDisposition::Exit(-1);
     }
 
-    let start_ref = unsafe { &*start_record_ptr };
-    let Ok(validated) = parse_start_record(start_ref) else {
-        unsafe { asm!("ud2", options(noreturn)) }
+    let Some(mut engine) = ENGINE_CELL.try_borrow() else {
+        return PollDisposition::Exit(-2);
     };
 
-    let frame_size = unsafe { (*frame_ptr).size };
-    if (frame_size as usize) < ROOT_FRAME_BYTES {
-        unsafe { asm!("ud2", options(noreturn)) }
-    }
-
-    let Some(entry_ep) = find_handle_nth(validated.handles(), HandleKind::Endpoint, 0) else {
-        unsafe { asm!("ud2", options(noreturn)) }
-    };
-    let Some(reply_ep) = find_handle_nth(validated.handles(), HandleKind::Endpoint, 1) else {
-        unsafe { asm!("ud2", options(noreturn)) }
-    };
-
-    let poller = SyscallEndpointPoller;
-    let rx_buf = RX_BUF.claim_or_abort().into_mut();
-    let tx_buf = TX_BUF.claim_or_abort().into_mut();
-    let unit_buf = UNIT_BUF.claim_or_abort().into_mut();
-    let heap_start = validated.heap_start().as_usize() as u64;
-
-    let task = pin!(async move {
-        let _ = syscall_trace(&TraceRecord::new(
-            TRACE_RUNE_SL_READY,
-            TraceLevel::Info,
-            0,
-            &[
-                entry_ep.0 as u64,
-                reply_ep.0 as u64,
-                heap_start,
-                unsafe { (*frame_ptr).state as u64 },
-            ],
-        ));
-
-        loop {
-            let Ok((tag, len)) = endpoint_recv(&poller, entry_ep, rx_buf).await else {
-                let _ = syscall_yield();
-                continue;
-            };
-            if !matches!(
-                tag,
-                RUNE_SL_RUN_TAG | RUNE_STEP_ONCE_TAG | RUNE_RESUME_TO_DONE_TAG
-            ) || len < 4
-            {
-                continue;
-            }
-
-            let unit_slot = u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]]);
-            let Ok(unit_len) = read_image_cap(CapSlot(unit_slot), unit_buf) else {
-                let n = encode_reply(tx_buf, 1, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                continue;
-            };
-
-            let Ok(unit) = Unit::parse(&unit_buf[..unit_len]) else {
-                let n = encode_reply(tx_buf, 2, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                continue;
-            };
-            if unit.kind() != UnitKind::SentinelProcStackless
-                || unit.root_frame_size() > frame_size
-                || (frame_size as usize) < ROOT_FRAME_BYTES
-            {
-                let n = encode_reply(tx_buf, 3, 0, 0, frame_size, 0);
-                let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                continue;
-            }
-
-            // Borrow the live `FrameHeader` + hoisted `i64` body directly in HEAP,
-            // sliced strictly to `unit.root_frame_size()`.
-            let full_frame =
-                unsafe { core::slice::from_raw_parts_mut(frame_ptr.cast::<u8>(), frame_size as usize) };
-            let unit_frame_size = unit.root_frame_size();
-            let frame_slice = &mut full_frame[..unit_frame_size as usize];
-
-            match tag {
-                RUNE_SL_RUN_TAG => {
-                    // M3 1-shot request: reset state to 0 and poll to completion.
-                    frame_slice[0..4].copy_from_slice(&0u32.to_le_bytes());
-                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
-
-                    let (status_code, final_state, suspend_count, final_result) =
-                        poll_to_completion(&unit, frame_slice);
-                    // Restore original constructor frame_size in FrameHeader.size if shrunk.
-                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
-
-                    let _ = syscall_trace(&TraceRecord::new(
-                        TRACE_RUNE_SL_DONE,
-                        TraceLevel::Info,
-                        0,
-                        &[
-                            status_code as u64,
-                            final_state as u64,
-                            suspend_count as u64,
-                            final_result as u64,
-                        ],
-                    ));
-
-                    let n = encode_reply(
-                        tx_buf,
-                        status_code,
-                        final_state,
-                        suspend_count,
-                        frame_size,
-                        final_result,
-                    );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                }
-                RUNE_STEP_ONCE_TAG => {
-                    // M5 step-once: run EXACTLY ONE `poll_sentinelproc` step against the live
-                    // flat `FrameHeader` + hoisted `i64` body without resetting `state`.
-                    let initial_state = u32::from_le_bytes([
-                        frame_slice[0],
-                        frame_slice[1],
-                        frame_slice[2],
-                        frame_slice[3],
-                    ]);
-                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
-
-                    let mut host = Ring3StacklessHost;
-                    let mut vm = Vm::new();
-                    let (status_code, new_state, suspends, result) =
-                        match vm.poll_sentinelproc(&unit, &mut host, frame_slice, 5_000) {
-                            Ok(SentinelProcStatus::Pending { next_state }) => {
-                                (0u32, next_state, 1u32, 0i64)
-                            }
-                            Ok(SentinelProcStatus::Completed(val)) => {
-                                (0u32, u32::MAX, 0u32, val)
-                            }
-                            Err(_) => (4u32, initial_state, 0u32, 0i64),
-                        };
-                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
-
-                    let _ = syscall_trace(&TraceRecord::new(
-                        TRACE_RUNE_SL_STEPPED,
-                        TraceLevel::Info,
-                        0,
-                        &[
-                            status_code as u64,
-                            initial_state as u64,
-                            new_state as u64,
-                            heap_start,
-                        ],
-                    ));
-
-                    let n = encode_reply(
-                        tx_buf,
-                        status_code,
-                        initial_state,
-                        new_state,
-                        suspends,
-                        result,
-                    );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                }
-                RUNE_RESUME_TO_DONE_TAG => {
-                    // M5 resume-to-done: record rehydrated `initial_state` (WITHOUT resetting!)
-                    // and poll `vm.poll_sentinelproc` from that live flat `Frame` to completion.
-                    let initial_state = u32::from_le_bytes([
-                        frame_slice[0],
-                        frame_slice[1],
-                        frame_slice[2],
-                        frame_slice[3],
-                    ]);
-                    frame_slice[4..8].copy_from_slice(&unit_frame_size.to_le_bytes());
-
-                    let (status_code, final_state, remaining_suspends, final_result) =
-                        poll_to_completion(&unit, frame_slice);
-                    frame_slice[4..8].copy_from_slice(&frame_size.to_le_bytes());
-
-                    let _ = syscall_trace(&TraceRecord::new(
-                        TRACE_RUNE_SL_RESUMED,
-                        TraceLevel::Info,
-                        0,
-                        &[
-                            initial_state as u64,
-                            final_state as u64,
-                            remaining_suspends as u64,
-                            final_result as u64,
-                        ],
-                    ));
-
-                    let n = encode_reply(
-                        tx_buf,
-                        status_code,
-                        initial_state,
-                        final_state,
-                        remaining_suspends,
-                        final_result,
-                    );
-                    let _ = syscall_send(reply_ep, RUNE_SL_REPLY_TAG, &tx_buf[..n], None, 0);
-                }
-                _ => {}
-            }
+    // Load and verify `counter.unit` ONCE per epoch (ZERO per-message `IMAGE_READ`!).
+    if !engine.is_loaded() {
+        if matches!(input, PollInput::Ready { .. }) {
+            return PollDisposition::Exit(-3);
         }
-    });
+        let Some(mut scratch) = LOAD_SCRATCH.try_borrow() else {
+            return PollDisposition::Exit(-4);
+        };
+        let Ok(unit_len) = read_image_cap(SLOT_UNIT_IMG.slot(), &mut *scratch) else {
+            return PollDisposition::Exit(-5);
+        };
+        let Ok(hdr) = engine.load_unit(&scratch[..unit_len], &HOST_CSPACE_LAYOUT) else {
+            return PollDisposition::Exit(-6);
+        };
+        if (hdr.frame_bytes as usize) > size_of_val(&state.slots)
+            || usize::from(hdr.frame_slots) > state.slots.len()
+        {
+            return PollDisposition::Exit(-7);
+        }
+        match input {
+            PollInput::Initial => {
+                state.unit_schema_hash = hdr.schema_hash;
+                state.slots = [0i64; 16];
+            }
+            PollInput::Rehydrated { .. } => {
+                if !ct_eq_32(&state.unit_schema_hash, &hdr.schema_hash) {
+                    return PollDisposition::Exit(-8);
+                }
+            }
+            PollInput::Ready { .. } => return PollDisposition::Exit(-3),
+        }
+    }
 
-    let mut reactor = Reactor::<2>::new();
-    let Ok(task_id) = reactor.spawn(task) else {
-        unsafe { asm!("ud2", options(noreturn)) }
+    let Some(hdr) = engine.header() else {
+        return PollDisposition::Exit(-9);
     };
+    let slot_count = usize::from(hdr.frame_slots);
+    let byte_len = hdr.frame_bytes as usize;
+    if slot_count > state.slots.len() || byte_len > 128 || byte_len != slot_count * 8 {
+        return PollDisposition::Exit(-10);
+    }
 
-    loop {
-        let _ = reactor.run_until_stalled();
-        let _ = syscall_yield();
-        reactor.wake_task(task_id);
+    let mut frame_bytes = [0u8; 128];
+    for (i, &val) in state.slots[..slot_count].iter().enumerate() {
+        frame_bytes[i * 8..(i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    let mut bridge = Ring3StacklessBridge;
+    match engine.poll_step(&mut frame_bytes[..byte_len], input, POLL_FUEL, &mut bridge) {
+        Ok(disp) => {
+            for (i, slot) in state.slots[..slot_count].iter_mut().enumerate() {
+                let off = i * 8;
+                *slot = i64::from_le_bytes([
+                    frame_bytes[off],
+                    frame_bytes[off + 1],
+                    frame_bytes[off + 2],
+                    frame_bytes[off + 3],
+                    frame_bytes[off + 4],
+                    frame_bytes[off + 5],
+                    frame_bytes[off + 6],
+                    frame_bytes[off + 7],
+                ]);
+            }
+            disp
+        }
+        Err(_) => PollDisposition::Exit(-11),
     }
 }

@@ -8,6 +8,56 @@
 
 use crate::types::{DomainId, Epoch, ProcessId};
 
+/// `OpSelector::PollPark` `wait_ep_mask` bit reserved for cooperative immediate
+/// self-wake (`await yield_state()` / `Opcode::YieldCoop`, `ARCH-QA-LOG QA-019 §2`).
+///
+/// Collision-free across `CapSlot(1..64)` because `CapSlot(0)` is universally
+/// and immutably `SLOT_SELF_HEAP` (`ExpectedCapKind::HeapGrant`) and can never
+/// hold an `Endpoint`.
+pub const POLL_PARK_SELF_WAKE_MASK: u64 = 1u64 << 0;
+
+/// Normative alias for [`POLL_PARK_SELF_WAKE_MASK`] (`SENTINELPROC-CONTRACT §3.4`).
+pub const SELF_WAKE_IMMEDIATE: u64 = POLL_PARK_SELF_WAKE_MASK;
+
+/// Reason a stackless `poll_step` was invoked by Ring 0 (`EXEC-MODEL-SPEC §4.1`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PollInput {
+    /// First proactive state-0 poll enqueued by `ActivateProcess`.
+    Initial,
+    /// Woken from `QuiescentAwait` because `(wait_ep_mask & ready_ep_mask) != 0`.
+    Ready {
+        resume_state: u32,
+        ready_ep_mask: u64,
+    },
+    /// First poll in a fresh [`Epoch`] after `ConstructAddressSpace` rehydration.
+    Rehydrated {
+        resume_state: u32,
+        prior_epoch: Epoch,
+        ready_ep_mask: u64,
+    },
+}
+
+/// Terminal disposition returned by a stackless `poll_step` (`EXEC-MODEL-SPEC §4.1`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PollDisposition {
+    /// Unwind `CorePollStack` and park in `QuiescentAwait` on `mask` (`mask != 0`).
+    WaitEndpoints { mask: u64, next_state: u32 },
+    /// Cleanly exit the process with status `code`.
+    Exit(i32),
+}
+
+impl PollDisposition {
+    /// Cooperative immediate self-wake (`await yield_state()` / `Opcode::YieldCoop`),
+    /// encoding [`POLL_PARK_SELF_WAKE_MASK`] (`1u64 << 0`, `QA-019 §2`).
+    #[inline]
+    pub const fn yield_coop(next_state: u32) -> Self {
+        Self::WaitEndpoints {
+            mask: POLL_PARK_SELF_WAKE_MASK,
+            next_state,
+        }
+    }
+}
+
 /// Operation selector passed in `RAX` across the `syscall` boundary
 /// (`SENTINEL-SPEC §5.2` Table 5.2a, `QA-000`).
 ///

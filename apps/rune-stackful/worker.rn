@@ -1,13 +1,17 @@
-// HALOS v0.5.0 Stackful Rune Worker (apps/rune-stackful/worker.rn)
+// HALOS v0.6.0 Stackful Rune Worker (apps/rune-stackful/worker.rn)
 //
-// Exercises `HalosRune(RuneMode::Stackful)` with helper function calls,
-// bounded loop computation, compile-time CSpace-checked `invoke!`, and `trace`.
+// Exercises `UnitKind::Stackful` (`RuntimeSubstrate::HalosRune` + `ExecFlavour::Stackful`)
+// with helper function calls, bounded loop computation, declarative `cspace { ... }`
+// manifest verification, mandatory typed `(val, status)` `invoke!` destructuring
+// (zero `-1i64` sentinels!), and structured `trace`.
 
-const WORKER_CAP_SLOT: i64 = 2;
+cspace {
+    slot WORKER_IMG: ImageRead = 2;
+}
+
 const CAP_OP_IMAGE_READ_LEN: i64 = 1;
-const TRACE_LEVEL_INFO: i64 = 2;
 
-fn accumulate(limit: i64) {
+fn accumulate(limit: i64) -> i64 {
     let mut i: i64 = 1;
     let mut total: i64 = 0;
     while i <= limit {
@@ -17,9 +21,13 @@ fn accumulate(limit: i64) {
     return total;
 }
 
-fn main() {
-    let partial = accumulate(5); // 1 + 4 + 9 + 16 + 25 = 55
-    let cap_ret = invoke!(WORKER_CAP_SLOT, CAP_OP_IMAGE_READ_LEN);
-    trace(0xB001, TRACE_LEVEL_INFO, partial, cap_ret, WORKER_CAP_SLOT, CAP_OP_IMAGE_READ_LEN);
+fn main() -> i32 {
+    let partial: i64 = accumulate(5); // 1 + 4 + 9 + 16 + 25 = 55
+    let (cap_ret, status) = invoke!(WORKER_IMG, CAP_OP_IMAGE_READ_LEN);
+    if status != SyscallStatus::Ok {
+        trace(0xB0FF, TraceLevel::Warn, partial, status, WORKER_IMG, CAP_OP_IMAGE_READ_LEN);
+        return -1;
+    }
+    trace(0xB001, TraceLevel::Info, partial, cap_ret, WORKER_IMG, CAP_OP_IMAGE_READ_LEN);
     return partial + cap_ret;
 }

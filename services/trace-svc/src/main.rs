@@ -1,19 +1,16 @@
 //! Unprivileged Ring-3 HALOS **HTrace** Observability Service (`services/trace-svc`).
 //!
 //! Runs in its own isolated `CR3` and `DomainId` with **ZERO external crates**,
-//! **ZERO Ring-0 bytecode execution**, and strictly capability-confined access
-//! to Ring-0 per-CPU trace rings (`CSpaceKind::Trace`):
+//! **ZERO Ring-0 bytecode execution**, **ZERO direct `halos-rune-vm` execution calls**,
+//! and strictly capability-confined access to Ring-0 per-CPU trace rings:
 //!
-//! - Loads and BLAKE3-verifies AOT-compiled Rune probe scripts (`trace_v1.unit`,
-//!   `trace_v2.unit`) via `halos_rune_vm::OwnedUnit` (`Unit::parse`).
-//! - Dynamically configures global Ring-0 SDT/USDT providers (`TRACE_CONFIGURE`)
-//!   without touching kernel `.text` (strict hardware W^X preserved).
-//! - Drains 64-byte `ProbeEvent` batches (`TRACE_DRAIN`), evaluates fuel-bounded
-//!   Rune predicates in Ring 3 (`halos_rune_vm::Vm`), aggregates matching samples
-//!   into DTrace-style 64-bucket log2 `quantize` histograms (`AggregationTable`),
-//!   and emits structured `[HTRACE]` summary telemetry via `OpSelector::Trace`.
-//! - Supports live zero-restart hot-swap (`trace_v1.unit` -> `trace_v2.unit`)
-//!   and post-revocation fail-closed probing after `RebindCapabilities`.
+//! - Emits `(HalosNative, Stackful { stack_pages: 16 })` + `.note.halos` v2
+//!   `CSpaceLayout` (`0x4841_0003`) bound via `TypedSlot<R>`.
+//! - Drives all `UnitKind::TraceProbe` loading and lossless 64-byte `ProbeEvent`
+//!   evaluation exclusively through the mandatory `halos_rune_host::TraceProbeEngine`
+//!   choke point over `[ScratchMap<256>; 4]` + `AggregationTableV2` (`QA-021 §2`).
+//! - Supports live zero-restart hot-swap (`trace_v1.unit` -> `trace_v2.unit`, clearing
+//!   all 4 `ScratchMap`s and `AggregationTableV2`) and post-revocation fail-closed probing.
 
 #![no_std]
 #![no_main]
@@ -24,20 +21,44 @@ use core::pin::pin;
 
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
-    CapSlot, Epoch, GroupId, HandleKind, PolicyEvent, ProcessId, SyscallStatus, TraceLevel,
-    TraceRecord,
+    CapSlot, HandleKind, SLOT_FLAG_OPTIONAL, SyscallStatus, TraceClass, TraceLevel, TraceRecord,
 };
 use halos_rt::{
-    ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
-    parse_stackful_auxv, read_image_cap, syscall_exit, syscall_send, syscall_trace,
-    syscall_trace_configure, syscall_trace_drain,
+    ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, ImageReadRole, Reactor,
+    SyscallEndpointPoller, TYPED_SLOT_HEAP, TraceSessionRole, TypedSlot, endpoint_recv,
+    find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_bound_trace, syscall_exit,
+    syscall_send, syscall_trace, syscall_trace_configure, syscall_trace_drain,
 };
-use halos_rune_vm::{BoundNativeHost, OwnedUnit, UnitError, UnitKind, Vm};
+use halos_rune_host::{
+    AggKind, HostLoadError, HostUnitError, TraceProbeEngine, TraceSink,
+};
 use halos_trace::{
-    AggregationTable, PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, TraceSessionStatus,
+    AggregationTableV2, DEFAULT_SCRATCH_MAP_CAP, NUM_SCRATCH_MAPS, PROBE_EVENT_WIRE_SIZE,
+    ProbeEvent, ProbeOutcome, ProbeProvider, ScratchMap, TraceSessionStatus,
 };
 
-halos_rt::halos_note_stackful!();
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `TRACE_CMD_EP` (`EndpointRecv`)
+/// - Slot 2: `TRACE_REPLY_EP` (`EndpointSend`)
+/// - Slot 3: `TraceSession` (`TraceClass::READ_RING | TraceClass::CONFIGURE`, optional)
+/// - Slot 4: Primary `trace_v1.unit` `ImageRead` slot (optional)
+/// - Slot 5: Hot-swap `trace_v2.unit` `ImageRead` slot (optional)
+const SLOT_TRACE_CMD: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_TRACE_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_TRACE_SESSION: TypedSlot<TraceSessionRole> = TypedSlot::new(CapSlot(3));
+const SLOT_UNIT_V1: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(4));
+const SLOT_UNIT_V2: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(5));
+
+halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_TRACE_CMD.default_spec(),
+    SLOT_TRACE_REPLY.default_spec(),
+    SLOT_TRACE_SESSION.spec(TraceClass::ALL.0, SLOT_FLAG_OPTIONAL),
+    SLOT_UNIT_V1.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_UNIT_V2.spec(0, SLOT_FLAG_OPTIONAL),
+]);
 halos_rt::halos_entry_stackful!(trace_svc_main);
 
 // ── Control IPC Tags (Sentinel-Core <-> trace-svc) ──
@@ -57,30 +78,42 @@ const HTRACE_EVENT_QUANTIZE: u32 = 0x8102;
 const HTRACE_EVENT_HOTSWAP: u32 = 0x8103;
 const TRACE_SVC_READY: u32 = 0x8001;
 
-// ── Internal Rune Probe Script Sample Emission IDs ──
-const HTRACE_SAMPLE_RECORD_V1: u32 = 0x9001;
-const HTRACE_SAMPLE_RECORD_V2: u32 = 0x9002;
-
 const MAX_UNIT_BYTES: usize = 16_384;
 const DRAIN_BATCH_EVENTS: usize = 64;
 const PROBE_EVAL_FUEL: u32 = 5_000;
 const DEFAULT_TRACE_SVC_PID: u64 = 12;
 
-static VM_SLOT: ClaimOnceStatic<Vm> = ClaimOnceStatic::new(Vm::new());
-static ACTIVE_UNIT: ClaimOnceStatic<OwnedUnit<MAX_UNIT_BYTES>> =
-    ClaimOnceStatic::new(OwnedUnit::empty());
+static PROBE_ENGINE: ClaimOnceStatic<TraceProbeEngine<MAX_UNIT_BYTES>> =
+    ClaimOnceStatic::new(TraceProbeEngine::new());
+static SCRATCH_MAPS: ClaimOnceStatic<[ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS]> =
+    ClaimOnceStatic::new([
+        ScratchMap::new(),
+        ScratchMap::new(),
+        ScratchMap::new(),
+        ScratchMap::new(),
+    ]);
+static AGG_TABLE: ClaimOnceStatic<AggregationTableV2> =
+    ClaimOnceStatic::new(AggregationTableV2::new());
 static LOAD_SCRATCH: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
     ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
 static DRAIN_BUF: ClaimOnceStatic<[u8; DRAIN_BATCH_EVENTS * PROBE_EVENT_WIRE_SIZE]> =
     ClaimOnceStatic::new([0u8; DRAIN_BATCH_EVENTS * PROBE_EVENT_WIRE_SIZE]);
-static AGG_TABLE: ClaimOnceStatic<AggregationTable> =
-    ClaimOnceStatic::new(AggregationTable::new());
 static RX_BUF: ClaimOnceStatic<[u8; 128]> = ClaimOnceStatic::new([0u8; 128]);
 static TX_BUF: ClaimOnceStatic<[u8; 128]> = ClaimOnceStatic::new([0u8; 128]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
+}
+
+/// Zero-authority post-commit USDT trace sink for [`TraceProbeEngine`].
+struct Ring3TraceSink;
+
+impl TraceSink for Ring3TraceSink {
+    #[inline]
+    fn emit_trace(&mut self, record: &TraceRecord) {
+        syscall_bound_trace(record);
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -98,42 +131,6 @@ struct ScriptCounters {
 impl ScriptCounters {
     fn reset(&mut self) {
         *self = Self::default();
-    }
-}
-
-/// Zero-authority Ring-3 [`BoundNativeHost`] for HTrace Rune probe predicates.
-///
-/// Stages at most one `(agg_key, sample_metric, provider_bits)` sample per
-/// event evaluation so `trace-svc` commits to `AggregationTable` and counters
-/// **atomically** only when `vm.call_on_event` returns `Ok(_)` (guaranteeing
-/// `matched_total <= drained_total` and zero partial mutation on VM trap/OOF).
-struct TraceRuneHost {
-    staged: Option<(u64, u64, u32)>,
-}
-
-impl TraceRuneHost {
-    #[inline]
-    const fn new() -> Self {
-        Self { staged: None }
-    }
-}
-
-impl BoundNativeHost for TraceRuneHost {
-    fn propose_restart(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn propose_teardown(&mut self, _target: ProcessId, _reason_hint: u32) {}
-
-    fn cap_invoke(&mut self, _slot: u32, _selector: u32, _args: &[u64]) -> (u64, u32) {
-        (0, SyscallStatus::PermissionDenied as u32)
-    }
-
-    fn trace(&mut self, record: &TraceRecord) {
-        if (record.event_id == HTRACE_SAMPLE_RECORD_V1
-            || record.event_id == HTRACE_SAMPLE_RECORD_V2)
-            && self.staged.is_none()
-        {
-            self.staged = Some((record.args[0], record.args[1], record.args[2] as u32));
-        }
     }
 }
 
@@ -166,24 +163,33 @@ fn write_u64_le(buf: &mut [u8], off: usize, val: u64) {
     buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
 }
 
-fn emit_aggregation_telemetry(script_ver: u32, agg: &AggregationTable) -> u32 {
+/// Project `AggregationTableV2` `AggKind::QuantizeLog2` summaries + buckets into
+/// `[R3-TRACE]` `0x8101`/`0x8102` records for pre-M6 `halos-trace-replay`
+/// compatibility (`ARCH-QA-LOG QA-021 §2`).
+fn emit_aggregation_telemetry(script_ver: u32, agg: &AggregationTableV2) -> u32 {
     let mut non_zero_buckets = 0u32;
     for entry in agg.iter() {
-        let ver_key = ((script_ver as u64) << 32) | (entry.key & 0xFFFF_FFFF);
+        if entry.agg_kind != AggKind::QuantizeLog2 || entry.count == 0 {
+            continue;
+        }
+        let key32 = (((entry.agg_id as u32) & 0xF) << 28)
+            | (((entry.key.k0 as u32) & 0x0FFF) << 16)
+            | ((entry.key.k1 as u32) & 0xFFFF);
+        let ver_key = ((script_ver as u64) << 32) | (key32 as u64);
         let _ = syscall_trace(&TraceRecord::new(
             HTRACE_EVENT_SUMMARY,
             TraceLevel::Info,
             0,
-            &[ver_key, entry.stats.count, entry.stats.min, entry.stats.max],
+            &[ver_key, entry.count, entry.min, entry.max],
         ));
-        for (bucket_idx, &bucket_count) in entry.stats.buckets.iter().enumerate() {
+        for (bucket_idx, &bucket_count) in entry.buckets.iter().enumerate() {
             if bucket_count > 0 {
                 non_zero_buckets = non_zero_buckets.saturating_add(1);
                 let _ = syscall_trace(&TraceRecord::new(
                     HTRACE_EVENT_QUANTIZE,
                     TraceLevel::Info,
                     0,
-                    &[ver_key, bucket_idx as u64, bucket_count, entry.stats.count],
+                    &[ver_key, bucket_idx as u64, bucket_count, entry.count],
                 ));
             }
         }
@@ -191,26 +197,31 @@ fn emit_aggregation_telemetry(script_ver: u32, agg: &AggregationTable) -> u32 {
     non_zero_buckets
 }
 
-fn send_load_reply(reply_ep: CapSlot, tx: &mut [u8], vals: [u32; 4]) {
+fn send_load_reply(reply_ep: TypedSlot<EndpointSendRole>, tx: &mut [u8], vals: [u32; 4]) {
     write_u32_le(tx, 0, vals[0]);
     write_u32_le(tx, 4, vals[1]);
     write_u32_le(tx, 8, vals[2]);
     write_u32_le(tx, 12, vals[3]);
-    let _ = syscall_send(reply_ep, TRACE_REPLY_LOAD, &tx[..16], None, 0);
+    let _ = syscall_send(reply_ep.slot(), TRACE_REPLY_LOAD, &tx[..16], None, 0);
 }
 
-fn send_configure_reply(reply_ep: CapSlot, tx: &mut [u8], status: u32, st: TraceSessionStatus) {
+fn send_configure_reply(
+    reply_ep: TypedSlot<EndpointSendRole>,
+    tx: &mut [u8],
+    status: u32,
+    st: TraceSessionStatus,
+) {
     write_u32_le(tx, 0, status);
     write_u32_le(tx, 4, st.session_provider_mask);
     write_u32_le(tx, 8, st.online_cpus);
     write_u32_le(tx, 12, st.ring_slots_per_cpu as u32);
     write_u64_le(tx, 16, st.total_emitted_session);
     write_u64_le(tx, 24, st.total_missed_session);
-    let _ = syscall_send(reply_ep, TRACE_REPLY_CONFIGURE, &tx[..32], None, 0);
+    let _ = syscall_send(reply_ep.slot(), TRACE_REPLY_CONFIGURE, &tx[..32], None, 0);
 }
 
 fn send_drain_reply(
-    reply_ep: CapSlot,
+    reply_ep: TypedSlot<EndpointSendRole>,
     tx: &mut [u8],
     status: u32,
     counters: &ScriptCounters,
@@ -228,43 +239,49 @@ fn send_drain_reply(
     write_u32_le(tx, 36, counters.cap_matches);
     write_u32_le(tx, 40, counters.lifecycle_matches);
     write_u32_le(tx, 44, non_zero_buckets);
-    let _ = syscall_send(reply_ep, TRACE_REPLY_DRAIN, &tx[..48], None, 0);
+    let _ = syscall_send(reply_ep.slot(), TRACE_REPLY_DRAIN, &tx[..48], None, 0);
 }
 
 extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let Some(cmd_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(cmd_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let Some(reply_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+    let Some(reply_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
+    if cmd_raw != SLOT_TRACE_CMD.slot() || reply_raw != SLOT_TRACE_REPLY.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let cmd_ep = SLOT_TRACE_CMD;
+    let reply_ep = SLOT_TRACE_REPLY;
 
     let _ = syscall_trace(&TraceRecord::new(
         TRACE_SVC_READY,
         TraceLevel::Info,
         0,
-        &[cmd_ep.0 as u64, reply_ep.0 as u64, start_info.heap_len, 0],
+        &[cmd_ep.raw() as u64, reply_ep.raw() as u64, start_info.heap_len, 0],
     ));
 
     let poller = SyscallEndpointPoller;
     let rx_buf = RX_BUF.claim_or_abort().into_mut();
     let tx_buf = TX_BUF.claim_or_abort().into_mut();
-    let active_unit = ACTIVE_UNIT.claim_or_abort().into_mut();
+    let probe_engine = PROBE_ENGINE.claim_or_abort().into_mut();
+    let scratch_maps = SCRATCH_MAPS.claim_or_abort().into_mut();
+    let agg_table = AGG_TABLE.claim_or_abort().into_mut();
     let load_scratch = LOAD_SCRATCH.claim_or_abort().into_mut();
     let drain_buf = DRAIN_BUF.claim_or_abort().into_mut();
-    let agg_table = AGG_TABLE.claim_or_abort().into_mut();
-    let vm = VM_SLOT.claim_or_abort().into_mut();
 
     let svc_task = pin!(async move {
         let mut active_script_ver: u32 = 0;
         let mut self_pid: u64 = DEFAULT_TRACE_SVC_PID;
         let mut counters = ScriptCounters::default();
+        let mut trace_sink = Ring3TraceSink;
 
         loop {
-            let (tag, len) = match endpoint_recv(&poller, cmd_ep, rx_buf).await {
+            let (tag, len) = match endpoint_recv(&poller, cmd_ep.slot(), rx_buf).await {
                 Ok(pair) => pair,
                 Err(
                     SyscallStatus::NotFound
@@ -289,14 +306,14 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                         }
                     }
                     match read_image_cap(unit_slot, load_scratch) {
-                        Ok(unit_len) => match active_unit
-                            .load_checked(&load_scratch[..unit_len], Some(UnitKind::Policy))
-                        {
-                            Ok(_view) => {
+                        Ok(unit_len) => match probe_engine.load_unit(&load_scratch[..unit_len]) {
+                            Ok(_hdr) => {
                                 let prev_ver = active_script_ver;
                                 let is_hotswap = prev_ver != 0 && prev_ver != new_ver;
                                 active_script_ver = new_ver;
-                                vm.reset_globals();
+                                for map in scratch_maps.iter_mut() {
+                                    map.reset();
+                                }
                                 agg_table.reset();
                                 counters.reset();
                                 if is_hotswap {
@@ -313,7 +330,7 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                                     [0, unit_len as u32, new_ver, u32::from(is_hotswap)],
                                 );
                             }
-                            Err(UnitError::InvalidKind) => {
+                            Err(HostLoadError::Unit(HostUnitError::InvalidKind)) => {
                                 send_load_reply(reply_ep, tx_buf, [11, 0, active_script_ver, 0]);
                             }
                             Err(_) => {
@@ -366,10 +383,10 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                     let max_rounds = read_u32_le(rx_buf, 4).clamp(1, 16);
                     let emit_summary = read_u32_le(rx_buf, 8) != 0;
 
-                    let Some(unit_view) = active_unit.view() else {
+                    if !probe_engine.is_loaded() {
                         send_drain_reply(reply_ep, tx_buf, 13, &counters, 0, 0);
                         continue;
-                    };
+                    }
 
                     let mut drain_err: Option<SyscallStatus> = None;
                     for _ in 0..max_rounds {
@@ -392,53 +409,37 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                                     if let Some(evt) = ProbeEvent::decode_bytes(
                                         &drain_buf[off..off + PROBE_EVENT_WIRE_SIZE],
                                     ) {
-                                        // Self-observation filter: never profile `trace-svc`'s own
-                                        // control/telemetry loop or kernel pid=0 events.
-                                        let Some(evt_pid) = ProcessId::new(evt.pid) else {
-                                            continue;
-                                        };
-                                        if evt.pid == self_pid {
+                                        // Self-observation filter: skip kernel pid=0 and trace-svc's own loop.
+                                        if evt.pid == 0 || evt.pid == self_pid {
                                             continue;
                                         }
                                         counters.drained_total =
                                             counters.drained_total.saturating_add(1);
-                                        let pev = PolicyEvent {
-                                            kind: evt.provider as u32,
-                                            pid: evt_pid,
-                                            epoch: Epoch::new(evt.arg0).unwrap_or(Epoch::INITIAL),
-                                            group_id: GroupId::new(evt.arg1),
-                                            fault_kind: evt.probe_id as u32,
-                                            timestamp: evt.arg2,
-                                        };
-                                        let mut host = TraceRuneHost::new();
-                                        if vm
-                                            .call_on_event(
-                                                &unit_view,
-                                                &mut host,
-                                                pev,
+                                        if let Ok(ProbeOutcome::RecordRawEvent) = probe_engine
+                                            .eval_probe(
+                                                &evt,
+                                                scratch_maps,
+                                                agg_table,
                                                 PROBE_EVAL_FUEL,
+                                                &mut trace_sink,
                                             )
-                                            .is_ok()
-                                            && let Some((key, metric, provider_bits)) = host.staged
                                         {
-                                            let _ = agg_table.record(key, metric);
                                             counters.matched_total =
                                                 counters.matched_total.saturating_add(1);
-                                            if provider_bits == ProbeProvider::SYSCALL.bits() {
+                                            let prov = evt.provider as u32;
+                                            if prov == ProbeProvider::SYSCALL.bits() {
                                                 counters.syscall_matches =
                                                     counters.syscall_matches.saturating_add(1);
-                                            } else if provider_bits == ProbeProvider::USDT.bits() {
+                                            } else if prov == ProbeProvider::USDT.bits() {
                                                 counters.usdt_matches =
                                                     counters.usdt_matches.saturating_add(1);
-                                            } else if provider_bits == ProbeProvider::IPC.bits() {
+                                            } else if prov == ProbeProvider::IPC.bits() {
                                                 counters.ipc_matches =
                                                     counters.ipc_matches.saturating_add(1);
-                                            } else if provider_bits == ProbeProvider::CAP.bits() {
+                                            } else if prov == ProbeProvider::CAP.bits() {
                                                 counters.cap_matches =
                                                     counters.cap_matches.saturating_add(1);
-                                            } else if provider_bits
-                                                == ProbeProvider::LIFECYCLE.bits()
-                                            {
+                                            } else if prov == ProbeProvider::LIFECYCLE.bits() {
                                                 counters.lifecycle_matches =
                                                     counters.lifecycle_matches.saturating_add(1);
                                             }
@@ -486,7 +487,13 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                         write_u32_le(tx_buf, 4, 10);
                         write_u32_le(tx_buf, 8, 0);
                         write_u32_le(tx_buf, 12, 0);
-                        let _ = syscall_send(reply_ep, TRACE_REPLY_REVOKED, &tx_buf[..16], None, 0);
+                        let _ = syscall_send(
+                            reply_ep.slot(),
+                            TRACE_REPLY_REVOKED,
+                            &tx_buf[..16],
+                            None,
+                            0,
+                        );
                         continue;
                     }
                     let revoked_slot = CapSlot(read_u32_le(rx_buf, 0));
@@ -506,7 +513,13 @@ extern "C" fn trace_svc_main(initial_sp: *const u64) -> ! {
                     write_u32_le(tx_buf, 4, config_st);
                     write_u32_le(tx_buf, 8, 0);
                     write_u32_le(tx_buf, 12, 0);
-                    let _ = syscall_send(reply_ep, TRACE_REPLY_REVOKED, &tx_buf[..16], None, 0);
+                    let _ = syscall_send(
+                        reply_ep.slot(),
+                        TRACE_REPLY_REVOKED,
+                        &tx_buf[..16],
+                        None,
+                        0,
+                    );
                 }
 
                 _ => {}

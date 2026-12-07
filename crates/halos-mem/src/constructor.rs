@@ -19,29 +19,32 @@
 //! - **`Protection::None` Guard Pages & `StartRecord` v2 (`160` bytes).**
 
 use core::mem::{align_of, offset_of, size_of};
-use core::num::NonZeroU8;
 
+use halos_abi::memory::{ExecFlavour, MAX_FRAME_BYTES, ProgramAbi, RuntimeSubstrate};
 use halos_abi::privileged::{
-    MAX_SEGMENTS, ManifestBuf, ProgramAbi, Relocation, RelocationKind, Segment, SegmentPerms,
+    MAX_SEGMENTS, ManifestBuf, Relocation, RelocationKind, Segment, SegmentPerms,
 };
+use halos_abi::types::ct_eq_32;
 use halos_abi::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
-    AT_PAGESZ, CAP_SLOT_HEAP, CapGrantSpec, Epoch, ExecModel, FRAME_SIZE, FrameHeader, FrameRef,
-    HandleKind, MAX_CSPACE_SLOTS, MAX_REGIONS, MAX_START_HANDLES, PageRange, ProcessId, Protection,
-    RegionAttrs, RegionId, ResourceBudget, ResumeContext, START_RECORD_MAGIC, START_RECORD_VERSION,
+    AT_PAGESZ, CAP_SLOT_HEAP, CAPTURED_FRAME_HEADER_SIZE, CapGrantSpec, CapturedFrameHeader, Epoch,
+    FRAME_SIZE, HandleKind, MAX_CSPACE_SLOTS, MAX_REGIONS, MAX_START_HANDLES, PageRange, ProcessId,
+    Protection, RegionAttrs, RegionId, ResourceBudget, START_RECORD_MAGIC, START_RECORD_VERSION,
     SlotMutation, SlotOp, StartHandle, StartRecord, VirtAddr,
 };
 use halos_cap::{
-    CSpace, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, DomainTable, KernelCap,
+    CSpace, CSpaceSlotEntry, CapError, CapReclaimer, ConstructCSpaceSpec, DomainHandle,
+    DomainTable, KernelCap,
 };
 use halos_kmem::{FrameAllocator, FrameState, OwnedFrameChain, align_up};
 
 use crate::error::MemError;
+use crate::exec::{ExecState, FrameMeta};
 use crate::mapper::{
     CacheMode, PageMapper, page_ceil_u64, page_floor_u64, read_virt_bytes,
     write_staging_virt_bytes,
 };
-use crate::region::{ProcessStack, Region};
+use crate::region::Region;
 use crate::space::{
     AddressSpace, ProcessMemory, USER_VA_LIMIT, USER_VA_MIN, reclaim_published_memory,
     reclaim_staging_memory,
@@ -49,12 +52,6 @@ use crate::space::{
 
 /// Byte size of `#[repr(C)] StartRecord` v2 (160 bytes).
 pub const START_RECORD_BYTES: usize = size_of::<StartRecord>();
-
-/// Byte size of `#[repr(C)] FrameHeader` (16 bytes on 64-bit targets).
-pub const FRAME_HEADER_BYTES: usize = size_of::<FrameHeader>();
-
-/// Hard upper bound on stackless `root_frame_size` and captured continuation frame bytes (`16 KiB`).
-pub const MAX_CAPTURED_FRAME_BYTES: usize = 16_384;
 
 // Compile-time layout proofs ensuring safe byte serialization matches `#[repr(C)]`
 // field-for-field with zero `unsafe`.
@@ -73,29 +70,10 @@ const _: () = {
     assert!(size_of::<StartHandle>() == 8);
     assert!(offset_of!(StartHandle, slot) == 0);
     assert!(offset_of!(StartHandle, kind) == 4);
-
-    assert!(FRAME_HEADER_BYTES == 8 + size_of::<usize>());
-    assert!(offset_of!(FrameHeader, state) == 0);
-    assert!(offset_of!(FrameHeader, size) == 4);
-    assert!(offset_of!(FrameHeader, poll_entry) == 8);
 };
 
-/// Typed, sentinel-free stackless poll-stack synthesis specification for the
-/// clean `v0.6-M2` ↔ `v0.6-M3` boundary (`ARCH-QA-LOG QA-012`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub enum StacklessPollStackSpec {
-    /// Canonical `v0.6-M3+` Option B `PML4[255]` `CorePollStack`: 0 per-process
-    /// stack frames and 0 per-process stack regions.
-    #[default]
-    OptionBCoreLocal,
-    /// Transitional `v0.6-M2` in-region poll stack (`Guard` + `pages × Ram`
-    /// inside `[synth_va_base, USER_SPACE_VA_LIMIT)`, keeping `PML4[255] == 0`),
-    /// charged against `DomainPolicy.max_memory_frames` and reclaimed on drop.
-    PreM3PerProcess { pages: NonZeroU8 },
-}
-
 /// Input bundle for the v0.6.0 pure slot-capability kernel constructor primitive
-/// (`HALOS-MEMORY §6`, `QA-012`).
+/// (`HALOS-MEMORY §6`, `QA-018`).
 #[derive(Copy, Clone, Debug)]
 pub struct ConstructRequest<'a> {
     pub pid: ProcessId,
@@ -117,10 +95,10 @@ pub struct ConstructRequest<'a> {
     pub synth_va_limit: usize,
     /// Per-core scan hint index for the physical [`FrameAllocator`].
     pub core: usize,
-    /// Prior epoch recorded in `StartRecord.rehydrated_from_epoch` (`None` on cold start).
+    /// Optional explicit prior epoch for `StartRecord.rehydrated_from_epoch`.
+    /// When `initial_frame` is `Some(_)`, `CapturedFrameHeader.prior_epoch` is
+    /// authoritative (and must match `rehydrated_from_epoch` if both are `Some`).
     pub rehydrated_from_epoch: Option<Epoch>,
-    /// Stackless poll-stack synthesis policy (`QA-012`; ignored for stackful manifests).
-    pub stackless_poll_stack: StacklessPollStackSpec,
 }
 
 /// Bundled Ring-0 constructor services passed to [`construct_address_space`] and
@@ -151,16 +129,16 @@ impl<R> StagedAddressSpace<R> {
         self.heap_region_id
     }
 
-    /// Execution model (`Stackless` or `Stackful`) of the staged process.
+    /// Execution state (`Stackless(FrameMeta)` or `Stackful { .. }`) of the staged process.
     #[inline]
-    pub const fn exec(&self) -> ExecModel {
+    pub const fn exec(&self) -> ExecState {
         self.mem.exec
     }
 
-    /// Initial resume context of the staged process.
+    /// Usable bump-allocator capacity in bytes (`heap_range.end() - heap_bump_start`).
     #[inline]
-    pub const fn resume(&self) -> ResumeContext {
-        self.mem.resume
+    pub const fn arena_capacity(&self) -> usize {
+        self.mem.arena_capacity()
     }
 
     /// Linearly publish this staged address space (`StagingRoot` → `PublishedRoot`)
@@ -316,40 +294,6 @@ pub fn read_start_record<M: PageMapper>(
     decode_start_record_bytes(&raw)
 }
 
-/// Serialize a [`FrameHeader`] into its exact `#[repr(C)]` little-endian bytes.
-pub fn encode_frame_header_bytes(header: &FrameHeader) -> [u8; FRAME_HEADER_BYTES] {
-    let mut out = [0u8; FRAME_HEADER_BYTES];
-    out[0..4].copy_from_slice(&header.state.to_le_bytes());
-    out[4..8].copy_from_slice(&header.size.to_le_bytes());
-    out[8..FRAME_HEADER_BYTES].copy_from_slice(&header.poll_entry.to_le_bytes());
-    out
-}
-
-/// Decode a [`FrameHeader`] from its exact `#[repr(C)]` little-endian bytes.
-pub fn decode_frame_header_bytes(bytes: &[u8; FRAME_HEADER_BYTES]) -> FrameHeader {
-    let state = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    let mut entry_bytes = [0u8; size_of::<usize>()];
-    entry_bytes.copy_from_slice(&bytes[8..FRAME_HEADER_BYTES]);
-    let poll_entry = usize::from_le_bytes(entry_bytes);
-    FrameHeader {
-        state,
-        size,
-        poll_entry,
-    }
-}
-
-/// Read and decode a [`FrameHeader`] from a live published address space at `addr`.
-pub fn read_frame_header<M: PageMapper>(
-    mapper: &M,
-    root: &M::PublishedRoot,
-    addr: VirtAddr,
-) -> Result<FrameHeader, MemError> {
-    let mut raw = [0u8; FRAME_HEADER_BYTES];
-    read_virt_bytes(mapper, root, addr.as_usize() as u64, &mut raw)?;
-    Ok(decode_frame_header_bytes(&raw))
-}
-
 struct ValidatedPlan {
     seg_ranges: [PageRange; MAX_SEGMENTS],
     seg_virt_addrs: [u64; MAX_SEGMENTS],
@@ -360,11 +304,11 @@ struct ValidatedPlan {
 
 enum ModelPlan {
     Stackless {
-        root_frame_size: u32,
+        frame_bytes: u32,
         initial_state: u32,
+        schema_hash: [u8; 32],
         root_frame_offset: usize,
         heap_bump_offset: usize,
-        poll_stack_aligned_len: Option<usize>,
     },
     Stackful {
         stack_aligned_len: usize,
@@ -698,8 +642,20 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
         return Err(MemError::EmptySegments);
     }
 
-    if matches!(manifest.abi, ProgramAbi::SystemVAmd64) && !req.allow_systemv_amd64 {
+    if manifest.abi.is_forbidden_combination() {
         return Err(MemError::UnsupportedAbi);
+    }
+    if manifest.abi.substrate == RuntimeSubstrate::SystemVAmd64 && !req.allow_systemv_amd64 {
+        return Err(MemError::UnsupportedAbi);
+    }
+    // Validate CSpaceLayout requirement (`QA-018` §2): mandatory for HalosNative/HalosRune,
+    // optional solely for SystemVAmd64.
+    if manifest.cspace_slot_count == 0 {
+        if manifest.abi.substrate != RuntimeSubstrate::SystemVAmd64 {
+            return Err(MemError::InvalidCSpaceLayout);
+        }
+    } else if manifest.validated_cspace_layout().is_none() {
+        return Err(MemError::InvalidCSpaceLayout);
     }
 
     // Normative `PT_TLS` prohibition on stackless images (`HALOS-MEMORY §6.1`, `QA-005`).
@@ -707,14 +663,7 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
         return Err(MemError::TlsForbiddenInStackless);
     }
 
-    let extra_poll_stack_regions = match (manifest.abi.is_stackless(), req.stackless_poll_stack) {
-        (true, StacklessPollStackSpec::PreM3PerProcess { .. }) => 2usize,
-        _ => 0usize,
-    };
-    let synthesized = manifest
-        .abi
-        .synthesized_region_count(manifest.tls.is_some())
-        .saturating_add(extra_poll_stack_regions);
+    let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
     let region_limit = MAX_REGIONS.min(req.budget.max_regions as usize);
     if segments.len().saturating_add(synthesized) > region_limit {
         return Err(MemError::RegionLimitExceeded);
@@ -819,41 +768,52 @@ fn validate_request(req: &ConstructRequest<'_>, manifest: &ManifestBuf) -> Resul
         }
     }
 
-    let model_plan = match manifest.abi.root_frame_descriptor() {
-        Some((root_frame_size, initial_state)) => {
-            if (root_frame_size as usize) < FRAME_HEADER_BYTES
-                || (root_frame_size as usize) > MAX_CAPTURED_FRAME_BYTES
+    let model_plan = match manifest.abi.flavour {
+        ExecFlavour::Stackless {
+            frame_bytes,
+            initial_state,
+            schema_hash,
+        } => {
+            if frame_bytes == 0
+                || (frame_bytes as usize) > MAX_FRAME_BYTES
+                || !frame_bytes.is_multiple_of(8)
+                || schema_hash == [0u8; 32]
             {
                 return Err(MemError::InvalidRootFrame);
             }
-            let root_frame_offset = align_up(START_RECORD_BYTES, align_of::<FrameHeader>())
-                .ok_or(MemError::AddressOverflow)?;
+            if manifest.stack.size != 0 || req.budget.stack_bytes != 0 {
+                return Err(MemError::InvalidStackSize);
+            }
+            let root_frame_offset =
+                align_up(START_RECORD_BYTES, 16).ok_or(MemError::AddressOverflow)?;
             let root_frame_end = root_frame_offset
-                .checked_add(root_frame_size as usize)
+                .checked_add(frame_bytes as usize)
                 .ok_or(MemError::AddressOverflow)?;
             let heap_bump_offset = align_up(root_frame_end, 16).ok_or(MemError::AddressOverflow)?;
 
             if root_frame_end > arena_bytes || heap_bump_offset >= heap_aligned_len {
                 return Err(MemError::ArenaTooSmall);
             }
-            let poll_stack_aligned_len = match req.stackless_poll_stack {
-                StacklessPollStackSpec::OptionBCoreLocal => None,
-                StacklessPollStackSpec::PreM3PerProcess { pages } => Some(
-                    (pages.get() as usize)
-                        .checked_mul(FRAME_SIZE)
-                        .ok_or(MemError::AddressOverflow)?,
-                ),
-            };
             ModelPlan::Stackless {
-                root_frame_size,
+                frame_bytes,
                 initial_state,
+                schema_hash,
                 root_frame_offset,
                 heap_bump_offset,
-                poll_stack_aligned_len,
             }
         }
-        None => {
-            if manifest.stack.size == 0 || manifest.stack.size > req.budget.stack_bytes {
+        ExecFlavour::Stackful { stack_pages } => {
+            if stack_pages == 0 {
+                return Err(MemError::InvalidStackSize);
+            }
+            let expected_stack = u64::from(stack_pages)
+                .checked_mul(FRAME_SIZE as u64)
+                .ok_or(MemError::InvalidStackSize)?;
+            if manifest.stack.size != expected_stack
+                || req.budget.stack_bytes == 0
+                || !req.budget.stack_bytes.is_multiple_of(FRAME_SIZE as u64)
+                || manifest.stack.size > req.budget.stack_bytes
+            {
                 return Err(MemError::InvalidStackSize);
             }
             let stack_size_usize =
@@ -1045,383 +1005,307 @@ fn stage_address_space<M: PageMapper>(
     }
 
     // ── Step 2: Synthesize model-specific regions & write initial stack/StartRecord ──
-    // Note: CSpace mutations (`apply_slot_mutations` + `install_self_heap`) are
-    // deferred until AFTER memory staging & writes succeed (`MF-5`).
-    let (heap_region_id, heap_range, heap_bump_start, exec, resume, poll_stack, root_frame_size) =
-        match plan.model_plan {
-            ModelPlan::Stackless {
-                root_frame_size,
-                initial_state,
-                root_frame_offset,
-                heap_bump_offset,
-                poll_stack_aligned_len,
-            } => {
-                let heap_range = staging
-                    .reserve_non_overlapping(plan.heap_aligned_len)
-                    .ok_or(MemError::VirtualSpaceExhausted)?;
-                staging.space_mut().record_range(heap_range)?;
-                staging.begin_ram_region();
+    // Note: CSpace mutations (`commit_construct`) are deferred until AFTER memory
+    // staging & writes succeed (`MF-5`).
+    let (heap_region_id, heap_range, heap_bump_start, exec) = match plan.model_plan {
+        ModelPlan::Stackless {
+            frame_bytes,
+            initial_state,
+            schema_hash,
+            root_frame_offset,
+            heap_bump_offset,
+        } => {
+            // Option B `CorePollStack`: 0 per-process stack frames, 0 per-process stack
+            // regions (`PML4[255] == 0` in per-process staging root).
+            let heap_range = staging
+                .reserve_non_overlapping(plan.heap_aligned_len)
+                .ok_or(MemError::VirtualSpaceExhausted)?;
+            staging.space_mut().record_range(heap_range)?;
+            staging.begin_ram_region();
 
-                for p in 0..heap_range.page_count() {
-                    let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
-                    staging.claim_populate_and_map_page(
-                        (mapper, frame_alloc),
-                        domains,
-                        req.core,
-                        virt,
-                        Protection::ReadWrite,
-                        |_, _| Ok(()),
-                    )?;
-                }
-
-                let heap_region_id = staging.finish_ram_region(
-                    req.epoch,
-                    heap_range,
+            for p in 0..heap_range.page_count() {
+                let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
+                staging.claim_populate_and_map_page(
+                    (mapper, frame_alloc),
+                    domains,
+                    req.core,
+                    virt,
                     Protection::ReadWrite,
-                    RegionAttrs::HEAP,
+                    |_, _| Ok(()),
                 )?;
+            }
 
-                // Optional transitional v0.6-M2 in-region poll stack (`QA-012`):
-                // `Guard` + `pages × Ram` inside `[synth_va_base, USER_SPACE_VA_LIMIT)`,
-                // keeping `PML4[255] == 0`, charged to `DomainTable`, and reclaimed on drop.
-                let poll_stack = if let Some(poll_len) = poll_stack_aligned_len {
-                    let guard_plus_poll = FRAME_SIZE
-                        .checked_add(poll_len)
-                        .ok_or(MemError::AddressOverflow)?;
-                    let combined = staging
-                        .reserve_non_overlapping(guard_plus_poll)
-                        .ok_or(MemError::VirtualSpaceExhausted)?;
-                    let guard_range = PageRange::new(combined.start, FRAME_SIZE)
-                        .ok_or(MemError::AddressOverflow)?;
-                    let poll_start = combined
-                        .start
-                        .as_usize()
-                        .checked_add(FRAME_SIZE)
-                        .ok_or(MemError::AddressOverflow)?;
-                    let poll_range = PageRange::new(VirtAddr(poll_start), poll_len)
-                        .ok_or(MemError::AddressOverflow)?;
+            let heap_region_id = staging.finish_ram_region(
+                req.epoch,
+                heap_range,
+                Protection::ReadWrite,
+                RegionAttrs::HEAP,
+            )?;
 
-                    staging.space_mut().record_range(guard_range)?;
-                    staging.space_mut().record_range(poll_range)?;
-                    staging.push_guard_region(req.epoch, guard_range)?;
+            let heap_bump_start = heap_range
+                .start
+                .as_usize()
+                .checked_add(heap_bump_offset)
+                .ok_or(MemError::AddressOverflow)?;
+            let heap_usable_len = heap_range
+                .len
+                .checked_sub(heap_bump_offset)
+                .ok_or(MemError::ArenaTooSmall)?;
 
-                    staging.begin_ram_region();
-                    for p in 0..poll_range.page_count() {
-                        let virt = VirtAddr(poll_range.start.as_usize() + p * FRAME_SIZE);
-                        staging.claim_populate_and_map_page(
-                            (mapper, frame_alloc),
-                            domains,
-                            req.core,
-                            virt,
-                            Protection::ReadWrite,
-                            |_, _| Ok(()),
-                        )?;
-                    }
-                    let poll_region_id = staging.finish_ram_region(
-                        req.epoch,
-                        poll_range,
-                        Protection::ReadWrite,
-                        RegionAttrs::STACK,
-                    )?;
-                    Some(ProcessStack {
-                        region: poll_region_id,
-                        base: poll_range.end().as_usize(),
-                        limit: poll_range.start.as_usize(),
-                    })
-                } else {
-                    None
-                };
+            let entry_usize =
+                usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
+            let frame_va_usize = heap_range
+                .start
+                .as_usize()
+                .checked_add(root_frame_offset)
+                .ok_or(MemError::AddressOverflow)?;
 
-                let heap_bump_start = heap_range
-                    .start
-                    .as_usize()
-                    .checked_add(heap_bump_offset)
-                    .ok_or(MemError::AddressOverflow)?;
-                let heap_usable_len = heap_range
-                    .len
-                    .checked_sub(heap_bump_offset)
-                    .ok_or(MemError::ArenaTooSmall)?;
-
-                let mut start_record = StartRecord {
-                    magic: START_RECORD_MAGIC,
-                    version: START_RECORD_VERSION,
-                    handle_count: handle_count as u16,
-                    heap_start: heap_bump_start as u64,
-                    heap_len: heap_usable_len as u64,
-                    rehydrated_from_epoch: req.rehydrated_from_epoch.map_or(0, Epoch::get),
-                    handles: [StartHandle::EMPTY; MAX_START_HANDLES],
-                };
-                start_record.handles[..handle_count].copy_from_slice(&handles[..handle_count]);
-
-                let start_bytes = encode_start_record_bytes(&start_record);
+            let (resume_state, effective_prior_epoch) = if let Some(captured) = initial_frame {
+                let mut hdr_raw = [0u8; CAPTURED_FRAME_HEADER_SIZE];
+                hdr_raw.copy_from_slice(&captured[..CAPTURED_FRAME_HEADER_SIZE]);
+                let hdr = CapturedFrameHeader::from_le_bytes(&hdr_raw)
+                    .ok_or(MemError::InvalidRootFrame)?;
                 write_staging_virt_bytes(
                     mapper,
                     &staging.space().root,
-                    heap_range.start.as_usize() as u64,
-                    &start_bytes,
+                    frame_va_usize as u64,
+                    &captured[CAPTURED_FRAME_HEADER_SIZE..],
                 )?;
+                (hdr.resume_state, Some(hdr.prior_epoch))
+            } else {
+                // Cold start: frame bytes are already zero-initialized in freshly zeroed HEAP pages.
+                (initial_state, req.rehydrated_from_epoch)
+            };
 
-                let entry_usize =
-                    usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
-                let frame_va = (heap_range.start.as_usize() + root_frame_offset) as u64;
-                if let Some(captured) = initial_frame {
-                    write_staging_virt_bytes(mapper, &staging.space().root, frame_va, captured)?;
-                    let mut hdr_raw = [0u8; FRAME_HEADER_BYTES];
-                    hdr_raw.copy_from_slice(&captured[..FRAME_HEADER_BYTES]);
-                    let captured_header = decode_frame_header_bytes(&hdr_raw);
-                    let rehydrated_header = FrameHeader {
-                        state: captured_header.state,
-                        size: root_frame_size,
-                        poll_entry: entry_usize,
-                    };
-                    let rehydrated_bytes = encode_frame_header_bytes(&rehydrated_header);
-                    write_staging_virt_bytes(
-                        mapper,
-                        &staging.space().root,
-                        frame_va,
-                        &rehydrated_bytes,
-                    )?;
-                } else {
-                    let frame_header = FrameHeader {
-                        state: initial_state,
-                        size: root_frame_size,
-                        poll_entry: entry_usize,
-                    };
-                    let frame_header_bytes = encode_frame_header_bytes(&frame_header);
-                    write_staging_virt_bytes(
-                        mapper,
-                        &staging.space().root,
-                        frame_va,
-                        &frame_header_bytes,
-                    )?;
-                }
+            let mut start_record = StartRecord {
+                magic: START_RECORD_MAGIC,
+                version: START_RECORD_VERSION,
+                handle_count: handle_count as u16,
+                heap_start: heap_bump_start as u64,
+                heap_len: heap_usable_len as u64,
+                rehydrated_from_epoch: effective_prior_epoch.map_or(0, Epoch::get),
+                handles: [StartHandle::EMPTY; MAX_START_HANDLES],
+            };
+            start_record.handles[..handle_count].copy_from_slice(&handles[..handle_count]);
 
-                let frame_ref = FrameRef {
-                    region: heap_region_id,
-                    offset: root_frame_offset,
-                };
-                let exec = ExecModel::Stackless { frame: frame_ref };
-                let resume = ResumeContext::Stackless { frame: frame_ref };
+            let start_bytes = encode_start_record_bytes(&start_record);
+            write_staging_virt_bytes(
+                mapper,
+                &staging.space().root,
+                heap_range.start.as_usize() as u64,
+                &start_bytes,
+            )?;
 
-                (
-                    heap_region_id,
-                    heap_range,
-                    heap_bump_start,
-                    exec,
-                    resume,
-                    poll_stack,
-                    Some(root_frame_size),
-                )
+            let exec = ExecState::Stackless(FrameMeta {
+                schema_hash,
+                frame_bytes,
+                resume_state,
+                arena_bump_off: 0,
+                poll_entry: VirtAddr(entry_usize),
+                frame_va: VirtAddr(frame_va_usize),
+            });
+
+            (heap_region_id, heap_range, heap_bump_start, exec)
+        }
+        ModelPlan::Stackful {
+            stack_aligned_len,
+            tls_aligned_len,
+        } => {
+            let guard_plus_stack = FRAME_SIZE
+                .checked_add(stack_aligned_len)
+                .ok_or(MemError::AddressOverflow)?;
+            let combined = staging
+                .reserve_non_overlapping(guard_plus_stack)
+                .ok_or(MemError::VirtualSpaceExhausted)?;
+
+            let guard_range =
+                PageRange::new(combined.start, FRAME_SIZE).ok_or(MemError::AddressOverflow)?;
+            let stack_start = combined
+                .start
+                .as_usize()
+                .checked_add(FRAME_SIZE)
+                .ok_or(MemError::AddressOverflow)?;
+            let stack_range = PageRange::new(VirtAddr(stack_start), stack_aligned_len)
+                .ok_or(MemError::AddressOverflow)?;
+
+            staging.space_mut().record_range(guard_range)?;
+            staging.space_mut().record_range(stack_range)?;
+
+            // GUARD region: `Protection::None` + `RegionBacking::Guard` (0 frames, NOT PRESENT).
+            let guard_region_id = staging.push_guard_region(req.epoch, guard_range)?;
+
+            // STACK region: mapped `ReadWrite`.
+            staging.begin_ram_region();
+            for p in 0..stack_range.page_count() {
+                let virt = VirtAddr(stack_range.start.as_usize() + p * FRAME_SIZE);
+                staging.claim_populate_and_map_page(
+                    (mapper, frame_alloc),
+                    domains,
+                    req.core,
+                    virt,
+                    Protection::ReadWrite,
+                    |_, _| Ok(()),
+                )?;
             }
-            ModelPlan::Stackful {
-                stack_aligned_len,
-                tls_aligned_len,
-            } => {
-                let guard_plus_stack = FRAME_SIZE
-                    .checked_add(stack_aligned_len)
-                    .ok_or(MemError::AddressOverflow)?;
-                let combined = staging
-                    .reserve_non_overlapping(guard_plus_stack)
+            let stack_region_id = staging.finish_ram_region(
+                req.epoch,
+                stack_range,
+                Protection::ReadWrite,
+                RegionAttrs::STACK,
+            )?;
+
+            // Optional TLS region (stackful only; stackless rejected upfront).
+            if let (Some(tls), Some(tls_len)) = (manifest.tls, tls_aligned_len) {
+                let tls_range = staging
+                    .reserve_non_overlapping(tls_len)
                     .ok_or(MemError::VirtualSpaceExhausted)?;
-
-                let guard_range =
-                    PageRange::new(combined.start, FRAME_SIZE).ok_or(MemError::AddressOverflow)?;
-                let stack_start = combined
-                    .start
-                    .as_usize()
-                    .checked_add(FRAME_SIZE)
-                    .ok_or(MemError::AddressOverflow)?;
-                let stack_range = PageRange::new(VirtAddr(stack_start), stack_aligned_len)
-                    .ok_or(MemError::AddressOverflow)?;
-
-                staging.space_mut().record_range(guard_range)?;
-                staging.space_mut().record_range(stack_range)?;
-
-                // GUARD region: `Protection::None` + `RegionBacking::Guard` (0 frames, NOT PRESENT).
-                staging.push_guard_region(req.epoch, guard_range)?;
-
-                // STACK region: mapped `ReadWrite`.
+                staging.space_mut().record_range(tls_range)?;
                 staging.begin_ram_region();
-                for p in 0..stack_range.page_count() {
-                    let virt = VirtAddr(stack_range.start.as_usize() + p * FRAME_SIZE);
+
+                let tls_base_va = tls_range.start.as_usize() as u64;
+                for p in 0..tls_range.page_count() {
+                    let page_va = tls_base_va + (p * FRAME_SIZE) as u64;
+                    let virt = VirtAddr(tls_range.start.as_usize() + p * FRAME_SIZE);
                     staging.claim_populate_and_map_page(
                         (mapper, frame_alloc),
                         domains,
                         req.core,
                         virt,
                         Protection::ReadWrite,
-                        |_, _| Ok(()),
-                    )?;
-                }
-                let stack_region_id = staging.finish_ram_region(
-                    req.epoch,
-                    stack_range,
-                    Protection::ReadWrite,
-                    RegionAttrs::STACK,
-                )?;
-
-                // Optional TLS region (stackful only; stackless rejected upfront).
-                if let (Some(tls), Some(tls_len)) = (manifest.tls, tls_aligned_len) {
-                    let tls_range = staging
-                        .reserve_non_overlapping(tls_len)
-                        .ok_or(MemError::VirtualSpaceExhausted)?;
-                    staging.space_mut().record_range(tls_range)?;
-                    staging.begin_ram_region();
-
-                    let tls_base_va = tls_range.start.as_usize() as u64;
-                    for p in 0..tls_range.page_count() {
-                        let page_va = tls_base_va + (p * FRAME_SIZE) as u64;
-                        let virt = VirtAddr(tls_range.start.as_usize() + p * FRAME_SIZE);
-                        staging.claim_populate_and_map_page(
-                            (mapper, frame_alloc),
-                            domains,
-                            req.core,
-                            virt,
-                            Protection::ReadWrite,
-                            |m, fid| {
-                                if tls.file_size > 0 {
-                                    let copy_start = page_va;
-                                    let copy_end = (page_va + FRAME_SIZE as u64)
-                                        .min(tls_base_va + tls.file_size);
-                                    if copy_start < copy_end {
-                                        let rel = copy_start - tls_base_va;
-                                        let src_start = usize::try_from(
-                                            tls.source_offset
-                                                .checked_add(rel)
-                                                .ok_or(MemError::InvalidTls)?,
-                                        )
-                                        .map_err(|_| MemError::InvalidTls)?;
-                                        let len = (copy_end - copy_start) as usize;
-                                        let slice = req
-                                            .image_bytes
-                                            .get(src_start..src_start + len)
-                                            .ok_or(MemError::InvalidTls)?;
-                                        m.write_frame(fid, 0, slice)?;
-                                    }
+                        |m, fid| {
+                            if tls.file_size > 0 {
+                                let copy_start = page_va;
+                                let copy_end = (page_va + FRAME_SIZE as u64)
+                                    .min(tls_base_va + tls.file_size);
+                                if copy_start < copy_end {
+                                    let rel = copy_start - tls_base_va;
+                                    let src_start = usize::try_from(
+                                        tls.source_offset
+                                            .checked_add(rel)
+                                            .ok_or(MemError::InvalidTls)?,
+                                    )
+                                    .map_err(|_| MemError::InvalidTls)?;
+                                    let len = (copy_end - copy_start) as usize;
+                                    let slice = req
+                                        .image_bytes
+                                        .get(src_start..src_start + len)
+                                        .ok_or(MemError::InvalidTls)?;
+                                    m.write_frame(fid, 0, slice)?;
                                 }
-                                Ok(())
-                            },
-                        )?;
-                    }
-
-                    staging.finish_ram_region(
-                        req.epoch,
-                        tls_range,
-                        Protection::ReadWrite,
-                        RegionAttrs::TLS,
+                            }
+                            Ok(())
+                        },
                     )?;
                 }
 
-                // HEAP/arena region: mapped `ReadWrite`.
-                let heap_range = staging
-                    .reserve_non_overlapping(plan.heap_aligned_len)
-                    .ok_or(MemError::VirtualSpaceExhausted)?;
-                staging.space_mut().record_range(heap_range)?;
-                staging.begin_ram_region();
-
-                for p in 0..heap_range.page_count() {
-                    let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
-                    staging.claim_populate_and_map_page(
-                        (mapper, frame_alloc),
-                        domains,
-                        req.core,
-                        virt,
-                        Protection::ReadWrite,
-                        |_, _| Ok(()),
-                    )?;
-                }
-
-                let heap_region_id = staging.finish_ram_region(
+                staging.finish_ram_region(
                     req.epoch,
-                    heap_range,
+                    tls_range,
                     Protection::ReadWrite,
-                    RegionAttrs::HEAP,
+                    RegionAttrs::TLS,
                 )?;
-
-                // Build System V initial stack image at stack top.
-                const MAX_STACK_IMAGE_WORDS: usize = 3 + 2 * (5 + MAX_START_HANDLES);
-                let mut words = [0u64; MAX_STACK_IMAGE_WORDS];
-                let mut w = 0usize;
-
-                words[w] = 0; // argc = 0
-                w += 1;
-                words[w] = 0; // argv[0] = NULL
-                w += 1;
-                words[w] = 0; // envp[0] = NULL
-                w += 1;
-
-                words[w] = AT_PAGESZ;
-                words[w + 1] = FRAME_SIZE as u64;
-                w += 2;
-
-                words[w] = AT_HALOS_HEAP_START;
-                words[w + 1] = heap_range.start.as_usize() as u64;
-                w += 2;
-
-                words[w] = AT_HALOS_HEAP_LEN;
-                words[w + 1] = heap_range.len as u64;
-                w += 2;
-
-                words[w] = AT_HALOS_HANDLE_COUNT;
-                words[w + 1] = handle_count as u64;
-                w += 2;
-
-                for (i, &handle) in handles[..handle_count].iter().enumerate() {
-                    words[w] = AT_HALOS_HANDLE_BASE + i as u64;
-                    words[w + 1] = encode_auxv_handle(handle);
-                    w += 2;
-                }
-
-                words[w] = AT_NULL;
-                words[w + 1] = 0;
-                w += 2;
-
-                let image_bytes_len = w * 8;
-                let stack_top = stack_range.end().as_usize();
-                let stack_limit = stack_range.start.as_usize();
-                let raw_sp = stack_top
-                    .checked_sub(image_bytes_len)
-                    .ok_or(MemError::InvalidStackSize)?;
-                let entry_sp = raw_sp & !0xF;
-                if entry_sp < stack_limit {
-                    return Err(MemError::InvalidStackSize);
-                }
-
-                let mut stack_buf = [0u8; MAX_STACK_IMAGE_WORDS * 8];
-                for (i, &word) in words[..w].iter().enumerate() {
-                    let off = i * 8;
-                    stack_buf[off..off + 8].copy_from_slice(&word.to_le_bytes());
-                }
-
-                write_staging_virt_bytes(
-                    mapper,
-                    &staging.space().root,
-                    entry_sp as u64,
-                    &stack_buf[..image_bytes_len],
-                )?;
-
-                let entry_ip =
-                    usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
-                let exec = ExecModel::Stackful {
-                    stack: stack_region_id,
-                };
-                let resume = ResumeContext::Stackful {
-                    stack: stack_region_id,
-                    entry_ip,
-                    entry_sp,
-                };
-
-                (
-                    heap_region_id,
-                    heap_range,
-                    heap_range.start.as_usize(),
-                    exec,
-                    resume,
-                    None,
-                    None,
-                )
             }
-        };
+
+            // HEAP/arena region: mapped `ReadWrite`.
+            let heap_range = staging
+                .reserve_non_overlapping(plan.heap_aligned_len)
+                .ok_or(MemError::VirtualSpaceExhausted)?;
+            staging.space_mut().record_range(heap_range)?;
+            staging.begin_ram_region();
+
+            for p in 0..heap_range.page_count() {
+                let virt = VirtAddr(heap_range.start.as_usize() + p * FRAME_SIZE);
+                staging.claim_populate_and_map_page(
+                    (mapper, frame_alloc),
+                    domains,
+                    req.core,
+                    virt,
+                    Protection::ReadWrite,
+                    |_, _| Ok(()),
+                )?;
+            }
+
+            let heap_region_id = staging.finish_ram_region(
+                req.epoch,
+                heap_range,
+                Protection::ReadWrite,
+                RegionAttrs::HEAP,
+            )?;
+
+            // Build System V initial stack image at stack top.
+            const MAX_STACK_IMAGE_WORDS: usize = 3 + 2 * (5 + MAX_START_HANDLES);
+            let mut words = [0u64; MAX_STACK_IMAGE_WORDS];
+            let mut w = 0usize;
+
+            words[w] = 0; // argc = 0
+            w += 1;
+            words[w] = 0; // argv[0] = NULL
+            w += 1;
+            words[w] = 0; // envp[0] = NULL
+            w += 1;
+
+            words[w] = AT_PAGESZ;
+            words[w + 1] = FRAME_SIZE as u64;
+            w += 2;
+
+            words[w] = AT_HALOS_HEAP_START;
+            words[w + 1] = heap_range.start.as_usize() as u64;
+            w += 2;
+
+            words[w] = AT_HALOS_HEAP_LEN;
+            words[w + 1] = heap_range.len as u64;
+            w += 2;
+
+            words[w] = AT_HALOS_HANDLE_COUNT;
+            words[w + 1] = handle_count as u64;
+            w += 2;
+
+            for (i, &handle) in handles[..handle_count].iter().enumerate() {
+                words[w] = AT_HALOS_HANDLE_BASE + i as u64;
+                words[w + 1] = encode_auxv_handle(handle);
+                w += 2;
+            }
+
+            words[w] = AT_NULL;
+            words[w + 1] = 0;
+            w += 2;
+
+            let image_bytes_len = w * 8;
+            let stack_top = stack_range.end().as_usize();
+            let stack_limit = stack_range.start.as_usize();
+            let raw_sp = stack_top
+                .checked_sub(image_bytes_len)
+                .ok_or(MemError::InvalidStackSize)?;
+            let entry_sp = raw_sp & !0xF;
+            if entry_sp < stack_limit {
+                return Err(MemError::InvalidStackSize);
+            }
+
+            let mut stack_buf = [0u8; MAX_STACK_IMAGE_WORDS * 8];
+            for (i, &word) in words[..w].iter().enumerate() {
+                let off = i * 8;
+                stack_buf[off..off + 8].copy_from_slice(&word.to_le_bytes());
+            }
+
+            write_staging_virt_bytes(
+                mapper,
+                &staging.space().root,
+                entry_sp as u64,
+                &stack_buf[..image_bytes_len],
+            )?;
+
+            let entry_ip =
+                usize::try_from(plan.biased_entry).map_err(|_| MemError::AddressOverflow)?;
+            let exec = ExecState::Stackful {
+                stack_region: stack_region_id,
+                guard_region: guard_region_id,
+                entry_ip: VirtAddr(entry_ip),
+                initial_sp: VirtAddr(entry_sp),
+            };
+
+            (heap_region_id, heap_range, heap_range.start.as_usize(), exec)
+        }
+    };
 
     let space = staging.space.take().expect("staging space present");
     let regions = core::mem::replace(&mut staging.regions, [const { None }; MAX_REGIONS]);
@@ -1439,9 +1323,6 @@ fn stage_address_space<M: PageMapper>(
             heap_range,
             heap_bump_start,
             exec,
-            resume,
-            poll_stack,
-            root_frame_size,
             max_regions: req.budget.max_regions.min(MAX_REGIONS as u32),
             charged_frames,
             regions,
@@ -1451,10 +1332,11 @@ fn stage_address_space<M: PageMapper>(
     })
 }
 
-/// Phase 1 of rollback-atomic address-space construction (table-free variant for
-/// single-root `ProcessSlotState` in Wave 2): validates all preconditions,
-/// allocates & populates all segments/synthesized regions into an unpublished
-/// `StagingRoot` (**0 IPIs**) — **without** mutating `cspace` or `caller_cspace`.
+/// Phase 1 of rollback-atomic address-space construction: validates all
+/// preconditions (including `CapturedFrameHeader` constant-time `schema_hash`
+/// check on rehydration), allocates & populates all segments/synthesized
+/// regions into an unpublished `StagingRoot` (**0 IPIs**) — **without**
+/// mutating `cspace` or `caller_cspace`.
 pub fn stage_address_space_standalone<M: PageMapper>(
     req: &ConstructRequest<'_>,
     initial_frame: Option<&[u8]>,
@@ -1473,19 +1355,32 @@ pub fn stage_address_space_standalone<M: PageMapper>(
 
     if let Some(captured) = initial_frame {
         let ModelPlan::Stackless {
-            root_frame_size, ..
+            frame_bytes,
+            schema_hash,
+            ..
         } = plan.model_plan
         else {
             return Err(MemError::InvalidRootFrame);
         };
-        if captured.len() < FRAME_HEADER_BYTES || captured.len() != root_frame_size as usize {
+        if captured.len() < CAPTURED_FRAME_HEADER_SIZE {
             return Err(MemError::InvalidRootFrame);
         }
-        let mut hdr_raw = [0u8; FRAME_HEADER_BYTES];
-        hdr_raw.copy_from_slice(&captured[..FRAME_HEADER_BYTES]);
-        let captured_header = decode_frame_header_bytes(&hdr_raw);
-        if captured_header.size != root_frame_size {
+        let mut hdr_raw = [0u8; CAPTURED_FRAME_HEADER_SIZE];
+        hdr_raw.copy_from_slice(&captured[..CAPTURED_FRAME_HEADER_SIZE]);
+        let hdr =
+            CapturedFrameHeader::from_le_bytes(&hdr_raw).ok_or(MemError::InvalidRootFrame)?;
+        if !hdr.is_valid()
+            || captured.len() != CAPTURED_FRAME_HEADER_SIZE + (hdr.frame_bytes as usize)
+        {
             return Err(MemError::InvalidRootFrame);
+        }
+        if let Some(expected_prior) = req.rehydrated_from_epoch
+            && expected_prior != hdr.prior_epoch
+        {
+            return Err(MemError::InvalidRootFrame);
+        }
+        if !ct_eq_32(&hdr.schema_hash, &schema_hash) || hdr.frame_bytes != frame_bytes {
+            return Err(MemError::FrameSchemaMismatch);
         }
     }
 
@@ -1551,32 +1446,26 @@ pub fn construct_address_space_with_rehydration<M: PageMapper, R: CapReclaimer>(
         services.domains,
     )?;
 
-    // Final atomic CSpace commit ONLY after staging AND publication succeeded!
-    // If CSpace mutation fails, `published` has `ever_loaded_cpus == 0` so
-    // `reclaim_published_memory` performs 0 IPIs / 0 TLB flushes.
-    if let Err(err) = cspace.apply_slot_mutations(
+    // Final atomic CSpace commit (mutations + immutable CapSlot(0) HEAP + CSpaceLayout
+    // verification & binding) ONLY after staging AND publication succeeded!
+    // If CSpace commit fails (e.g., `CapError::SchemaMismatch`), BOTH `cspace` and
+    // `caller_cspace` remain 100% untouched and `published` (ever_loaded_cpus == 0)
+    // is reclaimed with 0 IPIs / 0 TLB flushes.
+    let cspace_spec = ConstructCSpaceSpec {
+        target_domain: req.target_domain,
+        grant_domain: req.grant_domain,
+        owner_pid: req.pid,
+        heap_region: heap_region_id,
+        epoch: req.epoch,
+        layout: req.manifest.validated_cspace_layout(),
+    };
+    if let Err(err) = cspace.commit_construct(
         services.domains,
-        req.target_domain,
+        &cspace_spec,
         req.install_mutations,
         caller_cspace,
         resolve_grant,
         services.reclaimer,
-    ) {
-        reclaim_published_memory(
-            published,
-            services.mapper,
-            services.frame_alloc,
-            services.domains,
-        );
-        return Err(err.into());
-    }
-    if let Err(err) = cspace.install_self_heap(
-        services.domains,
-        req.target_domain,
-        req.grant_domain,
-        req.pid,
-        heap_region_id,
-        req.epoch,
     ) {
         reclaim_published_memory(
             published,

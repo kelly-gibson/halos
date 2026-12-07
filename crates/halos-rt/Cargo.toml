@@ -16,7 +16,9 @@ user-syscall = []
 
 [dependencies]
 halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }
 halos-kmem = { path = "../halos-kmem" }
+halos-rt-macros = { path = "../halos-rt-macros" }
 
 [lib]
 name = "halos_rt"

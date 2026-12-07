@@ -20,16 +20,22 @@ use core::cell::UnsafeCell;
 use core::mem::offset_of;
 use core::ops::{Deref, DerefMut};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, compiler_fence};
 
 use halos_abi::privileged::{ManifestBuf, ProgramAbi};
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, ProcessSnapshotRecord};
-use halos_abi::{DomainId, Epoch, ProcessId};
+use halos_abi::{
+    CORE_POLL_STACK_PAGES, CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, DomainId, Epoch, FRAME_SIZE,
+    ProcessId,
+};
 use halos_ipc::{BitmapRunQueue, MAX_PROCESSES};
+use halos_kmem::OnceInit;
+use halos_mem::ActivePollStackFrames;
 use halos_trace::PROBE_EVENT_WIRE_SIZE;
 
 use crate::arch::acpi::MAX_CPUS;
 use crate::arch::context::SavedRegs;
+use crate::arch::paging::CorePollStack;
 use crate::serial::IrqSpinLock;
 
 /// Size of the per-CPU privileged syscall wire command staging buffer (16 KiB).
@@ -70,7 +76,7 @@ impl SyscallScratchArena {
             manifest: ManifestBuf::new(
                 PLACEHOLDER_PID,
                 Epoch::INITIAL,
-                ProgramAbi::SystemVAmd64,
+                ProgramAbi::systemv_amd64(1),
                 0,
             ),
             snaps: [None; MAX_PROCESSES],
@@ -107,10 +113,13 @@ pub struct PerCpu {
     pub current_domain: AtomicU64,
     pub resched_pending: AtomicBool,
     pub in_scheduler: AtomicBool,
+    pub in_stackless_poll: AtomicBool,
+    pub poll_stack_kernel_dirty: AtomicU8,
     pub sched_caller_rsp: AtomicU64,
     pub dispatch_count: AtomicU64,
     pub idle_ticks: AtomicU64,
     pub local_runq: IrqSpinLock<BitmapRunQueue>,
+    core_poll_stack: OnceInit<CorePollStack>,
     scratch_in_use: AtomicBool,
     staging_regs: UnsafeCell<SavedRegs>,
     pub scratch: UnsafeCell<SyscallScratchArena>,
@@ -147,10 +156,13 @@ impl PerCpu {
             current_domain: AtomicU64::new(0),
             resched_pending: AtomicBool::new(false),
             in_scheduler: AtomicBool::new(false),
+            in_stackless_poll: AtomicBool::new(false),
+            poll_stack_kernel_dirty: AtomicU8::new(0),
             sched_caller_rsp: AtomicU64::new(0),
             dispatch_count: AtomicU64::new(0),
             idle_ticks: AtomicU64::new(0),
             local_runq: IrqSpinLock::new(BitmapRunQueue::new()),
+            core_poll_stack: OnceInit::new(),
             scratch_in_use: AtomicBool::new(false),
             staging_regs: UnsafeCell::new(SavedRegs::new_user(0, 0)),
             scratch: UnsafeCell::new(SyscallScratchArena::new()),
@@ -181,6 +193,71 @@ impl PerCpu {
         self.current_pid.store(0, Ordering::Release);
         self.current_epoch.store(0, Ordering::Release);
         self.current_domain.store(0, Ordering::Release);
+    }
+
+    /// Publish this CPU's Option B [`CorePollStack`] once during boot / SMP bring-up.
+    #[inline]
+    pub fn init_core_poll_stack(&self, stack: CorePollStack) {
+        let _ = self.core_poll_stack.init(|| stack);
+    }
+
+    /// Access this CPU's Option B [`CorePollStack`].
+    #[inline]
+    pub fn core_poll_stack(&self) -> &CorePollStack {
+        self.core_poll_stack
+            .get()
+            .expect("CorePollStack must be initialized during CPU bring-up")
+    }
+
+    /// Snapshot the 4 physical RAM frame IDs backing this CPU's `CorePollStack`
+    /// for `UserIpcServices.poll_stack` / `ValidatedUserSlice*::validate_with_poll_stack`.
+    #[inline]
+    pub fn core_poll_stack_active_frames(&self) -> ActivePollStackFrames {
+        self.core_poll_stack().active_frames()
+    }
+
+    /// Returns `true` iff this CPU is currently executing a non-preemptible
+    /// `RunningMode::StacklessPolling` poll (`QA-020`).
+    #[inline]
+    pub fn is_in_stackless_poll(&self) -> bool {
+        self.in_stackless_poll.load(Ordering::Acquire)
+    }
+
+    /// Record any 4 KiB pages of `[CORE_POLL_STACK_VA, CORE_POLL_STACK_TOP_VA)`
+    /// overlapped by a writable Ring-0 `PHYS_MAP_BASE` user slice `[va, va + len)`
+    /// so `ungraft_and_scrub` zeroes them even if Ring 3 never wrote through
+    /// `CORE_POLL_STACK_VA` (`QA-020` rule 2a).
+    #[inline]
+    pub fn mark_poll_stack_dirty_range(&self, va: u64, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let Some(end) = va.checked_add(len as u64) else {
+            return;
+        };
+        let ps_start = CORE_POLL_STACK_VA as u64;
+        let ps_top = CORE_POLL_STACK_TOP_VA as u64;
+        if end <= ps_start || va >= ps_top {
+            return;
+        }
+        let overlap_start = va.max(ps_start);
+        let overlap_end = end.min(ps_top);
+        let first_page = ((overlap_start - ps_start) / (FRAME_SIZE as u64)) as usize;
+        let last_page = ((overlap_end - 1 - ps_start) / (FRAME_SIZE as u64)) as usize;
+        let mut mask = 0u8;
+        for k in first_page..=last_page.min(CORE_POLL_STACK_PAGES - 1) {
+            mask |= 1u8 << k;
+        }
+        if mask != 0 {
+            self.poll_stack_kernel_dirty
+                .fetch_or(mask, Ordering::Release);
+        }
+    }
+
+    /// Atomically consume and clear this CPU's 4-bit `poll_stack_kernel_dirty` mask (`QA-020`).
+    #[inline]
+    pub fn take_poll_stack_kernel_dirty(&self) -> u8 {
+        self.poll_stack_kernel_dirty.swap(0, Ordering::AcqRel)
     }
 
     /// Copy `regs` into this CPU's static `.bss` `staging_regs` slot (disjoint from

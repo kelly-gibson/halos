@@ -1879,3 +1879,260 @@ fn armed_vfs_mount_drop_without_reclaimer_panics_even_in_release() {
 fn armed_shutdown_grant_drop_without_reclaimer_panics_even_in_release() {
     let _leaked = OwnedShutdownGrant::new();
 }
+
+
+// ── 9. v0.6-M3 `CSpaceLayout` Binding, Rebind, Lease-Target & HoL-Safe IPC ──
+
+#[test]
+fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
+    use halos_abi::cap::{
+        CSpaceLayout, CSpaceSlotSpec, ExpectedCapKind, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
+    };
+    use halos_abi::{CapTransfer, CapTransferMode, SyscallStatus};
+    use halos_cap::{InFlightCapTransfer, InstallTransferError};
+
+    assert_eq!(
+        CapError::SchemaMismatch.to_syscall_status(),
+        SyscallStatus::SchemaMismatch
+    );
+
+    let mut domains = DomainTable::new();
+    let root = domains
+        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let berth_dom = domains
+        .create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
+        .unwrap();
+
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let img_minter = TableMinter::<BootImageTag>::new();
+    let ep_req = ep_minter.mint(1, ep(1));
+    let ep_rep = ep_minter.mint(2, ep(1));
+    let img_h = img_minter.mint(0, ep(1));
+
+    let mut rec = AuditReclaimer::default();
+    let mut dst = CSpace::new();
+    let mut src = CSpace::new();
+
+    // Populate sender with ImageRead + reply endpoint + EndpointSend.
+    src.install_at(
+        &domains,
+        root,
+        CapSlot(1),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::ImageRead {
+                image: img_h,
+                module_id: mod_id(1),
+                lease_reply_ep: None,
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+    src.install_at(
+        &domains,
+        root,
+        CapSlot(2),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::Endpoint {
+                ep: ep_rep,
+                rights: EpRights::Send,
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+    src.install_at(
+        &domains,
+        root,
+        CapSlot(3),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::Endpoint {
+                ep: ep_req,
+                rights: EpRights::SendRecv,
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+
+    // Target CSpace layout:
+    //   slot 0: SELF_HEAP (mandatory)
+    //   slot 1: EndpointRecv (mandatory)
+    //   slot 2: ImageRead (optional + LEASE_TARGET)
+    //   slot 3: ImageRead (optional, non-lease)
+    let layout = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+        CSpaceSlotSpec::new(
+            2,
+            ExpectedCapKind::ImageRead,
+            0,
+            SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET,
+        ),
+        CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
+    ])
+    .expect("valid layout");
+
+    // 1. Binding before slot 0 / slot 1 are populated fails atomically with SchemaMismatch.
+    assert_eq!(dst.bind_and_verify_layout(layout), Err(CapError::SchemaMismatch));
+    assert!(dst.layout().is_none());
+
+    dst.install_self_heap(&domains, berth_dom, root, pid(5), RegionId(0), ep(1))
+        .unwrap();
+    // Wrong endpoint direction (Send instead of Recv) on slot 1 -> SchemaMismatch.
+    dst.install_at(
+        &domains,
+        berth_dom,
+        CapSlot(1),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::Endpoint {
+                ep: ep_req,
+                rights: EpRights::Send,
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+    assert_eq!(dst.bind_and_verify_layout(layout), Err(CapError::SchemaMismatch));
+    assert!(dst.layout().is_none());
+
+    // Replace slot 1 with exact EndpointRecv -> bind succeeds!
+    dst.revoke_slot(CapSlot(1), &mut rec).unwrap();
+    dst.install_at(
+        &domains,
+        berth_dom,
+        CapSlot(1),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::Endpoint {
+                ep: ep_req,
+                rights: EpRights::Recv,
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+    dst.bind_and_verify_layout(layout).expect("layout bind succeeds");
+    assert_eq!(dst.layout(), Some(&layout));
+
+    // 2. LeaseUntilReply into slot 2 (LEASE_TARGET) succeeds; into slot 3 (non-lease) fails SchemaMismatch!
+    assert_eq!(
+        transfer_cap(
+            &mut src,
+            &mut dst,
+            &domains,
+            berth_dom,
+            CapTransfer {
+                src_slot: CapSlot(1),
+                mode: CapTransferMode::LeaseUntilReply {
+                    reply_ep_slot: CapSlot(2),
+                    dst_lease_slot: CapSlot(3),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            },
+            &mut rec,
+        ),
+        Err(CapError::SchemaMismatch)
+    );
+    // Copy (unleased) ImageRead into slot 2 (LEASE_TARGET) fails SchemaMismatch!
+    assert_eq!(
+        transfer_cap(
+            &mut src,
+            &mut dst,
+            &domains,
+            berth_dom,
+            CapTransfer {
+                src_slot: CapSlot(1),
+                mode: CapTransferMode::Copy { dst_slot: CapSlot(2) },
+                attenuate_rights: RightsAttenuation::Keep,
+            },
+            &mut rec,
+        ),
+        Err(CapError::SchemaMismatch)
+    );
+    // LeaseUntilReply into slot 2 succeeds!
+    assert_eq!(
+        transfer_cap(
+            &mut src,
+            &mut dst,
+            &domains,
+            berth_dom,
+            CapTransfer {
+                src_slot: CapSlot(1),
+                mode: CapTransferMode::LeaseUntilReply {
+                    reply_ep_slot: CapSlot(2),
+                    dst_lease_slot: CapSlot(2),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            },
+            &mut rec,
+        ),
+        Ok(CapSlot(2))
+    );
+
+    // 3. HoL-safe IPC: staged transfer targeting OCCUPIED slot 1 with wrong kind (EndpointSend
+    //    instead of EndpointRecv) MUST return Rejected(SchemaMismatch) BEFORE SlotOccupied!
+    let staged_bad = InFlightCapTransfer::stage(
+        &mut src,
+        &domains,
+        Some(berth_dom),
+        CapTransfer {
+            src_slot: CapSlot(2),
+            mode: CapTransferMode::Copy { dst_slot: CapSlot(1) },
+            attenuate_rights: RightsAttenuation::Keep,
+        },
+        &mut rec,
+    )
+    .expect("stage valid");
+    assert_eq!(
+        staged_bad.install_into(&mut dst, &domains, berth_dom, &mut rec),
+        Err(InstallTransferError::Rejected(CapError::SchemaMismatch))
+    );
+
+    // 4. RebindCapabilities (`apply_slot_mutations`):
+    //    - Replace slot 1 with EndpointSend -> SchemaMismatch
+    //    - Replace undeclared slot 5 -> SchemaMismatch
+    //    - Revoke slot 1 -> succeeds (administrative revoke permitted on 1..64)
+    let bad_rebind = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(2),
+            move_from_caller: false,
+            attenuate_rights: RightsAttenuation::Keep,
+        }),
+    }];
+    assert_eq!(
+        dst.apply_slot_mutations(
+            &domains,
+            berth_dom,
+            &bad_rebind,
+            Some(&mut src),
+            |_s, _r| unreachable!(),
+            &mut rec,
+        ),
+        Err(CapError::SchemaMismatch)
+    );
+    let revoke_slot1 = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Revoke,
+    }];
+    assert_eq!(
+        dst.apply_slot_mutations(
+            &domains,
+            berth_dom,
+            &revoke_slot1,
+            None,
+            |_s, _r| unreachable!(),
+            &mut rec,
+        ),
+        Ok(1)
+    );
+
+    src.drain_all(&mut rec);
+    dst.drain_all(&mut rec);
+}

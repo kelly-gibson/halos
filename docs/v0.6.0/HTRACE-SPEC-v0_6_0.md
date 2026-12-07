@@ -221,7 +221,7 @@ In `UnitKind::TraceProbe` (`4`), `Unit::parse` **statically rejects (`UnitError:
 | `0x74` | `EmitProbeCount` | `arg16 = agg_id` | Pops `(k0, k1, delta)` (1-D keys push `k1 = 0`); stages `ProbeSampleEmission::Count { agg_id, key: AggKey { k0, k1 }, delta }`. |
 | `0x75` | `EmitProbeQuantize` | `arg16 = agg_id` | Pops `(k0, k1, sample)`; stages `ProbeSampleEmission::Quantize { agg_id, key: AggKey { k0, k1 }, value: sample }` (updates `count, sum, min, max` + 64-bucket log2 `quantize`). |
 | `0x76` | `EmitProbeLQuantize` | `aux = steps (1..=62), arg16 = agg_id, arg32 = step_u32` | Pops `(k0, k1, sample, base)`; stages `ProbeSampleEmission::LQuantize { agg_id, key: AggKey { k0, k1 }, value: sample, base, step: step_u32, steps }`. |
-| `0x77` | `EmitProbeScalar` | `aux = scalar_op, arg16 = agg_id` | Pops `(k0, k1, sample)`; stages `count, sum, min, max` scalar summary emission (`AggKind::ScalarStats`) without histogram buckets. |
+| `0x77` | `EmitProbeScalar` | `aux = 0, arg16 = agg_id` | Pops `(k0, k1, sample)`; stages `count, sum, min, max` scalar summary emission (`AggKind::ScalarStats = 2`, `QA-019`) without histogram buckets. |
 
 #### Example: Paired `SYSCALL_ENTRY` / `SYSCALL_EXIT` Latency Clause (`policy/trace_syscall_latency.rn`)
 ```rust
@@ -248,7 +248,7 @@ pub fn on_probe(ev: ProbeEvent) -> ProbeOutcome {
 
 ### 5.3 Multi-Dimensional `AggregationTableV2` (`quantize` & `lquantize`)
 
-`crates/halos-trace::agg` (`MAX_AGG_ENTRIES = 128`, `#![forbid(unsafe_code)]`, zero heap allocation) keys entries by `(agg_id: u16, key: AggKey { k0: u64, k1: u64 })`:
+`crates/halos-trace::agg` (`MAX_AGG_ENTRIES = 128`, `#![forbid(unsafe_code)]`, zero heap allocation) keys entries by `(agg_id: u16, key: AggKey { k0: u64, k1: u64 })` across `#[repr(u8)] pub enum AggKind { Count = 1, ScalarStats = 2, QuantizeLog2 = 3, LquantizeLinear = 4 }` (`ARCH-QA-LOG QA-019`; `Count` sets `sum = count`, `min = 1` when `count > 0`, `max = count`, and zeroed buckets; `ScalarStats` records `(count, sum, min, max)` with zeroed buckets):
 
 1. **Log2 `quantize` (`AggKind::QuantizeLog2 = 3`, `64` buckets):**
    - Bucket `0`: `sample == 0`

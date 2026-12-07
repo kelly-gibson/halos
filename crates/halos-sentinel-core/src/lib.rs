@@ -31,7 +31,9 @@ pub mod core_ctrl;
 pub mod topology;
 pub mod validator;
 
-pub use core_ctrl::{CoreAction, CoreController, CoreError, CoreFactEvent};
+pub use core_ctrl::{
+    AppliedAction, AppliedActionBatch, CoreAction, CoreController, CoreError, CoreFactEvent,
+};
 pub use topology::{
     Domain, Edge, Group, InvariantViolation, MAX_DOMAINS, MAX_EDGES, MAX_GROUP_MEMBERS, MAX_GROUPS,
     MAX_NODES, Node, Topology, TopologyError, is_valid_transition,

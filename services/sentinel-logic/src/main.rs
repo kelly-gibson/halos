@@ -1,17 +1,18 @@
 //! Unprivileged Ring-3 HALOS **Sentinel-Logic** Rune Policy VM service
-//! (`SENTINEL-SPEC v0.6.0 §4.2, §4.4`).
+//! (`SENTINEL-SPEC v0.6.0 §4.2, §4.4`, `SENTINELPROC-CONTRACT v0.6.0 §5`).
 //!
 //! Runs in its own isolated `CR3` and `DomainId` with **ZERO kernel lifecycle
-//! authority**, **ZERO ELF parsing** (no `halos-berth`), and **ZERO external
-//! crates** (no `rune-modules`).
+//! authority**, **ZERO ELF parsing** (no `halos-berth`), **ZERO direct
+//! `halos-rune-vm` calls**, and **ZERO external crates**:
 //!
+//! - Emits `(HalosNative, Stackful { stack_pages: 16 })` + `.note.halos` v2
+//!   `CSpaceLayout` (`0x4841_0003`) bound via `TypedSlot<R>`.
 //! - Uses `ArenaRecycler` (`init_process_recycler`) over its constructor-mapped
 //!   `HEAP` region for bounded recycling allocations (`M3 Exit Gate #5`).
-//! - Exposes strictly the 4 normative `halos_rune_host::bound_native` functions
-//!   (`propose_restart`, `propose_teardown`, `cap_invoke`, `trace`) (`M3 Exit Gate #1`).
-//! - Verifies `HRNEUNIT` policy blobs ONCE at load time via `OwnedUnit` and
-//!   dispatches `on_event` in O(1) inside a cooperative `halos_rt::Reactor` loop
-//!   using canonical `halos_abi::logic` `WireCodec` envelopes.
+//! - Drives all policy unit loading and transactional `PolicyEvent -> LogicActionReply`
+//!   (`TopologyActionBatch`) evaluation exclusively through the mandatory
+//!   `halos_rune_host::PolicyEngine` choke point inside a zero-`syscall_yield`
+//!   `halos_rt::Reactor` (`OpSelector::EndpointWait`) loop.
 
 #![no_std]
 #![no_main]
@@ -24,24 +25,39 @@ use core::pin::pin;
 #[cfg(feature = "fault-injection")]
 use halos_abi::LOGIC_FAULT_TRIGGER_TAG;
 use halos_abi::{
-    Decision, GroupId, HandleKind, LOGIC_DECISION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG,
-    LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicDecisionReply, LogicLoadReply, LogicLoadReq,
-    LogicPolicyReq, LogicProposal, LogicProposalKind, LogicVmStatus, MAX_LOGIC_PROPOSALS,
-    ProcessId, SyscallStatus, TraceLevel, TraceRecord, WireCodec,
+    CapSlot, GroupId, HandleKind, LOGIC_ACTION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG,
+    LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LogicActionReply, LogicLoadReply, LogicLoadReq,
+    LogicPolicyReq, LogicVmStatus, SLOT_FLAG_OPTIONAL, SyscallStatus, TopologyActionBatch,
+    TraceLevel, TraceRecord, WireCodec,
 };
 use halos_rt::{
-    ArenaRecycler, ClaimOnceStatic, Reactor, SyscallEndpointPoller, endpoint_recv, find_handle_nth,
-    init_process_recycler, parse_stackful_auxv, read_image_cap, syscall_bound_cap_invoke,
-    syscall_bound_trace, syscall_exit, syscall_send, syscall_trace,
+    ArenaRecycler, ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, ImageReadRole, Reactor,
+    SyscallEndpointPoller, TYPED_SLOT_HEAP, TypedSlot, endpoint_recv, find_handle_nth,
+    init_process_recycler, parse_stackful_auxv, read_image_cap, syscall_bound_trace, syscall_exit,
+    syscall_send, syscall_trace,
 };
-use halos_rune_host::{BOUND_NATIVE_EXPORTS, BoundNativeHost};
-use halos_rune_vm::{OwnedUnit, UnitError, UnitKind, Vm, VmError};
+use halos_rune_host::{HostLoadError, HostUnitError, PolicyEngine, TraceSink};
 
-halos_rt::halos_note_stackful!();
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `LOGIC_CMD_EP` (`EndpointRecv`)
+/// - Slot 2: `LOGIC_REPLY_EP` (`EndpointSend`)
+/// - Slot 3: Primary policy `ImageRead` slot (optional, bound via `RebindCapabilities`)
+/// - Slot 4: Hot-swap policy `ImageRead` slot (optional, bound via `RebindCapabilities`)
+const SLOT_LOGIC_CMD: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_LOGIC_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_POLICY_UNIT_A: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(3));
+const SLOT_POLICY_UNIT_B: TypedSlot<ImageReadRole> = TypedSlot::new(CapSlot(4));
+
+halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_LOGIC_CMD.default_spec(),
+    SLOT_LOGIC_REPLY.default_spec(),
+    SLOT_POLICY_UNIT_A.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_POLICY_UNIT_B.spec(0, SLOT_FLAG_OPTIONAL),
+]);
 halos_rt::halos_entry_stackful!(logic_main);
-
-// Compile-time audit guard locking the bound_native surface to strictly 4 exports.
-const _: () = assert!(BOUND_NATIVE_EXPORTS.len() == 4);
 
 // ── Structured Ring-3 trace IDs ──
 const TRACE_LOGIC_READY: u32 = 0x4001;
@@ -51,13 +67,12 @@ const TRACE_LOGIC_FUEL_EXHAUSTED: u32 = 0x4003;
 const TRACE_LOGIC_FAULT_TRIGGER: u32 = 0x40FF;
 
 const MAX_UNIT_BYTES: usize = 16_384;
-const MAX_RX_BYTES: usize = 128;
-const MAX_TX_BYTES: usize = 256;
+const MAX_RX_BYTES: usize = 1_024;
+const MAX_TX_BYTES: usize = 4_096;
 
 static RECYCLER_SLOT: ClaimOnceStatic<Option<ArenaRecycler>> = ClaimOnceStatic::new(None);
-static VM_SLOT: ClaimOnceStatic<Vm> = ClaimOnceStatic::new(Vm::new());
-static ACTIVE_UNIT: ClaimOnceStatic<OwnedUnit<MAX_UNIT_BYTES>> =
-    ClaimOnceStatic::new(OwnedUnit::empty());
+static POLICY_ENGINE: ClaimOnceStatic<PolicyEngine<MAX_UNIT_BYTES>> =
+    ClaimOnceStatic::new(PolicyEngine::new());
 static LOAD_SCRATCH: ClaimOnceStatic<[u8; MAX_UNIT_BYTES]> =
     ClaimOnceStatic::new([0u8; MAX_UNIT_BYTES]);
 static RX_BUF: ClaimOnceStatic<[u8; MAX_RX_BYTES]> = ClaimOnceStatic::new([0u8; MAX_RX_BYTES]);
@@ -68,81 +83,24 @@ fn panic(_info: &PanicInfo) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
-/// Production Ring-3 [`BoundNativeHost`] exposing strictly the 4 normative
-/// `halos_rune_host::bound_native` operations (`SENTINEL §4.4`).
-struct Ring3LogicHost {
-    proposals: [LogicProposal; MAX_LOGIC_PROPOSALS],
-    proposal_len: usize,
-    proposals_overflowed: bool,
-}
+/// Zero-authority post-commit USDT trace sink for [`PolicyEngine`].
+struct Ring3TraceSink;
 
-const EMPTY_PROPOSAL: LogicProposal = LogicProposal {
-    kind: LogicProposalKind::Restart,
-    target_pid: match ProcessId::new(1) {
-        Some(p) => p,
-        None => unreachable!(),
-    },
-    reason_hint: 0,
-};
-
-impl Ring3LogicHost {
-    const fn new() -> Self {
-        Self {
-            proposals: [EMPTY_PROPOSAL; MAX_LOGIC_PROPOSALS],
-            proposal_len: 0,
-            proposals_overflowed: false,
-        }
-    }
-
-    fn clear(&mut self) {
-        self.proposal_len = 0;
-        self.proposals_overflowed = false;
-    }
-
-    fn proposals(&self) -> &[LogicProposal] {
-        &self.proposals[..self.proposal_len]
-    }
-}
-
-impl BoundNativeHost for Ring3LogicHost {
-    fn propose_restart(&mut self, target: ProcessId, reason_hint: u32) {
-        if self.proposal_len < MAX_LOGIC_PROPOSALS {
-            self.proposals[self.proposal_len] = LogicProposal {
-                kind: LogicProposalKind::Restart,
-                target_pid: target,
-                reason_hint,
-            };
-            self.proposal_len += 1;
-        } else {
-            self.proposals_overflowed = true;
-        }
-    }
-
-    fn propose_teardown(&mut self, target: ProcessId, reason_hint: u32) {
-        if self.proposal_len < MAX_LOGIC_PROPOSALS {
-            self.proposals[self.proposal_len] = LogicProposal {
-                kind: LogicProposalKind::Teardown,
-                target_pid: target,
-                reason_hint,
-            };
-            self.proposal_len += 1;
-        } else {
-            self.proposals_overflowed = true;
-        }
-    }
-
-    fn cap_invoke(&mut self, slot: u32, selector: u32, args: &[u64]) -> (u64, u32) {
-        syscall_bound_cap_invoke(slot, selector, args)
-    }
-
-    fn trace(&mut self, record: &TraceRecord) {
+impl TraceSink for Ring3TraceSink {
+    #[inline]
+    fn emit_trace(&mut self, record: &TraceRecord) {
         syscall_bound_trace(record);
     }
 }
 
-fn send_wire<T: WireCodec>(ep: halos_abi::CapSlot, tag: u32, msg: &T, tx_buf: &mut [u8]) {
+fn send_wire<T: WireCodec>(
+    ep: TypedSlot<EndpointSendRole>,
+    tag: u32,
+    msg: &T,
+    tx_buf: &mut [u8],
+) {
     if let Ok(n) = msg.encode_to_slice(tx_buf) {
-        let _ = syscall_send(ep, tag, &tx_buf[..n], None, 0);
+        let _ = syscall_send(ep.slot(), tag, &tx_buf[..n], None, 0);
     }
 }
 
@@ -189,21 +147,25 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
         }
     };
 
-    let Some(logic_cmd_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(cmd_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let Some(logic_reply_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1)
-    else {
+    let Some(reply_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
+    if cmd_raw != SLOT_LOGIC_CMD.slot() || reply_raw != SLOT_LOGIC_REPLY.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let logic_cmd_ep = SLOT_LOGIC_CMD;
+    let logic_reply_ep = SLOT_LOGIC_REPLY;
 
     let _ = syscall_trace(&TraceRecord::new(
         TRACE_LOGIC_READY,
         TraceLevel::Info,
         0,
         &[
-            logic_cmd_ep.0 as u64,
-            logic_reply_ep.0 as u64,
+            logic_cmd_ep.raw() as u64,
+            logic_reply_ep.raw() as u64,
             start_info.heap_len,
             recycled_bytes,
         ],
@@ -212,15 +174,14 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
     let poller = SyscallEndpointPoller;
     let rx_buf = RX_BUF.claim_or_abort().into_mut();
     let tx_buf = TX_BUF.claim_or_abort().into_mut();
-    let active_unit = ACTIVE_UNIT.claim_or_abort().into_mut();
+    let engine = POLICY_ENGINE.claim_or_abort().into_mut();
     let load_scratch = LOAD_SCRATCH.claim_or_abort().into_mut();
-    let vm = VM_SLOT.claim_or_abort().into_mut();
 
     let logic_task = pin!(async move {
-        let mut host = Ring3LogicHost::new();
+        let mut trace_sink = Ring3TraceSink;
 
         loop {
-            let (tag, len) = match endpoint_recv(&poller, logic_cmd_ep, rx_buf).await {
+            let (tag, len) = match endpoint_recv(&poller, logic_cmd_ep.slot(), rx_buf).await {
                 Ok(pair) => pair,
                 Err(
                     SyscallStatus::NotFound
@@ -247,12 +208,9 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
                     };
 
                     let reply = match read_image_cap(req.unit_cap_slot, load_scratch) {
-                        Ok(unit_len) => match active_unit
-                            .load_checked(&load_scratch[..unit_len], Some(UnitKind::Policy))
-                        {
-                            Ok(view) => {
-                                vm.reset_globals();
-                                let global_slots = view.global_slots() as u32;
+                        Ok(unit_len) => match engine.load_unit(&load_scratch[..unit_len]) {
+                            Ok(hdr) => {
+                                let global_slots = hdr.global_slots as u32;
                                 let _ = syscall_trace(&TraceRecord::new(
                                     TRACE_LOGIC_UNIT_LOADED,
                                     TraceLevel::Info,
@@ -261,7 +219,7 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
                                         req.unit_cap_slot.0 as u64,
                                         unit_len as u64,
                                         global_slots as u64,
-                                        view.insn_count() as u64,
+                                        (hdr.code_len / 8) as u64,
                                     ],
                                 ));
                                 LogicLoadReply {
@@ -270,11 +228,13 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
                                     global_slots,
                                 }
                             }
-                            Err(UnitError::InvalidKind) => LogicLoadReply {
-                                status: 11,
-                                unit_len: 0,
-                                global_slots: 0,
-                            },
+                            Err(HostLoadError::Unit(HostUnitError::InvalidKind)) => {
+                                LogicLoadReply {
+                                    status: 11,
+                                    unit_len: 0,
+                                    global_slots: 0,
+                                }
+                            }
                             Err(_) => LogicLoadReply {
                                 status: 12,
                                 unit_len: 0,
@@ -292,77 +252,40 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
 
                 LOGIC_POLICY_EVENT_TAG => {
                     let Ok(req) = LogicPolicyReq::decode_exact(&rx_buf[..len]) else {
-                        let reply = LogicDecisionReply::new(
-                            LogicVmStatus::TrapError,
-                            Decision::Ignore,
-                            0,
-                            false,
-                            &[],
-                        );
-                        send_wire(logic_reply_ep, LOGIC_DECISION_REPLY_TAG, &reply, tx_buf);
+                        let reply = LogicActionReply {
+                            vm_status: LogicVmStatus::TrapError,
+                            fuel_remaining: 0,
+                            batch: TopologyActionBatch::empty(),
+                        };
+                        send_wire(logic_reply_ep, LOGIC_ACTION_REPLY_TAG, &reply, tx_buf);
                         continue;
                     };
 
-                    // O(1) pre-verified `UnitView` borrow — zero per-event BLAKE3 re-hash!
-                    let Some(unit_view) = active_unit.view() else {
-                        let reply = LogicDecisionReply::new(
-                            LogicVmStatus::NoUnit,
-                            Decision::Ignore,
+                    let reply = engine.eval_event(&req.event, req.fuel, &mut trace_sink);
+                    if reply.vm_status == LogicVmStatus::FuelExhausted {
+                        let _ = syscall_trace(&TraceRecord::new(
+                            TRACE_LOGIC_FUEL_EXHAUSTED,
+                            TraceLevel::Warn,
                             0,
-                            false,
-                            &[],
-                        );
-                        send_wire(logic_reply_ep, LOGIC_DECISION_REPLY_TAG, &reply, tx_buf);
-                        continue;
-                    };
-
-                    host.clear();
-                    let reply = match vm.call_on_event(&unit_view, &mut host, req.event, req.fuel) {
-                        Ok(decision) => LogicDecisionReply::new(
-                            LogicVmStatus::Ok,
-                            decision,
-                            vm.last_fuel_remaining(),
-                            host.proposals_overflowed,
-                            host.proposals(),
-                        ),
-                        Err(VmError::FuelExhausted) => {
-                            let _ = syscall_trace(&TraceRecord::new(
-                                TRACE_LOGIC_FUEL_EXHAUSTED,
-                                TraceLevel::Warn,
+                            &[
+                                req.event.pid.get(),
+                                req.event.group_id.map_or(0, GroupId::get),
+                                req.fuel as u64,
                                 0,
-                                &[
-                                    req.event.pid.get(),
-                                    req.event.group_id.map_or(0, GroupId::get),
-                                    req.fuel as u64,
-                                    0,
-                                ],
-                            ));
-                            LogicDecisionReply::new(
-                                LogicVmStatus::FuelExhausted,
-                                Decision::Ignore,
-                                0,
-                                false,
-                                &[],
-                            )
-                        }
-                        Err(_) => LogicDecisionReply::new(
-                            LogicVmStatus::TrapError,
-                            Decision::Ignore,
-                            0,
-                            false,
-                            &[],
-                        ),
-                    };
-                    send_wire(logic_reply_ep, LOGIC_DECISION_REPLY_TAG, &reply, tx_buf);
+                            ],
+                        ));
+                    }
+                    send_wire(logic_reply_ep, LOGIC_ACTION_REPLY_TAG, &reply, tx_buf);
                 }
 
                 #[cfg(feature = "fault-injection")]
                 LOGIC_FAULT_TRIGGER_TAG => {
+                    let loaded_insns = engine.header().map_or(0u64, |h| (h.code_len / 8) as u64);
                     let _ = syscall_trace(&TraceRecord::new(
                         TRACE_LOGIC_FAULT_TRIGGER,
                         TraceLevel::Warn,
                         0,
-                        &[0xDEAD_1061, active_unit.len() as u64, 0, 0],
+                        &[0xDEAD_1061, loaded_insns, 0, 0],
                     ));
                     // Gate 4: Real hardware Ring-3 `#UD` proving Sentinel-Logic crash containment.
                     unsafe { asm!("ud2", options(noreturn)) }

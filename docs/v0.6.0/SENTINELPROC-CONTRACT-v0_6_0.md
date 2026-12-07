@@ -196,7 +196,7 @@ Entry signature: `#[sentinelproc] async fn run() -> i32`.
        - If no message is currently buffered on `slot`, `TryRecvEndpoint(slot)` pushes `0` (`ready == false`) and branches to `Opcode::ParkAwait { ep_slot: slot, next_state: s }` (`OP_PARK_AWAIT`), which commits staged `StepEffects` (`frame_slot_writes`, `globals`, `traces`) and returns `SentinelProcOutcome::Park { next_state: s, wait_ep_mask: 1u64 << slot }`.
      - `StacklessProcEngine` returns `PollDisposition::Park { next_state: s, wait_ep_mask: 1u64 << slot, arena_bump_off }` to the `halos-rt` trampoline, which unwinds the core's `CorePollStack` and invokes **`OpSelector::PollPark(s, 1u64 << slot, arena_bump_off)`**, placing the process into `ProcessState::QuiescentAwait`.
      - On endpoint wakeup, Ring 0 resumes `poll_entry` with `resume_state = s`; `StacklessProcEngine` drains one non-blocking `EndpointRecv` on `woken_slot`, dispatches state `s -> jump L_poll_recv_s`, and `TryRecvEndpoint(slot)` immediately succeeds!
-   - `await yield_state();` remains supported for cooperative multi-slice yielding, lowering to `Opcode::YieldCoop(next_state)` -> `SentinelProcOutcome::Park { next_state: s, wait_ep_mask: SELF_WAKE_IMMEDIATE }`.
+   - `await yield_state();` remains supported for cooperative multi-slice yielding, lowering to `Opcode::YieldCoop(next_state)` -> `SentinelProcOutcome::Park { next_state: s, wait_ep_mask: POLL_PARK_SELF_WAKE_MASK }` (`POLL_PARK_SELF_WAKE_MASK = 1u64 << 0` in `halos-abi::syscall`, collision-free because `CapSlot(0)` is `HEAP`, handled in `KernelRuntime::poll_park_atomic` as immediate self-wake re-enqueue after `CorePollStack` scrub/unmap; `ARCH-QA-LOG QA-019`).
 3. **One-Time Unit Load Invariant:** `apps/rune-stackless` MUST load and `Unit::parse`-verify its `HRNEUNIT` v2 once during state-0 initialization into its persistent `HEAP` arena (recording `arena_bump_off` in `PollPark`), reusing the validated `OwnedUnit` across all subsequent polls and rehydrations without re-invoking `IMAGE_READ_SLICE` per IPC message.
 
 ### 3.5 `UnitKind::TraceProbe` Surface (DTrace Predicates, `ScratchMap`, & 2-D `AggKey` Quantize)
@@ -220,11 +220,11 @@ Entry signature: `fn on_probe(p: ProbeEvent) -> ProbeOutcome` (`ProbeOutcome::Fi
    - `scratch_delete(map_id: u8, key: i64)`: stages `ScratchOp::Delete { map_id, key: key as u64 }`.
 
 3. **Native 2-D `AggKey` DTrace Aggregation Intrinsics (`HTRACE-SPEC-v0_6_0.md §5.2–§5.3`, Staged in `StepEffects.probe_emissions`):**
-   Every aggregation takes a compile-time `agg_id: u16` (`0..128`) and a lossless 128-bit 2-D key `AggKey { k0: u64, k1: u64 }` (1-D aggregations pass `k1 = 0`, preserving full 64-bit `ProcessId`/`DomainId` without 32-bit truncation):
-   - `agg_count(agg_id, k0, k1, delta)` (`Opcode::EmitProbeCount`): `delta >= 0`.
-   - `agg_quantize(agg_id, k0, k1, sample)` (`Opcode::EmitProbeQuantize`): commits `(agg_id, AggKey { k0, k1 }, sample.max(0) as u64)` into `halos_trace::AggregationTableV2` (`count, sum, min, max` + 64-bucket log2 histogram, exported via `AggEntryV2` `80 B` summary / `592 B` full in `HTRACE02` frames).
-   - `agg_lquantize(agg_id, k0, k1, sample, base, step, steps)` (`Opcode::EmitProbeLQuantize`): `base`, `step` (`> 0`), and `steps` (`1 <= steps <= 62`) MUST be compile-time constants (`CompileError::InvalidLQuantizeBounds`), committing into a 64-bucket linear histogram (`bucket 0`: `< base`, `bucket 1..=steps`: `[base + (b-1)*step, base + b*step)`, `bucket steps+1`: `>= base + steps*step`).
-   - `agg_scalar(agg_id, k0, k1, sample)` (`Opcode::EmitProbeScalar`): commits `count, sum, min, max` scalar summary (`AggKind::ScalarStats`) without histogram buckets.
+   Every aggregation takes a compile-time `agg_id: u16` (`0..128`) and a lossless 128-bit 2-D key `AggKey { k0: u64, k1: u64 }` (1-D aggregations pass `k1 = 0`, preserving full 64-bit `ProcessId`/`DomainId` without 32-bit truncation; negative `delta`/`sample` clamp cleanly via `.max(0) as u64`, `QA-019`):
+   - `agg_count(agg_id, k0, k1, delta)` (`Opcode::EmitProbeCount`, `AggKind::Count = 1`): accumulates `delta.max(0) as u64` (`sum = count`, `min = 1` when `count > 0`, `max = count`).
+   - `agg_quantize(agg_id, k0, k1, sample)` (`Opcode::EmitProbeQuantize`, `AggKind::QuantizeLog2 = 3`): commits `(agg_id, AggKey { k0, k1 }, sample.max(0) as u64)` into `halos_trace::AggregationTableV2` (`count, sum, min, max` + 64-bucket log2 histogram, exported via `AggEntryV2` `80 B` summary / `592 B` full in `HTRACE02` frames).
+   - `agg_lquantize(agg_id, k0, k1, sample, base, step, steps)` (`Opcode::EmitProbeLQuantize`, `AggKind::LquantizeLinear = 4`): `base >= 0`, `step > 0`, and `steps` (`1 <= steps <= 62`) MUST be compile-time constants (`CompileError::InvalidLQuantizeBounds`; runtime `base < 0` traps with `VmError::InvalidProbeArg`), committing `sample.max(0) as u64` into a 64-bucket linear histogram (`bucket 0`: `< base`, `bucket 1..=steps`: `[base + (b-1)*step, base + b*step)`, `bucket steps+1`: `>= base + steps*step`).
+   - `agg_scalar(agg_id, k0, k1, sample)` (`Opcode::EmitProbeScalar`, `aux = 0`, `AggKind::ScalarStats = 2`): commits `sample.max(0) as u64` into `count, sum, min, max` scalar summary without histogram buckets.
 
 Example paired syscall latency probe in `.rn` (zero `PolicyEvent` punning, zero `0x9001` `trace` hacks):
 ```rust
@@ -395,7 +395,7 @@ Unused `aux`, `arg16`, or `arg32` fields MUST be `0` (`Opcode::decode` rejects a
 | `0x41` | `JumpIfFalse` | `arg32 = target_pc` | `1,2,3,4` | Pop `cond`; if `cond == 0`, `pc = target_pc`. |
 | `0x42` | `Call` | `aux = argc, arg32 = target_pc` | `1,2,3,4` | Push call frame (acyclic in `2, 4`; max depth `16` in `1, 3`). |
 | `0x43` | `Ret` | — | `1,2,3,4` | Pop call frame, preserving TOS return value. |
-| `0x44` | `YieldCoop` | `arg32 = next_state` | **`2` only** | Commit `StepEffects`; return `Park { next_state, wait_ep_mask: SELF_WAKE }`. |
+| `0x44` | `YieldCoop` | `arg32 = next_state` | **`2` only** | Commit `StepEffects`; return `Park { next_state, wait_ep_mask: POLL_PARK_SELF_WAKE_MASK }` (`1 << 0`, `QA-019`). |
 | `0x45` | `Halt` | — | `1,2,3,4` | Commit `StepEffects`; return cleanly with TOS (`i32` / `ProbeOutcome`). |
 | `0x46` | `TryRecvEndpoint` | `arg16 = ep_slot` | **`2` only** | Verified in `cspace_layout`; if staged msg ready, push `6` fields + `1`, else push `0`. |
 | `0x47` | `ParkAwait` | `arg16 = ep_slot, arg32 = next_state` | **`2` only** | Verified in `cspace_layout`; commit `StepEffects`, return `Park { next_state, wait_ep_mask: 1 << ep_slot }`. |
@@ -406,7 +406,7 @@ Unused `aux`, `arg16`, or `arg32` fields MUST be `0` (`Opcode::decode` rejects a
 | `0x62` | `EmitPolicyRestart` | `aux = restart_mode (0\|1)` | **`1` only** | Pop `(target_pid, reason_hint)`; stage `TopologyAction::RestartProcess`. |
 | `0x63` | `EmitPolicyTeardown` | — | **`1` only** | Pop `(target_pid, reason_hint)`; stage `TopologyAction::TeardownProcess`. |
 | `0x64` | `EmitPolicyStart` | — | **`1` only** | Pop `(mod_id, dom_id, grp_id, arena, stack, max_reg, quota)`; stage `StartProgram`. |
-| `0x65` | `EmitPolicyRebind` | `aux = sub_kind` | **`1` only** | Pop rebind args; stage `TopologyAction::RebindSlots`. |
+| `0x65` | `EmitPolicyRebind` | `aux = sub_kind (0\|1)` | **`1` only** | `0 = RevokeSlot (pid, slot)`, `1 = RebindEndpoint (pid, slot, ep_id, rights)`; stage `TopologyAction::RebindSlots` (`QA-019`). |
 | `0x70` | `LoadProbeField` | `aux = probe_field (0..=10)` | **`4` only** | Push `timestamp_tsc, pid, domain, probe_id, provider, cpu_id, flags, arg0..arg3` of `ProbeEvent`. |
 | `0x71` | `ScratchSet` | `aux = map_id (0..=3)` | **`4` only** | Pop `(key, val)`; stage `ScratchOp::Set { map_id, key, val }`, push `1` (`ok`) or `0` (`full`). |
 | `0x72` | `ScratchGet` | `aux = take_flag \| (map_id << 1)` | **`4` only** | Pop `key`; push `(val, 1)` if present in `ScratchMap[map_id]` (staging `Delete` when `take_flag == 1`), else `(0, 0)`. |
@@ -414,7 +414,7 @@ Unused `aux`, `arg16`, or `arg32` fields MUST be `0` (`Opcode::decode` rejects a
 | `0x74` | `EmitProbeCount` | `arg16 = agg_id` | **`4` only** | Pop `(k0, k1, delta)`; stage `ProbeSampleEmission::Count { agg_id, key: AggKey { k0, k1 }, delta }`. |
 | `0x75` | `EmitProbeQuantize` | `arg16 = agg_id` | **`4` only** | Pop `(k0, k1, sample)`; stage `ProbeSampleEmission::Quantize { agg_id, key: AggKey { k0, k1 }, value: sample }`. |
 | `0x76` | `EmitProbeLQuantize` | `aux = steps (1..=62), arg16 = agg_id, arg32 = step_u32` | **`4` only** | Pop `(k0, k1, sample, base)`; stage `ProbeSampleEmission::LQuantize`. |
-| `0x77` | `EmitProbeScalar` | `aux = scalar_op, arg16 = agg_id` | **`4` only** | Pop `(k0, k1, sample)`; stage `ProbeSampleEmission::Scalar` (`count, sum, min, max` summary). |
+| `0x77` | `EmitProbeScalar` | `aux = 0, arg16 = agg_id` | **`4` only** | Pop `(k0, k1, sample)`; stage `ProbeSampleEmission::Scalar` (`AggKind::ScalarStats = 2`, `QA-019`). |
 
 > [!NOTE]
 > Notice `Opcode::NativeCapInvoke` (`0x52`): embedding `arg16 = cap_slot` as an **instruction immediate** rather than popping a dynamic integer off the stack guarantees that `Unit::parse` itself verifies at load time that **every** `NativeCapInvoke`, `TryRecvEndpoint`, and `ParkAwait` instruction in a `HRNEUNIT` v2 binary targets a statically declared slot inside `cspace_layout`! Dynamic slot computation is impossible even in hand-crafted bytecode.

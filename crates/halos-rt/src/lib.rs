@@ -11,6 +11,10 @@
 //! - Safe [`ClaimOnceStatic`] / [`ClaimedStatic`] / [`OnceInit`] / [`align_up`]
 //!   re-exported from `halos-kmem` (`ADR-0001 Decision 5`; Ring 0 NEVER imports
 //!   `halos-rt`).
+//! - Statically verified [`PodContinuation`] (`#[derive(PodContinuation)]`),
+//!   returning stackless poll dispatch ([`EpochRuntime`], [`halos_entry_stackless!`]),
+//!   and `.note.halos` v2 ([`HalosAbiNoteV2`], [`CSpaceSchemaNote`]).
+//! - Zero-cost compile-time typed capability slots ([`TypedSlot`], [`CapRole`]).
 //! - State-0 [`StartRecord`] v2 parser and System V `auxv` entry glue.
 //! - Zero-alloc fixed-capacity cooperative single-threaded [`Reactor`] and
 //!   [`EndpointRecvFuture`] over [`EndpointPoller`].
@@ -18,15 +22,26 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(test)]
+extern crate self as halos_rt;
+
 pub mod alloc;
 pub mod arena;
 pub mod entry;
 pub mod note;
+pub mod pod;
 pub mod reactor;
 pub mod recycler;
 pub mod rt_start;
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub mod syscall;
+pub mod typed_slot;
+
+/// Private macro support re-exports used by `#[derive(PodContinuation)]`.
+#[doc(hidden)]
+pub mod __private {
+    pub use halos_hash::Hasher;
+}
 
 /// Compatibility re-export of shared v0.6.0 ABI identifiers from [`halos_abi`].
 pub mod abi {
@@ -37,20 +52,26 @@ pub mod abi {
 
 // Re-export shared v0.6.0 ABI types from `halos-abi`.
 pub use halos_abi::{
-    CAP_SLOT_HEAP, CAP_TRANSFER_WIRE_SIZE, CapClass, CapGrantSpec, CapSlot, CapTransfer,
-    CapTransferMode, DomainId,
-    DomainPolicy, EndpointId, EpRights, Epoch, ExecModel, FRAME_SIZE, FrameHeader, FrameRef,
-    GroupId, HandleKind, IoClass, MAX_REGIONS, MAX_START_HANDLES, MemoryGrant, ModuleId,
-    MountRights, OpSelector, PageRange, ProcessId, ProcessSnapshotRecord, ProcessState, Protection,
-    RECV_META_WIRE_SIZE, RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionAttrs,
-    RegionId, ResumeContext, RightsAttenuation, SLOT_SELF_HEAP, START_RECORD_MAGIC,
-    START_RECORD_VERSION,
-    SlotMutation, SlotOp, StartHandle, StartRecord, SyscallStatus, TraceClass, TraceScope,
-    TraceScopeCeiling, VirtAddr, VolumeId,
+    CAP_SLOT_HEAP, CAP_TRANSFER_WIRE_SIZE, CAPTURED_FRAME_HEADER_SIZE, CAPTURED_FRAME_MAGIC,
+    CAPTURED_FRAME_MAX_WIRE_SIZE, CAPTURED_FRAME_VERSION, CSpaceLayout, CSpaceSlotSpec, CapClass,
+    CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, CapturedFrameHeader, DomainId,
+    DomainPolicy, EndpointId, EpRights, Epoch, ExecFlavour, ExpectedCapKind, FRAME_SIZE, GroupId,
+    HALOS_ABI_DESC_V2_SIZE, HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2,
+    HandleKind, IoClass, MAX_CSPACE_SLOTS, MAX_FRAME_BYTES, MAX_REGIONS, MAX_START_HANDLES,
+    MemoryGrant, ModuleId, MountRights, OpSelector, POLL_PARK_SELF_WAKE_MASK, PageRange, PollKind,
+    ProcessId, ProcessSnapshotRecord, ProcessState, ProgramAbi, Protection, RECV_META_WIRE_SIZE,
+    RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionAttrs, RegionId, RightsAttenuation,
+    RuntimeSubstrate, SELF_WAKE_IMMEDIATE, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
+    SLOT_SELF_HEAP, START_RECORD_MAGIC, START_RECORD_VERSION, SlotMutation, SlotOp, StartHandle,
+    StartRecord, SyscallStatus, TraceClass, TraceScope, TraceScopeCeiling, VirtAddr, VolumeId,
+    ct_eq_32,
 };
 
 // Re-export shared no_std synchronization & alignment primitives from `halos-kmem`.
 pub use halos_kmem::{ClaimOnceStatic, ClaimedStatic, OnceInit, align_up};
+
+// Re-export `#[derive(PodContinuation)]` proc-macro.
+pub use halos_rt_macros::PodContinuation;
 
 // Re-export runtime primitives at crate root.
 pub use crate::alloc::{
@@ -59,9 +80,10 @@ pub use crate::alloc::{
 };
 pub use crate::arena::ProcessArena;
 pub use crate::entry::{StartRecordError, ValidatedStartRecord, parse_start_record};
-pub use crate::note::{
-    HalosAbiNote, NOTE_ABI_TAG_NATIVE, NOTE_ABI_TAG_RUNE_STACKFUL, NOTE_ABI_TAG_RUNE_STACKLESS,
-    NOTE_ABI_TAG_SYSV_AMD64,
+pub use crate::note::{CSpaceSchemaNote, HalosAbiNoteV2, validate_cspace_specs};
+pub use crate::pod::{
+    EpochRuntime, POD_SCHEMA_HASH_CONTEXT, PodContinuation, PollDispatchError, PollDisposition,
+    PollInput, PollScopedGuard, PollScopedStatic, PollStepFn, StartContext,
 };
 pub use crate::reactor::{
     EndpointPoller, EndpointRecvFuture, Reactor, ReactorError, RecvOutcome, TaskId, endpoint_recv,
@@ -78,14 +100,17 @@ pub use crate::rt_start::{
 };
 #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
 pub use crate::syscall::{
-    IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, read_image_cap,
-    syscall_activate_process, syscall_bound_cap_invoke, syscall_bound_trace, syscall_cap_invoke,
-    syscall_cap_invoke5, syscall_capture_frame, syscall_commit_topology_region,
-    syscall_create_endpoint, syscall_destroy_process, syscall_endpoint_wait, syscall_exit,
-    syscall_find_pci_device,
-    syscall_poll_park,
+    IMAGE_READ_CHUNK_BYTES, MAX_CAP_INVOKE_REG_ARGS, SyscallEndpointPoller, finish_stackless_poll,
+    read_image_cap, syscall_activate_process, syscall_bound_cap_invoke, syscall_bound_trace,
+    syscall_cap_invoke, syscall_cap_invoke5, syscall_capture_frame,
+    syscall_commit_topology_region, syscall_create_endpoint, syscall_destroy_process,
+    syscall_endpoint_wait, syscall_exit, syscall_find_pci_device, syscall_poll_park,
     syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
-    syscall_recv_with_meta, syscall_send,
-    syscall_suspend_process, syscall_trace, syscall_trace_configure, syscall_trace_drain,
-    syscall_yield,
+    syscall_recv_with_meta, syscall_send, syscall_suspend_process, syscall_trace,
+    syscall_trace_configure, syscall_trace_drain, syscall_yield, trap_invalid_poll,
+};
+pub use crate::typed_slot::{
+    CapRole, DeviceIoRole, EndpointRecvRole, EndpointSendRecvRole, EndpointSendRole, HeapGrantRole,
+    ImageLeaseTargetRole, ImageReadRole, IoQueueRole, SupervisorCoreRole, SystemShutdownRole,
+    TYPED_SLOT_HEAP, TraceSessionRole, TypedSlot, VfsMountRole,
 };

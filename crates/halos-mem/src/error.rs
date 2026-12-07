@@ -57,9 +57,18 @@ pub enum MemError {
     UnsupportedAbi,
     /// `PT_TLS` template present on a stackless image (`SENTINEL-SPEC §5.4`, `HALOS-MEMORY §6.1`).
     TlsForbiddenInStackless,
-    /// Stackless `root_frame_size` is smaller than `size_of::<FrameHeader>()` or invalid for capture/rehydration.
+    /// Stackless `frame_bytes` or captured frame header is malformed/invalid.
     InvalidRootFrame,
-    /// Caller-supplied output buffer for stackless `Frame` capture is smaller than `FrameHeader.size`.
+    /// Rehydration `CapturedFrameHeader` `schema_hash` or `frame_bytes` does not
+    /// match the target manifest's `.note.halos` v2 descriptor (`QA-018` §2).
+    FrameSchemaMismatch,
+    /// Manifest CSpace schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
+    InvalidCSpaceLayout,
+    /// Attempted to park a `ValidatedUserSliceMut` backed by the core-local
+    /// `CorePollStack` (`PML4[255]`, `QA-018` §4).
+    CorePollStackCannotPark,
+    /// Caller-supplied output buffer for stackless `Frame` capture is smaller than
+    /// `CAPTURED_FRAME_HEADER_SIZE + frame_bytes`.
     FrameBufferTooSmall,
     /// Synthesized `HEAP` arena is too small for `StartRecord` v2 + root `Frame` + positive heap tail.
     ArenaTooSmall,
@@ -134,6 +143,7 @@ impl MemError {
             Self::GuardRegionAccess(_)
             | Self::WriteToNonWritablePage(_)
             | Self::TextRelocationForbidden { .. } => SyscallStatus::PermissionDenied,
+            Self::FrameSchemaMismatch | Self::InvalidCSpaceLayout => SyscallStatus::SchemaMismatch,
             Self::Cap(cap_err) => cap_err.to_syscall_status(),
             Self::InvalidFrame(_)
             | Self::FrameOffsetOutOfBounds
@@ -152,6 +162,7 @@ impl MemError {
             | Self::UnsupportedAbi
             | Self::TlsForbiddenInStackless
             | Self::InvalidRootFrame
+            | Self::CorePollStackCannotPark
             | Self::ArenaTooSmall
             | Self::InvalidStackSize
             | Self::InvalidTls

@@ -21,12 +21,24 @@
 
 use core::marker::PhantomData;
 
-use halos_abi::{Epoch, FRAME_SIZE, ProcessId, RegionBacking, VirtAddr};
+use halos_abi::{
+    CORE_POLL_STACK_PAGES, CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, Epoch, FRAME_SIZE,
+    ProcessId, RegionBacking, VirtAddr,
+};
 use halos_kmem::PhysFrameId;
 
 use crate::error::MemError;
 use crate::mapper::{PageMapper, page_floor_u64};
 use crate::space::{ProcessMemory, USER_SPACE_VA_LIMIT, USER_VA_MIN};
+
+/// Active per-CPU Option B `CorePollStack` backing frames (`PML4[255]`,
+/// `0x0000_7F80_0000_1000..0x0000_7F80_0000_5000`) passed into synchronous
+/// syscall slice validation while a stackless process is actively running on
+/// the local core (`HALOS-MEMORY-SPEC §4.5`, `QA-018` §4).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ActivePollStackFrames {
+    pub frames: [PhysFrameId; CORE_POLL_STACK_PAGES],
+}
 
 /// Maximum 4 KiB physical page spans carried by one validated user slice.
 ///
@@ -73,6 +85,7 @@ pub struct ValidatedUserSliceMut<'space> {
     va: VirtAddr,
     total_len: usize,
     chunk_count: u8,
+    from_poll_stack: bool,
     chunks: [PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES],
     _borrow: PhantomData<&'space ()>,
 }
@@ -106,17 +119,60 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
     va: VirtAddr,
     len: usize,
     require_write: bool,
-) -> Result<([PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES], u8), MemError> {
+    poll_stack: Option<&ActivePollStackFrames>,
+) -> Result<([PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES], u8, bool), MemError> {
     let va_usize = va.as_usize();
     let va_u64 = va_usize as u64;
     let len_u64 = u64::try_from(len).map_err(|_| MemError::AddressOverflow)?;
     let end_u64 = va_u64.checked_add(len_u64).ok_or(MemError::AddressOverflow)?;
 
-    if va_u64 >= USER_SPACE_VA_LIMIT as u64 || end_u64 > USER_SPACE_VA_LIMIT as u64 {
-        return Err(MemError::InvalidVirtualAddress(va_u64));
-    }
-
     let mut chunks = [PhysSliceChunk::default(); MAX_VALIDATED_SLICE_PAGES];
+
+    // Option B `CorePollStack` synchronous slice resolution (`HALOS-MEMORY §4.5`, `QA-018` §4):
+    // Any VA touching `>= USER_SPACE_VA_LIMIT` (`PML4[255]`) is valid IF AND ONLY IF:
+    // 1. `poll_stack.is_some()` (caller is actively executing a stackless poll on this core),
+    // 2. `mem.is_stackless()`, AND
+    // 3. `[va, va + len)` lies WHOLLY within `[CORE_POLL_STACK_VA, CORE_POLL_STACK_TOP_VA)`
+    //    (rejecting lower guard `0x7F80_0000_0000..0x1000`, upper guard `>= 0x5000`,
+    //    cross-boundary straddles, and `len == 0` inside either guard page!).
+    if va_u64 >= USER_SPACE_VA_LIMIT as u64 || end_u64 > USER_SPACE_VA_LIMIT as u64 {
+        let Some(active_ps) = poll_stack else {
+            return Err(MemError::InvalidVirtualAddress(va_u64));
+        };
+        if !mem.is_stackless() {
+            return Err(MemError::InvalidVirtualAddress(va_u64));
+        }
+        let ps_start = CORE_POLL_STACK_VA as u64;
+        let ps_top = CORE_POLL_STACK_TOP_VA as u64;
+        if len == 0 {
+            if va_u64 >= ps_start && va_u64 < ps_top {
+                return Ok((chunks, 0, true));
+            }
+            return Err(MemError::InvalidVirtualAddress(va_u64));
+        }
+        if va_u64 < ps_start || end_u64 > ps_top {
+            return Err(MemError::InvalidVirtualAddress(va_u64));
+        }
+
+        let mut cursor = va_u64;
+        let mut remaining = len;
+        let mut count = 0usize;
+        while remaining > 0 {
+            let page_va = page_floor_u64(cursor);
+            let page_idx = ((page_va - ps_start) / FRAME_SIZE as u64) as usize;
+            let page_off = (cursor - page_va) as usize;
+            let span_len = (FRAME_SIZE - page_off).min(remaining);
+            chunks[count] = PhysSliceChunk {
+                frame: active_ps.frames[page_idx],
+                offset: page_off as u16,
+                len: span_len as u16,
+            };
+            count += 1;
+            cursor += span_len as u64;
+            remaining -= span_len;
+        }
+        return Ok((chunks, count as u8, true));
+    }
 
     // `QA-013` rule 3: `len == 0` succeeds with 0 chunks (allowing Rust `&[]`
     // dangling pointers like `0x1` or `0x0`) provided `va` does not point into
@@ -132,7 +188,7 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
                 return Err(MemError::NonRamSliceAccess);
             }
         }
-        return Ok((chunks, 0));
+        return Ok((chunks, 0, false));
     }
 
     if va_usize < USER_VA_MIN {
@@ -216,18 +272,35 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
         remaining -= span_len;
     }
 
-    Ok((chunks, count as u8))
+    Ok((chunks, count as u8, false))
 }
 
 impl<'space> ValidatedUserSlice<'space> {
-    /// Construct a validated read-only user slice from `mem` and `mapper`.
+    /// Construct a validated read-only user slice from `mem` and `mapper`
+    /// (persistent process regions only; `PML4[255]` rejected).
+    #[inline]
     pub fn validate<R, M: PageMapper<PublishedRoot = R>>(
         mem: &'space ProcessMemory<R>,
         mapper: &M,
         va: VirtAddr,
         len: usize,
     ) -> Result<Self, MemError> {
-        let (chunks, chunk_count) = resolve_ram_chunks(mem, mapper, va, len, false)?;
+        Self::validate_with_poll_stack(mem, mapper, va, len, None)
+    }
+
+    /// Construct a validated read-only user slice from `mem` and `mapper`,
+    /// optionally resolving slices wholly inside the active core-local Option B
+    /// `CorePollStack` (`[CORE_POLL_STACK_VA, CORE_POLL_STACK_TOP_VA)`) when
+    /// `poll_stack.is_some() && mem.is_stackless()` (`QA-018` §4).
+    pub fn validate_with_poll_stack<R, M: PageMapper<PublishedRoot = R>>(
+        mem: &'space ProcessMemory<R>,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+        poll_stack: Option<&ActivePollStackFrames>,
+    ) -> Result<Self, MemError> {
+        let (chunks, chunk_count, _) =
+            resolve_ram_chunks(mem, mapper, va, len, false, poll_stack)?;
         Ok(Self {
             va,
             total_len: len,
@@ -347,23 +420,49 @@ impl<'space> ValidatedUserSlice<'space> {
 }
 
 impl<'space> ValidatedUserSliceMut<'space> {
-    /// Construct a validated writable user slice from `mem` and `mapper`.
+    /// Construct a validated writable user slice from `mem` and `mapper`
+    /// (persistent process regions only; `PML4[255]` rejected).
+    #[inline]
     pub fn validate<R, M: PageMapper<PublishedRoot = R>>(
         mem: &'space ProcessMemory<R>,
         mapper: &M,
         va: VirtAddr,
         len: usize,
     ) -> Result<Self, MemError> {
-        let (chunks, chunk_count) = resolve_ram_chunks(mem, mapper, va, len, true)?;
+        Self::validate_with_poll_stack(mem, mapper, va, len, None)
+    }
+
+    /// Construct a validated writable user slice from `mem` and `mapper`,
+    /// optionally resolving slices wholly inside the active core-local Option B
+    /// `CorePollStack` (`QA-018` §4). Slices resolved from `CorePollStack`
+    /// are marked `from_poll_stack = true` and CANNOT be parked via
+    /// [`Self::try_into_parked`].
+    pub fn validate_with_poll_stack<R, M: PageMapper<PublishedRoot = R>>(
+        mem: &'space ProcessMemory<R>,
+        mapper: &M,
+        va: VirtAddr,
+        len: usize,
+        poll_stack: Option<&ActivePollStackFrames>,
+    ) -> Result<Self, MemError> {
+        let (chunks, chunk_count, from_poll_stack) =
+            resolve_ram_chunks(mem, mapper, va, len, true, poll_stack)?;
         Ok(Self {
             owner_pid: mem.pid,
             owner_epoch: mem.epoch,
             va,
             total_len: len,
             chunk_count,
+            from_poll_stack,
             chunks,
             _borrow: PhantomData,
         })
+    }
+
+    /// Returns `true` iff this slice points into the ephemeral core-local
+    /// `CorePollStack` window (`PML4[255]`) and therefore cannot be parked.
+    #[inline]
+    pub const fn is_from_poll_stack(&self) -> bool {
+        self.from_poll_stack
     }
 
     /// Owning process identifier.
@@ -420,18 +519,26 @@ impl<'space> ValidatedUserSliceMut<'space> {
         )
     }
 
-    /// Convert into an owned [`ParkedUserSliceMut`] for storage inside
-    /// `ProcessSlotState::ParkedRecv` with zero `'static` lifetime `transmute` (`QA-013`).
+    /// Fallibly convert into an owned [`ParkedUserSliceMut`] for storage inside
+    /// `ProcessSlotState::ParkedRecv` (`QA-013`, `QA-018` §4).
+    ///
+    /// Rejects any slice resolved from the ephemeral per-core `CorePollStack`
+    /// (`PML4[255]`) with [`MemError::CorePollStackCannotPark`]
+    /// (`SyscallStatus::InvalidArgument`) so a parked blocking receive can NEVER
+    /// hold dangling physical frames belonging to a core's poll stack.
     #[inline]
-    pub const fn into_parked(self) -> ParkedUserSliceMut {
-        ParkedUserSliceMut {
+    pub const fn try_into_parked(self) -> Result<ParkedUserSliceMut, MemError> {
+        if self.from_poll_stack {
+            return Err(MemError::CorePollStackCannotPark);
+        }
+        Ok(ParkedUserSliceMut {
             owner_pid: self.owner_pid,
             owner_epoch: self.owner_epoch,
             va: self.va,
             total_len: self.total_len,
             chunk_count: self.chunk_count,
             chunks: self.chunks,
-        }
+        })
     }
 
     /// Copy `src` into this validated writable user slice via a custom

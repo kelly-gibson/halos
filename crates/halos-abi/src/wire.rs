@@ -16,14 +16,19 @@
 
 use crate::event::{
     DefineRestartScopeBuf, EdgeKind, FaultKind, FaultNotification, KernelEvent, LifecycleState,
-    LinkProcesses, MAX_SCOPE_MEMBERS, MonitorProcess, PlacementHint, ProcessExit, ProposeRestart,
-    ProposeTeardown, ResourceBudget, SentinelFaultEvent, StartProgram, TopologyRequest,
+    LinkProcesses, MAX_SCOPE_MEMBERS, MonitorProcess, PlacementHint, ProcessExit, ResourceBudget,
+    SentinelFaultEvent, StartProgram, TopologyRequest,
 };
-use crate::memory::{HandleKind, Protection, RegionAttrs, StartHandle, StartRecord};
+use crate::memory::{
+    CAPTURED_FRAME_MAGIC, CAPTURED_FRAME_VERSION, CapturedFrameHeader, ExecFlavour, HandleKind,
+    PollKind, ProgramAbi, Protection, RegionAttrs, RuntimeSubstrate, StartHandle, StartRecord,
+};
 use crate::syscall::{
     MAX_TRACE_ARGS, ProcessSnapshotRecord, ProcessState, RecvFlags, RecvMeta, SyscallStatus,
     TraceLevel, TraceRecord,
 };
+#[cfg(feature = "manifest")]
+use crate::types::MAX_CSPACE_SLOTS;
 use crate::types::{
     CapSlot, DomainId, EndpointId, Epoch, GroupId, MAX_START_HANDLES, ModuleId, ProcessId,
     RegionId, START_RECORD_MAGIC, START_RECORD_VERSION, VolumeId,
@@ -32,8 +37,8 @@ use crate::types::{
 #[cfg(feature = "manifest")]
 use crate::privileged::{
     BerthCommand, BerthEvent, BerthParseReq, ImageParsed, MAX_RELOCATIONS, MAX_SEGMENTS,
-    ManifestBuf, ParseError, ParseFailed, ParseImage, ProgramAbi, Relocation, RelocationKind,
-    RuneMode, Segment, SegmentPerms, StackRequest, TlsTemplate,
+    ManifestBuf, ParseError, ParseFailed, ParseImage, Relocation, RelocationKind, Segment,
+    SegmentPerms, StackRequest, TlsTemplate,
 };
 #[cfg(feature = "kernel-cmd")]
 use crate::cap::{DomainPolicy, MAX_SLOT_MUTATIONS, SlotMutation};
@@ -448,7 +453,116 @@ impl WireCodec for RegionAttrs {
     }
 }
 
-impl_u32_enum_codec!(HandleKind, ProcessState, TraceLevel);
+impl_u32_enum_codec!(HandleKind, ProcessState, TraceLevel, PollKind);
+
+impl WireCodec for CapturedFrameHeader {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        if !self.is_valid() {
+            return Err(WireError::InvalidFlags(self.frame_bytes));
+        }
+        w.write_bytes(&self.magic)?;
+        w.write_u32(self.version)?;
+        self.prior_epoch.encode(w)?;
+        w.write_u32(self.resume_state)?;
+        w.write_u32(self.frame_bytes)?;
+        w.write_bytes(&self.schema_hash)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let magic = r.read_bytes::<4>()?;
+        if magic != CAPTURED_FRAME_MAGIC {
+            return Err(WireError::InvalidFlags(u32::from_le_bytes(magic)));
+        }
+        let version = r.read_u32()?;
+        if version != CAPTURED_FRAME_VERSION {
+            return Err(WireError::InvalidDiscriminant(version));
+        }
+        let prior_epoch = Epoch::decode(r)?;
+        let resume_state = r.read_u32()?;
+        let frame_bytes = r.read_u32()?;
+        let schema_hash = r.read_bytes::<32>()?;
+        let hdr = Self {
+            magic,
+            version,
+            prior_epoch,
+            resume_state,
+            frame_bytes,
+            schema_hash,
+        };
+        if !hdr.is_valid() {
+            return Err(WireError::InvalidFlags(frame_bytes));
+        }
+        Ok(hdr)
+    }
+}
+
+impl WireCodec for RuntimeSubstrate {
+    #[inline]
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_u8(*self as u8)
+    }
+
+    #[inline]
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let disc = r.read_u8()?;
+        Self::from_u8(disc).ok_or(WireError::InvalidDiscriminant(u32::from(disc)))
+    }
+}
+
+impl WireCodec for ExecFlavour {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        match *self {
+            ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            } => {
+                w.write_u8(0)?;
+                w.write_u32(frame_bytes)?;
+                w.write_u32(initial_state)?;
+                w.write_bytes(&schema_hash)
+            }
+            ExecFlavour::Stackful { stack_pages } => {
+                w.write_u8(1)?;
+                w.write_u32(stack_pages)
+            }
+        }
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match r.read_u8()? {
+            0 => Ok(ExecFlavour::Stackless {
+                frame_bytes: r.read_u32()?,
+                initial_state: r.read_u32()?,
+                schema_hash: r.read_bytes::<32>()?,
+            }),
+            1 => Ok(ExecFlavour::Stackful {
+                stack_pages: r.read_u32()?,
+            }),
+            other => Err(WireError::InvalidDiscriminant(u32::from(other))),
+        }
+    }
+}
+
+impl WireCodec for ProgramAbi {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        if self.is_forbidden_combination() {
+            return Err(WireError::InvalidDiscriminant(self.substrate as u32));
+        }
+        self.substrate.encode(w)?;
+        self.flavour.encode(w)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let substrate = RuntimeSubstrate::decode(r)?;
+        let flavour = ExecFlavour::decode(r)?;
+        let abi = Self { substrate, flavour };
+        if abi.is_forbidden_combination() {
+            return Err(WireError::InvalidDiscriminant(substrate as u32));
+        }
+        Ok(abi)
+    }
+}
 
 impl WireCodec for StartHandle {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -803,34 +917,6 @@ impl WireCodec for DefineRestartScopeBuf {
     }
 }
 
-impl WireCodec for ProposeRestart {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.target.encode(w)?;
-        w.write_u32(self.reason_hint)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            target: ProcessId::decode(r)?,
-            reason_hint: r.read_u32()?,
-        })
-    }
-}
-
-impl WireCodec for ProposeTeardown {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.target.encode(w)?;
-        w.write_u32(self.reason_hint)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            target: ProcessId::decode(r)?,
-            reason_hint: r.read_u32()?,
-        })
-    }
-}
-
 impl WireCodec for TopologyRequest {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
         match self {
@@ -846,14 +932,6 @@ impl WireCodec for TopologyRequest {
                 w.write_u32(2)?;
                 v.encode(w)
             }
-            TopologyRequest::ProposeRestart(v) => {
-                w.write_u32(3)?;
-                v.encode(w)
-            }
-            TopologyRequest::ProposeTeardown(v) => {
-                w.write_u32(4)?;
-                v.encode(w)
-            }
         }
     }
 
@@ -864,10 +942,6 @@ impl WireCodec for TopologyRequest {
             2 => Ok(TopologyRequest::DefineRestartScope(
                 DefineRestartScopeBuf::decode(r)?,
             )),
-            3 => Ok(TopologyRequest::ProposeRestart(ProposeRestart::decode(r)?)),
-            4 => Ok(TopologyRequest::ProposeTeardown(ProposeTeardown::decode(
-                r,
-            )?)),
             other => Err(WireError::InvalidDiscriminant(other)),
         }
     }
@@ -878,65 +952,6 @@ impl WireCodec for TopologyRequest {
 #[cfg(feature = "manifest")]
 mod manifest_codecs {
     use super::*;
-
-    impl WireCodec for RuneMode {
-        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-            match *self {
-                RuneMode::Stackless {
-                    root_frame_size,
-                    initial_state,
-                } => {
-                    w.write_u32(0)?;
-                    w.write_u32(root_frame_size)?;
-                    w.write_u32(initial_state)
-                }
-                RuneMode::Stackful => w.write_u32(1),
-            }
-        }
-
-        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-            match r.read_u32()? {
-                0 => Ok(RuneMode::Stackless {
-                    root_frame_size: r.read_u32()?,
-                    initial_state: r.read_u32()?,
-                }),
-                1 => Ok(RuneMode::Stackful),
-                other => Err(WireError::InvalidDiscriminant(other)),
-            }
-        }
-    }
-
-    impl WireCodec for ProgramAbi {
-        fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-            match *self {
-                ProgramAbi::HalosNative {
-                    root_frame_size,
-                    initial_state,
-                } => {
-                    w.write_u32(0)?;
-                    w.write_u32(root_frame_size)?;
-                    w.write_u32(initial_state)
-                }
-                ProgramAbi::HalosRune(mode) => {
-                    w.write_u32(1)?;
-                    mode.encode(w)
-                }
-                ProgramAbi::SystemVAmd64 => w.write_u32(2),
-            }
-        }
-
-        fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-            match r.read_u32()? {
-                0 => Ok(ProgramAbi::HalosNative {
-                    root_frame_size: r.read_u32()?,
-                    initial_state: r.read_u32()?,
-                }),
-                1 => Ok(ProgramAbi::HalosRune(RuneMode::decode(r)?)),
-                2 => Ok(ProgramAbi::SystemVAmd64),
-                other => Err(WireError::InvalidDiscriminant(other)),
-            }
-        }
-    }
 
     impl_u32_enum_codec!(SegmentPerms, RelocationKind, ParseError);
 
@@ -1013,6 +1028,11 @@ mod manifest_codecs {
             w.write_u64(self.load_bias)?;
             w.write_bounded_slice(&self.segments, self.segment_count, MAX_SEGMENTS)?;
             w.write_bounded_slice(&self.relocations, self.relocation_count, MAX_RELOCATIONS)?;
+            w.write_bounded_slice(
+                &self.cspace_layout,
+                self.cspace_slot_count,
+                MAX_CSPACE_SLOTS,
+            )?;
             self.stack.encode(w)?;
             w.write_option(&self.tls)
         }
@@ -1026,6 +1046,7 @@ mod manifest_codecs {
             out.load_bias = r.read_u64()?;
             out.segment_count = r.read_bounded_array(&mut out.segments)?;
             out.relocation_count = r.read_bounded_array(&mut out.relocations)?;
+            out.cspace_slot_count = r.read_bounded_array(&mut out.cspace_layout)?;
             out.stack = StackRequest::decode(r)?;
             out.tls = r.read_option()?;
             Ok(out)

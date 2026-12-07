@@ -55,8 +55,14 @@ name = "halos-rt"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
  "halos-kmem",
+ "halos-rt-macros",
 ]
+
+[[package]]
+name = "halos-rt-macros"
+version = "0.6.0"
 
 [[package]]
 name = "halos-rune-host"
@@ -65,6 +71,7 @@ dependencies = [
  "halos-abi",
  "halos-cap",
  "halos-rune-vm",
+ "halos-trace",
 ]
 
 [[package]]
@@ -74,6 +81,7 @@ dependencies = [
  "halos-abi",
  "halos-hash",
  "halos-rt",
+ "halos-trace",
 ]
 
 [[package]]

@@ -291,6 +291,26 @@ legacy_symbols = [
     r"\bProcessMemoryTable\b",
     r"\bstackless_poll_stacks\b",
     r"\bINIT_PROC_CTXS\b",
+    # M3 retired ABI v1, FrameHeader/FrameRef, StacklessPollStackSpec, BoundNativeHost, & legacy Logic symbols:
+    r"0x4841_0001",
+    r"\bNOTE_ABI_TAG_NATIVE\b",
+    r"\bNOTE_ABI_TAG_RUNE_STACKFUL\b",
+    r"\bNOTE_ABI_TAG_RUNE_STACKLESS\b",
+    r"\bNOTE_ABI_TAG_SYSV\b",
+    r"\bStacklessPollStackSpec\b",
+    r"\bPreM3PerProcess\b",
+    r"\bSTACKLESS_POLL_STACK_BASE_VA\b",
+    r"\bFrameHeader\b",
+    r"\bFrameRef\b",
+    r"\bBoundNativeHost\b",
+    r"\bLogicDecisionReply\b",
+    r"\bLogicProposal\b",
+    r"\bProposeRestart\b",
+    r"\bProposeTeardown\b",
+    r"\bExecModel\b",
+    r"\bResumeContext\b",
+    r"\bRuneMode\b",
+    r"\bHalosAbiNote\b",
 ]
 legacy_pat = re.compile("|".join(legacy_symbols))
 for f in iter_rs(all_rust_roots):
@@ -320,24 +340,78 @@ for svc_dir in ("services/sentinel-logic/src", "services/trace-svc/src"):
             if yield_pat.search(code):
                 failures.append(f"{f.relative_to(root)}:{lineno}: forbidden syscall_yield in Reactor service: {code.strip()}")
 
-# 6e. Live non-test reachability of M2 SMP & typestate primitives in Ring-0 kernel src/ (excl. kernel_tests.rs)
+# 6e. Live non-test reachability of M2 SMP & M3 Option-B / Rune choke-point primitives
 nontest_src_code = "\n".join(
     code
     for f in iter_rs(("src",))
     if f.name != "kernel_tests.rs"
     for _, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
 )
-required_m2_live = [
+required_kernel_live = [
     ("PerCpu", re.compile(r"\bPerCpu\b")),
     ("X86StagingRoot", re.compile(r"\bX86StagingRoot\b")),
     ("X86PublishedRoot", re.compile(r"\bX86PublishedRoot\b")),
     ("ValidatedUserSlice", re.compile(r"\bValidatedUserSlice\b")),
     ("ap_join_smp_scheduler", re.compile(r"\bap_join_smp_scheduler\b")),
     (".steal()", re.compile(r"\.steal\s*\(")),
+    ("CorePollStack", re.compile(r"\bCorePollStack\b")),
+    ("FaultKind::PollTimeout", re.compile(r"\bFaultKind::PollTimeout\b")),
 ]
-for label, pat in required_m2_live:
+for label, pat in required_kernel_live:
     if not pat.search(nontest_src_code):
-        failures.append(f"src/ (non-test): missing required live M2 symbol '{label}'")
+        failures.append(f"src/ (non-test): missing required live M2/M3 symbol '{label}'")
+
+# 6f. M3 `halos-rune-host` mandatory choke-point gate across all 4 Ring-3 Rune hosts
+rune_hosts = (
+    ("services/sentinel-logic/src", "PolicyEngine"),
+    ("services/trace-svc/src", "TraceProbeEngine"),
+    ("apps/rune-stackless/src", "StacklessProcEngine"),
+    ("apps/rune-stackful/src", "StackfulEngine"),
+)
+direct_vm_pat = re.compile(
+    r"\bhalos_rune_vm::|\b(?:run_stackful|run_stackful_step|eval_policy_step|eval_probe_step|poll_sentinelproc_step|poll_sentinelproc|call_on_event)\b"
+)
+for host_dir, engine_name in rune_hosts:
+    host_code_lines = [
+        (f, lineno, code)
+        for f in iter_rs((host_dir,))
+        for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
+    ]
+    joined = "\n".join(code for _, _, code in host_code_lines)
+    if not re.search(rf"\b{engine_name}\b", joined) or not re.search(rf"\b{engine_name}::new\s*\(", joined):
+        failures.append(f"{host_dir}: must import and instantiate halos_rune_host::{engine_name}")
+    for f, lineno, code in host_code_lines:
+        m = direct_vm_pat.search(code)
+        if m:
+            failures.append(
+                f"{f.relative_to(root)}:{lineno}: forbidden direct halos_rune_vm execution '{m.group(0)}' (must use halos_rune_host::{engine_name}): {code.strip()}"
+            )
+
+# 6g. M3 live non-test reachability across crates/*/src/, services/*/src/, apps/*/src/
+ring3_and_crates_code = "\n".join(
+    code
+    for base in ("services", "apps")
+    for f in iter_rs((base,))
+    for _, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
+) + "\n" + "\n".join(
+    code
+    for crate_src in sorted((root / "crates").glob("*/src"))
+    for f in sorted(crate_src.rglob("*.rs"))
+    if "target" not in f.parts and f.name != "tests.rs"
+    for _, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
+)
+required_m3_live = [
+    ("HALOS_NOTE_TYPE_ABI_V2", re.compile(r"\bHALOS_NOTE_TYPE_ABI_V2\b")),
+    ("HALOS_NOTE_TYPE_CSPACE_SCHEMA", re.compile(r"\bHALOS_NOTE_TYPE_CSPACE_SCHEMA\b")),
+    ("PodContinuation", re.compile(r"\bPodContinuation\b")),
+    ("PolicyEngine", re.compile(r"\bPolicyEngine\b")),
+    ("StacklessProcEngine", re.compile(r"\bStacklessProcEngine\b")),
+    ("StackfulEngine", re.compile(r"\bStackfulEngine\b")),
+    ("TraceProbeEngine", re.compile(r"\bTraceProbeEngine\b")),
+]
+for label, pat in required_m3_live:
+    if not pat.search(ring3_and_crates_code):
+        failures.append(f"crates/services/apps (non-test): missing required live M3 symbol '{label}'")
 
 if failures:
     print("FAIL: mechanical v0.6.0 hygiene gate violations:", file=sys.stderr)
@@ -345,7 +419,7 @@ if failures:
         print(f"  {item}", file=sys.stderr)
     sys.exit(1)
 
-print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2-deleted symbols, 0 transmute in src/+crates/*/src/, 0 syscall_yield in Reactor services, and all M2 SMP/typestate symbols live in non-test src/")
+print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2/M3-retired symbols, 0 transmute in src/+crates/*/src/, 0 syscall_yield in Reactor services, halos-rune-host choke point enforced across all 4 Rune hosts, and all M2/M3 symbols live in non-test code")
 PY
 
 # 7. Print TCB LOC summary table

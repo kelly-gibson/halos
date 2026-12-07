@@ -35,19 +35,37 @@ use crate::arch::entropy::EntropySource;
 use crate::boot::boot_info::BootInfo;
 use halos_kmem::FrameAllocator;
 
-/// Calibrated TSC frequency in kHz (defaults to 2.0 GHz until [`calibrate_tsc`] runs).
+/// Calibrated TSC frequency in kHz (defaults to 2.0 GHz until [`calibrate_tsc_and_lapic`] runs).
 static TSC_KHZ: AtomicU64 = AtomicU64::new(2_000_000);
 
-/// Calibrate the approximate TSC frequency against PIT channel 2 (`apic::busy_wait_us(1_000)`),
-/// clamping to `[100 MHz, 10 GHz]` so `EndpointWait` finite deadlines stay well-behaved across
-/// both KVM and slow 2-core TCG emulation.
-fn calibrate_tsc() -> u64 {
-    let start = idt::read_tsc();
+/// Calibrated Local APIC timer ticks per millisecond in `/16` mode (`QA-020` rule 1).
+static LAPIC_TICKS_PER_MS: AtomicU64 = AtomicU64::new(62_500);
+
+/// Minimum calibrated stackless poll watchdog slice (`50 µs`; `QA-020` rule 1).
+pub const MIN_POLL_SLICE_US: u64 = 50;
+
+/// Maximum / default calibrated stackless poll watchdog slice (`5 ms`; `QA-020` rule 1).
+pub const MAX_POLL_SLICE_US: u64 = 5_000;
+
+/// Minimum hardware LAPIC one-shot watchdog count (`64` ticks; `QA-020` rule 1).
+pub const MIN_WATCHDOG_LAPIC_TICKS: u32 = 64;
+
+/// Single-pass boot calibration of both `TSC_KHZ` and `LAPIC_TICKS_PER_MS` against
+/// PIT channel 2 (`apic::busy_wait_us(1_000)` with `IF = 0`; `QA-020` rule 1).
+fn calibrate_tsc_and_lapic() -> (u64, u64) {
+    let _irq = IrqSavedGuard::new();
+    apic::arm_timer_masked_calibration();
+    let start_tsc = idt::read_tsc();
     apic::busy_wait_us(1_000);
-    let delta = idt::read_tsc().saturating_sub(start);
-    let khz = delta.clamp(100_000, 10_000_000);
-    TSC_KHZ.store(khz, Ordering::Release);
-    khz
+    let end_tsc = idt::read_tsc();
+    let cur_lapic = apic::timer_current_count();
+    apic::stop_timer();
+
+    let tsc_khz = end_tsc.saturating_sub(start_tsc).clamp(100_000, 10_000_000);
+    let lapic_per_ms = u64::from(u32::MAX.saturating_sub(cur_lapic)).clamp(1_000, 1_000_000);
+    TSC_KHZ.store(tsc_khz, Ordering::Release);
+    LAPIC_TICKS_PER_MS.store(lapic_per_ms, Ordering::Release);
+    (tsc_khz, lapic_per_ms)
 }
 
 /// Convert a relative nanosecond timeout into TSC ticks using the boot-calibrated frequency.
@@ -60,6 +78,49 @@ pub fn ns_to_tsc(ns: u64) -> u64 {
     let khz = TSC_KHZ.load(Ordering::Acquire);
     let ticks = (u128::from(ns) * u128::from(khz)) / 1_000_000u128;
     u64::try_from(ticks).unwrap_or(u64::MAX).max(1)
+}
+
+/// Convert a TSC tick count to microseconds using the boot-calibrated `TSC_KHZ`.
+#[inline]
+pub fn tsc_to_us(ticks: u64) -> u64 {
+    if ticks == 0 {
+        return 0;
+    }
+    let khz = TSC_KHZ.load(Ordering::Acquire).max(1);
+    let us = (u128::from(ticks) * 1_000u128) / u128::from(khz);
+    u64::try_from(us).unwrap_or(u64::MAX)
+}
+
+/// Convert microseconds to TSC ticks using the boot-calibrated `TSC_KHZ`.
+#[inline]
+pub fn us_to_tsc(us: u64) -> u64 {
+    ns_to_tsc(us.saturating_mul(1_000))
+}
+
+/// Convert microseconds to Local APIC `/16` timer ticks using `LAPIC_TICKS_PER_MS` (`QA-020`).
+#[inline]
+pub fn us_to_lapic_ticks(us: u64) -> u32 {
+    let per_ms = LAPIC_TICKS_PER_MS.load(Ordering::Acquire);
+    let ticks = (u128::from(us) * u128::from(per_ms)) / 1_000u128;
+    u32::try_from(ticks)
+        .unwrap_or(u32::MAX)
+        .max(MIN_WATCHDOG_LAPIC_TICKS)
+}
+
+/// Compute `(watchdog_lapic_ticks, poll_slice_tsc)` for a stackless process's
+/// `ResourceBudget.poll_quota_tsc` per `QA-020` rule 1:
+/// - `poll_quota_tsc == 0` -> `MAX_POLL_SLICE_US` (`5_000 µs` = `5 ms`, safe for 2-core TCG).
+/// - `poll_quota_tsc > 0`  -> `tsc_to_us(poll_quota_tsc).clamp(MIN_POLL_SLICE_US, MAX_POLL_SLICE_US)`.
+#[inline]
+pub fn compute_poll_watchdog(poll_quota_tsc: u32) -> (u32, u64) {
+    let effective_us = if poll_quota_tsc == 0 {
+        MAX_POLL_SLICE_US
+    } else {
+        tsc_to_us(u64::from(poll_quota_tsc)).clamp(MIN_POLL_SLICE_US, MAX_POLL_SLICE_US)
+    };
+    let lapic_ticks = us_to_lapic_ticks(effective_us).max(MIN_WATCHDOG_LAPIC_TICKS);
+    let slice_tsc = us_to_tsc(effective_us);
+    (lapic_ticks, slice_tsc)
 }
 
 /// Return the logical core ID of the executing CPU by reading `IA32_TSC_AUX` via `RDTSCP`.
@@ -152,6 +213,7 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     unsafe {
         gdt::upgrade_bsp_kernel_stack(bsp_trap_stack.top_va);
     }
+    percpu::by_id(0).init_core_poll_stack(paging::CorePollStack::alloc(phys_alloc, 0));
     assert_eq!(
         percpu::current().core_id,
         0,
@@ -160,7 +222,7 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let security = security::init_bsp();
     let lapic = apic::init(phys_alloc);
     gdt::set_bsp_apic_id(lapic.lapic_id);
-    let _tsc_khz = calibrate_tsc();
+    let (_tsc_khz, _lapic_per_ms) = calibrate_tsc_and_lapic();
     let acpi_info = acpi::discover(boot);
     let smp_info = smp::init(acpi_info.as_ref(), phys_alloc);
     let virtio_blk_pci = pci::discover_virtio_blk(

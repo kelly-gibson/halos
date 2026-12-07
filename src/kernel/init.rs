@@ -10,8 +10,6 @@
 //! SMP scheduler across BSP and ALL online APs (`0..online_cpus`) with zero
 //! leaked physical frames.
 
-use core::num::NonZeroU8;
-
 use halos_abi::privileged::{ManifestBuf, ProgramAbi};
 use halos_abi::{
     CapClass, CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch,
@@ -19,14 +17,13 @@ use halos_abi::{
 };
 use halos_ipc::{CreateProcessShellSpec, Priority};
 use halos_kmem::{FrameAllocator, OnceInit};
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, StacklessPollStackSpec};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE};
 
 use crate::arch::paging::X86PageMapper;
 use crate::arch::{self, percpu, smp, syscall};
 use crate::boot::modules::boot_modules;
 use crate::kernel::KernelCoordinator;
 use crate::kernel::core_recovery::MeasuredCoreImage;
-use crate::kernel::ipc_bridge::PRE_M3_STACKLESS_POLL_PAGES;
 use crate::kernel::pcb::ResolvedGrantTable;
 use crate::kernel::scheduler::{
     self, KERNEL_STATE, SmpRunConfig, SmpRunStats, enqueue_runnable_under_lock,
@@ -151,9 +148,6 @@ fn launch_initial_core(
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: arch::core_id(),
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(PRE_M3_STACKLESS_POLL_PAGES).unwrap(),
-        },
     };
     coord
         .construct_process(
@@ -196,7 +190,7 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
     );
 
     let mut decoded_manifest =
-        ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::SystemVAmd64, 0);
+        ManifestBuf::new(CORE_PID, Epoch::INITIAL, ProgramAbi::systemv_amd64(1), 0);
     decoded_manifest
         .decode_exact_into(core_manifest_mod.bytes)
         .map_err(|_| "failed to decode sentinel-core.manifest")?;

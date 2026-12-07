@@ -35,6 +35,340 @@ pub const CORE_POLL_STACK_TOP_VA: usize = 0x0000_7F80_0000_5000;
 /// Number of 4 KiB pages in a per-CPU `CorePollStack`.
 pub const CORE_POLL_STACK_PAGES: usize = 4;
 
+/// Top-level PML4 index reserved exclusively for Option B `CorePollStack`
+/// (`HALOS-MEMORY §1, §4.7`). Always `0` when a process is not `StacklessPolling`.
+pub const CORE_POLL_STACK_PML4_IDX: usize = 255;
+
+/// Hard upper bound on stackless `PodContinuation` / `HRNEUNIT` continuation
+/// payload bytes (`HALOS-MEMORY §4.8`, `SENTINEL-SPEC §5.3.1`, `QA-018`).
+pub const MAX_FRAME_BYTES: usize = 4096;
+
+/// Alias for [`MAX_FRAME_BYTES`] (`HALOS-MEMORY §4.8`).
+pub const MAX_CAPTURED_FRAME_BYTES: usize = MAX_FRAME_BYTES;
+
+/// Magic header identifying a canonical [`CapturedFrameHeader`] (`"HFRM"`).
+pub const CAPTURED_FRAME_MAGIC: [u8; 4] = *b"HFRM";
+
+/// Schema version of [`CapturedFrameHeader`] for HALOS v0.6.0 (`QA-018`).
+pub const CAPTURED_FRAME_VERSION: u32 = 2;
+
+/// Exact little-endian byte size of [`CapturedFrameHeader`] (`56` bytes; `QA-018`).
+pub const CAPTURED_FRAME_HEADER_SIZE: usize = 56;
+
+/// Maximum total wire size of a captured frame (`56 + 4096 = 4152` bytes; `QA-018`).
+pub const CAPTURED_FRAME_MAX_WIRE_SIZE: usize = CAPTURED_FRAME_HEADER_SIZE + MAX_FRAME_BYTES;
+
+/// Exact byte length of [`HalosAbiDescV2`] inside `.note.halos`
+/// (`HALOS_NOTE_TYPE_ABI_V2 = 0x4841_0002`, `EXEC-MODEL-SPEC §2.2`).
+pub const HALOS_ABI_DESC_V2_SIZE: usize = 44;
+
+/// Orthogonal execution substrate axis of [`ProgramAbi`] (`EXEC-MODEL-SPEC §2.1`,
+/// `SENTINEL-SPEC §5.3.1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum RuntimeSubstrate {
+    /// Native `#![no_std]` Rust / HALOS ABI image (`EI_OSABI == HALOS_ELF_OSABI`).
+    HalosNative = 0,
+    /// Clean-room transactional `halos-rune-vm` hosting an AOT `HRNEUNIT` v2 unit.
+    HalosRune = 1,
+    /// Far-forward third-party static System V AMD64 ELF (`EI_OSABI == ELFOSABI_SYSV`).
+    SystemVAmd64 = 2,
+}
+
+impl RuntimeSubstrate {
+    /// Decode a raw `u8` discriminant (`0..=2`) into a [`RuntimeSubstrate`].
+    #[inline]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::HalosNative),
+            1 => Some(Self::HalosRune),
+            2 => Some(Self::SystemVAmd64),
+            _ => None,
+        }
+    }
+}
+
+/// Orthogonal stack/continuation flavour axis of [`ProgramAbi`]
+/// (`EXEC-MODEL-SPEC §2.1`, `SENTINEL-SPEC §5.3.1`, `QA-018`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum ExecFlavour {
+    /// Borrows per-CPU `CorePollStack` during bounded `poll_step`; surviving
+    /// cross-await state is a flat `PodContinuation` of `frame_bytes` verified
+    /// by `schema_hash` (`0` per-process stack pages).
+    Stackless {
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    },
+    /// Owns a persistent guard-bounded per-process `STACK` of `stack_pages * 4096` bytes.
+    Stackful { stack_pages: u32 },
+}
+
+/// Orthogonal HALOS v0.6.0 program ABI (`RuntimeSubstrate × ExecFlavour`;
+/// `EXEC-MODEL-SPEC §2.1`, `SENTINEL-SPEC §5.3.1`, `QA-018`).
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct ProgramAbi {
+    pub substrate: RuntimeSubstrate,
+    pub flavour: ExecFlavour,
+}
+
+impl ProgramAbi {
+    /// Construct a `HalosNative + Stackless` ABI descriptor.
+    #[inline]
+    pub const fn halos_native_stackless(
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            substrate: RuntimeSubstrate::HalosNative,
+            flavour: ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            },
+        }
+    }
+
+    /// Construct a `HalosNative + Stackful` ABI descriptor.
+    #[inline]
+    pub const fn halos_native_stackful(stack_pages: u32) -> Self {
+        Self {
+            substrate: RuntimeSubstrate::HalosNative,
+            flavour: ExecFlavour::Stackful { stack_pages },
+        }
+    }
+
+    /// Construct a `HalosRune + Stackless` ABI descriptor.
+    #[inline]
+    pub const fn halos_rune_stackless(
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            substrate: RuntimeSubstrate::HalosRune,
+            flavour: ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            },
+        }
+    }
+
+    /// Construct a `HalosRune + Stackful` ABI descriptor.
+    #[inline]
+    pub const fn halos_rune_stackful(stack_pages: u32) -> Self {
+        Self {
+            substrate: RuntimeSubstrate::HalosRune,
+            flavour: ExecFlavour::Stackful { stack_pages },
+        }
+    }
+
+    /// Construct a `SystemVAmd64 + Stackful` ABI descriptor.
+    #[inline]
+    pub const fn systemv_amd64(stack_pages: u32) -> Self {
+        Self {
+            substrate: RuntimeSubstrate::SystemVAmd64,
+            flavour: ExecFlavour::Stackful { stack_pages },
+        }
+    }
+
+    /// Returns `true` iff this ABI uses the stackless `CorePollStack` model.
+    #[inline]
+    pub const fn is_stackless(&self) -> bool {
+        matches!(self.flavour, ExecFlavour::Stackless { .. })
+    }
+
+    /// Returns `true` iff this ABI uses a persistent per-process stack.
+    #[inline]
+    pub const fn is_stackful(&self) -> bool {
+        matches!(self.flavour, ExecFlavour::Stackful { .. })
+    }
+
+    /// Returns `true` iff this ABI is the forbidden `(SystemVAmd64, Stackless)` combination
+    /// (`EXEC-MODEL-SPEC §2.1`).
+    #[inline]
+    pub const fn is_forbidden_combination(&self) -> bool {
+        matches!(
+            (self.substrate, self.flavour),
+            (RuntimeSubstrate::SystemVAmd64, ExecFlavour::Stackless { .. })
+        )
+    }
+
+    /// Returns `true` iff `self` uses the policy-gated `SystemVAmd64` substrate.
+    #[inline]
+    pub const fn is_systemv_amd64(&self) -> bool {
+        matches!(self.substrate, RuntimeSubstrate::SystemVAmd64)
+    }
+
+    /// Returns `Some((frame_bytes, initial_state, schema_hash))` for stackless ABIs.
+    #[inline]
+    pub const fn stackless_descriptor(&self) -> Option<(u32, u32, [u8; 32])> {
+        match self.flavour {
+            ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            } => Some((frame_bytes, initial_state, schema_hash)),
+            ExecFlavour::Stackful { .. } => None,
+        }
+    }
+
+    /// Returns `Some(stack_pages)` for stackful ABIs.
+    #[inline]
+    pub const fn stackful_pages(&self) -> Option<u32> {
+        match self.flavour {
+            ExecFlavour::Stackful { stack_pages } => Some(stack_pages),
+            ExecFlavour::Stackless { .. } => None,
+        }
+    }
+
+    /// Number of constructor-synthesized regions required beyond manifest
+    /// `PT_LOAD` segments (`1` for stackless `HEAP`; `3 + has_tls` for stackful).
+    #[inline]
+    pub const fn synthesized_region_count(self, has_tls: bool) -> usize {
+        if self.is_stackless() {
+            1
+        } else {
+            3 + has_tls as usize
+        }
+    }
+
+    /// Validate structural ABI invariants (`QA-018` §2):
+    /// - Rejects `(SystemVAmd64, Stackless)`.
+    /// - Stackless requires `frame_bytes > 0`, `<= 4096`, 8-byte aligned, non-zero `schema_hash`.
+    /// - Stackful requires `stack_pages > 0`.
+    pub const fn is_well_formed(&self) -> bool {
+        if self.is_forbidden_combination() {
+            return false;
+        }
+        match self.flavour {
+            ExecFlavour::Stackless {
+                frame_bytes,
+                schema_hash,
+                ..
+            } => {
+                if frame_bytes == 0
+                    || (frame_bytes as usize) > MAX_FRAME_BYTES
+                    || !(frame_bytes as usize).is_multiple_of(8)
+                {
+                    return false;
+                }
+                let mut non_zero = false;
+                let mut i = 0usize;
+                while i < 32 {
+                    if schema_hash[i] != 0 {
+                        non_zero = true;
+                    }
+                    i += 1;
+                }
+                non_zero
+            }
+            ExecFlavour::Stackful { stack_pages } => stack_pages > 0,
+        }
+    }
+}
+
+/// Frozen 44-byte `.note.halos` v2 ABI descriptor (`HALOS_NOTE_TYPE_ABI_V2 = 0x4841_0002`,
+/// `EXEC-MODEL-SPEC §2.2`, `ARCH-QA-LOG QA-018`).
+#[repr(C, align(4))]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct HalosAbiDescV2 {
+    pub substrate: u8,
+    pub flavour: u8,
+    pub flags: u16,
+    pub size_param: u32,
+    pub initial_state: u32,
+    pub schema_hash: [u8; 32],
+}
+
+const _: () = assert!(core::mem::size_of::<HalosAbiDescV2>() == HALOS_ABI_DESC_V2_SIZE);
+const _: () = assert!(core::mem::align_of::<HalosAbiDescV2>() == 4);
+
+impl HalosAbiDescV2 {
+    /// Flavour discriminant for [`ExecFlavour::Stackless`].
+    pub const FLAVOUR_STACKLESS: u8 = 0;
+    /// Flavour discriminant for [`ExecFlavour::Stackful`].
+    pub const FLAVOUR_STACKFUL: u8 = 1;
+
+    /// Construct a `HalosAbiDescV2` for a stackless binary.
+    #[inline]
+    pub const fn stackless(
+        substrate: RuntimeSubstrate,
+        frame_bytes: u32,
+        initial_state: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            substrate: substrate as u8,
+            flavour: Self::FLAVOUR_STACKLESS,
+            flags: 0,
+            size_param: frame_bytes,
+            initial_state,
+            schema_hash,
+        }
+    }
+
+    /// Construct a `HalosAbiDescV2` for a stackful binary.
+    #[inline]
+    pub const fn stackful(substrate: RuntimeSubstrate, stack_pages: u32) -> Self {
+        Self {
+            substrate: substrate as u8,
+            flavour: Self::FLAVOUR_STACKFUL,
+            flags: 0,
+            size_param: stack_pages,
+            initial_state: 0,
+            schema_hash: [0u8; 32],
+        }
+    }
+
+    /// Convert a [`ProgramAbi`] into its canonical 44-byte [`HalosAbiDescV2`].
+    #[inline]
+    pub const fn from_program_abi(abi: ProgramAbi) -> Self {
+        match abi.flavour {
+            ExecFlavour::Stackless {
+                frame_bytes,
+                initial_state,
+                schema_hash,
+            } => Self::stackless(abi.substrate, frame_bytes, initial_state, schema_hash),
+            ExecFlavour::Stackful { stack_pages } => Self::stackful(abi.substrate, stack_pages),
+        }
+    }
+
+    /// Encode this 44-byte descriptor into canonical little-endian bytes.
+    pub fn to_le_bytes(&self) -> [u8; HALOS_ABI_DESC_V2_SIZE] {
+        let mut out = [0u8; HALOS_ABI_DESC_V2_SIZE];
+        out[0] = self.substrate;
+        out[1] = self.flavour;
+        out[2..4].copy_from_slice(&self.flags.to_le_bytes());
+        out[4..8].copy_from_slice(&self.size_param.to_le_bytes());
+        out[8..12].copy_from_slice(&self.initial_state.to_le_bytes());
+        out[12..44].copy_from_slice(&self.schema_hash);
+        out
+    }
+
+    /// Decode a 44-byte little-endian descriptor without validating semantics.
+    pub fn from_le_bytes(bytes: &[u8; HALOS_ABI_DESC_V2_SIZE]) -> Self {
+        let substrate = bytes[0];
+        let flavour = bytes[1];
+        let flags = u16::from_le_bytes([bytes[2], bytes[3]]);
+        let size_param = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let initial_state = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let mut schema_hash = [0u8; 32];
+        schema_hash.copy_from_slice(&bytes[12..44]);
+        Self {
+            substrate,
+            flavour,
+            flags,
+            size_param,
+            initial_state,
+            schema_hash,
+        }
+    }
+}
+
 // ── Halos-private System V auxiliary vector tags (`HALOS-MEMORY §6.2`) ──
 
 /// Standard System V auxv terminator.
@@ -257,44 +591,154 @@ impl PageRange {
     }
 }
 
-/// Position-independent reference into an arena region (retained through `v0.6-M2`;
-/// retired in `v0.6-M3` under `QA-005` when `exec::FrameMeta` & `PodContinuation` land).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub struct FrameRef {
-    pub region: RegionId,
-    pub offset: usize,
-}
-
-/// Fixed-layout header of a stackless state-machine frame (retained through
-/// `v0.6-M2`; retired into Ring-0 `exec::FrameMeta` in `v0.6-M3` per `QA-005`).
+/// Canonical 56-byte header prepended to captured stackless continuation bytes
+/// by `OpSelector::CaptureFrame` and verified by `ConstructAddressSpace`
+/// rehydration (`EXEC-MODEL-SPEC §4.5`, `SENTINEL-SPEC §5.3.2`, `QA-018`).
+///
+/// Followed immediately on wire by `frame_bytes` payload bytes (`1..=4096`,
+/// 8-byte aligned).
 #[repr(C)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct FrameHeader {
-    pub state: u32,
-    pub size: u32,
-    pub poll_entry: usize,
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct CapturedFrameHeader {
+    pub magic: [u8; 4],
+    pub version: u32,
+    pub prior_epoch: Epoch,
+    pub resume_state: u32,
+    pub frame_bytes: u32,
+    pub schema_hash: [u8; 32],
 }
 
-/// Execution-model discriminant at the memory layer (retained through `v0.6-M2`;
-/// upgraded to `ExecState` in `v0.6-M3` per `QA-005`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum ExecModel {
-    Stackful { stack: RegionId },
-    Stackless { frame: FrameRef },
+const _: () = assert!(core::mem::size_of::<CapturedFrameHeader>() == CAPTURED_FRAME_HEADER_SIZE);
+
+impl CapturedFrameHeader {
+    /// Construct a valid v2 [`CapturedFrameHeader`].
+    #[inline]
+    pub const fn new(
+        prior_epoch: Epoch,
+        resume_state: u32,
+        frame_bytes: u32,
+        schema_hash: [u8; 32],
+    ) -> Self {
+        Self {
+            magic: CAPTURED_FRAME_MAGIC,
+            version: CAPTURED_FRAME_VERSION,
+            prior_epoch,
+            resume_state,
+            frame_bytes,
+            schema_hash,
+        }
+    }
+
+    /// Returns `true` iff `magic`, `version`, `frame_bytes` (`1..=4096`, 8-byte
+    /// aligned), and non-zero `schema_hash` satisfy the v0.6.0 contract (`QA-018`).
+    #[inline]
+    pub const fn is_valid(&self) -> bool {
+        let mut non_zero_hash = false;
+        let mut i = 0usize;
+        while i < 32 {
+            if self.schema_hash[i] != 0 {
+                non_zero_hash = true;
+            }
+            i += 1;
+        }
+        self.magic[0] == CAPTURED_FRAME_MAGIC[0]
+            && self.magic[1] == CAPTURED_FRAME_MAGIC[1]
+            && self.magic[2] == CAPTURED_FRAME_MAGIC[2]
+            && self.magic[3] == CAPTURED_FRAME_MAGIC[3]
+            && self.version == CAPTURED_FRAME_VERSION
+            && self.frame_bytes > 0
+            && (self.frame_bytes as usize) <= MAX_FRAME_BYTES
+            && (self.frame_bytes as usize).is_multiple_of(8)
+            && non_zero_hash
+    }
+
+    /// Total wire byte length (`CAPTURED_FRAME_HEADER_SIZE + frame_bytes`).
+    #[inline]
+    pub const fn total_wire_len(&self) -> usize {
+        CAPTURED_FRAME_HEADER_SIZE + (self.frame_bytes as usize)
+    }
+
+    /// Encode this 56-byte header directly into canonical little-endian bytes.
+    #[inline]
+    pub fn to_le_bytes(&self) -> [u8; CAPTURED_FRAME_HEADER_SIZE] {
+        let mut out = [0u8; CAPTURED_FRAME_HEADER_SIZE];
+        out[0..4].copy_from_slice(&self.magic);
+        out[4..8].copy_from_slice(&self.version.to_le_bytes());
+        out[8..16].copy_from_slice(&self.prior_epoch.get().to_le_bytes());
+        out[16..20].copy_from_slice(&self.resume_state.to_le_bytes());
+        out[20..24].copy_from_slice(&self.frame_bytes.to_le_bytes());
+        out[24..56].copy_from_slice(&self.schema_hash);
+        out
+    }
+
+    /// Decode a 56-byte little-endian header fail-closed (validating magic,
+    /// version, non-zero `prior_epoch`, `frame_bytes`, and non-zero `schema_hash`).
+    pub fn from_le_bytes(bytes: &[u8; CAPTURED_FRAME_HEADER_SIZE]) -> Option<Self> {
+        let magic = [bytes[0], bytes[1], bytes[2], bytes[3]];
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let prior_epoch_raw = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let prior_epoch = Epoch::new(prior_epoch_raw)?;
+        let resume_state = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let frame_bytes = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let mut schema_hash = [0u8; 32];
+        schema_hash.copy_from_slice(&bytes[24..56]);
+        let hdr = Self {
+            magic,
+            version,
+            prior_epoch,
+            resume_state,
+            frame_bytes,
+            schema_hash,
+        };
+        if hdr.is_valid() { Some(hdr) } else { None }
+    }
 }
 
-/// Schedulable context of a suspended process (retained through `v0.6-M2`).
-#[repr(C)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum ResumeContext {
-    Stackful {
-        stack: RegionId,
-        entry_ip: usize,
-        entry_sp: usize,
-    },
-    Stackless {
-        frame: FrameRef,
-    },
+/// Stackless poll entry dispatch kind carried in the high 32 bits of `RDX` on
+/// every `_halos_poll_entry` invocation (`EXEC-MODEL-SPEC §4.2`, `QA-018`).
+///
+/// Register packing: `RDX = ((poll_kind as u64) << 32) | (resume_state as u64)`.
+#[repr(u32)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum PollKind {
+    /// First proactive state-0 poll of a cold-started process.
+    Initial = 0,
+    /// Wakeup from `QuiescentAwait` because `(wait_ep_mask & ready_ep_mask) != 0`.
+    Ready = 1,
+    /// First poll in a fresh `NonZeroEpoch` after `ConstructAddressSpace` rehydration.
+    Rehydrated = 2,
+}
+
+impl PollKind {
+    /// Decode a raw `u32` discriminant (`0..=2`) into a [`PollKind`].
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Initial),
+            1 => Some(Self::Ready),
+            2 => Some(Self::Rehydrated),
+            _ => None,
+        }
+    }
+
+    /// Pack `(self, resume_state)` into the canonical `RDX` register word.
+    #[inline]
+    pub const fn pack_rdx(self, resume_state: u32) -> u64 {
+        ((self as u32 as u64) << 32) | (resume_state as u64)
+    }
+
+    /// Unpack `(PollKind, resume_state)` from the canonical `RDX` register word.
+    #[inline]
+    pub const fn unpack_rdx(rdx: u64) -> Option<(Self, u32)> {
+        let resume_state = rdx as u32;
+        let kind_raw = (rdx >> 32) as u32;
+        match Self::from_u32(kind_raw) {
+            Some(kind) => Some((kind, resume_state)),
+            None => None,
+        }
+    }
 }
 
 /// Kernel-internal decoded view of a memory-bearing capability (`HALOS-MEMORY §5.2`).

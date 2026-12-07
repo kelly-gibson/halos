@@ -5,8 +5,11 @@
 //! Manifest and Berth types are gated behind `manifest`; kernel lifecycle and
 //! constructor commands are gated behind `kernel-cmd`.
 
-use crate::memory::Protection;
-use crate::types::{CapSlot, CapacityError, Epoch, MAX_REGIONS, ProcessId};
+use crate::cap::{CSpaceLayout, CSpaceSlotSpec};
+pub use crate::memory::{
+    ExecFlavour, HALOS_ABI_DESC_V2_SIZE, HalosAbiDescV2, ProgramAbi, Protection, RuntimeSubstrate,
+};
+use crate::types::{CapSlot, CapacityError, Epoch, MAX_CSPACE_SLOTS, MAX_REGIONS, ProcessId};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 /// Maximum number of loadable segments in a [`ManifestBuf`].
@@ -22,74 +25,6 @@ const _: () = assert!(
 
 /// Maximum number of relocations in a [`ManifestBuf`].
 pub const MAX_RELOCATIONS: usize = 256;
-
-/// How a Rune program image is hosted (retained through `v0.6-M2` per `QA-005`;
-/// refactored into orthogonal `RuntimeSubstrate × ExecFlavour` in `v0.6-M3`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum RuneMode {
-    Stackless {
-        root_frame_size: u32,
-        initial_state: u32,
-    },
-    Stackful,
-}
-
-/// Execution-model discriminant carried on a manifest (retained through `v0.6-M2`
-/// per `QA-005`).
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub enum ProgramAbi {
-    HalosNative {
-        root_frame_size: u32,
-        initial_state: u32,
-    },
-    HalosRune(RuneMode),
-    SystemVAmd64,
-}
-
-impl ProgramAbi {
-    /// Returns `true` if this arm executes under stackless mode.
-    #[inline]
-    pub const fn is_stackless(&self) -> bool {
-        matches!(
-            self,
-            Self::HalosNative { .. } | Self::HalosRune(RuneMode::Stackless { .. })
-        )
-    }
-
-    /// Returns `true` if this arm executes under stackful mode.
-    #[inline]
-    pub const fn is_stackful(&self) -> bool {
-        !self.is_stackless()
-    }
-
-    /// Returns `Some((root_frame_size, initial_state))` for stackless arms,
-    /// or `None` for stackful arms.
-    #[inline]
-    pub const fn root_frame_descriptor(&self) -> Option<(u32, u32)> {
-        match *self {
-            Self::HalosNative {
-                root_frame_size,
-                initial_state,
-            }
-            | Self::HalosRune(RuneMode::Stackless {
-                root_frame_size,
-                initial_state,
-            }) => Some((root_frame_size, initial_state)),
-            Self::HalosRune(RuneMode::Stackful) | Self::SystemVAmd64 => None,
-        }
-    }
-
-    /// Number of constructor-synthesized regions required beyond manifest
-    /// `PT_LOAD` segments.
-    #[inline]
-    pub const fn synthesized_region_count(self, has_tls: bool) -> usize {
-        if self.is_stackless() {
-            1
-        } else {
-            3 + has_tls as usize
-        }
-    }
-}
 
 /// Structural W^X segment permissions on a manifest (`SENTINEL-SPEC §5.4`,
 /// `HALOS-MEMORY-SPEC §4.4`, `QA-005`).
@@ -220,7 +155,7 @@ impl Relocation {
 
 /// Fixed-capacity, copy-only, zero-pointer manifest record emitted by Berth,
 /// validated by Sentinel-Core, and consumed by the kernel constructor
-/// (`SENTINEL-SPEC §5.4`, `QA-005`).
+/// (`SENTINEL-SPEC §5.4`, `QA-005`, `QA-018`).
 #[derive(Copy, Clone, Debug)]
 pub struct ManifestBuf {
     pub pid: ProcessId,
@@ -232,13 +167,15 @@ pub struct ManifestBuf {
     pub segment_count: u32,
     pub relocations: [Relocation; MAX_RELOCATIONS],
     pub relocation_count: u32,
+    pub cspace_slot_count: u32,
+    pub cspace_layout: [CSpaceSlotSpec; MAX_CSPACE_SLOTS],
     pub stack: StackRequest,
     pub tls: Option<TlsTemplate>,
 }
 
 impl ManifestBuf {
     /// Create a fresh manifest buffer with no segments, no relocations,
-    /// `load_bias = 0`, zero stack request, and no TLS template.
+    /// `load_bias = 0`, empty `cspace_layout`, zero stack request, and no TLS template.
     #[inline]
     pub const fn new(pid: ProcessId, epoch: Epoch, abi: ProgramAbi, entry_point: u64) -> Self {
         Self {
@@ -251,6 +188,8 @@ impl ManifestBuf {
             segment_count: 0,
             relocations: [Relocation::EMPTY; MAX_RELOCATIONS],
             relocation_count: 0,
+            cspace_slot_count: 0,
+            cspace_layout: [CSpaceSlotSpec::EMPTY; MAX_CSPACE_SLOTS],
             stack: StackRequest { size: 0 },
             tls: None,
         }
@@ -288,6 +227,47 @@ impl ManifestBuf {
         }
     }
 
+    #[inline]
+    pub fn cspace_slots(&self) -> &[CSpaceSlotSpec] {
+        let n = (self.cspace_slot_count as usize).min(MAX_CSPACE_SLOTS);
+        &self.cspace_layout[..n]
+    }
+
+    #[inline]
+    pub fn try_cspace_slots(&self) -> Option<&[CSpaceSlotSpec]> {
+        let n = self.cspace_slot_count as usize;
+        if n <= MAX_CSPACE_SLOTS {
+            Some(&self.cspace_layout[..n])
+        } else {
+            None
+        }
+    }
+
+    /// Return the validated [`CSpaceLayout`] carried on this manifest, or `None`
+    /// if `cspace_slot_count == 0` or invalid.
+    #[inline]
+    pub fn validated_cspace_layout(&self) -> Option<CSpaceLayout> {
+        let slots = self.try_cspace_slots()?;
+        CSpaceLayout::from_validated_slice(slots)
+    }
+
+    /// Set `cspace_layout` from a [`CSpaceLayout`].
+    #[inline]
+    pub fn set_cspace_layout(&mut self, layout: &CSpaceLayout) {
+        self.cspace_slot_count = layout.count;
+        self.cspace_layout.copy_from_slice(&layout.slots);
+    }
+
+    pub fn push_cspace_slot(&mut self, spec: CSpaceSlotSpec) -> Result<(), CapacityError> {
+        let idx = self.cspace_slot_count as usize;
+        if idx >= MAX_CSPACE_SLOTS {
+            return Err(CapacityError);
+        }
+        self.cspace_layout[idx] = spec;
+        self.cspace_slot_count += 1;
+        Ok(())
+    }
+
     pub fn push_segment(&mut self, segment: Segment) -> Result<(), CapacityError> {
         let idx = self.segment_count as usize;
         if idx >= MAX_SEGMENTS {
@@ -320,13 +300,15 @@ impl ManifestBuf {
         self.segments.copy_from_slice(&src.segments);
         self.relocation_count = src.relocation_count;
         self.relocations.copy_from_slice(&src.relocations);
+        self.cspace_slot_count = src.cspace_slot_count;
+        self.cspace_layout.copy_from_slice(&src.cspace_layout);
         self.stack = src.stack;
         self.tls = src.tls;
     }
 
     /// Zero-stack-copy decoder reading a wire-encoded [`ManifestBuf`] directly
     /// into `self` from `r`, zeroing any unused tail slots so reused buffers
-    /// never retain stale segments or relocations.
+    /// never retain stale segments, relocations, or CSpace slot specs.
     pub fn decode_into(&mut self, r: &mut WireReader<'_>) -> Result<(), WireError> {
         self.pid = ProcessId::decode(r)?;
         self.epoch = Epoch::decode(r)?;
@@ -337,6 +319,8 @@ impl ManifestBuf {
         self.segments[self.segment_count as usize..].fill(Segment::EMPTY);
         self.relocation_count = r.read_bounded_array(&mut self.relocations)?;
         self.relocations[self.relocation_count as usize..].fill(Relocation::EMPTY);
+        self.cspace_slot_count = r.read_bounded_array(&mut self.cspace_layout)?;
+        self.cspace_layout[self.cspace_slot_count as usize..].fill(CSpaceSlotSpec::EMPTY);
         self.stack = StackRequest::decode(r)?;
         self.tls = r.read_option()?;
         Ok(())
@@ -364,6 +348,8 @@ impl PartialEq for ManifestBuf {
             && self.segments() == other.segments()
             && self.relocation_count == other.relocation_count
             && self.relocations() == other.relocations()
+            && self.cspace_slot_count == other.cspace_slot_count
+            && self.cspace_slots() == other.cspace_slots()
             && self.stack == other.stack
             && self.tls == other.tls
     }

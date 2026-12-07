@@ -1,47 +1,51 @@
-//! Bare-metal Xen PVH kernel test suite (`cargo +nightly kernel-test`) for HALOS v0.6.0 (`v0.6-M2`).
+//! Bare-metal Xen PVH kernel test suite (`cargo +nightly kernel-test`) for HALOS v0.6.0 (`v0.6-M3`).
 //!
 //! Covers all foundational hardware isolation, SMP, preemption, BLAKE3 recovery,
 //! Tier-B IPC, Ed25519 signed-bundle, chaos soak, HTrace SMP/capability revocation,
-//! plus all mandatory `v0.6-M1` & `v0.6-M2` bare-metal exit gates:
+//! plus all mandatory `v0.6-M1`, `v0.6-M2`, & `v0.6-M3` bare-metal exit gates:
 //! 1. `x86_v06_m1_text_reloc_wx_and_pt_tls_rejection` (`NO-TEXT-RELOC-EVER`, `RelRo`, `Protection::None`, `PT_TLS`)
 //! 2. `x86_v06_m1_domain_policy_berth_ceiling_and_lease_auto_revoke` (`DomainTable`, `BERTH_ZERO_PRIVILEGE`, `LeaseUntilReply`, `revoke_subtree`)
 //! 3. `x86_v06_m1_dynamic_ram_and_unbounded_pt_chains` (`> 256 MiB` RAM, `> 64` PT frames in `OwnedFrameChain`, `0` leaks)
 //! 4. `x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices` (`X86StagingRoot` 0-IPI build, `X86PublishedRoot` PCID + `<= 1` IPI destroy, `PHYS_MAP_BASE` `ValidatedUserSlice` Tier-A/Tier-B + MMIO/Guard/DMA rejection, `OpSelector::EndpointWait`)
+//! 5. `x86_v06_m3_core_poll_stack_cross_domain_zero_scrub_4core` (Option B `PML4[255]` `CorePollStack`, `PTE.D` + `poll_stack_kernel_dirty` scrub, local `INVPCID` 0-IPI, fresh `_halos_poll_entry` regs, 4-core SMP stress)
+//! 6. `x86_v06_m3_stackless_lapic_poll_timeout_watchdog` (calibrated xAPIC one-shot `PollTimeout` watchdog + post-timeout `CorePollStack` zero-scrub)
+//! 7. `x86_v06_m3_quiescent_capture_rehydrate_and_schema_mismatch` (`QuiescentAwait`-only `CaptureFrame`, 56-byte `CapturedFrameHeader`, `CSpaceLayout` & `schema_hash` `SchemaMismatch`, cross-ASLR `PollKind::Rehydrated`)
 
-use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use halos_abi::privileged::{
     ImageParsed, KernelCommand, ManifestBuf, ProgramAbi, RebindCapabilitiesCmd, Relocation,
     RelocationKind, Segment, SegmentPerms, TlsTemplate,
 };
-use halos_abi::syscall::cap_invoke;
+use halos_abi::syscall::{POLL_PARK_SELF_WAKE_MASK, cap_invoke};
 use halos_abi::wire::{WireCodec, WireReader, WireWriter};
 use halos_abi::{
     BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
-    BundleEntry, BundleHeader, BundleKind, CAP_TRANSFER_WIRE_SIZE, CapClass, CapGrantSpec, CapSlot,
-    CapTransfer, CapTransferMode, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExecModel,
-    FRAME_SIZE, FaultKind, FrameHeader, HALOS_ELF_OSABI,
-    HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI, IoClass, KernelEvent, LifecycleState, OpSelector,
-    PageRange, PciBdf, ProcessId, Protection, RECV_META_WIRE_SIZE, RecvFlags, RecvMeta, RecvMode,
-    RegionId, ResourceBudget, ResumeContext, RightsAttenuation, SlotMutation, SlotOp,
+    BundleEntry, BundleHeader, BundleKind, CAP_TRANSFER_WIRE_SIZE, CAPTURED_FRAME_HEADER_SIZE,
+    CORE_POLL_STACK_PAGES, CORE_POLL_STACK_PML4_IDX, CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA,
+    CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+    CapturedFrameHeader, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExpectedCapKind,
+    FRAME_SIZE, FaultKind, HALOS_ABI_DESC_V2_SIZE, HALOS_ELF_OSABI, HALOS_NOTE_NAME,
+    HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2, IoClass, KernelEvent,
+    LifecycleState, OpSelector, PageRange, PciBdf, PollKind, ProcessId, Protection,
+    RECV_META_WIRE_SIZE, RecvFlags, RecvMeta, RecvMode, RegionId, ResourceBudget,
+    RightsAttenuation, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL, SlotMutation, SlotOp,
     SyscallStatus, TraceClass, TraceLevel, TraceRecord, TraceScope, USER_SPACE_VA_LIMIT, VirtAddr,
     encode_name, write_entry, write_header,
 };
-use halos_berth::{HALOS_NOTE_ABI_TAG_NATIVE, parse_elf64};
+use halos_berth::parse_elf64;
 use halos_cap::{
     CSpace, CSpaceSlotEntry, CapError, DomainHandle, DomainTable, EndpointTag, KernelCap,
     TableMinter,
 };
 use halos_ipc::{
     CommitConstructedSpec, CreateProcessShellSpec, FaultReport, KernelRuntime, MAX_PROCESSES,
-    Priority, ProcessSnapshot, ProcessState, RecvOutcome,
+    PollParkOutcome, PollParkRequest, Priority, ProcessSnapshot, ProcessState, RecvOutcome,
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, OwnedPhysFrame};
 use halos_mem::{
-    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
-    Region, SoftwarePageMapper, StacklessPollStackSpec, construct_address_space,
-    encode_frame_header_bytes, read_frame_header, read_virt_bytes, reclaim_published_memory,
-    write_virt_bytes,
+    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, ExecState, MemError,
+    PageMapper, Region, SoftwarePageMapper, construct_address_space, read_virt_bytes,
+    reclaim_published_memory, write_virt_bytes,
 };
 use halos_sentinel_core::{CoreController, CoreFactEvent, CorePolicyBounds};
 use halos_vfs_svc::crypto::crc32c;
@@ -118,17 +122,36 @@ const DEFAULT_BUDGET: ResourceBudget = ResourceBudget {
     poll_quota_tsc: 0,
 };
 
+const STACKFUL_DEFAULT_BUDGET: ResourceBudget = ResourceBudget {
+    arena_bytes: 4096,
+    stack_bytes: 4 * FRAME_SIZE as u64,
+    max_regions: 12,
+    poll_quota_tsc: 0,
+};
+
+const TEST_SCHEMA_HASH: [u8; 32] = [0x42; 32];
+
 const EMPTY_MANIFEST: ManifestBuf = ManifestBuf::new(
     pid(1),
     Epoch::INITIAL,
-    ProgramAbi::HalosNative {
-        root_frame_size: 64,
-        initial_state: 0,
-    },
+    ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
     0,
 );
 
-/// Populate `out` in place with one `ReadExecute` code segment at `code_va` and optional zeroed `ReadWrite` pages.
+/// Populate `out.cspace_layout` with mandatory `CapSlot(0)` `SELF_HEAP` followed by
+/// sorted `extra` slot specifications (`QA-018` §3).
+fn set_manifest_cspace_slots(out: &mut ManifestBuf, extra: &[CSpaceSlotSpec]) {
+    out.cspace_slot_count = 0;
+    out.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
+    out.push_cspace_slot(CSpaceSlotSpec::SELF_HEAP).unwrap();
+    for &spec in extra {
+        out.push_cspace_slot(spec).unwrap();
+    }
+}
+
+/// Populate `out` in place with a `HalosNative` + `Stackless` manifest (`frame_bytes = 64`),
+/// one `ReadExecute` code segment at `code_va`, optional zeroed `ReadWrite` pages, and
+/// mandatory `SELF_HEAP` `CSpaceLayout`.
 fn fill_native_manifest(
     out: &mut ManifestBuf,
     target_pid: ProcessId,
@@ -140,12 +163,10 @@ fn fill_native_manifest(
     *out = ManifestBuf::new(
         target_pid,
         epoch,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
         code_va,
     );
+    set_manifest_cspace_slots(out, &[]);
     out.push_segment(Segment {
         virt_addr: code_va,
         file_size: code_len,
@@ -173,6 +194,59 @@ fn fill_native_manifest(
         .unwrap();
         i += pages as usize;
     }
+}
+
+/// Populate `out` in place with a `HalosNative` + `Stackful(4 pages)` manifest,
+/// one `ReadExecute` code segment, optional `ReadWrite` pages, and `extra_slots` in `CSpaceLayout`.
+fn fill_stackful_native_manifest(
+    out: &mut ManifestBuf,
+    target_pid: ProcessId,
+    epoch: Epoch,
+    code_va: u64,
+    code_len: u64,
+    rw_pages: &[u64],
+    extra_slots: &[CSpaceSlotSpec],
+) {
+    fill_native_manifest(out, target_pid, epoch, code_va, code_len, rw_pages);
+    out.abi = ProgramAbi::halos_native_stackful(4);
+    out.stack.size = 4 * FRAME_SIZE as u64;
+    set_manifest_cspace_slots(out, extra_slots);
+}
+
+/// Encode `.note.halos` v2 (`HALOS_NOTE_TYPE_ABI_V2` + `HALOS_NOTE_TYPE_CSPACE_SCHEMA`)
+/// into `dst` starting at `offset`, returning total bytes written.
+fn write_halos_v2_notes(
+    dst: &mut [u8],
+    offset: usize,
+    abi: ProgramAbi,
+    cspace_specs: &[CSpaceSlotSpec],
+) -> usize {
+    let mut pos = offset;
+    let name_len = HALOS_NOTE_NAME.len();
+    let name_aligned = (name_len + 3) & !3;
+
+    // Note 1: HALOS_NOTE_TYPE_ABI_V2 (44-byte HalosAbiDescV2)
+    let abi_desc = HalosAbiDescV2::from_program_abi(abi).to_le_bytes();
+    dst[pos..pos + 4].copy_from_slice(&(name_len as u32).to_le_bytes());
+    dst[pos + 4..pos + 8].copy_from_slice(&(HALOS_ABI_DESC_V2_SIZE as u32).to_le_bytes());
+    dst[pos + 8..pos + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI_V2.to_le_bytes());
+    dst[pos + 12..pos + 12 + name_len].copy_from_slice(HALOS_NOTE_NAME);
+    let desc_off = pos + 12 + name_aligned;
+    dst[desc_off..desc_off + HALOS_ABI_DESC_V2_SIZE].copy_from_slice(&abi_desc);
+    pos = desc_off + ((HALOS_ABI_DESC_V2_SIZE + 3) & !3);
+
+    // Note 2: HALOS_NOTE_TYPE_CSPACE_SCHEMA (4 * K packed CSpaceSlotSpec entries)
+    let cs_desc_len = cspace_specs.len() * 4;
+    dst[pos..pos + 4].copy_from_slice(&(name_len as u32).to_le_bytes());
+    dst[pos + 4..pos + 8].copy_from_slice(&(cs_desc_len as u32).to_le_bytes());
+    dst[pos + 8..pos + 12].copy_from_slice(&HALOS_NOTE_TYPE_CSPACE_SCHEMA.to_le_bytes());
+    dst[pos + 12..pos + 12 + name_len].copy_from_slice(HALOS_NOTE_NAME);
+    let cs_off = pos + 12 + name_aligned;
+    for (i, spec) in cspace_specs.iter().enumerate() {
+        dst[cs_off + i * 4..cs_off + (i + 1) * 4].copy_from_slice(&spec.to_le_bytes());
+    }
+    pos = cs_off + cs_desc_len;
+    pos - offset
 }
 
 fn ensure_domain(
@@ -225,14 +299,18 @@ fn spawn_coord_worker(
             phys_alloc,
         )
         .unwrap();
-    fill_native_manifest(
+    fill_stackful_native_manifest(
         manifest,
         spec.pid,
         spec.epoch,
         CODE_VA,
         spec.image.len() as u64,
         spec.rw_pages,
+        &[],
     );
+    manifest.abi = ProgramAbi::systemv_amd64(4);
+    manifest.cspace_slot_count = 0;
+    manifest.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
     let mutations = [SlotMutation {
         target_slot: CapSlot(1),
         op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
@@ -255,17 +333,14 @@ fn spawn_coord_worker(
         target_domain: dom_handle,
         grant_domain: dom_handle,
         manifest,
-        budget: DEFAULT_BUDGET,
+        budget: STACKFUL_DEFAULT_BUDGET,
         image_bytes: spec.image,
         install_mutations: &mutations,
-        allow_systemv_amd64: false,
+        allow_systemv_amd64: true,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(4).unwrap(),
-        },
     };
     coord
         .construct_process(
@@ -388,7 +463,7 @@ fn test_dispatch_syscall(pid: ProcessId, epoch: Epoch, frame: &mut SyscallFrame)
 
 /// Pop the next runnable process from `PerCpu[0].local_runq` and transition it to `Running`
 /// in `'static` `KERNEL_STATE` (for single-core deterministic syscall unit tests).
-fn global_dispatch_next() -> Option<(ProcessId, Epoch, ResumeContext, bool)> {
+fn global_dispatch_next() -> Option<(ProcessId, Epoch, ExecState, bool)> {
     let mut st = KERNEL_STATE.lock();
     let entry = percpu::by_id(0).local_runq.lock().dequeue()?;
     st.coord
@@ -661,6 +736,68 @@ impl R3Asm {
         self.emit(&[0x74, 0x01, 0xFA]); // je +1; cli
     }
 
+    /// Fill `count` consecutive 64-bit words starting at `start_va` with `pattern` (register-only).
+    fn emit_fill_qwords(&mut self, start_va: u64, count: u32, pattern: u64) {
+        self.mov_imm64(0x49, 0xBB, start_va); // movabs r11, start_va
+        self.mov_imm64(0x48, 0xB8, pattern); // movabs rax, pattern
+        self.emit(&[0xB9]); // mov ecx, count
+        self.emit(&count.to_le_bytes());
+        self.emit(&[0x49, 0x89, 0x03]); // mov [r11], rax
+        self.emit(&[0x49, 0x83, 0xC3, 0x08]); // add r11, 8
+        self.emit(&[0xFF, 0xC9]); // dec ecx
+        self.emit(&[0x75, 0xF5]); // jnz -11
+    }
+
+    /// Verify all `count` consecutive 64-bit words starting at `start_va` are strictly `0`
+    /// using ONLY registers (zero stack touches!), trapping via `cli` (`#GP`) on any non-zero bit.
+    fn emit_assert_zero_qwords(&mut self, start_va: u64, count: u32) {
+        self.mov_imm64(0x49, 0xBB, start_va); // movabs r11, start_va
+        self.emit(&[0x31, 0xC0]); // xor eax, eax
+        self.emit(&[0xB9]); // mov ecx, count
+        self.emit(&count.to_le_bytes());
+        self.emit(&[0x49, 0x0B, 0x03]); // or rax, [r11]
+        self.emit(&[0x49, 0x83, 0xC3, 0x08]); // add r11, 8
+        self.emit(&[0xFF, 0xC9]); // dec ecx
+        self.emit(&[0x75, 0xF5]); // jnz -11
+        self.emit(&[0x48, 0x85, 0xC0, 0x74, 0x01, 0xFA]); // test rax, rax; jz +1; cli
+    }
+
+    /// Verify fresh `_halos_poll_entry` zeroed GPRs (`RAX|RBX|RCX|RBP|R9|R10|R12..R15 == 0`)
+    /// and exact `(RSP, RDI, RSI, RDX, R8)` entry contract (`EXEC-MODEL-SPEC §4.3`, `QA-018 §2`).
+    fn emit_assert_fresh_poll_regs(
+        &mut self,
+        expected_rsp: u64,
+        expected_rdi: u64,
+        expected_rsi: u64,
+        expected_rdx: u64,
+        expected_r8: u64,
+    ) {
+        // Verify all non-argument GPRs start strictly zeroed.
+        self.emit(&[
+            0x48, 0x09, 0xD8, // or rax, rbx
+            0x48, 0x09, 0xC8, // or rax, rcx
+            0x48, 0x09, 0xE8, // or rax, rbp
+            0x4C, 0x09, 0xC8, // or rax, r9
+            0x4C, 0x09, 0xD0, // or rax, r10
+            0x4C, 0x09, 0xE0, // or rax, r12
+            0x4C, 0x09, 0xE8, // or rax, r13
+            0x4C, 0x09, 0xF0, // or rax, r14
+            0x4C, 0x09, 0xF8, // or rax, r15
+            0x48, 0x85, 0xC0, // test rax, rax
+            0x74, 0x01, 0xFA, // jz +1; cli
+        ]);
+        self.mov_imm64(0x49, 0xBB, expected_rsp); // movabs r11, expected_rsp
+        self.emit(&[0x4C, 0x39, 0xDC, 0x74, 0x01, 0xFA]); // cmp rsp, r11; je +1; cli
+        self.mov_imm64(0x49, 0xBB, expected_rdi); // movabs r11, expected_rdi
+        self.emit(&[0x4C, 0x39, 0xDF, 0x74, 0x01, 0xFA]); // cmp rdi, r11; je +1; cli
+        self.mov_imm64(0x49, 0xBB, expected_rsi); // movabs r11, expected_rsi
+        self.emit(&[0x4C, 0x39, 0xDE, 0x74, 0x01, 0xFA]); // cmp rsi, r11; je +1; cli
+        self.mov_imm64(0x49, 0xBB, expected_rdx); // movabs r11, expected_rdx
+        self.emit(&[0x4C, 0x39, 0xDA, 0x74, 0x01, 0xFA]); // cmp rdx, r11; je +1; cli
+        self.mov_imm64(0x49, 0xBB, expected_r8); // movabs r11, expected_r8
+        self.emit(&[0x4D, 0x39, 0xD8, 0x74, 0x01, 0xFA]); // cmp r8, r11; je +1; cli
+    }
+
     fn as_slice(&self) -> &[u8] {
         &self.buf[..self.len]
     }
@@ -805,22 +942,23 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
     img[p0 + 40..p0 + 48].copy_from_slice(&0x100u64.to_le_bytes());
     img[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
 
+    let n = 176;
+    let notes_len = write_halos_v2_notes(
+        &mut *img,
+        n,
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
+        &[
+            CSpaceSlotSpec::SELF_HEAP,
+            CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+    );
     let p1 = 64 + 56;
     img[p1..p1 + 4].copy_from_slice(&4u32.to_le_bytes()); // PT_NOTE
     img[p1 + 4..p1 + 8].copy_from_slice(&4u32.to_le_bytes());
-    img[p1 + 8..p1 + 16].copy_from_slice(&176u64.to_le_bytes());
-    img[p1 + 32..p1 + 40].copy_from_slice(&32u64.to_le_bytes());
-    img[p1 + 40..p1 + 48].copy_from_slice(&32u64.to_le_bytes());
+    img[p1 + 8..p1 + 16].copy_from_slice(&(n as u64).to_le_bytes());
+    img[p1 + 32..p1 + 40].copy_from_slice(&(notes_len as u64).to_le_bytes());
+    img[p1 + 40..p1 + 48].copy_from_slice(&(notes_len as u64).to_le_bytes());
     img[p1 + 48..p1 + 56].copy_from_slice(&4u64.to_le_bytes());
-
-    let n = 176;
-    img[n..n + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
-    img[n + 4..n + 8].copy_from_slice(&12u32.to_le_bytes());
-    img[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI.to_le_bytes());
-    img[n + 12..n + 18].copy_from_slice(HALOS_NOTE_NAME);
-    img[n + 20..n + 24].copy_from_slice(&HALOS_NOTE_ABI_TAG_NATIVE.to_le_bytes());
-    img[n + 24..n + 28].copy_from_slice(&64u32.to_le_bytes());
-    img[n + 28..n + 32].copy_from_slice(&0u32.to_le_bytes());
     img[0x1000] = 0xC3;
 
     let frame_alloc = FrameAllocator::new(&BITMAP, &META, 16, &HINTS);
@@ -842,10 +980,7 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
                 .expect("Berth must parse valid HalosNative ELF64");
             assert_eq!(
                 parsed.abi,
-                ProgramAbi::HalosNative {
-                    root_frame_size: 64,
-                    initial_state: 0,
-                }
+                ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH)
             );
             let mut w = WireWriter::new(wire);
             parsed.encode(&mut w).unwrap();
@@ -946,7 +1081,6 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
 
         let pm = {
@@ -977,11 +1111,10 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
             )
             .expect("atomic constructor must succeed")
         };
-        let resume = pm.resume;
+        let exec = pm.exec;
+        let arena_capacity = u32::try_from(pm.arena_capacity()).unwrap_or(u32::MAX);
         assert_eq!(rt.cspace(target_pid, epoch).unwrap().len(), 2);
-        let ResumeContext::Stackless { frame: frame_ref } = resume else {
-            panic!("expected stackless");
-        };
+        assert!(matches!(exec, ExecState::Stackless(_)));
         let (_, prot) = mapper
             .lookup_published(&pm.space.root, VirtAddr(CODE_VA as usize))
             .expect("RX code page mapped");
@@ -992,8 +1125,10 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
             CommitConstructedSpec {
                 pid: target_pid,
                 epoch,
-                exec: ExecModel::Stackless { frame: frame_ref },
-                resume,
+                exec,
+                arena_capacity,
+                is_rehydrated: false,
+                cspace_layout: validated_manifest.validated_cspace_layout(),
                 mem: (),
                 ctx: (),
                 caller: None,
@@ -1159,6 +1294,10 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
     let (target_pid, epoch) = (pid(42), Epoch::INITIAL);
     let mut manifest = HW_MANIFEST.lock();
     fill_native_manifest(&mut manifest, target_pid, epoch, CODE_VA, 16, &[]);
+    set_manifest_cspace_slots(
+        &mut manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
 
     let mut image = [0u8; 32];
     image[0..6].copy_from_slice(&[0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3]);
@@ -1186,7 +1325,6 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut cspace = CSpace::new();
     let mut reclaimer = TestNoopReclaimer;
@@ -1215,7 +1353,7 @@ fn x86_hw_page_mapper_constructor_and_reclamation() {
         )
         .expect("hardware X86PageMapper atomic constructor")
     };
-    assert!(matches!(pm.resume, ResumeContext::Stackless { .. }) && cspace.len() == 2);
+    assert!(matches!(pm.exec, ExecState::Stackless(_)) && cspace.len() == 2);
 
     let (code_frame_id, code_prot) = mapper
         .lookup_published(&pm.space.root, VirtAddr(CODE_VA as usize))
@@ -1301,9 +1439,13 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
     let ud2_rip = CODE_VA + (stub.len as u64);
     stub.emit_ud2();
 
-    let (domain, entry_ep) = (dom(2), ep(20));
-    let (target_pid, epoch) = {
-        let mut ctrl = LIVE_CORE.lock();
+    #[inline(never)]
+    fn register_in_core(
+        core_lock: &Mutex<CoreController>,
+        domain: DomainId,
+        entry_ep: EndpointId,
+    ) -> (ProcessId, Epoch) {
+        let mut ctrl = core_lock.lock();
         ctrl.topology_mut().create_domain(domain, false).unwrap();
         let (p, e, _) = ctrl
             .begin_start_program(domain, DEFAULT_BUDGET, Some(entry_ep), 32, &[])
@@ -1317,7 +1459,10 @@ fn x86_ring3_syscall_and_ud_fault_to_notification() {
         let _ = ctrl.on_construct_committed(p, e).unwrap();
         ctrl.on_process_running(p, e).unwrap();
         (p, e)
-    };
+    }
+
+    let (domain, entry_ep) = (dom(2), ep(20));
+    let (target_pid, epoch) = register_in_core(&LIVE_CORE, domain, entry_ep);
 
     {
         let mut st = KERNEL_STATE.lock();
@@ -1718,10 +1863,10 @@ fn x86_m0_unified_pcb_bitmap_sched_and_entropy() {
         assert_eq!(coord.runtime().cspace(p, epoch).unwrap().len(), 2);
     }
 
-    let (d1_pid, d1_ep, _, d1_s0) = coord.dispatch_next().expect("high-prio dispatch");
-    assert_eq!((d1_pid, d1_ep, d1_s0), (pid_high, epoch, true));
-    let (d2_pid, d2_ep, _, d2_s0) = coord.dispatch_next().expect("low-prio dispatch");
-    assert_eq!((d2_pid, d2_ep, d2_s0), (pid_low, epoch, true));
+    let (d1_pid, d1_ep, _, _d1_s0) = coord.dispatch_next().expect("high-prio dispatch");
+    assert_eq!((d1_pid, d1_ep), (pid_high, epoch));
+    let (d2_pid, d2_ep, _, _d2_s0) = coord.dispatch_next().expect("low-prio dispatch");
+    assert_eq!((d2_pid, d2_ep), (pid_low, epoch));
     assert!(coord.dispatch_next().is_none());
 
     let mut snaps: [Option<ProcessSnapshot>; 4] = [None; 4];
@@ -2052,6 +2197,18 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
     core_img[0..4].copy_from_slice(&[0x90, 0x90, 0x0F, 0x0B]);
 
     fill_native_manifest(&mut core_manifest, core_pid, epoch1, CODE_VA, core_img.len() as u64, &[]);
+    set_manifest_cspace_slots(
+        &mut core_manifest,
+        &[
+            CSpaceSlotSpec::new(
+                1,
+                ExpectedCapKind::SupervisorCore,
+                CapClass::SENTINEL_CORE.bits(),
+                0,
+            ),
+            CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+    );
 
     // 1. Pin MeasuredCoreImage via BLAKE3 and prove tamper detection fails closed.
     let measured = MeasuredCoreImage::measure(
@@ -2402,8 +2559,8 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
         expect_rdx: 0,
     });
     sender_asm.emit_syscall_expect(SyscallExpect {
-        sel: OpSelector::PollPark as u64,
-        args: [0; 6],
+        sel: OpSelector::EndpointWait as u64,
+        args: [1u64 << 3, u64::MAX, 0, 0, 0, 0],
         expect_rax: 0,
         expect_rdx: 0,
     });
@@ -2449,8 +2606,8 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
         expect_rdx: 0,
     });
     recv_asm.emit_syscall_expect(SyscallExpect {
-        sel: OpSelector::PollPark as u64,
-        args: [0; 6],
+        sel: OpSelector::EndpointWait as u64,
+        args: [1u64 << 1, u64::MAX, 0, 0, 0, 0],
         expect_rax: 0,
         expect_rdx: 0,
     });
@@ -2472,6 +2629,8 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
         let dom_h = ensure_domain(&mut st.coord, domain, DomainPolicy::SENTINEL_CORE_ROOT);
         let _ep1_h = st.coord.create_endpoint(ep1, dom_h, epoch1).unwrap();
         let _ep2_h = st.coord.create_endpoint(ep2, dom_h, epoch1).unwrap();
+        let park_ep = ep(299);
+        let _park_h = st.coord.create_endpoint(park_ep, dom_h, epoch1).unwrap();
 
         let sender_cr3 = spawn_coord_worker(
             &mut st.coord,
@@ -2507,7 +2666,7 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
         );
         assert_ne!(sender_cr3, receiver_cr3, "Sender and Receiver MUST have isolated hardware CR3s");
 
-        // Install ep2 Send into Sender slot 2 and ImageRead(mod1) into Receiver slot 2 via SlotMutation.
+        // Install ep2 Send into Sender slot 2, park_ep Recv into Sender slot 3, and ImageRead(mod1) into Receiver slot 2.
         rebind_slots_checked(
             &mut st.coord,
             Some(registry),
@@ -2515,13 +2674,22 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
             epoch1,
             dom_h,
             dom_h,
-            &[SlotMutation {
-                target_slot: CapSlot(2),
-                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
-                    endpoint: ep2,
-                    rights: EpRights::Send,
-                }),
-            }],
+            &[
+                SlotMutation {
+                    target_slot: CapSlot(2),
+                    op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                        endpoint: ep2,
+                        rights: EpRights::Send,
+                    }),
+                },
+                SlotMutation {
+                    target_slot: CapSlot(3),
+                    op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                        endpoint: ep(299),
+                        rights: EpRights::Recv,
+                    }),
+                },
+            ],
         );
         rebind_slots_checked(
             &mut st.coord,
@@ -3009,6 +3177,10 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
         )
         .unwrap();
     fill_native_manifest(&mut manifest, target_pid, epoch1, CODE_VA, 16, &[]);
+    set_manifest_cspace_slots(
+        &mut manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
     let resolved1 = ResolvedGrantTable::prepare(coord.runtime(), None, dom_h, dom_h, None, &mutations).unwrap();
     let req1 = ConstructRequest {
         pid: target_pid,
@@ -3024,41 +3196,49 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(4).unwrap(),
-        },
     };
-    let resume1 = coord
+    let exec1 = coord
         .construct_process(&req1, None, (&mut mapper, phys_alloc), |s, r| resolved1.resolve(s, r))
         .unwrap();
-    assert!(matches!(resume1, ResumeContext::Stackless { .. }));
+    assert!(matches!(exec1, ExecState::Stackless(_)));
     coord.activate_process(target_pid, epoch1, target_ep, Priority::DEFAULT).unwrap();
 
-    let mut captured = [0u8; 128];
+    let mut captured = [0u8; 256];
     assert!(coord.capture_process_frame(target_pid, epoch1, &mapper, &mut captured).is_err());
 
-    coord.runtime_mut().suspend_process(target_pid, epoch1).unwrap();
-    let live_hdr = FrameHeader {
-        state: 7,
-        size: 64,
-        poll_entry: CODE_VA as usize,
-    };
+    // Dispatch into Running -> write mutated continuation bytes -> park atomically into QuiescentAwait!
+    let _ = coord.dispatch_next().unwrap();
     let mut canary_bytes = [0u8; 16];
     canary_bytes[0..8].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
     canary_bytes[8..16].copy_from_slice(&0xAABB_CCDD_EEFF_0011u64.to_le_bytes());
     {
         let pm1 = coord.runtime().proc_mem(target_pid, epoch1).unwrap();
         assert_eq!(pm1.heap_range.start, VirtAddr(0x4000_0000));
-        let ExecModel::Stackless { frame } = pm1.exec else {
+        let ExecState::Stackless(meta1) = pm1.exec else {
             panic!("expected stackless");
         };
-        let frame_va_1 = (pm1.heap_range.start.as_usize() + frame.offset) as u64;
-        write_virt_bytes(&mut mapper, &pm1.space.root, frame_va_1, &encode_frame_header_bytes(&live_hdr)).unwrap();
-        write_virt_bytes(&mut mapper, &pm1.space.root, frame_va_1 + 16, &canary_bytes).unwrap();
+        write_virt_bytes(&mut mapper, &pm1.space.root, meta1.frame_va.as_usize() as u64, &canary_bytes).unwrap();
     }
+    assert_eq!(
+        coord
+            .runtime_mut()
+            .poll_park_atomic(
+                target_pid,
+                epoch1,
+                PollParkRequest {
+                    next_state: 7,
+                    wait_ep_mask: 1u64 << 1,
+                    arena_bump_off: 64,
+                },
+            )
+            .unwrap(),
+        PollParkOutcome::Parked
+    );
 
     let cap_len = coord.capture_process_frame(target_pid, epoch1, &mapper, &mut captured).unwrap();
-    assert_eq!(cap_len, 64);
+    assert_eq!(cap_len, CAPTURED_FRAME_HEADER_SIZE + 64);
+    let cap_hdr = CapturedFrameHeader::decode_exact(&captured[..CAPTURED_FRAME_HEADER_SIZE]).unwrap();
+    assert_eq!((cap_hdr.resume_state, cap_hdr.frame_bytes, cap_hdr.prior_epoch), (7, 64, epoch1));
 
     let epoch2 = destroy_coord_proc(&mut coord, target_pid, epoch1, &mut mapper, phys_alloc);
     assert_eq!(epoch2, epc(2));
@@ -3080,6 +3260,10 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
         )
         .unwrap();
     fill_native_manifest(&mut manifest, target_pid, epoch2, CODE_VA, 16, &[]);
+    set_manifest_cspace_slots(
+        &mut manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
     let resolved2 = ResolvedGrantTable::prepare(coord.runtime(), None, dom_h, dom_h, None, &mutations).unwrap();
     let req2 = ConstructRequest {
         pid: target_pid,
@@ -3095,9 +3279,6 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: Some(epoch1),
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(4).unwrap(),
-        },
     };
     coord
         .construct_process_with_rehydration(
@@ -3111,14 +3292,15 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
     {
         let pm2 = coord.runtime().proc_mem(target_pid, epoch2).unwrap();
         assert_eq!(pm2.heap_range.start, VirtAddr(0x4010_0000));
-        let ExecModel::Stackless { frame } = pm2.exec else {
+        let ExecState::Stackless(meta2) = pm2.exec else {
             panic!("expected stackless");
         };
-        let frame_va_2 = (pm2.heap_range.start.as_usize() + frame.offset) as u64;
-        let hdr2 = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va_2 as usize)).unwrap();
-        assert_eq!((hdr2.state, hdr2.size, hdr2.poll_entry), (7, 64, CODE_VA as usize));
+        assert_eq!(
+            (meta2.resume_state, meta2.frame_bytes, meta2.poll_entry, meta2.arena_bump_off),
+            (7, 64, VirtAddr(CODE_VA as usize), 0)
+        );
         let mut body2 = [0u8; 16];
-        read_virt_bytes(&mapper, &pm2.space.root, frame_va_2 + 16, &mut body2).unwrap();
+        read_virt_bytes(&mapper, &pm2.space.root, meta2.frame_va.as_usize() as u64, &mut body2).unwrap();
         assert_eq!(body2, canary_bytes);
     }
 
@@ -3318,7 +3500,7 @@ fn x86_m6_chaos_fault_injection_soak() {
         expect_rdx: 0,
     });
     sender_asm.emit_syscall_expect(SyscallExpect {
-        sel: OpSelector::PollPark as u64,
+        sel: OpSelector::ProcessExit as u64,
         args: [0; 6],
         expect_rax: 0,
         expect_rdx: 0,
@@ -3339,8 +3521,8 @@ fn x86_m6_chaos_fault_injection_soak() {
         expect_rdx: 0,
     });
     recv_asm.emit_syscall_expect(SyscallExpect {
-        sel: OpSelector::PollPark as u64,
-        args: [0; 6],
+        sel: OpSelector::EndpointWait as u64,
+        args: [1u64 << 1, u64::MAX, 0, 0, 0, 0],
         expect_rax: 0,
         expect_rdx: 0,
     });
@@ -3569,6 +3751,10 @@ fn x86_m6_chaos_fault_injection_soak() {
                     )
                     .unwrap();
                 fill_native_manifest(&mut manifest, pid_a, ep1, CODE_VA, img_ret.len() as u64, &[]);
+                set_manifest_cspace_slots(
+                    &mut manifest,
+                    &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+                );
                 let res1 = ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts).unwrap();
                 let req1 = ConstructRequest {
                     pid: pid_a,
@@ -3584,31 +3770,39 @@ fn x86_m6_chaos_fault_injection_soak() {
                     synth_va_limit: USER_SPACE_VA_LIMIT,
                     core: 0,
                     rehydrated_from_epoch: None,
-                    stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                        pages: NonZeroU8::new(4).unwrap(),
-                    },
                 };
                 st.coord.construct_process(&req1, None, (&mut mapper, phys_alloc), |s, r| res1.resolve(s, r)).unwrap();
                 st.coord.activate_process(pid_a, ep1, target_ep, Priority::DEFAULT).unwrap();
-                st.coord.runtime_mut().suspend_process(pid_a, ep1).unwrap();
+                assert!(st.coord.dispatch_slot_on_core(pid_a.slot_index(), ep1, 0, 0).is_some());
 
-                let hdr = FrameHeader {
-                    state: state_val,
-                    size: 64,
-                    poll_entry: CODE_VA as usize,
-                };
                 {
                     let pm1 = st.coord.runtime().proc_mem(pid_a, ep1).unwrap();
-                    let ExecModel::Stackless { frame } = pm1.exec else {
+                    let ExecState::Stackless(meta1) = pm1.exec else {
                         panic!("expected stackless");
                     };
-                    let frame_va_1 = (pm1.heap_range.start.as_usize() + frame.offset) as u64;
-                    write_virt_bytes(&mut mapper, &pm1.space.root, frame_va_1, &encode_frame_header_bytes(&hdr)).unwrap();
-                    write_virt_bytes(&mut mapper, &pm1.space.root, frame_va_1 + 16, &canary.to_le_bytes()).unwrap();
+                    write_virt_bytes(&mut mapper, &pm1.space.root, meta1.frame_va.as_usize() as u64, &canary.to_le_bytes()).unwrap();
                 }
+                assert_eq!(
+                    st.coord
+                        .runtime_mut()
+                        .poll_park_atomic(
+                            pid_a,
+                            ep1,
+                            PollParkRequest {
+                                next_state: state_val,
+                                wait_ep_mask: 1u64 << 1,
+                                arena_bump_off: 0,
+                            },
+                        )
+                        .unwrap(),
+                    PollParkOutcome::Parked
+                );
 
-                let mut captured = [0u8; 64];
-                assert_eq!(st.coord.capture_process_frame(pid_a, ep1, &mapper, &mut captured).unwrap(), 64);
+                let mut captured = [0u8; CAPTURED_FRAME_HEADER_SIZE + 64];
+                assert_eq!(
+                    st.coord.capture_process_frame(pid_a, ep1, &mapper, &mut captured).unwrap(),
+                    CAPTURED_FRAME_HEADER_SIZE + 64
+                );
                 assert_eq!(destroy_coord_proc(&mut st.coord, pid_a, ep1, &mut mapper, phys_alloc), ep2);
 
                 st.coord
@@ -3627,6 +3821,10 @@ fn x86_m6_chaos_fault_injection_soak() {
                     )
                     .unwrap();
                 fill_native_manifest(&mut manifest, pid_a, ep2, CODE_VA, img_ret.len() as u64, &[]);
+                set_manifest_cspace_slots(
+                    &mut manifest,
+                    &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+                );
                 let res2 = ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts).unwrap();
                 let req2 = ConstructRequest {
                     pid: pid_a,
@@ -3642,9 +3840,6 @@ fn x86_m6_chaos_fault_injection_soak() {
                     synth_va_limit: USER_SPACE_VA_LIMIT,
                     core: 0,
                     rehydrated_from_epoch: Some(ep1),
-                    stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                        pages: NonZeroU8::new(4).unwrap(),
-                    },
                 };
                 st.coord
                     .construct_process_with_rehydration(
@@ -3657,14 +3852,12 @@ fn x86_m6_chaos_fault_injection_soak() {
                 {
                     let pm2 = st.coord.runtime().proc_mem(pid_a, ep2).unwrap();
                     assert_eq!(pm2.heap_range.start, VirtAddr(base_b));
-                    let ExecModel::Stackless { frame } = pm2.exec else {
+                    let ExecState::Stackless(meta2) = pm2.exec else {
                         panic!("expected stackless");
                     };
-                    let frame_va_2 = (pm2.heap_range.start.as_usize() + frame.offset) as u64;
-                    let hdr2 = read_frame_header(&mapper, &pm2.space.root, VirtAddr(frame_va_2 as usize)).unwrap();
-                    assert_eq!(hdr2.state, state_val);
+                    assert_eq!(meta2.resume_state, state_val);
                     let mut read_canary = [0u8; 8];
-                    read_virt_bytes(&mapper, &pm2.space.root, frame_va_2 + 16, &mut read_canary).unwrap();
+                    read_virt_bytes(&mapper, &pm2.space.root, meta2.frame_va.as_usize() as u64, &mut read_canary).unwrap();
                     assert_eq!(u64::from_le_bytes(read_canary), canary);
                 }
                 assert_eq!(destroy_coord_proc(&mut st.coord, pid_a, ep2, &mut mapper, phys_alloc), epc(epoch_a + 2));
@@ -4300,7 +4493,6 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let mut services = ConstructServices {
             mapper,
@@ -4318,12 +4510,10 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
     *manifest = ManifestBuf::new(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
         CODE_VA,
     );
+    set_manifest_cspace_slots(&mut manifest, &[]);
     manifest
         .push_segment(Segment {
             virt_addr: CODE_VA,
@@ -4355,12 +4545,10 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
     *manifest = ManifestBuf::new(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
         CODE_VA,
     );
+    set_manifest_cspace_slots(&mut manifest, &[]);
     manifest
         .push_segment(Segment {
             virt_addr: CODE_VA,
@@ -4401,12 +4589,10 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
     *manifest = ManifestBuf::new(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
         CODE_VA,
     );
+    set_manifest_cspace_slots(&mut manifest, &[]);
     manifest
         .push_segment(Segment {
             virt_addr: CODE_VA,
@@ -4438,12 +4624,10 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
     *manifest = ManifestBuf::new(
         pid(1),
         Epoch::INITIAL,
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
         CODE_VA,
     );
+    set_manifest_cspace_slots(&mut manifest, &[]);
     manifest.load_bias = 0x0010_0000;
     manifest
         .push_segment(Segment {
@@ -4486,7 +4670,6 @@ fn x86_v06_m1_text_reloc_wx_and_pt_tls_rejection() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let pm = {
             let mut services = ConstructServices {
@@ -4625,6 +4808,29 @@ fn x86_v06_m1_domain_policy_berth_ceiling_and_lease_auto_revoke() {
                 )
                 .unwrap();
             fill_native_manifest(&mut manifest, p, Epoch::INITIAL, CODE_VA, nop_img.len() as u64, &[BUF_VA]);
+            let kind_a = if rights_a == EpRights::Send {
+                ExpectedCapKind::EndpointSend
+            } else {
+                ExpectedCapKind::EndpointRecv
+            };
+            let kind_b = if rights_b == EpRights::Send {
+                ExpectedCapKind::EndpointSend
+            } else {
+                ExpectedCapKind::EndpointRecv
+            };
+            let img_flags = if p == berth_pid {
+                SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET
+            } else {
+                SLOT_FLAG_OPTIONAL
+            };
+            set_manifest_cspace_slots(
+                &mut manifest,
+                &[
+                    CSpaceSlotSpec::new(1, kind_a, 0, 0),
+                    CSpaceSlotSpec::new(2, kind_b, 0, 0),
+                    CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, img_flags),
+                ],
+            );
             let muts = [
                 SlotMutation {
                     target_slot: CapSlot(1),
@@ -4650,9 +4856,6 @@ fn x86_v06_m1_domain_policy_berth_ceiling_and_lease_auto_revoke() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                    pages: NonZeroU8::new(4).unwrap(),
-                },
             };
             st.coord
                 .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| resolved.resolve(s, r))
@@ -5045,6 +5248,39 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
                 )
                 .unwrap();
             fill_native_manifest(&mut manifest, p, Epoch::INITIAL, CODE_VA, nop_img.len() as u64, &[BUF_VA]);
+            if extra_muts {
+                set_manifest_cspace_slots(
+                    &mut manifest,
+                    &[
+                        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                        CSpaceSlotSpec::new(
+                            2,
+                            ExpectedCapKind::SupervisorCore,
+                            CapClass::SENTINEL_CORE.bits(),
+                            0,
+                        ),
+                    ],
+                );
+            } else {
+                set_manifest_cspace_slots(
+                    &mut manifest,
+                    &[
+                        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                        CSpaceSlotSpec::new(
+                            3,
+                            ExpectedCapKind::DeviceIo,
+                            IoClass::MMIO.union(IoClass::DMA).bits(),
+                            SLOT_FLAG_OPTIONAL,
+                        ),
+                        CSpaceSlotSpec::new(
+                            4,
+                            ExpectedCapKind::TraceSession,
+                            TraceClass::ALL.bits(),
+                            SLOT_FLAG_OPTIONAL,
+                        ),
+                    ],
+                );
+            }
             let muts_core = [
                 SlotMutation {
                     target_slot: CapSlot(1),
@@ -5084,9 +5320,6 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                    pages: NonZeroU8::new(4).unwrap(),
-                },
             };
             st.coord
                 .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| resolved.resolve(s, r))
@@ -5443,6 +5676,20 @@ fn x86_v06_m1_domain_frame_budget_and_rollback_atomic_construct() {
             )
             .unwrap();
         fill_native_manifest(&mut manifest, core_pid, Epoch::INITIAL, CODE_VA, 2, &[WIRE_VA]);
+        set_manifest_cspace_slots(
+            &mut manifest,
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                CSpaceSlotSpec::new(
+                    2,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, 0),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointRecv, 0, 0),
+            ],
+        );
         let core_muts = [
             SlotMutation {
                 target_slot: CapSlot(1),
@@ -5495,9 +5742,6 @@ fn x86_v06_m1_domain_frame_budget_and_rollback_atomic_construct() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                pages: NonZeroU8::new(4).unwrap(),
-            },
         };
         st.coord
             .construct_process(&req_core, None, (&mut mapper, phys_alloc), |s, r| resolved_core.resolve(s, r))
@@ -5730,6 +5974,18 @@ fn x86_v06_m1_epoch_64bit_wraparound() {
     let w_dom_h = ensure_domain(&mut wcoord, w_dom, DomainPolicy::SENTINEL_CORE_ROOT);
     let w_img: [u8; 4] = [0x90, 0x90, 0x0F, 0x0B];
     fill_native_manifest(&mut wmanifest, w_pid, boundary_m1, CODE_VA, w_img.len() as u64, &[]);
+    set_manifest_cspace_slots(
+        &mut wmanifest,
+        &[
+            CSpaceSlotSpec::new(
+                1,
+                ExpectedCapKind::SupervisorCore,
+                CapClass::SENTINEL_CORE.bits(),
+                0,
+            ),
+            CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+    );
     let measured = MeasuredCoreImage::measure(
         &w_img,
         &wmanifest,
@@ -5872,21 +6128,19 @@ fn x86_v06_m1_3layer_adversarial_elf_rejection() {
             b[o + 40..o + 48].copy_from_slice(&msz.to_le_bytes());
             b[o + 48..o + 56].copy_from_slice(&align.to_le_bytes());
         };
+        let n = 0x200;
+        let notes_len = write_halos_v2_notes(
+            buf,
+            n,
+            ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH),
+            &[CSpaceSlotSpec::SELF_HEAP],
+        );
         write_phdr(buf, 0, 1, 5, 0x1000, CODE_VA, 16, 4096, 0x1000);
         write_phdr(buf, 1, 1, second_flags, 0x1000, DATA_VA, 16, 4096, 0x1000);
-        write_phdr(buf, 2, 4, 4, 0x200, 0, 32, 32, 4);
+        write_phdr(buf, 2, 4, 4, n as u64, 0, notes_len as u64, notes_len as u64, 4);
         if add_pt_tls {
             write_phdr(buf, 3, 7, 4, 0x1000, DATA_VA, 16, 32, 16);
         }
-
-        let n = 0x200;
-        buf[n..n + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
-        buf[n + 4..n + 8].copy_from_slice(&12u32.to_le_bytes());
-        buf[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI.to_le_bytes());
-        buf[n + 12..n + 18].copy_from_slice(HALOS_NOTE_NAME);
-        buf[n + 20..n + 24].copy_from_slice(&HALOS_NOTE_ABI_TAG_NATIVE.to_le_bytes());
-        buf[n + 24..n + 28].copy_from_slice(&64u32.to_le_bytes());
-        buf[n + 28..n + 32].copy_from_slice(&0u32.to_le_bytes());
         buf[0x1000] = 0xC3;
 
         if let Some(target_va) = rela_target_va {
@@ -5980,6 +6234,19 @@ fn x86_v06_m1_3layer_adversarial_elf_rejection() {
             )
             .unwrap();
         fill_native_manifest(&mut manifest, core_p, Epoch::INITIAL, CODE_VA, 16, &[ADV_WIRE_VA]);
+        set_manifest_cspace_slots(
+            &mut manifest,
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                CSpaceSlotSpec::new(
+                    2,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, 0),
+            ],
+        );
         let cmuts = [
             SlotMutation {
                 target_slot: CapSlot(1),
@@ -6017,9 +6284,6 @@ fn x86_v06_m1_3layer_adversarial_elf_rejection() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                pages: NonZeroU8::new(4).unwrap(),
-            },
         };
         st.coord
             .construct_process(&req_c, None, (&mut mapper, phys_alloc), |s, r| res_c.resolve(s, r))
@@ -6245,6 +6509,23 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
             )
             .unwrap();
         fill_native_manifest(&mut manifest, c_pid, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
+        set_manifest_cspace_slots(
+            &mut manifest,
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, 0),
+                CSpaceSlotSpec::new(
+                    4,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::DeviceIo, IoClass::MMIO.bits(), 0),
+                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointRecv, 0, 0),
+            ],
+        );
         let core_muts = [
             SlotMutation {
                 target_slot: CapSlot(1),
@@ -6311,9 +6592,6 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                pages: NonZeroU8::new(4).unwrap(),
-            },
         };
         st.coord
             .construct_process(&req_core, None, (&mut mapper, phys_alloc), |s, r| res_core.resolve(s, r))
@@ -6341,6 +6619,19 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
                 )
                 .unwrap();
             fill_native_manifest(&mut manifest, bp, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
+            set_manifest_cspace_slots(
+                &mut manifest,
+                &[
+                    CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(
+                        3,
+                        ExpectedCapKind::ImageRead,
+                        0,
+                        SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET,
+                    ),
+                ],
+            );
             let bmuts = [
                 SlotMutation {
                     target_slot: CapSlot(1),
@@ -6372,9 +6663,6 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-                    pages: NonZeroU8::new(4).unwrap(),
-                },
             };
             st.coord
                 .construct_process(&req_b, None, (&mut mapper, phys_alloc), |s, r| res_b.resolve(s, r))
@@ -6654,7 +6942,7 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
                     phys_alloc,
                 )
                 .unwrap();
-            *manifest = ManifestBuf::new(p, Epoch::INITIAL, ProgramAbi::SystemVAmd64, CODE_VA);
+            *manifest = ManifestBuf::new(p, Epoch::INITIAL, ProgramAbi::systemv_amd64(16), CODE_VA);
             manifest.stack.size = 64 * 1024;
             manifest
                 .push_segment(Segment {
@@ -6729,7 +7017,6 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
             };
             st.coord
                 .construct_process(&req, None, (mapper, phys_alloc), |s, r| resolved.resolve(s, r))
@@ -6882,10 +7169,10 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
             let st = KERNEL_STATE.lock();
             let pm = st.coord.runtime().proc_mem(sender_pid, Epoch::INITIAL).unwrap();
             read_virt_bytes(&io_mapper, &pm.space.root, DMA_INFO_VA, &mut dma_bytes).unwrap();
-            let ExecModel::Stackful { stack } = pm.exec else {
+            let ExecState::Stackful { stack_region, .. } = pm.exec else {
                 panic!("expected stackful process");
             };
-            let stack_reg = pm.region(stack).expect("stack region present");
+            let stack_reg = pm.region(stack_region).expect("stack region present");
             (stack_reg.pages.start.as_usize() - FRAME_SIZE) as u64
         };
         let dma_va = halos_abi::DmaGrantInfo::decode_exact(&dma_bytes).unwrap().user_va;
@@ -7065,7 +7352,7 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
 #[test_case]
 fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
     use crate::arch::tlb;
-    use halos_abi::privileged::{ConstructAddressSpaceCmd, RuneMode};
+    use halos_abi::privileged::ConstructAddressSpaceCmd;
 
     serial_print!("x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal... ");
 
@@ -7284,7 +7571,7 @@ fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
             cmd.mutation_count = 0;
             cmd.rehydrate_frame = None;
             fill_native_manifest(&mut cmd.manifest, vpid, Epoch::INITIAL, CODE_VA, 4, &[]);
-            cmd.manifest.abi = ProgramAbi::HalosRune(RuneMode::Stackful);
+            cmd.manifest.abi = ProgramAbi::halos_rune_stackful(2);
             cmd.manifest.stack.size = 8 * 1024;
             let construct_va = SUP_WIRE_VA + wire_off as u64;
             let construct_len = cmd
@@ -7389,7 +7676,7 @@ fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
                     phys_alloc,
                 )
                 .unwrap();
-            *manifest = ManifestBuf::new(p, Epoch::INITIAL, ProgramAbi::SystemVAmd64, CODE_VA);
+            *manifest = ManifestBuf::new(p, Epoch::INITIAL, ProgramAbi::systemv_amd64(4), CODE_VA);
             manifest.stack.size = 16 * 1024;
             manifest
                 .push_segment(Segment {
@@ -7458,7 +7745,6 @@ fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
             };
             st.coord
                 .construct_process(&req, None, (mapper, phys_alloc), |s, r| resolved.resolve(s, r))
@@ -7566,7 +7852,9 @@ fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
                 sup_asm.len as u64,
                 &[SUP_WIRE_VA],
             );
-            manifest.abi = ProgramAbi::SystemVAmd64;
+            manifest.abi = ProgramAbi::systemv_amd64(4);
+            manifest.cspace_slot_count = 0;
+            manifest.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
             manifest.stack.size = 16 * 1024;
             let sup_muts = [
                 SlotMutation {
@@ -7611,7 +7899,6 @@ fn x86_v06_m2_smp_4core_concurrent_ring3_ipc_and_steal() {
                 synth_va_limit: USER_SPACE_VA_LIMIT,
                 core: 0,
                 rehydrated_from_epoch: None,
-                stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
             };
             st.coord
                 .construct_process(&sup_req, None, (&mut mapper, phys_alloc), |s, r| {
@@ -7886,7 +8173,7 @@ fn x86_v06_m2_endpoint_recv_capacity_exceeded_and_create_endpoint_quota() {
                 phys_alloc,
             )
             .unwrap();
-        *manifest = ManifestBuf::new(worker_pid, Epoch::INITIAL, ProgramAbi::SystemVAmd64, CODE_VA);
+        *manifest = ManifestBuf::new(worker_pid, Epoch::INITIAL, ProgramAbi::systemv_amd64(4), CODE_VA);
         manifest.stack.size = 16 * 1024;
         manifest
             .push_segment(Segment {
@@ -7937,7 +8224,6 @@ fn x86_v06_m2_endpoint_recv_capacity_exceeded_and_create_endpoint_quota() {
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         st.coord
             .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
@@ -8065,4 +8351,1295 @@ fn x86_v06_m2_ring3_trap_flag_debug_exception_containment() {
     reset_kernel_state_for_test(phys_alloc);
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!("[ok] (Ring-3 pushfq/TF=1/popfq -> #DB isolated cleanly, 0 #NP/#DF, 0 leaks)");
+}
+
+// ============================================================================
+// HALOS v0.6.0 Milestone v0.6-M3 Mandatory Bare-Metal Hardware Exit Gates
+// ============================================================================
+
+/// Helper: spawn a `HalosNative` + `Stackless` process inside `KERNEL_STATE` with
+/// Option B `CorePollStack` (`0` per-process stack frames, `PML4[255] == 0` at rest)
+/// and `CSpaceLayout = [SELF_HEAP, CapSlot(1) = EndpointSendRecv]`.
+#[inline(never)]
+fn spawn_m3_stackless_actor(
+    st: &mut crate::kernel::scheduler::GlobalKernelState,
+    mapper: &mut X86PageMapper,
+    phys_alloc: &'static FrameAllocator,
+    manifest: &mut ManifestBuf,
+    spec: (ProcessId, Epoch, DomainId, EndpointId, ResourceBudget, u64),
+    image: &[u8],
+    enqueue_core: Option<usize>,
+) -> (u64, u64, u64) {
+    let (p, epoch, dom_id, ep_id, budget, synth_base) = spec;
+    let dom_h = ensure_domain(&mut st.coord, dom_id, DomainPolicy::SENTINEL_CORE_ROOT);
+    if st.coord.runtime().endpoints().get(ep_id).is_none() {
+        st.coord.create_endpoint(ep_id, dom_h, epoch).unwrap();
+    }
+    st.coord
+        .create_process_shell(
+            CreateProcessShellSpec {
+                pid: p,
+                epoch,
+                domain: dom_h,
+                priority: Priority::DEFAULT,
+                caller: None,
+                initial_mutations: &[],
+            },
+            |_, _| Err(CapError::InvalidGrantSpec),
+            mapper,
+            phys_alloc,
+        )
+        .unwrap();
+    fill_native_manifest(manifest, p, epoch, CODE_VA, image.len() as u64, &[]);
+    set_manifest_cspace_slots(
+        manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
+    let muts = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: ep_id,
+            rights: EpRights::SendRecv,
+        }),
+    }];
+    let resolved =
+        ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts).unwrap();
+    let req = ConstructRequest {
+        pid: p,
+        epoch,
+        target_domain: dom_h,
+        grant_domain: dom_h,
+        manifest,
+        budget,
+        image_bytes: image,
+        install_mutations: &muts,
+        allow_systemv_amd64: false,
+        synth_va_base: synth_base as usize,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    let exec = st
+        .coord
+        .construct_process(&req, None, (mapper, phys_alloc), |s, r| {
+            resolved.resolve(s, r)
+        })
+        .unwrap();
+    let ExecState::Stackless(meta) = exec else {
+        panic!("expected ExecState::Stackless");
+    };
+    let pm = st.coord.runtime().proc_mem(p, epoch).unwrap();
+    // Option B invariant: 0 per-process stack regions and PML4[255] == 0 at rest!
+    assert!(
+        !pm.regions_iter()
+            .any(|r| r.attrs.contains(halos_abi::RegionAttrs::STACK)),
+        "Option B stackless process MUST allocate 0 per-process stack regions"
+    );
+    assert!(
+        !is_pml4_entry_present(pm.space.root.pml4_phys(), CORE_POLL_STACK_PML4_IDX),
+        "PML4[255] MUST be 0 at rest"
+    );
+    let cr3_phys = pm.space.root.pml4_phys();
+    let heap_start = pm.heap_range.start.as_usize() as u64;
+    let frame_va = meta.frame_va.as_usize() as u64;
+    st.coord
+        .activate_process(p, epoch, ep_id, Priority::DEFAULT)
+        .unwrap();
+    if let Some(target_core) = enqueue_core {
+        let mut rq = percpu::by_id(target_core).local_runq.lock();
+        rq.enqueue_with_epoch(p.slot_index(), epoch, Priority::DEFAULT)
+            .unwrap();
+        st.coord
+            .runtime_mut()
+            .set_enqueued_core(p.slot_index(), Some(target_core as u8));
+    }
+    (cr3_phys, heap_start, frame_va)
+}
+
+#[test_case]
+fn x86_v06_m3_core_poll_stack_cross_domain_zero_scrub_4core() {
+    use crate::arch::tlb;
+
+    serial_print!("x86_v06_m3_core_poll_stack_cross_domain_zero_scrub_4core... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    static M3_T1_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static M3_T1_ASM_A: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    static M3_T1_ASM_B: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    static M3_T1_ASM_C: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    static M3_T1_ASM_SMP: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+
+    let (pid_a, pid_b, pid_c) = (pid(21), pid(22), pid(23));
+    let (dom_a, dom_b, dom_c) = (dom(1101), dom(1102), dom(1103));
+    let (ep_a, ep_b, ep_c) = (ep(1101), ep(1102), ep(1103));
+
+    const START_RECORD_SIZE_ALIGNED: u64 = core::mem::size_of::<halos_abi::StartRecord>() as u64;
+    const HEAP_A: u64 = 0x4000_0000;
+    const HEAP_B: u64 = 0x4010_0000;
+    const HEAP_C: u64 = 0x4020_0000;
+
+    // ── Actor A (Domain A): verify fresh `_halos_poll_entry` registers, dirty ALL 4 pages
+    //    of `CorePollStack`, test stack-local EndpointSend + NonBlocking EndpointRecv,
+    //    verify Blocking EndpointRecv on CorePollStack -> InvalidArgument, then PollPark!
+    let mut asm_a = M3_T1_ASM_A.lock();
+    asm_a.reset();
+    asm_a.emit_assert_fresh_poll_regs(
+        (CORE_POLL_STACK_TOP_VA - 8) as u64,
+        HEAP_A,
+        HEAP_A + START_RECORD_SIZE_ALIGNED,
+        PollKind::Initial.pack_rdx(0),
+        0,
+    );
+    // Dirty ALL 4 pages (16,384 bytes = 2048 qwords) of CorePollStack with non-zero canary!
+    asm_a.emit_fill_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+        0xA5A5_5A5A_DEAD_BEEF,
+    );
+    // Stack-local EndpointSend (64 B from CorePollStack page 0) -> Ok(64).
+    asm_a.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointSend as u64,
+        args: [1, (CORE_POLL_STACK_VA + 0x100) as u64, 64, 0x3301, 0, 0],
+        expect_rax: 64,
+        expect_rdx: SyscallStatus::Ok as u64,
+    });
+    // Stack-local EndpointRecv(NonBlocking) into CorePollStack page 0 -> Ok(64).
+    asm_a.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointRecv as u64,
+        args: [
+            1,
+            (CORE_POLL_STACK_VA + 0x200) as u64,
+            64,
+            RecvMode::NonBlocking as u64,
+            (CORE_POLL_STACK_VA + 0x300) as u64,
+            0,
+        ],
+        expect_rax: 64,
+        expect_rdx: SyscallStatus::Ok as u64,
+    });
+    // Verify received stack-local payload matches canary written above!
+    asm_a.emit_check_mem_u64((CORE_POLL_STACK_VA + 0x200) as u64, 0xA5A5_5A5A_DEAD_BEEF);
+    // Blocking EndpointRecv onto CorePollStack MUST fail with InvalidArgument!
+    asm_a.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointRecv as u64,
+        args: [
+            1,
+            (CORE_POLL_STACK_VA + 0x200) as u64,
+            64,
+            RecvMode::Blocking as u64,
+            (CORE_POLL_STACK_VA + 0x300) as u64,
+            0,
+        ],
+        expect_rax: 0,
+        expect_rdx: SyscallStatus::InvalidArgument as u64,
+    });
+    // Park atomically into QuiescentAwait (next_state=3, wait_ep_mask=1<<1, arena_bump_off=64).
+    asm_a.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::PollPark as u64,
+        args: [3, 1u64 << 1, 64, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    asm_a.emit_ud2();
+
+    // ── Actor B (Domain B): runs on the SAME core 0 with ZERO stack touches before scanning
+    //    ALL 16,384 bytes (2048 qwords) of CorePollStack — traps via #GP if ANY bit != 0!
+    let mut asm_b = M3_T1_ASM_B.lock();
+    asm_b.reset();
+    asm_b.emit_assert_zero_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+    );
+    asm_b.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::PollPark as u64,
+        args: [1, 1u64 << 1, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    asm_b.emit_ud2();
+
+    // ── Actor C (Domain C — QA-020 rule 2a adversarial PHYS_MAP_BASE dirty-bit test):
+    //    NEVER reads/writes CorePollStack page 0 from Ring 3 (so HW PTE.D stays 0!),
+    //    calls NonBlocking EndpointRecv directly into CORE_POLL_STACK_VA (Ring 0 writes
+    //    via PHYS_MAP_BASE!), then immediately PollParks!
+    let mut asm_c = M3_T1_ASM_C.lock();
+    asm_c.reset();
+    asm_c.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointRecv as u64,
+        args: [
+            1,
+            CORE_POLL_STACK_VA as u64,
+            64,
+            RecvMode::NonBlocking as u64,
+            (CORE_POLL_STACK_VA + 0x100) as u64,
+            0,
+        ],
+        expect_rax: 64,
+        expect_rdx: SyscallStatus::Ok as u64,
+    });
+    asm_c.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::PollPark as u64,
+        args: [1, 1u64 << 1, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    asm_c.emit_ud2();
+
+    let mut manifest = M3_T1_MANIFEST.lock();
+    let (cr3_a, cr3_b, cr3_c) = {
+        let mut st = KERNEL_STATE.lock();
+        st.single_core_only = true;
+        let (ca, ha, fa) = spawn_m3_stackless_actor(
+            &mut st,
+            &mut mapper,
+            phys_alloc,
+            &mut manifest,
+            (pid_a, Epoch::INITIAL, dom_a, ep_a, DEFAULT_BUDGET, HEAP_A),
+            asm_a.as_slice(),
+            Some(0),
+        );
+        assert_eq!((ha, fa), (HEAP_A, HEAP_A + START_RECORD_SIZE_ALIGNED));
+
+        let (cb, _, _) = spawn_m3_stackless_actor(
+            &mut st,
+            &mut mapper,
+            phys_alloc,
+            &mut manifest,
+            (pid_b, Epoch::INITIAL, dom_b, ep_b, DEFAULT_BUDGET, HEAP_B),
+            asm_b.as_slice(),
+            None,
+        );
+        let (cc, _, _) = spawn_m3_stackless_actor(
+            &mut st,
+            &mut mapper,
+            phys_alloc,
+            &mut manifest,
+            (pid_c, Epoch::INITIAL, dom_c, ep_c, DEFAULT_BUDGET, HEAP_C),
+            asm_c.as_slice(),
+            None,
+        );
+        // Suspend B & C until A finishes on core 0.
+        st.coord.runtime_mut().suspend_process(pid_b, Epoch::INITIAL).unwrap();
+        st.coord.runtime_mut().suspend_process(pid_c, Epoch::INITIAL).unwrap();
+        (ca, cb, cc)
+    };
+
+    // Part A: Run Domain A on core 0 -> dirties all 4 CorePollStack pages -> PollPark (0 IPIs!).
+    let ipis_before_poll = tlb::shootdown_ipi_count();
+    let stats_a = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(stats_a.faults_handled, 0, "Actor A must pass fresh-reg check, CorePollStack IPC, and PollPark");
+    assert_eq!(
+        tlb::shootdown_ipi_count(),
+        ipis_before_poll,
+        "Option B CorePollStack PollPark MUST fire 0 remote TLB shootdown IPIs"
+    );
+    assert!(
+        !is_pml4_entry_present(cr3_a, CORE_POLL_STACK_PML4_IDX),
+        "PML4[255] MUST be cleared to 0 after PollPark"
+    );
+
+    // Part B: Run Domain B on SAME core 0 -> scans all 16,384 bytes -> 100% 0x00!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord.activate_process(pid_b, Epoch::INITIAL, ep_b, Priority::DEFAULT).unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, pid_b.slot_index(), Epoch::INITIAL, Priority::DEFAULT);
+    }
+    let stats_b = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(
+        stats_b.faults_handled, 0,
+        "Domain B MUST observe 100% zeroed 16 KiB CorePollStack after Domain A PollPark"
+    );
+    assert!(!is_pml4_entry_present(cr3_b, CORE_POLL_STACK_PML4_IDX));
+
+    // Part C (QA-020 rule 2a): Queue a 64-byte non-zero secret onto ep_c, run Actor C
+    // (which NEVER touches page 0 from Ring 3 — only Ring 0 writes via PHYS_MAP_BASE!),
+    // then verify core 0's `stack_frames[0]` is 100% zeroed AND Domain B re-scans 100% 0x00!
+    {
+        let mut st = KERNEL_STATE.lock();
+        let mut reclaimer = TestNoopReclaimer;
+        let secret = [0xEEu8; 64];
+        st.coord.activate_process(pid_c, Epoch::INITIAL, ep_c, Priority::DEFAULT).unwrap();
+        assert!(
+            st.coord
+                .dispatch_slot_on_core(pid_c.slot_index(), Epoch::INITIAL, 0, 0)
+                .is_some()
+        );
+        st.coord
+            .runtime_mut()
+            .send_message(
+                pid_c,
+                Epoch::INITIAL,
+                halos_ipc::SendRequest {
+                    slot: CapSlot(1),
+                    tag: 0x5EC0,
+                    payload: &secret,
+                    cap_transfer: None,
+                },
+                &mut reclaimer,
+            )
+            .unwrap();
+        let (slot_idx, ep_r, prio) = st
+            .coord
+            .runtime_mut()
+            .yield_running_smp(pid_c, Epoch::INITIAL)
+            .unwrap()
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, slot_idx, ep_r, prio);
+    }
+    let stats_c = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(stats_c.faults_handled, 0, "Actor C PHYS_MAP_BASE recv + PollPark must succeed");
+    assert!(!is_pml4_entry_present(cr3_c, CORE_POLL_STACK_PML4_IDX));
+
+    // Direct physical check of core 0's 4 CorePollStack frames via PHYS_MAP_BASE: 0 non-zero bytes!
+    let cps0 = percpu::by_id(0).core_poll_stack();
+    for &frame_id in &cps0.stack_frames {
+        let mut page_buf = [0u8; 64];
+        let phys = frame_id.0 * (FRAME_SIZE as u64);
+        for off in (0..FRAME_SIZE).step_by(64) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::arch::paging::phys_to_virt(phys + off as u64) as usize as *const u8,
+                    page_buf.as_mut_ptr(),
+                    64,
+                );
+            }
+            assert!(
+                page_buf.iter().all(|&b| b == 0),
+                "QA-020: PHYS_MAP_BASE-written CorePollStack page MUST be 100% zeroed after PollPark"
+            );
+        }
+    }
+
+    // Wake Domain B on core 0 one more time to re-verify 100% zeroed CorePollStack from Ring 3!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .runtime_mut()
+            .suspend_process(pid_b, Epoch::INITIAL)
+            .unwrap();
+        st.coord
+            .activate_process(pid_b, Epoch::INITIAL, ep_b, Priority::DEFAULT)
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, pid_b.slot_index(), Epoch::INITIAL, Priority::DEFAULT);
+    }
+    let stats_b2 = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(
+        stats_b2.faults_handled, 0,
+        "Domain B MUST observe 100% zeroed CorePollStack after Actor C PHYS_MAP_BASE write"
+    );
+
+    // Part D: Multi-core SMP Option B CorePollStack stress across ALL online CPUs (4-core KVM & 2-core TCG)!
+    // Each of 8 stackless actors (across 4 domains) verifies its CorePollStack starts 100% zeroed,
+    // dirties all 4 pages, self-wakes via POLL_PARK_SELF_WAKE_MASK twice (3 polls total), then ProcessExits.
+    reset_kernel_state_for_test(phys_alloc);
+    let mut asm_smp = M3_T1_ASM_SMP.lock();
+    asm_smp.reset();
+    // Save RDX (packed poll_kind | resume_state) in r14 before zero scan clobbers rax/rcx/r11.
+    asm_smp.emit(&[0x49, 0x89, 0xD6]); // mov r14, rdx
+    // Verify entire 16 KiB CorePollStack is strictly 0x00 on EVERY fresh poll entry!
+    asm_smp.emit_assert_zero_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+    );
+    // Dirty all 4 CorePollStack pages!
+    asm_smp.emit_fill_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+        0x55AA_33CC_1122_3344,
+    );
+    // Check low 32 bits of r14 (`resume_state`): if == 2 -> ProcessExit(0); else PollPark(state+1, SELF_WAKE).
+    asm_smp.emit(&[0x45, 0x89, 0xF0]); // mov r8d, r14d (zero-extends low 32 bits -> resume_state)
+    asm_smp.emit(&[0x41, 0x83, 0xF8, 0x02]); // cmp r8d, 2
+    let je_exit_pos = asm_smp.len;
+    asm_smp.emit(&[0x74, 0x00]); // je .Lexit (patched below)
+    // PollPark(next_state = r8d + 1, wait_ep_mask = POLL_PARK_SELF_WAKE_MASK, arena_bump_off = 0)
+    asm_smp.emit(&[0x45, 0x8D, 0x78, 0x01]); // lea r15d, [r8 + 1]
+    asm_smp.mov_imm64(0x48, 0xB8, OpSelector::PollPark as u64); // movabs rax, PollPark
+    asm_smp.emit(&[0x4C, 0x89, 0xFF]); // mov rdi, r15 (next_state)
+    asm_smp.mov_imm64(0x48, 0xBE, POLL_PARK_SELF_WAKE_MASK); // movabs rsi, SELF_WAKE
+    asm_smp.emit(&[0x31, 0xD2]); // xor edx, edx (arena_bump_off = 0)
+    asm_smp.emit(&[0x45, 0x31, 0xD2]); // xor r10d, r10d
+    asm_smp.emit(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+    asm_smp.emit(&[0x45, 0x31, 0xC9]); // xor r9d, r9d
+    asm_smp.emit(&[0x0F, 0x05, 0x0F, 0x0B]); // syscall; ud2
+    let exit_label = asm_smp.len;
+    asm_smp.buf[je_exit_pos + 1] = (exit_label - (je_exit_pos + 2)) as u8;
+    // .Lexit: ProcessExit(0)
+    asm_smp.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::ProcessExit as u64,
+        args: [0; 6],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    asm_smp.emit_ud2();
+
+    let online = crate::arch::smp::online_cpu_count().clamp(1, 4);
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.single_core_only = false;
+        for i in 0..8usize {
+            let p = pid(30 + i as u64);
+            let d = dom(1200 + (i % 4) as u64);
+            let e = ep(1200 + i as u64);
+            let _ = spawn_m3_stackless_actor(
+                &mut st,
+                &mut mapper,
+                phys_alloc,
+                &mut manifest,
+                (p, Epoch::INITIAL, d, e, DEFAULT_BUDGET, HEAP_A + (i as u64) * 0x10_0000),
+                asm_smp.as_slice(),
+                Some(i % online),
+            );
+        }
+    }
+    let smp_stats = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(
+        smp_stats.faults_handled, 0,
+        "all 8 SMP stackless actors must observe 0x00 CorePollStack across all 24 cross-domain polls"
+    );
+    assert_eq!(smp_stats.slices, 24, "8 actors x 3 polls each = 24 stackless slices");
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (0 per-proc stack frames, PML4[255]==0 at rest, 0 IPIs, PTE.D + PHYS_MAP_BASE dirty scrub 16KiB==0, 4-core SMP 24/24 polls, 0 leaks)"
+    );
+}
+
+#[test_case]
+fn x86_v06_m3_stackless_lapic_poll_timeout_watchdog() {
+    serial_print!("x86_v06_m3_stackless_lapic_poll_timeout_watchdog... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    static M3_T2_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static M3_T2_RUNAWAY: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    static M3_T2_HEALTHY: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+
+    let (runaway_pid, healthy_pid) = (pid(24), pid(25));
+    let (dom_runaway, dom_healthy) = (dom(1110), dom(1111));
+    let (ep_runaway, ep_healthy) = (ep(1110), ep(1111));
+
+    // Runaway stackless actor: dirties all 4 CorePollStack pages with 0xDD, then hangs in `jmp $`!
+    let mut runaway_asm = M3_T2_RUNAWAY.lock();
+    runaway_asm.reset();
+    runaway_asm.emit_fill_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+        0xDDDD_DDDD_DDDD_DDDD,
+    );
+    let hang_rip = CODE_VA + runaway_asm.len as u64;
+    runaway_asm.emit(&[0xEB, 0xFE]); // jmp $
+
+    // Healthy stackless actor in a different domain: verifies CorePollStack is 100% 0x00, then exits!
+    let mut healthy_asm = M3_T2_HEALTHY.lock();
+    healthy_asm.reset();
+    healthy_asm.emit_assert_zero_qwords(
+        CORE_POLL_STACK_VA as u64,
+        ((CORE_POLL_STACK_PAGES * FRAME_SIZE) / 8) as u32,
+    );
+    healthy_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::ProcessExit as u64,
+        args: [0; 6],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    healthy_asm.emit_ud2();
+
+    // Explicit short poll_quota_tsc (~250 µs, clamped into [50 µs, 5_000 µs]) so both KVM and TCG
+    // terminate the runaway actor quickly and deterministically via LAPIC one-shot 0x20.
+    let short_quota_tsc = u32::try_from(crate::arch::us_to_tsc(250)).unwrap_or(500_000).max(1);
+    let runaway_budget = ResourceBudget {
+        arena_bytes: 4096,
+        stack_bytes: 0,
+        max_regions: 8,
+        poll_quota_tsc: short_quota_tsc,
+    };
+
+    let mut manifest = M3_T2_MANIFEST.lock();
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.single_core_only = true;
+        let _ = spawn_m3_stackless_actor(
+            &mut st,
+            &mut mapper,
+            phys_alloc,
+            &mut manifest,
+            (runaway_pid, Epoch::INITIAL, dom_runaway, ep_runaway, runaway_budget, 0x4000_0000),
+            runaway_asm.as_slice(),
+            Some(0),
+        );
+        let _ = spawn_m3_stackless_actor(
+            &mut st,
+            &mut mapper,
+            phys_alloc,
+            &mut manifest,
+            (healthy_pid, Epoch::INITIAL, dom_healthy, ep_healthy, DEFAULT_BUDGET, 0x4010_0000),
+            healthy_asm.as_slice(),
+            None,
+        );
+        st.coord
+            .runtime_mut()
+            .suspend_process(healthy_pid, Epoch::INITIAL)
+            .unwrap();
+    }
+
+    // timer_quantum = 0 proves stackless LAPIC PollTimeout watchdog fires unconditionally!
+    let stats_to = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(stats_to.faults_handled, 1, "runaway stackless poll MUST fault");
+    let fault = stats_to.last_fault.expect("last_fault populated on PollTimeout");
+    assert!(fault.from_ring3);
+    assert_eq!(fault.notification.pid, runaway_pid);
+    assert_eq!(
+        fault.notification.fault,
+        FaultKind::PollTimeout,
+        "runaway stackless actor MUST fault with FaultKind::PollTimeout (4)"
+    );
+    assert_eq!(fault.notification.instruction_pointer, hang_rip);
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let ev = st.coord.pop_kernel_event().expect("KernelEvent::Fault queued");
+        match ev {
+            KernelEvent::Fault(notif) => {
+                assert_eq!((notif.pid, notif.fault), (runaway_pid, FaultKind::PollTimeout));
+            }
+            other => panic!("expected KernelEvent::Fault(PollTimeout), got {:?}", other),
+        }
+        assert_eq!(
+            st.coord.runtime().processes().get(runaway_pid).unwrap().summary_state(),
+            ProcessState::Faulted
+        );
+    }
+
+    // Verify core 0's CorePollStack has 0 residual 0xDD bytes immediately after PollTimeout!
+    let cps0 = percpu::by_id(0).core_poll_stack();
+    for &frame_id in &cps0.stack_frames {
+        let phys = frame_id.0 * (FRAME_SIZE as u64);
+        let mut buf = [0u8; 64];
+        for off in (0..FRAME_SIZE).step_by(64) {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    crate::arch::paging::phys_to_virt(phys + off as u64) as usize as *const u8,
+                    buf.as_mut_ptr(),
+                    64,
+                );
+            }
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "PollTimeout exit MUST ungraft and zero-scrub all dirty CorePollStack pages"
+            );
+        }
+    }
+
+    // Now run healthy actor on core 0 -> must see 100% 0x00 CorePollStack and exit cleanly!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .activate_process(healthy_pid, Epoch::INITIAL, ep_healthy, Priority::DEFAULT)
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            healthy_pid.slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+    }
+    let stats_ok = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(
+        stats_ok.faults_handled, 0,
+        "healthy actor after PollTimeout MUST see 100% zeroed CorePollStack and exit cleanly"
+    );
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (calibrated LAPIC one-shot PollTimeout(4) @ {:#x} + 16KiB scrub + healthy next poll + 0 leaks)",
+        hang_rip
+    );
+}
+
+#[test_case]
+fn x86_v06_m3_quiescent_capture_rehydrate_and_schema_mismatch() {
+    use halos_abi::privileged::ConstructAddressSpaceCmd;
+
+    serial_print!("x86_v06_m3_quiescent_capture_rehydrate_and_schema_mismatch... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut io_mapper = X86PageMapper::new(phys_alloc, 0);
+
+    static M3_T3_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static M3_T3_CMD: Mutex<ConstructAddressSpaceCmd> = Mutex::new(ConstructAddressSpaceCmd::new(
+        pid(1),
+        Epoch::INITIAL,
+        CapSlot(0),
+        EMPTY_MANIFEST,
+        DEFAULT_BUDGET,
+    ));
+    static M3_T3_WIRE: Mutex<[u8; 4096]> = Mutex::new([0u8; 4096]);
+    static M3_T3_ACTOR: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    static mut M3_T3_BUNDLE: [u8; 2048] = [0u8; 2048];
+
+    const CANARY_0: u64 = 0xCAFE_BABE_1234_5678;
+    const CANARY_1: u64 = 0x9988_7766_5544_3322;
+    const REHYDRATED_MARKER: u64 = 0xFACE_FEED_0000_0001;
+    const SUP_WIRE_VA: u64 = 0x0058_0000;
+    const SUP_CAP_VA: u64 = 0x0059_0000;
+
+    // Build Ring-3 stackless actor handling BOTH `PollKind::Proactive (state=0)` and
+    // `PollKind::Rehydrated (state=42)` in real Ring 3!
+    let mut actor_asm = M3_T3_ACTOR.lock();
+    actor_asm.reset();
+    // Save frame_va (RSI) in r14.
+    actor_asm.emit(&[0x49, 0x89, 0xF6]); // mov r14, rsi
+    // Check if RDX == PollKind::Initial.pack_rdx(0).
+    actor_asm.mov_imm64(0x49, 0xBB, PollKind::Initial.pack_rdx(0));
+    actor_asm.emit(&[0x4C, 0x39, 0xDA]); // cmp rdx, r11
+    let jne_rehyd_pos = actor_asm.len;
+    actor_asm.emit(&[0x0F, 0x85, 0, 0, 0, 0]); // jne .Lrehydrated (patched below)
+    // Proactive branch: write CANARY_0 and CANARY_1 into [frame_va + 0..16], then PollPark(42, 1<<1, 256).
+    actor_asm.mov_imm64(0x48, 0xB8, CANARY_0);
+    actor_asm.emit(&[0x49, 0x89, 0x06]); // mov [r14], rax
+    actor_asm.mov_imm64(0x48, 0xB8, CANARY_1);
+    actor_asm.emit(&[0x49, 0x89, 0x46, 0x08]); // mov [r14 + 8], rax
+    actor_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::PollPark as u64,
+        args: [42, 1u64 << 1, 256, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    actor_asm.emit_ud2();
+
+    // .Lrehydrated: verify RDX == PollKind::Rehydrated.pack_rdx(42), verify both canaries,
+    // write REHYDRATED_MARKER to [frame_va + 16], and PollPark(99, 1<<1, 0)!
+    let rehyd_label = actor_asm.len;
+    let rel32 = (rehyd_label as isize - (jne_rehyd_pos as isize + 6)) as i32;
+    actor_asm.buf[jne_rehyd_pos + 2..jne_rehyd_pos + 6].copy_from_slice(&rel32.to_le_bytes());
+
+    actor_asm.mov_imm64(0x49, 0xBB, PollKind::Rehydrated.pack_rdx(42));
+    actor_asm.emit(&[0x4C, 0x39, 0xDA, 0x74, 0x01, 0xFA]); // cmp rdx, r11; je +1; cli
+    actor_asm.emit(&[0x49, 0x8B, 0x06]); // mov rax, [r14]
+    actor_asm.mov_imm64(0x49, 0xBB, CANARY_0);
+    actor_asm.emit(&[0x4C, 0x39, 0xD8, 0x74, 0x01, 0xFA]); // cmp rax, r11; je +1; cli
+    actor_asm.emit(&[0x49, 0x8B, 0x46, 0x08]); // mov rax, [r14 + 8]
+    actor_asm.mov_imm64(0x49, 0xBB, CANARY_1);
+    actor_asm.emit(&[0x4C, 0x39, 0xD8, 0x74, 0x01, 0xFA]); // cmp rax, r11; je +1; cli
+    actor_asm.mov_imm64(0x48, 0xB8, REHYDRATED_MARKER);
+    actor_asm.emit(&[0x49, 0x89, 0x46, 0x10]); // mov [r14 + 16], rax
+    actor_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::PollPark as u64,
+        args: [99, 1u64 << 1, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: 0,
+    });
+    actor_asm.emit_ud2();
+
+    // Package actor_asm into a BLAKE3-verified BootModuleRegistry so OpSelector::ConstructAddressSpace works.
+    let actor_bytes = actor_asm.as_slice();
+    let data_start = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
+    let total_len = data_start + actor_bytes.len();
+    let bundle_slice: &'static [u8] = unsafe {
+        let b = &mut *core::ptr::addr_of_mut!(M3_T3_BUNDLE);
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 1,
+            total_size: total_len as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let entry = BundleEntry {
+            name: encode_name("actor.elf").unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: data_start as u64,
+            len: actor_bytes.len() as u64,
+            entry_blake3: halos_hash::hash(actor_bytes),
+        };
+        write_header(&mut b[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut b[BUNDLE_HEADER_SIZE..data_start], &entry).unwrap();
+        b[data_start..total_len].copy_from_slice(actor_bytes);
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&b[0..24]);
+        h.update(&b[BUNDLE_HEADER_SIZE..total_len]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut b[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        &b[..total_len]
+    };
+    static M3_T3_REG: StaticTestRegistry = StaticTestRegistry::new();
+    let reg = unsafe { M3_T3_REG.load_static(bundle_slice) };
+    let actor_mod = reg.find_by_name("actor.elf").unwrap();
+
+    let (sup_pid, actor_pid) = (pid(26), pid(27));
+    let domain = dom(1120);
+    let (sup_ep, actor_ep) = (ep(1120), ep(1121));
+
+    let mut manifest = M3_T3_MANIFEST.lock();
+    let mut cmd = M3_T3_CMD.lock();
+    let mut wire = M3_T3_WIRE.lock();
+
+    let dom_h = {
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(reg);
+        st.single_core_only = true;
+        let dh = ensure_domain(&mut st.coord, domain, DomainPolicy::SENTINEL_CORE_ROOT);
+        st.coord.create_endpoint(sup_ep, dh, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(actor_ep, dh, Epoch::INITIAL).unwrap();
+
+        // Construct stackful supervisor (`sup_pid`) with CapSlot(1)=SupervisorCore, CapSlot(2)=ImageRead.
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: sup_pid,
+                    epoch: Epoch::INITIAL,
+                    domain: dh,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            sup_pid,
+            Epoch::INITIAL,
+            CODE_VA,
+            2,
+            &[SUP_WIRE_VA, SUP_CAP_VA],
+            &[
+                CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0),
+            ],
+        );
+        let sup_muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                    target_domain: domain,
+                    rights: CapClass::SENTINEL_CORE,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintImageRead {
+                    module_id: actor_mod.module_id,
+                }),
+            },
+        ];
+        let res_sup =
+            ResolvedGrantTable::prepare(st.coord.runtime(), Some(reg), dh, dh, None, &sup_muts)
+                .unwrap();
+        let sup_req = ConstructRequest {
+            pid: sup_pid,
+            epoch: Epoch::INITIAL,
+            target_domain: dh,
+            grant_domain: dh,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &[0x90, 0xC3],
+            install_mutations: &sup_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&sup_req, None, (&mut mapper, phys_alloc), |s, r| {
+                res_sup.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(sup_pid, Epoch::INITIAL, sup_ep, Priority::DEFAULT)
+            .unwrap();
+
+        // Reserve actor_pid epoch 1 shell.
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: actor_pid,
+                    epoch: Epoch::INITIAL,
+                    domain: dh,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        dh
+    };
+
+    let free_after_shell = phys_alloc.free_frame_count();
+
+    // ── 1. CSpaceLayout enforcement: missing schema & mismatched slot kind -> SchemaMismatch!
+    cmd.pid = actor_pid;
+    cmd.epoch = Epoch::INITIAL;
+    cmd.source_image_slot = CapSlot(2);
+    cmd.synth_va_base = 0x4000_0000;
+    cmd.budget = DEFAULT_BUDGET;
+    cmd.mutation_count = 0;
+    cmd.rehydrate_frame = None;
+    fill_native_manifest(
+        &mut cmd.manifest,
+        actor_pid,
+        Epoch::INITIAL,
+        CODE_VA,
+        actor_bytes.len() as u64,
+        &[],
+    );
+    // (1a) Empty CSpaceLayout on HalosNative -> SchemaMismatch!
+    cmd.manifest.cspace_slot_count = 0;
+    cmd.manifest.cspace_layout.fill(CSpaceSlotSpec::EMPTY);
+    let len_empty = cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_WIRE_VA, &wire[..len_empty]).unwrap();
+    }
+    let mut f_empty = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, SUP_WIRE_VA, len_empty as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_empty);
+    assert_eq!(
+        f_empty.ret_status,
+        SyscallStatus::SchemaMismatch as u64,
+        "HalosNative without CSpaceLayout MUST return SchemaMismatch"
+    );
+    assert_eq!(phys_alloc.free_frame_count(), free_after_shell);
+
+    // (1b) CSpaceLayout declares slot 1 as EndpointSend while mutation installs EndpointRecv -> SchemaMismatch!
+    set_manifest_cspace_slots(
+        &mut cmd.manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSend, 0, 0)],
+    );
+    cmd.mutation_count = 0;
+    cmd.push_mutation(SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: actor_ep,
+            rights: EpRights::Recv,
+        }),
+    })
+    .unwrap();
+    let len_bad_slot = cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_WIRE_VA, &wire[..len_bad_slot])
+            .unwrap();
+    }
+    let mut f_bad_slot = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, SUP_WIRE_VA, len_bad_slot as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_bad_slot);
+    assert_eq!(
+        f_bad_slot.ret_status,
+        SyscallStatus::SchemaMismatch as u64,
+        "mismatched slot kind against CSpaceLayout MUST return SchemaMismatch"
+    );
+    assert_eq!(phys_alloc.free_frame_count(), free_after_shell);
+
+    // ── 2. Valid ConstructAddressSpace for actor_pid epoch 1 -> Ok!
+    set_manifest_cspace_slots(
+        &mut cmd.manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
+    cmd.mutation_count = 0;
+    cmd.push_mutation(SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: actor_ep,
+            rights: EpRights::SendRecv,
+        }),
+    })
+    .unwrap();
+    let len_ok1 = cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_WIRE_VA, &wire[..len_ok1]).unwrap();
+    }
+    let mut f_ok1 = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, SUP_WIRE_VA, len_ok1 as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_ok1);
+    assert_eq!(f_ok1.ret_status, SyscallStatus::Ok as u64);
+
+    // ── 3. CaptureFrame QuiescentAwait-only enforcement:
+    //    Constructed -> InvalidState, Runnable -> InvalidState, Suspended -> InvalidState, Running -> InvalidState!
+    let mut f_cap_constructed = make_frame(
+        OpSelector::CaptureFrame,
+        [1, actor_pid.get(), Epoch::INITIAL.get(), SUP_CAP_VA, 256, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_cap_constructed);
+    assert_eq!(f_cap_constructed.ret_status, SyscallStatus::InvalidState as u64);
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .activate_process(actor_pid, Epoch::INITIAL, actor_ep, Priority::DEFAULT)
+            .unwrap();
+    }
+    let mut f_cap_runnable = make_frame(
+        OpSelector::CaptureFrame,
+        [1, actor_pid.get(), Epoch::INITIAL.get(), SUP_CAP_VA, 256, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_cap_runnable);
+    assert_eq!(f_cap_runnable.ret_status, SyscallStatus::InvalidState as u64);
+
+    // Suspend -> MUST STILL return InvalidState (Suspended is NOT capturable under v0.6-M3)!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .runtime_mut()
+            .suspend_process(actor_pid, Epoch::INITIAL)
+            .unwrap();
+    }
+    let mut f_cap_suspended = make_frame(
+        OpSelector::CaptureFrame,
+        [1, actor_pid.get(), Epoch::INITIAL.get(), SUP_CAP_VA, 256, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_cap_suspended);
+    assert_eq!(
+        f_cap_suspended.ret_status,
+        SyscallStatus::InvalidState as u64,
+        "CaptureFrame MUST reject Suspended processes (QuiescentAwait-only)"
+    );
+
+    // Re-activate & dispatch into Running -> MUST return InvalidState!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .activate_process(actor_pid, Epoch::INITIAL, actor_ep, Priority::DEFAULT)
+            .unwrap();
+        assert!(
+            st.coord
+                .dispatch_slot_on_core(actor_pid.slot_index(), Epoch::INITIAL, 0, 0)
+                .is_some()
+        );
+    }
+    let mut f_cap_running = make_frame(
+        OpSelector::CaptureFrame,
+        [1, actor_pid.get(), Epoch::INITIAL.get(), SUP_CAP_VA, 256, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_cap_running);
+    assert_eq!(
+        f_cap_running.ret_status,
+        SyscallStatus::InvalidState as u64,
+        "CaptureFrame MUST reject Running processes"
+    );
+
+    // Return actor_pid cleanly to Runnable (Reset Proactive) and execute it in REAL Ring 3!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord.yield_running(actor_pid, Epoch::INITIAL).unwrap();
+        if let Ok(slot) = st
+            .coord
+            .runtime_mut()
+            .processes_mut()
+            .get_live_mut(actor_pid, Epoch::INITIAL)
+            && let Some(body) = slot.body_mut()
+        {
+            body.pending_poll_kind = PollKind::Initial;
+        }
+        // Suspend sup_pid so only actor_pid runs in Ring 3.
+        st.coord
+            .runtime_mut()
+            .suspend_process(sup_pid, Epoch::INITIAL)
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            actor_pid.slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+    }
+    let stats_ep1 = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(
+        stats_ep1.faults_handled, 0,
+        "actor_pid epoch 1 proactive Ring-3 poll + PollPark(42) must succeed"
+    );
+
+    // ── 4. CaptureFrame in QuiescentAwait -> 56-byte CapturedFrameHeader + 64-byte PodContinuation = 120 B!
+    let mut f_cap_ok = make_frame(
+        OpSelector::CaptureFrame,
+        [1, actor_pid.get(), Epoch::INITIAL.get(), SUP_CAP_VA, 256, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_cap_ok);
+    assert_eq!(f_cap_ok.ret_status, SyscallStatus::Ok as u64);
+    assert_eq!(f_cap_ok.ret_val, (CAPTURED_FRAME_HEADER_SIZE + 64) as u64);
+
+    let mut captured_buf = [0u8; CAPTURED_FRAME_HEADER_SIZE + 64];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        read_virt_bytes(&io_mapper, &pm.space.root, SUP_CAP_VA, &mut captured_buf).unwrap();
+    }
+    let cap_hdr =
+        CapturedFrameHeader::decode_exact(&captured_buf[..CAPTURED_FRAME_HEADER_SIZE]).unwrap();
+    assert_eq!(
+        (
+            cap_hdr.resume_state,
+            cap_hdr.frame_bytes,
+            cap_hdr.prior_epoch,
+            cap_hdr.schema_hash
+        ),
+        (42, 64, Epoch::INITIAL, TEST_SCHEMA_HASH)
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            captured_buf[CAPTURED_FRAME_HEADER_SIZE..CAPTURED_FRAME_HEADER_SIZE + 8]
+                .try_into()
+                .unwrap()
+        ),
+        CANARY_0
+    );
+    assert_eq!(
+        u64::from_le_bytes(
+            captured_buf[CAPTURED_FRAME_HEADER_SIZE + 8..CAPTURED_FRAME_HEADER_SIZE + 16]
+                .try_into()
+                .unwrap()
+        ),
+        CANARY_1
+    );
+
+    // Destroy epoch 1 and reserve epoch 2 shell.
+    let epoch2 = {
+        let mut st = KERNEL_STATE.lock();
+        let next = destroy_coord_proc(&mut st.coord, actor_pid, Epoch::INITIAL, &mut mapper, phys_alloc);
+        assert_eq!(next, epc(2));
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: actor_pid,
+                    epoch: next,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        next
+    };
+
+    // ── 5. Corrupted schema_hash in CapturedFrameHeader MUST return SyscallStatus::SchemaMismatch!
+    let free_before_bad_rehyd = phys_alloc.free_frame_count();
+    let mut corrupted_buf = captured_buf;
+    corrupted_buf[24] ^= 0x01; // Flip 1 bit inside `schema_hash` (bytes 24..56 of CapturedFrameHeader).
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_CAP_VA + 256, &corrupted_buf).unwrap();
+    }
+    cmd.pid = actor_pid;
+    cmd.epoch = epoch2;
+    cmd.source_image_slot = CapSlot(2);
+    cmd.synth_va_base = 0x4020_0000;
+    cmd.budget = DEFAULT_BUDGET;
+    cmd.rehydrate_frame = Some(halos_abi::privileged::RehydrationSliceRef {
+        ptr: SUP_CAP_VA + 256,
+        len: corrupted_buf.len() as u32,
+    });
+    fill_native_manifest(
+        &mut cmd.manifest,
+        actor_pid,
+        epoch2,
+        CODE_VA,
+        actor_bytes.len() as u64,
+        &[],
+    );
+    set_manifest_cspace_slots(
+        &mut cmd.manifest,
+        &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0)],
+    );
+    cmd.mutation_count = 0;
+    cmd.push_mutation(SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+            endpoint: actor_ep,
+            rights: EpRights::SendRecv,
+        }),
+    })
+    .unwrap();
+    let len_bad_rehyd = cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_WIRE_VA, &wire[..len_bad_rehyd])
+            .unwrap();
+    }
+    let mut f_bad_rehyd = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, SUP_WIRE_VA, len_bad_rehyd as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_bad_rehyd);
+    assert_eq!(
+        f_bad_rehyd.ret_status,
+        SyscallStatus::SchemaMismatch as u64,
+        "corrupted schema_hash in CapturedFrameHeader MUST fail with SchemaMismatch"
+    );
+    assert_eq!(phys_alloc.free_frame_count(), free_before_bad_rehyd);
+
+    // ── 6. Valid Cross-ASLR Rehydration (`0x4000_0000 -> 0x4020_0000`) + `PollKind::Rehydrated`!
+    cmd.rehydrate_frame = Some(halos_abi::privileged::RehydrationSliceRef {
+        ptr: SUP_CAP_VA,
+        len: captured_buf.len() as u32,
+    });
+    let len_good_rehyd = cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut io_mapper, &pm.space.root, SUP_WIRE_VA, &wire[..len_good_rehyd])
+            .unwrap();
+    }
+    let mut f_good_rehyd = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, SUP_WIRE_VA, len_good_rehyd as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut f_good_rehyd);
+    assert_eq!(f_good_rehyd.ret_status, SyscallStatus::Ok as u64);
+
+    // Inspect FrameMeta before activation: resume_state == 42, arena_bump_off == 0 (reset across epoch!).
+    {
+        let mut st = KERNEL_STATE.lock();
+        let slot = st
+            .coord
+            .runtime()
+            .processes()
+            .get_live(actor_pid, epoch2)
+            .unwrap();
+        let body = slot.body().unwrap();
+        let ExecState::Stackless(meta2) = body.exec else {
+            panic!("expected stackless");
+        };
+        assert_eq!((meta2.resume_state, meta2.arena_bump_off), (42, 0));
+        assert_eq!(body.mem.heap_range.start, VirtAddr(0x4020_0000));
+        st.coord
+            .activate_process(actor_pid, epoch2, actor_ep, Priority::DEFAULT)
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            actor_pid.slot_index(),
+            epoch2,
+            Priority::DEFAULT,
+        );
+    }
+
+    // Run rehydrated actor_pid epoch 2 in REAL Ring 3 -> verifies PollKind::Rehydrated + both canaries,
+    // writes REHYDRATED_MARKER at [frame_va + 16], and parks with next_state = 99!
+    let stats_ep2 = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(
+        stats_ep2.faults_handled, 0,
+        "rehydrated actor_pid epoch 2 MUST receive PollKind::Rehydrated(42) and intact frame bytes"
+    );
+
+    {
+        let st = KERNEL_STATE.lock();
+        let slot = st
+            .coord
+            .runtime()
+            .processes()
+            .get_live(actor_pid, epoch2)
+            .unwrap();
+        let body = slot.body().unwrap();
+        let ExecState::Stackless(meta2) = body.exec else {
+            panic!("expected stackless");
+        };
+        assert_eq!(meta2.resume_state, 99);
+        let mut marker_bytes = [0u8; 8];
+        read_virt_bytes(
+            &io_mapper,
+            &body.mem.space.root,
+            meta2.frame_va.as_usize() as u64 + 16,
+            &mut marker_bytes,
+        )
+        .unwrap();
+        assert_eq!(u64::from_le_bytes(marker_bytes), REHYDRATED_MARKER);
+    }
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (CSpaceLayout SchemaMismatch + QuiescentAwait-only CaptureFrame 56B+64B + corrupt schema_hash rejected + cross-ASLR PollKind::Rehydrated(42->99) + 0 leaks)"
+    );
 }

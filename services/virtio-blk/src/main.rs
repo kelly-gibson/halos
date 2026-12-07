@@ -19,20 +19,32 @@ use halos_abi::syscall::cap_invoke;
 use halos_abi::{
     BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
     BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm,
-    HandleKind, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, RecvMode, SyscallStatus, TraceLevel,
-    TraceRecord, WireCodec,
+    HandleKind, IoClass, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, RecvMode, SyscallStatus,
+    TraceLevel, TraceRecord, WireCodec,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_cap_invoke5,
-    syscall_exit, syscall_recv, syscall_send, syscall_trace, syscall_yield,
+    ClaimOnceStatic, DeviceIoRole, EndpointRecvRole, EndpointSendRole, TYPED_SLOT_HEAP, TypedSlot,
+    find_handle_nth, parse_stackful_auxv, syscall_cap_invoke, syscall_cap_invoke5, syscall_exit,
+    syscall_recv, syscall_send, syscall_trace, syscall_yield,
 };
 
-halos_rt::halos_note_stackful!();
-halos_rt::halos_entry_stackful!(virtio_blk_main);
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `BLK_REQ_EP` (`EndpointRecv`)
+/// - Slot 2: `BLK_REPLY_EP` (`EndpointSend`)
+/// - Slot 3: `DeviceIo` (`IoClass::MMIO | IoClass::DMA`)
+const SLOT_BLK_REQ: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_BLK_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_DEVICE_IO: TypedSlot<DeviceIoRole> = TypedSlot::new(CapSlot(3));
 
-/// Deterministic CSpace slot where Sentinel-Core installs the `DeviceIo` cap
-/// (slot 0 = HEAP, slot 1 = BLK_REQ_EP, slot 2 = BLK_REPLY_EP, slot 3 = DeviceIo).
-const DEVICE_IO_CAP_SLOT: CapSlot = CapSlot(3);
+halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_BLK_REQ.default_spec(),
+    SLOT_BLK_REPLY.default_spec(),
+    SLOT_DEVICE_IO.spec(IoClass::MMIO.0 | IoClass::DMA.0, 0),
+]);
+halos_rt::halos_entry_stackful!(virtio_blk_main);
 
 // Structured trace IDs for VirtIO-blk driver telemetry.
 const TRACE_VBLK_READY: u32 = 0x7001;
@@ -169,10 +181,10 @@ unsafe fn mmio_write_u32(base: usize, off: usize, val: u32) {
     unsafe { ptr::write_volatile((base + off) as *mut u32, val) }
 }
 
-fn alloc_dma_page(io_slot: CapSlot) -> DmaGrantInfo {
+fn alloc_dma_page(io_slot: TypedSlot<DeviceIoRole>) -> DmaGrantInfo {
     let mut wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
     if syscall_cap_invoke5(
-        io_slot,
+        io_slot.slot(),
         cap_invoke::IO_ALLOC_DMA,
         1,
         DmaPerm::Bidirectional as u64,
@@ -203,12 +215,12 @@ struct VirtioBlkDevice {
 }
 
 impl VirtioBlkDevice {
-    fn init(io_slot: CapSlot) -> Self {
+    fn init(io_slot: TypedSlot<DeviceIoRole>) -> Self {
         let mut pci_wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
         let mut mapped = false;
         for bar_idx in 0u64..6 {
             if syscall_cap_invoke(
-                io_slot,
+                io_slot.slot(),
                 cap_invoke::IO_MAP_MMIO,
                 bar_idx,
                 pci_wire.as_mut_ptr() as usize as u64,
@@ -529,14 +541,14 @@ impl VirtioBlkDevice {
     }
 }
 
-fn send_header_only(reply_ep: CapSlot, status: u32, capacity_blocks: u64) {
+fn send_header_only(reply_ep: TypedSlot<EndpointSendRole>, status: u32, capacity_blocks: u64) {
     let mut hdr_buf = [0u8; BLK_RESP_HEADER_WIRE_SIZE];
     let resp = BlkRespHeader {
         status,
         capacity_blocks,
     };
     if resp.encode_to_slice(&mut hdr_buf).is_ok() {
-        let _ = syscall_send(reply_ep, BLK_RESP_TAG, &hdr_buf, None, 0);
+        let _ = syscall_send(reply_ep.slot(), BLK_RESP_TAG, &hdr_buf, None, 0);
     }
 }
 
@@ -545,20 +557,25 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    let Some(req_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(req_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let Some(reply_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+    let Some(reply_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
+    if req_ep_raw != SLOT_BLK_REQ.slot() || reply_ep_raw != SLOT_BLK_REPLY.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let req_ep = SLOT_BLK_REQ;
+    let reply_ep = SLOT_BLK_REPLY;
 
-    let mut dev = VirtioBlkDevice::init(DEVICE_IO_CAP_SLOT);
+    let mut dev = VirtioBlkDevice::init(SLOT_DEVICE_IO);
 
     let req_buf = REQ_BUF.claim_or_abort().into_mut();
     let resp_buf = RESP_BUF.claim_or_abort().into_mut();
 
     loop {
-        let meta = match syscall_recv(req_ep, RecvMode::Blocking, req_buf) {
+        let meta = match syscall_recv(req_ep.slot(), RecvMode::Blocking, req_buf) {
             Ok(m) => m,
             Err(
                 SyscallStatus::NotFound
@@ -603,7 +620,7 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
                         .is_ok()
                     {
                         let _ = syscall_send(
-                            reply_ep,
+                            reply_ep.slot(),
                             BLK_RESP_TAG,
                             &resp_buf[..BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE],
                             None,

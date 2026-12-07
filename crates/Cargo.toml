@@ -5,6 +5,7 @@ members = [
     "halos-abi",
     "halos-hash",
     "halos-sign",
+    "halos-rt-macros",
     "halos-rt",
     "halos-cap",
     "halos-berth",

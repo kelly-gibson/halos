@@ -1,8 +1,8 @@
 [package]
 name = "halos-runec"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "Zero-dependency HALOS v0.5.0 AOT Rune (.rn) compiler and #[sentinelproc] flat-state AST lowerer"
+description = "Zero-dependency HALOS v0.6.0 AOT Rune (.rn) compiler emitting HRNEUNIT v2 binaries across all 4 UnitKinds"
 
 [workspace]
 
@@ -11,3 +11,7 @@ halos-abi = { path = "../../crates/halos-abi" }
 halos-cap = { path = "../../crates/halos-cap" }
 halos-hash = { path = "../../crates/halos-hash" }
 halos-rune-vm = { path = "../../crates/halos-rune-vm" }
+halos-trace = { path = "../../crates/halos-trace" }
+
+[dev-dependencies]
+halos-rune-host = { path = "../../crates/halos-rune-host" }

@@ -11,10 +11,9 @@
 
 use core::mem::size_of;
 
-use halos_abi::privileged::{
-    MAX_SEGMENTS, ManifestBuf, ProgramAbi, RelocationKind, RuneMode, SegmentPerms,
-};
-use halos_abi::{FRAME_SIZE, FrameHeader, MAX_REGIONS, ResourceBudget, StartRecord};
+use halos_abi::memory::{ExecFlavour, MAX_FRAME_BYTES, ProgramAbi, RuntimeSubstrate};
+use halos_abi::privileged::{MAX_SEGMENTS, ManifestBuf, RelocationKind, SegmentPerms};
+use halos_abi::{FRAME_SIZE, MAX_REGIONS, ResourceBudget, StartRecord};
 
 /// Architectural page size as `u64` (4 KiB).
 const PAGE_SIZE: u64 = FRAME_SIZE as u64;
@@ -109,19 +108,24 @@ pub enum ValidationError {
     /// `manifest.entry_point` does not fall inside any `ReadExecute` segment's
     /// initialized `file_size` range (e.g., unmapped, non-executable, or in BSS).
     EntryPointNotInExecutableFileRange { entry_point: u64 },
+    /// `manifest.abi` is structurally invalid (e.g., `SystemVAmd64 + Stackless`,
+    /// `stack_pages == 0`, or invalid `frame_bytes`).
+    InvalidAbi(ProgramAbi),
     /// `manifest.abi` is dormant under the active [`CorePolicyBounds`].
     DormantAbiRejected(ProgramAbi),
-    /// Stackless `root_frame_size` is smaller than `size_of::<FrameHeader>()`.
-    RootFrameTooSmall {
-        root_frame_size: u32,
-        min_header_size: u32,
-    },
-    /// Stackless `root_frame_size + size_of::<StartRecord>()` exceeds `budget.arena_bytes`.
+    /// Manifest CSpace schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
+    InvalidCSpaceLayout,
+    /// Stackless `frame_bytes` is zero, not 8-byte aligned, or exceeds [`MAX_FRAME_BYTES`].
+    InvalidRootFrameSize { frame_bytes: u32 },
+    /// Stackless `align_up(StartRecord, 16) + align_up(frame_bytes, 16)` exceeds `budget.arena_bytes`.
     RootFrameExceedsArena { required: u64, arena_bytes: u64 },
     /// `PT_TLS` template present on a stackless image (`SENTINEL-SPEC §5.4`, `QA-005`).
     TlsForbiddenInStackless,
     /// Stackful image requested zero stack bytes.
     ZeroStackSize,
+    /// `manifest.stack.size` violates the `QA-018` bijection with `ExecFlavour`
+    /// (`0` for Stackless; `stack_pages * 4096` for Stackful).
+    StackSizeMismatch { expected: u64, actual: u64 },
     /// Stackful image requested more stack bytes than allowed by `budget` or `bounds`.
     StackSizeExceedsBounds {
         requested: u64,
@@ -204,11 +208,19 @@ pub fn validate_manifest(
         return Err(ValidationError::EmptyManifestSegments);
     }
 
-    // 3. Reject dormant ABI unless explicitly enabled by policy bounds.
-    if matches!(manifest.abi, ProgramAbi::SystemVAmd64) && !bounds.allow_systemv_amd64 {
-        return Err(ValidationError::DormantAbiRejected(
-            ProgramAbi::SystemVAmd64,
-        ));
+    // 3. Structural orthogonal ABI & CSpace layout checks (`EXEC-MODEL-SPEC §2`, `QA-018`).
+    if !manifest.abi.is_well_formed() {
+        return Err(ValidationError::InvalidAbi(manifest.abi));
+    }
+    if manifest.abi.substrate == RuntimeSubstrate::SystemVAmd64 && !bounds.allow_systemv_amd64 {
+        return Err(ValidationError::DormantAbiRejected(manifest.abi));
+    }
+    if manifest.cspace_slot_count == 0 {
+        if manifest.abi.substrate != RuntimeSubstrate::SystemVAmd64 {
+            return Err(ValidationError::InvalidCSpaceLayout);
+        }
+    } else if manifest.validated_cspace_layout().is_none() {
+        return Err(ValidationError::InvalidCSpaceLayout);
     }
 
     // 4. Reject PT_TLS on stackless images fail-closed (`SENTINEL-SPEC §5.4`, `QA-005`).
@@ -297,27 +309,35 @@ pub fn validate_manifest(
         });
     }
 
-    // 8. ABI-specific validation rules.
-    match manifest.abi {
-        ProgramAbi::HalosNative {
-            root_frame_size, ..
-        }
-        | ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size, ..
-        }) => {
-            let min_header = size_of::<FrameHeader>();
-            if (root_frame_size as usize) < min_header {
-                return Err(ValidationError::RootFrameTooSmall {
-                    root_frame_size,
-                    min_header_size: min_header as u32,
+    // 8. ABI-specific validation rules (`EXEC-MODEL-SPEC §2`, `QA-018`).
+    match manifest.abi.flavour {
+        ExecFlavour::Stackless { frame_bytes, .. } => {
+            if frame_bytes == 0
+                || (frame_bytes as usize) > MAX_FRAME_BYTES
+                || !frame_bytes.is_multiple_of(8)
+            {
+                return Err(ValidationError::InvalidRootFrameSize { frame_bytes });
+            }
+            if manifest.stack.size != 0 {
+                return Err(ValidationError::StackSizeMismatch {
+                    expected: 0,
+                    actual: manifest.stack.size,
                 });
             }
-            let required_arena = (root_frame_size as u64)
-                .checked_add(size_of::<StartRecord>() as u64)
-                .ok_or(ValidationError::RootFrameExceedsArena {
+            if budget.stack_bytes != 0 {
+                return Err(ValidationError::StackSizeMismatch {
+                    expected: 0,
+                    actual: budget.stack_bytes,
+                });
+            }
+            let start_rec_aligned = (size_of::<StartRecord>() as u64).next_multiple_of(16);
+            let frame_aligned = u64::from(frame_bytes).next_multiple_of(16);
+            let required_arena = start_rec_aligned.checked_add(frame_aligned).ok_or(
+                ValidationError::RootFrameExceedsArena {
                     required: u64::MAX,
                     arena_bytes: budget.arena_bytes,
-                })?;
+                },
+            )?;
             if required_arena > budget.arena_bytes {
                 return Err(ValidationError::RootFrameExceedsArena {
                     required: required_arena,
@@ -325,11 +345,26 @@ pub fn validate_manifest(
                 });
             }
         }
-        ProgramAbi::HalosRune(RuneMode::Stackful) | ProgramAbi::SystemVAmd64 => {
+        ExecFlavour::Stackful { stack_pages } => {
             if manifest.stack.size == 0 {
                 return Err(ValidationError::ZeroStackSize);
             }
-            if manifest.stack.size > budget.stack_bytes
+            let expected_stack = u64::from(stack_pages)
+                .checked_mul(PAGE_SIZE)
+                .ok_or(ValidationError::StackSizeExceedsBounds {
+                    requested: manifest.stack.size,
+                    budget: budget.stack_bytes,
+                    policy_max: bounds.max_stack_bytes,
+                })?;
+            if manifest.stack.size != expected_stack {
+                return Err(ValidationError::StackSizeMismatch {
+                    expected: expected_stack,
+                    actual: manifest.stack.size,
+                });
+            }
+            if budget.stack_bytes == 0
+                || !budget.stack_bytes.is_multiple_of(PAGE_SIZE)
+                || manifest.stack.size > budget.stack_bytes
                 || manifest.stack.size > bounds.max_stack_bytes
                 || page_ceil(manifest.stack.size).is_none()
             {

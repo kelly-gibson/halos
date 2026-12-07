@@ -388,6 +388,15 @@ pub fn arm_timer_periodic(initial_count: u32) {
     write_reg(REG_TIMER_INITIAL, initial_count);
 }
 
+/// Arm the Local APIC timer in **masked** one-shot `/16` mode starting at `u32::MAX`
+/// for single-pass boot calibration against PIT channel 2 (`QA-020` rule 1).
+#[inline]
+pub fn arm_timer_masked_calibration() {
+    write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
+    write_reg(REG_LVT_TIMER, LVT_MASKED | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_TIMER_INITIAL, u32::MAX);
+}
+
 /// Arm the Local APIC timer in one-shot mode on vector [`TIMER_IRQ_VECTOR`].
 #[inline]
 pub fn arm_timer_oneshot(initial_count: u32) {

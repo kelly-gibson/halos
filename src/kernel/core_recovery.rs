@@ -15,9 +15,7 @@
 //!    touching any other live process so Core can reconcile the live process table
 //!    via `OpSelector::QueryProcessTable`.
 
-use core::num::NonZeroU8;
-
-use halos_abi::privileged::{ManifestBuf, ProgramAbi, RuneMode};
+use halos_abi::privileged::{ExecFlavour, ManifestBuf};
 use halos_abi::{
     CapClass, CapGrantSpec, CapSlot, DomainId, EndpointId, EpRights, Epoch, ProcessId,
     ResourceBudget, SlotMutation, SlotOp, USER_SPACE_VA_LIMIT,
@@ -26,7 +24,7 @@ use halos_cap::DomainHandle;
 use halos_hash::Hasher;
 use halos_ipc::{CreateProcessShellSpec, IpcError, Priority, ProcessState};
 use halos_kmem::FrameAllocator;
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, StacklessPollStackSpec};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError};
 
 use crate::arch::paging::X86PageMapper;
 use crate::kernel::pcb::ResolvedGrantTable;
@@ -102,32 +100,30 @@ fn compute_core_digest(
     h.update(&budget.arena_bytes.to_le_bytes());
     h.update(&budget.stack_bytes.to_le_bytes());
     h.update(&budget.max_regions.to_le_bytes());
+    h.update(&budget.poll_quota_tsc.to_le_bytes());
 
     // Immutable manifest template fields (excluding `manifest.epoch`).
     h.update(&manifest.pid.get().to_le_bytes());
-    match manifest.abi {
-        ProgramAbi::HalosNative {
-            root_frame_size,
+    h.update(&[manifest.abi.substrate as u8]);
+    match manifest.abi.flavour {
+        ExecFlavour::Stackless {
+            frame_bytes,
             initial_state,
+            schema_hash,
         } => {
-            h.update(&0u32.to_le_bytes());
-            h.update(&root_frame_size.to_le_bytes());
+            h.update(&[0u8]);
+            h.update(&frame_bytes.to_le_bytes());
             h.update(&initial_state.to_le_bytes());
+            h.update(&schema_hash);
         }
-        ProgramAbi::HalosRune(RuneMode::Stackless {
-            root_frame_size,
-            initial_state,
-        }) => {
-            h.update(&1u32.to_le_bytes());
-            h.update(&root_frame_size.to_le_bytes());
-            h.update(&initial_state.to_le_bytes());
+        ExecFlavour::Stackful { stack_pages } => {
+            h.update(&[1u8]);
+            h.update(&stack_pages.to_le_bytes());
         }
-        ProgramAbi::HalosRune(RuneMode::Stackful) => {
-            h.update(&2u32.to_le_bytes());
-        }
-        ProgramAbi::SystemVAmd64 => {
-            h.update(&3u32.to_le_bytes());
-        }
+    }
+    h.update(&manifest.cspace_slot_count.to_le_bytes());
+    for spec in manifest.cspace_slots() {
+        h.update(&[spec.slot, spec.expected_kind as u8, spec.rights_mask, spec.flags]);
     }
     h.update(&manifest.entry_point.to_le_bytes());
     h.update(&manifest.load_bias.to_le_bytes());
@@ -375,9 +371,6 @@ pub fn recover_sentinel_core(
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: crate::arch::core_id(),
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(4).unwrap(),
-        },
     };
     if let Err(err) = coord.construct_process(
         &req,

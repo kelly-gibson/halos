@@ -250,6 +250,8 @@ pub fn init(acpi_info: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -
         let boot_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_BOOT_STACK_PAGES);
         let kernel_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_KERNEL_STACK_PAGES);
         let df_stack = paging::alloc_guarded_kernel_stack(phys_alloc, AP_DF_STACK_PAGES);
+        crate::arch::percpu::by_id(core_id)
+            .init_core_poll_stack(paging::CorePollStack::alloc(phys_alloc, core_id as u32));
 
         boot_stack_tops[core_id] = boot_stack.top_va;
         AP_STACKS[core_id]

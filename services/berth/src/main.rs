@@ -18,11 +18,22 @@ use halos_abi::{
     TraceLevel, TraceRecord, WireCodec, WireWriter,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_exit,
-    syscall_recv, syscall_send, syscall_trace, syscall_yield,
+    ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, ImageLeaseTargetRole, TYPED_SLOT_HEAP,
+    TypedSlot, find_handle_nth, parse_stackful_auxv, read_image_cap, syscall_exit, syscall_recv,
+    syscall_send, syscall_trace, syscall_yield,
 };
 
-halos_rt::halos_note_stackful!();
+const SLOT_BERTH_CMD: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_BERTH_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_BERTH_LEASE: TypedSlot<ImageLeaseTargetRole> = TypedSlot::new(CapSlot(3));
+
+halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_BERTH_CMD.default_spec(),
+    SLOT_BERTH_REPLY.default_spec(),
+    SLOT_BERTH_LEASE.default_spec(),
+]);
 halos_rt::halos_entry_stackful!(berth_main);
 
 /// IPC tag for Core -> Berth parse request (28-byte LE `BerthParseReq`).
@@ -50,12 +61,17 @@ fn panic(_info: &PanicInfo) -> ! {
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
-fn send_parse_failed(reply_ep: CapSlot, pid: ProcessId, epoch: Epoch, reason: ParseError) {
+fn send_parse_failed(
+    reply_ep: TypedSlot<EndpointSendRole>,
+    pid: ProcessId,
+    epoch: Epoch,
+    reason: ParseError,
+) {
     let mut buf = [0u8; 32];
     let mut w = WireWriter::new(&mut buf);
     let ev = ParseFailed { pid, epoch, reason };
     if BerthEvent::encode_parse_failed(&mut w, &ev).is_ok() {
-        let _ = syscall_send(reply_ep, BERTH_PARSE_REPLY_TAG, w.written(), None, 0);
+        let _ = syscall_send(reply_ep.slot(), BERTH_PARSE_REPLY_TAG, w.written(), None, 0);
     }
 }
 
@@ -64,18 +80,25 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    let Some(cmd_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(cmd_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let default_reply_ep = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1);
+    let Some(reply_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+        unsafe { asm!("ud2", options(noreturn)) }
+    };
+    if cmd_ep_raw != SLOT_BERTH_CMD.slot() || reply_ep_raw != SLOT_BERTH_REPLY.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let cmd_ep = SLOT_BERTH_CMD;
+    let default_reply_ep = SLOT_BERTH_REPLY;
 
     let _ = syscall_trace(&TraceRecord::new(
         TRACE_BERTH_READY,
         TraceLevel::Info,
         0,
         &[
-            cmd_ep.0 as u64,
-            default_reply_ep.map_or(0, |s| s.0 as u64),
+            cmd_ep.raw() as u64,
+            default_reply_ep.raw() as u64,
             start_info.heap_start,
             start_info.heap_len,
         ],
@@ -86,7 +109,7 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
 
     let mut req_buf = [0u8; 64];
     loop {
-        let meta = match syscall_recv(cmd_ep, RecvMode::Blocking, &mut req_buf) {
+        let meta = match syscall_recv(cmd_ep.slot(), RecvMode::Blocking, &mut req_buf) {
             Ok(m) => m,
             Err(
                 SyscallStatus::NotFound
@@ -100,11 +123,9 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
         };
         let len = meta.len as usize;
         if meta.tag != BERTH_PARSE_REQ_TAG {
-            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT
-                && let Some(reply_ep) = default_reply_ep
-            {
+            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
                 send_parse_failed(
-                    reply_ep,
+                    default_reply_ep,
                     meta.sender_pid,
                     meta.sender_epoch,
                     ParseError::InvalidElf,
@@ -113,11 +134,9 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
             continue;
         }
         let Ok(req) = BerthParseReq::decode_exact(&req_buf[..len]) else {
-            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT
-                && let Some(reply_ep) = default_reply_ep
-            {
+            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
                 send_parse_failed(
-                    reply_ep,
+                    default_reply_ep,
                     meta.sender_pid,
                     meta.sender_epoch,
                     ParseError::InvalidElf,
@@ -137,17 +156,17 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
             unsafe { asm!("ud2", options(noreturn)) }
         }
 
-        let reply_ep = if req.reply_ep_slot != 0 {
-            CapSlot(req.reply_ep_slot)
-        } else if let Some(ep) = default_reply_ep {
-            ep
+        let reply_ep = if req.reply_ep_slot == 0 || req.reply_ep_slot == default_reply_ep.raw() {
+            default_reply_ep
         } else {
             continue;
         };
 
         // Prefer the kernel-leased `ImageRead` slot attached via `LeaseUntilReply`
-        // (`meta.leased_cap_slot`), auto-revoked atomically when Berth replies!
-        let img_slot = if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
+        // (`SLOT_BERTH_LEASE`, auto-revoked atomically when Berth replies!).
+        let img_slot = if meta.leased_cap_slot == SLOT_BERTH_LEASE.raw() {
+            SLOT_BERTH_LEASE.slot()
+        } else if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
             CapSlot(meta.leased_cap_slot)
         } else {
             req.img_cap_slot
@@ -180,6 +199,12 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
             &[req.pid.get(), req.epoch.get(), img_len as u64, wire_len as u64],
         ));
 
-        let _ = syscall_send(reply_ep, BERTH_PARSE_REPLY_TAG, &wire_out[..wire_len], None, 0);
+        let _ = syscall_send(
+            reply_ep.slot(),
+            BERTH_PARSE_REPLY_TAG,
+            &wire_out[..wire_len],
+            None,
+            0,
+        );
     }
 }

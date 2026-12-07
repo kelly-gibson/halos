@@ -9,16 +9,16 @@
 //!   straddle across 17 pages), `copy_user_to_user`, `MmioBar`/`Guard`/`DmaPinned`/
 //!   `IoQueuePool`/`TopologyState`/cross-region-gap/overlapping-output rejection,
 //!   and `len == 0` cleanliness (`0x0`, `0x1` allowed; `MmioBar`/`Guard` rejected).
-//! - Pre-M3 `StacklessPollStackSpec::PreM3PerProcess { pages: 4 }` folded into
-//!   `ProcessMemory.regions` (`Guard` + 4 × `Ram` `< USER_SPACE_VA_LIMIT`, `PML4[255] == 0`).
+//! - Option B `CorePollStack` invariants: stackless processes synthesize zero
+//!   per-process stack regions (`PML4[255] == 0` at rest).
 //! - 64 concurrent `ProcessMemory` slots (`MAX_PROCESS_MEMORY_SLOTS = 64`) with 0 leaks.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use halos_abi::cap::CSpaceLayout;
 use halos_abi::privileged::{ManifestBuf, ProgramAbi, Segment, SegmentPerms, StackRequest};
 use halos_abi::{
     DmaPerm, DomainId, DomainPolicy, Epoch, FRAME_SIZE, IoClass, IoVa, MAX_REGIONS, MountRights,
@@ -30,9 +30,10 @@ use halos_cap::{
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, OwnedFrameChain, PhysFrameId};
 use halos_mem::{
-    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE,
-    MAX_VALIDATED_SLICE_PAGES, MemError, PageMapper, Region, SoftwarePageMapper,
-    StacklessPollStackSpec, USER_SPACE_VA_LIMIT, construct_address_space, copy_user_to_user,
+    ActivePollStackFrames, CORE_POLL_GUARD_LOWER_VA, CORE_POLL_STACK_PAGES,
+    CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, CacheMode, ConstructRequest, ConstructServices,
+    DEFAULT_SYNTH_VA_BASE, MAX_VALIDATED_SLICE_PAGES, MemError, PageMapper, Region,
+    SoftwarePageMapper, USER_SPACE_VA_LIMIT, construct_address_space, copy_user_to_user,
     reclaim_published_memory, stage_address_space_standalone,
 };
 
@@ -104,12 +105,10 @@ fn minimal_stackless_manifest(p: ProcessId, e: Epoch) -> ManifestBuf {
     let mut m = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, [0x42; 32]),
         0x0040_1000,
     );
+    m.set_cspace_layout(&CSpaceLayout::heap_only());
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 64,
@@ -265,7 +264,6 @@ fn staging_zero_ipis_publish_failure_rollback_and_one_batch_targeted_teardown() 
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // 1. Failing `publish_root` linearly rolls back 100% of frames with 0 IPIs!
@@ -371,7 +369,7 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
     let p_dst = pid(11);
     let e = Epoch::INITIAL;
 
-    let mut m_src = ManifestBuf::new(p_src, e, ProgramAbi::SystemVAmd64, 0x0040_1000);
+    let mut m_src = ManifestBuf::new(p_src, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
     m_src.stack = StackRequest {
         size: FRAME_SIZE as u64,
     };
@@ -384,7 +382,7 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
-    let mut m_dst = ManifestBuf::new(p_dst, e, ProgramAbi::SystemVAmd64, 0x0040_1000);
+    let mut m_dst = ManifestBuf::new(p_dst, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
     m_dst.stack = StackRequest {
         size: FRAME_SIZE as u64,
     };
@@ -419,7 +417,6 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let req_dst = ConstructRequest {
         pid: p_dst,
@@ -654,7 +651,8 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
         let dst_parked = pm_dst
             .validate_user_write(services.mapper, dst_va, BULK_LEN)
             .unwrap()
-            .into_parked();
+            .try_into_parked()
+            .expect("persistent HEAP slice can park");
         assert_eq!(dst_parked.owner_pid(), p_dst);
         assert_eq!(dst_parked.owner_epoch(), e);
 
@@ -714,10 +712,16 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
 }
 
 #[test]
-fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processes() {
-    // 1. Verify PreM3PerProcess { pages: 4 } synthesizes Guard + 4x Ram inside
-    //    ProcessMemory.regions (< USER_SPACE_VA_LIMIT), resolves via ValidatedUserSlice,
-    //    enforces max_regions, and reclaims 100% of frames!
+fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkable_and_64_procs() {
+    // 1. Verify Option B `CorePollStack` (`QA-018` §4):
+    //    - Stackless construction allocates 0 per-process stack/guard regions & 0 stack frames!
+    //    - Active `CorePollStack` `[0x7F80_0000_1000..0x5000)` resolves via
+    //      `validate_user_{read,write,write_pair}_with_poll_stack` ONLY when
+    //      `poll_stack.is_some() && mem.is_stackless()`.
+    //    - Lower guard (`0x7F80_0000_0000..0x1000`), upper guard (`>= 0x5000`),
+    //      straddles, and `len == 0` in either guard page fail closed!
+    //    - `try_into_parked()` rejects any `CorePollStack` slice with
+    //      `MemError::CorePollStackCannotPark` (`SyscallStatus::InvalidArgument`)!
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
     static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
@@ -736,9 +740,8 @@ fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processe
     let manifest = minimal_stackless_manifest(p, e);
     let image = [0x90u8; 64];
 
-    // 1 segment + 1 HEAP + 2 poll stack (Guard + Ram) = 4 regions.
-    // max_regions = 3 MUST fail closed with RegionLimitExceeded!
-    let tight_req = ConstructRequest {
+    // 1 .text + 1 HEAP = 2 regions, 3 frames total (0 stack regions, 0 stack frames!).
+    let req = ConstructRequest {
         pid: p,
         epoch: e,
         target_domain: root_dom,
@@ -747,7 +750,7 @@ fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processe
         budget: ResourceBudget {
             arena_bytes: (2 * FRAME_SIZE) as u64,
             stack_bytes: 0,
-            max_regions: 3,
+            max_regions: 2,
             poll_quota_tsc: 0,
         },
         image_bytes: &image,
@@ -757,9 +760,6 @@ fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processe
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::PreM3PerProcess {
-            pages: NonZeroU8::new(4).unwrap(),
-        },
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -767,56 +767,118 @@ fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processe
         domains: &mut domains,
         reclaimer: &mut reclaimer,
     };
-    assert_eq!(
-        construct_address_space(&tight_req, &mut services, &mut cspace, None, |_, _| {
-            Err(CapError::InvalidGrantSpec)
-        })
-        .unwrap_err(),
-        MemError::RegionLimitExceeded
-    );
-    assert_eq!(alloc.free_frame_count(), 32);
-
-    // With max_regions = 4, succeeds: 1 .text + 2 HEAP + 4 poll stack = 7 frames!
-    let ok_req = ConstructRequest {
-        budget: ResourceBudget {
-            max_regions: 4,
-            ..tight_req.budget
-        },
-        ..tight_req
-    };
-    let pm = construct_address_space(&ok_req, &mut services, &mut cspace, None, |_, _| {
+    let pm = construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
         Err(CapError::InvalidGrantSpec)
     })
     .unwrap();
-    assert_eq!(alloc.free_frame_count(), 32 - 7);
-    assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 7);
+    assert_eq!(alloc.free_frame_count(), 32 - 3);
+    assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 3);
+    assert_eq!(pm.region_count(), 2);
+    assert!(pm.is_stackless());
+    assert!(pm.stack_region().is_none());
+    assert!(pm.guard_region().is_none());
 
-    assert_eq!(pm.region_count(), 4);
-    let poll_top = pm.poll_stack_top().expect("pre-M3 poll stack synthesized");
-    assert!(poll_top.as_usize() <= USER_SPACE_VA_LIMIT);
-    let poll_base = VirtAddr(poll_top.as_usize() - 4 * FRAME_SIZE);
-    let guard_va = VirtAddr(poll_base.as_usize() - FRAME_SIZE);
+    // Allocate 4 core-local poll-stack test frames (UserRam so the test can reclaim them cleanly).
+    let owned_ps = [
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+        alloc.alloc_frame(FrameState::UserRam).unwrap(),
+    ];
+    let active_ps = ActivePollStackFrames {
+        frames: [
+            owned_ps[0].id(),
+            owned_ps[1].id(),
+            owned_ps[2].id(),
+            owned_ps[3].id(),
+        ],
+    };
+    assert_eq!(CORE_POLL_STACK_PAGES, 4);
 
-    // ValidatedUserSlice resolves stackless poll stack uniformly AND rejects its Guard page!
-    let stack_slice = pm
-        .validate_user_write(services.mapper, VirtAddr(poll_top.as_usize() - 64), 64)
-        .unwrap();
-    stack_slice
+    // Without active poll stack (`None`), PML4[255] fails closed!
+    let ps_va = VirtAddr(CORE_POLL_STACK_VA + FRAME_SIZE - 16);
+    assert_eq!(
+        pm.validate_user_write(services.mapper, ps_va, 64),
+        Err(MemError::InvalidVirtualAddress(ps_va.as_usize() as u64))
+    );
+
+    // With active poll stack, cross-page write/read inside [CORE_POLL_STACK_VA, TOP) succeeds!
+    let ps_slice = pm
+        .validate_user_write_with_poll_stack(services.mapper, ps_va, 64, Some(&active_ps))
+        .expect("active CorePollStack write validates");
+    assert!(ps_slice.is_from_poll_stack());
+    assert_eq!(ps_slice.chunk_count(), 2);
+    assert_eq!(ps_slice.chunks()[0].frame, active_ps.frames[0]);
+    assert_eq!(ps_slice.chunks()[1].frame, active_ps.frames[1]);
+    ps_slice
         .copy_from_slice(services.mapper, &[0x5Au8; 64])
         .unwrap();
+
     let mut back = [0u8; 64];
-    pm.validate_user_read(services.mapper, VirtAddr(poll_top.as_usize() - 64), 64)
-        .unwrap()
+    pm.validate_user_read_with_poll_stack(services.mapper, ps_va, 64, Some(&active_ps))
+        .expect("active CorePollStack read validates")
         .copy_to_slice(services.mapper, &mut back)
         .unwrap();
     assert_eq!(back, [0x5Au8; 64]);
-    assert_eq!(
-        pm.validate_user_read(services.mapper, guard_va, 8),
-        Err(MemError::NonRamSliceAccess)
-    );
+
+    // Parking a CorePollStack slice MUST fail closed with CorePollStackCannotPark!
+    let err_park = ps_slice.try_into_parked().unwrap_err();
+    assert_eq!(err_park, MemError::CorePollStackCannotPark);
+    assert_eq!(err_park.to_syscall_status(), SyscallStatus::InvalidArgument);
+
+    // Lower guard, upper guard, straddles, and `len == 0` in either guard page fail closed!
+    let lower_guard = VirtAddr(CORE_POLL_GUARD_LOWER_VA);
+    let upper_guard = VirtAddr(CORE_POLL_STACK_TOP_VA);
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(services.mapper, lower_guard, 8, Some(&active_ps)),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(services.mapper, lower_guard, 0, Some(&active_ps)),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(services.mapper, upper_guard, 8, Some(&active_ps)),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(services.mapper, upper_guard, 0, Some(&active_ps)),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    // Straddling lower guard -> stack page 0 rejected!
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(
+            services.mapper,
+            VirtAddr(CORE_POLL_STACK_VA - 8),
+            16,
+            Some(&active_ps)
+        ),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    // Straddling stack page 3 -> upper guard rejected!
+    assert!(matches!(
+        pm.validate_user_read_with_poll_stack(
+            services.mapper,
+            VirtAddr(CORE_POLL_STACK_TOP_VA - 8),
+            16,
+            Some(&active_ps)
+        ),
+        Err(MemError::InvalidVirtualAddress(_))
+    ));
+    // `len == 0` inside mapped CorePollStack is allowed, and still unparkable!
+    let zero_ps = pm
+        .validate_user_write_with_poll_stack(services.mapper, ps_va, 0, Some(&active_ps))
+        .expect("zero-len inside mapped poll stack allowed");
+    assert_eq!(zero_ps.try_into_parked(), Err(MemError::CorePollStackCannotPark));
+
+    let [f0, f1, f2, f3] = owned_ps;
+    alloc.free_frame(f0, FrameState::UserRam);
+    alloc.free_frame(f1, FrameState::UserRam);
+    alloc.free_frame(f2, FrameState::UserRam);
+    alloc.free_frame(f3, FrameState::UserRam);
 
     reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
-    assert_eq!(alloc.free_frame_count(), 32, "100% of poll-stack + HEAP + .text reclaimed");
+    assert_eq!(alloc.free_frame_count(), 32);
     assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 0);
     cspace.drain_all(services.reclaimer);
 
@@ -935,7 +997,6 @@ fn pre_m3_stackless_poll_stack_synthesized_in_regions_and_64_concurrent_processe
             synth_va_limit: USER_SPACE_VA_LIMIT,
             core: 0,
             rehydrated_from_epoch: None,
-            stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
         };
         let pm_i = construct_address_space(&req_i, &mut big_services, &mut ci, None, |_, _| {
             Err(CapError::InvalidGrantSpec)
@@ -976,12 +1037,10 @@ fn adjacent_ram_region_straddle_returns_non_ram_slice_access() {
     let mut manifest = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, [0x42; 32]),
         0x0040_1000,
     );
+    manifest.set_cspace_layout(&CSpaceLayout::heap_only());
     // Two immediately adjacent `RegionBacking::Ram` segments: [0x0040_1000, 0x0040_2000) and [0x0040_2000, 0x0040_3000).
     manifest
         .push_segment(Segment {
@@ -1028,7 +1087,6 @@ fn adjacent_ram_region_straddle_returns_non_ram_slice_access() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let pm = construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
         Err(CapError::InvalidGrantSpec)

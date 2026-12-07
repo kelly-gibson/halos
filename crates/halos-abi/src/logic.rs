@@ -3,7 +3,9 @@
 //! Uses `NonZeroU64` identity types (`ProcessId`, `Epoch`, `Option<GroupId>`)
 //! and gates synthetic fault-injection tags behind `#[cfg(feature = "fault-injection")]`.
 
-use crate::types::{CapSlot, Epoch, GroupId, ProcessId};
+use crate::cap::SlotMutation;
+use crate::event::{PlacementHint, ResourceBudget};
+use crate::types::{CapSlot, CapacityError, DomainId, Epoch, GroupId, ModuleId, ProcessId};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
 // ── Core <-> Sentinel-Logic IPC message tags ──
@@ -14,10 +16,8 @@ pub const LOGIC_LOAD_UNIT_TAG: u32 = 0xD001;
 pub const LOGIC_LOAD_REPLY_TAG: u32 = 0xD002;
 /// IPC tag: Core -> Logic policy evaluation request (`on_event`).
 pub const LOGIC_POLICY_EVENT_TAG: u32 = 0xD003;
-/// IPC tag: Logic -> Core reply carrying policy output.
-pub const LOGIC_DECISION_REPLY_TAG: u32 = 0xD004;
-/// Normative v0.6.0 alias for [`LOGIC_DECISION_REPLY_TAG`] (`SENTINEL-SPEC §4.2`).
-pub const LOGIC_ACTION_REPLY_TAG: u32 = LOGIC_DECISION_REPLY_TAG;
+/// IPC tag: Logic -> Core reply carrying unified v0.6.0 [`TopologyActionBatch`] (`SENTINEL-SPEC §4.2`).
+pub const LOGIC_ACTION_REPLY_TAG: u32 = 0xD004;
 
 /// Gated strictly behind `#[cfg(feature = "fault-injection")]`; forbidden in
 /// default features and production release builds (`SENTINEL-SPEC §6`).
@@ -32,31 +32,6 @@ pub const EVENT_KIND_START: u32 = 3;
 pub const EVENT_KIND_TICK: u32 = 4;
 pub const EVENT_KIND_PARSE_FAILED: u32 = 5;
 pub const EVENT_KIND_CORE_RECOVERED: u32 = 6;
-
-/// Maximum `bound_native` proposals carried inline in a [`LogicDecisionReply`].
-pub const MAX_LOGIC_PROPOSALS: usize = 8;
-
-/// Event record delivered by Sentinel-Core to Sentinel-Logic (`on_event(ev)`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct PolicyEvent {
-    pub kind: u32,
-    pub pid: ProcessId,
-    pub epoch: Epoch,
-    pub group_id: Option<GroupId>,
-    pub fault_kind: u32,
-    pub timestamp: u64,
-}
-
-/// Supervision decision returned by `on_event(ev)` (retained through `v0.6-M2`;
-/// unified into `TopologyActionBatch` in `v0.6-M3`).
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum Decision {
-    Ignore,
-    Restart { pid: ProcessId, reason: u32 },
-    RestartGroup { group_id: GroupId, reason: u32 },
-    Teardown { pid: ProcessId, reason: u32 },
-    Escalate { group_id: GroupId, reason: u32 },
-}
 
 /// Execution status reported by Sentinel-Logic (`SENTINEL-SPEC §4.2`).
 #[repr(u32)]
@@ -84,35 +59,7 @@ impl LogicVmStatus {
     }
 }
 
-/// Proposal kind emitted by Rune bytecode via `propose_restart` / `propose_teardown`.
-#[repr(u32)]
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
-pub enum LogicProposalKind {
-    #[default]
-    Restart = 1,
-    Teardown = 2,
-}
-
-impl LogicProposalKind {
-    #[inline]
-    pub const fn from_u32(raw: u32) -> Option<Self> {
-        match raw {
-            1 => Some(Self::Restart),
-            2 => Some(Self::Teardown),
-            _ => None,
-        }
-    }
-}
-
-/// Single `bound_native` supervision proposal returned by Sentinel-Logic.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct LogicProposal {
-    pub kind: LogicProposalKind,
-    pub target_pid: ProcessId,
-    pub reason_hint: u32,
-}
-
-/// Core -> Logic request to load a `HRNEUNIT` policy image from CSpace `unit_cap_slot`.
+/// Core -> Logic request to load a `HRNEUNIT` v2 policy image from CSpace `unit_cap_slot`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LogicLoadReq {
     pub unit_cap_slot: CapSlot,
@@ -133,136 +80,7 @@ pub struct LogicPolicyReq {
     pub fuel: u32,
 }
 
-/// Logic -> Core policy evaluation response.
-#[derive(Copy, Clone, Debug)]
-pub struct LogicDecisionReply {
-    pub vm_status: LogicVmStatus,
-    pub decision: Decision,
-    pub fuel_remaining: u32,
-    pub proposals_overflowed: bool,
-    pub proposal_count: u32,
-    pub proposals: [Option<LogicProposal>; MAX_LOGIC_PROPOSALS],
-}
-
-impl LogicDecisionReply {
-    /// Construct a decision reply copying up to [`MAX_LOGIC_PROPOSALS`] proposals.
-    pub fn new(
-        vm_status: LogicVmStatus,
-        decision: Decision,
-        fuel_remaining: u32,
-        proposals_overflowed: bool,
-        src: &[LogicProposal],
-    ) -> Self {
-        let mut proposals = [None; MAX_LOGIC_PROPOSALS];
-        let count = src.len().min(MAX_LOGIC_PROPOSALS);
-        for (dst, &item) in proposals.iter_mut().take(count).zip(src.iter()) {
-            *dst = Some(item);
-        }
-        Self {
-            vm_status,
-            decision,
-            fuel_remaining,
-            proposals_overflowed: proposals_overflowed || src.len() > MAX_LOGIC_PROPOSALS,
-            proposal_count: count as u32,
-            proposals,
-        }
-    }
-
-    /// Active slice of emitted proposals (`<= MAX_LOGIC_PROPOSALS`).
-    #[inline]
-    pub fn proposals(&self) -> &[Option<LogicProposal>] {
-        let n = (self.proposal_count as usize).min(MAX_LOGIC_PROPOSALS);
-        &self.proposals[..n]
-    }
-}
-
-impl PartialEq for LogicDecisionReply {
-    fn eq(&self, other: &Self) -> bool {
-        self.vm_status == other.vm_status
-            && self.decision == other.decision
-            && self.fuel_remaining == other.fuel_remaining
-            && self.proposals_overflowed == other.proposals_overflowed
-            && self.proposal_count == other.proposal_count
-            && self.proposals() == other.proposals()
-    }
-}
-
-impl Eq for LogicDecisionReply {}
-
 // ── Canonical WireCodec implementations ──
-
-impl WireCodec for PolicyEvent {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(self.kind)?;
-        self.pid.encode(w)?;
-        self.epoch.encode(w)?;
-        w.write_option(&self.group_id)?;
-        w.write_u32(self.fault_kind)?;
-        w.write_u64(self.timestamp)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            kind: r.read_u32()?,
-            pid: ProcessId::decode(r)?,
-            epoch: Epoch::decode(r)?,
-            group_id: r.read_option()?,
-            fault_kind: r.read_u32()?,
-            timestamp: r.read_u64()?,
-        })
-    }
-}
-
-impl WireCodec for Decision {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        match *self {
-            Decision::Ignore => w.write_u32(0),
-            Decision::Restart { pid, reason } => {
-                w.write_u32(1)?;
-                pid.encode(w)?;
-                w.write_u32(reason)
-            }
-            Decision::RestartGroup { group_id, reason } => {
-                w.write_u32(2)?;
-                group_id.encode(w)?;
-                w.write_u32(reason)
-            }
-            Decision::Teardown { pid, reason } => {
-                w.write_u32(3)?;
-                pid.encode(w)?;
-                w.write_u32(reason)
-            }
-            Decision::Escalate { group_id, reason } => {
-                w.write_u32(4)?;
-                group_id.encode(w)?;
-                w.write_u32(reason)
-            }
-        }
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        match r.read_u32()? {
-            0 => Ok(Decision::Ignore),
-            1 => Ok(Decision::Restart {
-                pid: ProcessId::decode(r)?,
-                reason: r.read_u32()?,
-            }),
-            2 => Ok(Decision::RestartGroup {
-                group_id: GroupId::decode(r)?,
-                reason: r.read_u32()?,
-            }),
-            3 => Ok(Decision::Teardown {
-                pid: ProcessId::decode(r)?,
-                reason: r.read_u32()?,
-            }),
-            4 => Ok(Decision::Escalate {
-                group_id: GroupId::decode(r)?,
-                reason: r.read_u32()?,
-            }),
-            other => Err(WireError::InvalidDiscriminant(other)),
-        }
-    }
-}
 
 impl WireCodec for LogicVmStatus {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
@@ -272,33 +90,6 @@ impl WireCodec for LogicVmStatus {
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         let disc = r.read_u32()?;
         Self::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-impl WireCodec for LogicProposalKind {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_u32(*self as u32)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let disc = r.read_u32()?;
-        Self::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
-    }
-}
-
-impl WireCodec for LogicProposal {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.kind.encode(w)?;
-        self.target_pid.encode(w)?;
-        w.write_u32(self.reason_hint)
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        Ok(Self {
-            kind: LogicProposalKind::decode(r)?,
-            target_pid: ProcessId::decode(r)?,
-            reason_hint: r.read_u32()?,
-        })
     }
 }
 
@@ -344,49 +135,505 @@ impl WireCodec for LogicPolicyReq {
     }
 }
 
-impl WireCodec for LogicDecisionReply {
+// ── v0.6.0 Unified Mechanism/Policy Wire Protocol (`SENTINEL-SPEC §4.2`, `QA-018`) ──
+
+/// Maximum ordered group member PIDs carried inline in [`PolicyEvent`] (`SENTINEL-SPEC §4.2`).
+pub const MAX_GROUP_MEMBERS: usize = 32;
+
+/// Maximum atomic topology actions in one [`TopologyActionBatch`] (`SENTINEL-SPEC §4.2`).
+pub const MAX_TOPOLOGY_ACTIONS: usize = 16;
+
+/// Maximum slot mutations in one [`TopologyAction::RebindSlots`] (`SENTINEL-SPEC §4.2`).
+pub const MAX_REBIND_MUTATIONS: usize = 8;
+
+/// Typed supervision fact event kind (`SENTINEL-SPEC §4.2`).
+#[repr(u32)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum PolicyEventKind {
+    Fault = 1,
+    Exit = 2,
+    Start = 3,
+    Tick = 4,
+    ParseFailed = 5,
+    CoreRecovered = 6,
+}
+
+impl PolicyEventKind {
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            1 => Some(Self::Fault),
+            2 => Some(Self::Exit),
+            3 => Some(Self::Start),
+            4 => Some(Self::Tick),
+            5 => Some(Self::ParseFailed),
+            6 => Some(Self::CoreRecovered),
+            _ => None,
+        }
+    }
+}
+
+/// Fact-only v0.6.0 supervision event delivered by Sentinel-Core to
+/// Sentinel-Logic (`SENTINEL-SPEC §4.2`, `QA-018`).
+#[derive(Copy, Clone, Debug)]
+pub struct PolicyEvent {
+    pub kind: PolicyEventKind,
+    pub pid: ProcessId,
+    pub epoch: Epoch,
+    pub domain_id: DomainId,
+    pub group_id: Option<GroupId>,
+    pub reason_code: u32,
+    pub timestamp_tsc: u64,
+    pub group_member_count: u32,
+    pub group_members: [Option<ProcessId>; MAX_GROUP_MEMBERS],
+}
+
+impl PolicyEvent {
+    /// Construct a [`PolicyEvent`] with an initially empty `group_members` list;
+    /// chain [`Self::with_group_members`] to attach ordered group member PIDs.
+    #[inline]
+    pub const fn new(
+        kind: PolicyEventKind,
+        pid: ProcessId,
+        epoch: Epoch,
+        domain_id: DomainId,
+        group_id: Option<GroupId>,
+        reason_code: u32,
+        timestamp_tsc: u64,
+    ) -> Self {
+        Self {
+            kind,
+            pid,
+            epoch,
+            domain_id,
+            group_id,
+            reason_code,
+            timestamp_tsc,
+            group_member_count: 0,
+            group_members: [None; MAX_GROUP_MEMBERS],
+        }
+    }
+
+    /// Attach up to [`MAX_GROUP_MEMBERS`] ordered group member PIDs.
+    pub fn with_group_members(mut self, members: &[ProcessId]) -> Result<Self, CapacityError> {
+        if members.len() > MAX_GROUP_MEMBERS {
+            return Err(CapacityError);
+        }
+        self.group_members = [None; MAX_GROUP_MEMBERS];
+        for (dst, &member) in self.group_members.iter_mut().zip(members.iter()) {
+            *dst = Some(member);
+        }
+        self.group_member_count = members.len() as u32;
+        Ok(self)
+    }
+
+    /// Active slice of ordered group members, clamped to [`MAX_GROUP_MEMBERS`].
+    #[inline]
+    pub fn group_members(&self) -> &[Option<ProcessId>] {
+        let n = (self.group_member_count as usize).min(MAX_GROUP_MEMBERS);
+        &self.group_members[..n]
+    }
+}
+
+impl PartialEq for PolicyEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.pid == other.pid
+            && self.epoch == other.epoch
+            && self.domain_id == other.domain_id
+            && self.group_id == other.group_id
+            && self.reason_code == other.reason_code
+            && self.timestamp_tsc == other.timestamp_tsc
+            && self.group_member_count == other.group_member_count
+            && self.group_members() == other.group_members()
+    }
+}
+
+impl Eq for PolicyEvent {}
+
+/// Restart mode requested by [`TopologyAction::RestartProcess`] (`SENTINEL-SPEC §4.2`).
+#[repr(u32)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum RestartMode {
+    /// Provision a fresh address space from state 0 / entry point.
+    #[default]
+    Cold = 0,
+    /// Rehydrate from the last captured `QuiescentAwait` frame if available; else `Cold`.
+    RehydrateIfAvailable = 1,
+}
+
+impl RestartMode {
+    #[inline]
+    pub const fn from_u32(raw: u32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Cold),
+            1 => Some(Self::RehydrateIfAvailable),
+            _ => None,
+        }
+    }
+}
+
+/// Single mechanism-level action proposed by Sentinel-Logic (`SENTINEL-SPEC §4.2`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Copy, Clone, Debug)]
+pub enum TopologyAction {
+    RestartProcess {
+        target: ProcessId,
+        mode: RestartMode,
+        reason_hint: u32,
+    },
+    TeardownProcess {
+        target: ProcessId,
+        reason_hint: u32,
+    },
+    StartProgram {
+        module_id: ModuleId,
+        domain_id: DomainId,
+        group_id: Option<GroupId>,
+        budget: ResourceBudget,
+        placement: PlacementHint,
+    },
+    RebindSlots {
+        target: ProcessId,
+        mutation_count: u32,
+        mutations: [SlotMutation; MAX_REBIND_MUTATIONS],
+    },
+}
+
+impl PartialEq for TopologyAction {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::RestartProcess {
+                    target: t1,
+                    mode: m1,
+                    reason_hint: r1,
+                },
+                Self::RestartProcess {
+                    target: t2,
+                    mode: m2,
+                    reason_hint: r2,
+                },
+            ) => t1 == t2 && m1 == m2 && r1 == r2,
+            (
+                Self::TeardownProcess {
+                    target: t1,
+                    reason_hint: r1,
+                },
+                Self::TeardownProcess {
+                    target: t2,
+                    reason_hint: r2,
+                },
+            ) => t1 == t2 && r1 == r2,
+            (
+                Self::StartProgram {
+                    module_id: m1,
+                    domain_id: d1,
+                    group_id: g1,
+                    budget: b1,
+                    placement: p1,
+                },
+                Self::StartProgram {
+                    module_id: m2,
+                    domain_id: d2,
+                    group_id: g2,
+                    budget: b2,
+                    placement: p2,
+                },
+            ) => m1 == m2 && d1 == d2 && g1 == g2 && b1 == b2 && p1 == p2,
+            (
+                Self::RebindSlots {
+                    target: t1,
+                    mutation_count: c1,
+                    mutations: m1,
+                },
+                Self::RebindSlots {
+                    target: t2,
+                    mutation_count: c2,
+                    mutations: m2,
+                },
+            ) => {
+                let n1 = (*c1 as usize).min(MAX_REBIND_MUTATIONS);
+                let n2 = (*c2 as usize).min(MAX_REBIND_MUTATIONS);
+                t1 == t2 && c1 == c2 && m1[..n1] == m2[..n2]
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TopologyAction {}
+
+/// Unified atomic output of Sentinel-Logic (`SENTINEL-SPEC §4.2`, `QA-018`).
+#[derive(Copy, Clone, Debug)]
+pub struct TopologyActionBatch {
+    pub action_count: u32,
+    pub actions: [Option<TopologyAction>; MAX_TOPOLOGY_ACTIONS],
+}
+
+impl TopologyActionBatch {
+    /// Construct an empty action batch (no-op / ignore).
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            action_count: 0,
+            actions: [None; MAX_TOPOLOGY_ACTIONS],
+        }
+    }
+
+    /// Append one [`TopologyAction`] to this batch.
+    pub fn push(&mut self, action: TopologyAction) -> Result<(), CapacityError> {
+        let idx = self.action_count as usize;
+        if idx >= MAX_TOPOLOGY_ACTIONS {
+            return Err(CapacityError);
+        }
+        self.actions[idx] = Some(action);
+        self.action_count += 1;
+        Ok(())
+    }
+
+    /// Active slice of queued actions, clamped to [`MAX_TOPOLOGY_ACTIONS`].
+    #[inline]
+    pub fn actions(&self) -> &[Option<TopologyAction>] {
+        let n = (self.action_count as usize).min(MAX_TOPOLOGY_ACTIONS);
+        &self.actions[..n]
+    }
+
+    /// Number of queued actions.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.action_count as usize
+    }
+
+    /// Returns `true` if the batch contains zero actions.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.action_count == 0
+    }
+}
+
+impl Default for TopologyActionBatch {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for TopologyActionBatch {
+    fn eq(&self, other: &Self) -> bool {
+        self.action_count == other.action_count && self.actions() == other.actions()
+    }
+}
+
+impl Eq for TopologyActionBatch {}
+
+/// Unified v0.6.0 Logic -> Core policy evaluation response (`SENTINEL-SPEC §4.2`).
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct LogicActionReply {
+    pub vm_status: LogicVmStatus,
+    pub fuel_remaining: u32,
+    pub batch: TopologyActionBatch,
+}
+
+impl WireCodec for PolicyEventKind {
+    #[inline]
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        self.vm_status.encode(w)?;
-        self.decision.encode(w)?;
-        w.write_u32(self.fuel_remaining)?;
-        w.write_u8(u8::from(self.proposals_overflowed))?;
-        let count = self.proposal_count as usize;
-        if count > MAX_LOGIC_PROPOSALS {
+        w.write_u32(*self as u32)
+    }
+
+    #[inline]
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let disc = r.read_u32()?;
+        Self::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
+    }
+}
+
+impl WireCodec for PolicyEvent {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        self.kind.encode(w)?;
+        self.pid.encode(w)?;
+        self.epoch.encode(w)?;
+        self.domain_id.encode(w)?;
+        w.write_option(&self.group_id)?;
+        w.write_u32(self.reason_code)?;
+        w.write_u64(self.timestamp_tsc)?;
+        let count = self.group_member_count as usize;
+        if count > MAX_GROUP_MEMBERS {
             return Err(WireError::CountExceedsMax {
-                count: self.proposal_count,
-                max: MAX_LOGIC_PROPOSALS as u32,
+                count: self.group_member_count,
+                max: MAX_GROUP_MEMBERS as u32,
             });
         }
-        w.write_u32(self.proposal_count)?;
-        for slot in &self.proposals[..count] {
-            let item = slot.ok_or(WireError::ZeroSentinelForbidden)?;
-            item.encode(w)?;
+        w.write_u32(self.group_member_count)?;
+        for slot in &self.group_members[..count] {
+            let member = slot.ok_or(WireError::ZeroSentinelForbidden)?;
+            member.encode(w)?;
         }
         Ok(())
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let vm_status = LogicVmStatus::decode(r)?;
-        let decision = Decision::decode(r)?;
-        let fuel_remaining = r.read_u32()?;
-        let overflow_tag = r.read_u8()?;
-        let proposals_overflowed = match overflow_tag {
-            0 => false,
-            1 => true,
-            other => return Err(WireError::InvalidOptionTag(other)),
-        };
-        let proposal_count = r.read_count(MAX_LOGIC_PROPOSALS)?;
-        let mut proposals = [None; MAX_LOGIC_PROPOSALS];
-        for slot in proposals.iter_mut().take(proposal_count as usize) {
-            *slot = Some(LogicProposal::decode(r)?);
+        let kind = PolicyEventKind::decode(r)?;
+        let pid = ProcessId::decode(r)?;
+        let epoch = Epoch::decode(r)?;
+        let domain_id = DomainId::decode(r)?;
+        let group_id = r.read_option()?;
+        let reason_code = r.read_u32()?;
+        let timestamp_tsc = r.read_u64()?;
+        let group_member_count = r.read_count(MAX_GROUP_MEMBERS)?;
+        let mut group_members = [None; MAX_GROUP_MEMBERS];
+        for slot in group_members.iter_mut().take(group_member_count as usize) {
+            *slot = Some(ProcessId::decode(r)?);
         }
         Ok(Self {
-            vm_status,
-            decision,
-            fuel_remaining,
-            proposals_overflowed,
-            proposal_count,
-            proposals,
+            kind,
+            pid,
+            epoch,
+            domain_id,
+            group_id,
+            reason_code,
+            timestamp_tsc,
+            group_member_count,
+            group_members,
+        })
+    }
+}
+
+impl WireCodec for RestartMode {
+    #[inline]
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_u32(*self as u32)
+    }
+
+    #[inline]
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let disc = r.read_u32()?;
+        Self::from_u32(disc).ok_or(WireError::InvalidDiscriminant(disc))
+    }
+}
+
+impl WireCodec for TopologyAction {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        match self {
+            Self::RestartProcess {
+                target,
+                mode,
+                reason_hint,
+            } => {
+                w.write_u32(0)?;
+                target.encode(w)?;
+                mode.encode(w)?;
+                w.write_u32(*reason_hint)
+            }
+            Self::TeardownProcess {
+                target,
+                reason_hint,
+            } => {
+                w.write_u32(1)?;
+                target.encode(w)?;
+                w.write_u32(*reason_hint)
+            }
+            Self::StartProgram {
+                module_id,
+                domain_id,
+                group_id,
+                budget,
+                placement,
+            } => {
+                w.write_u32(2)?;
+                module_id.encode(w)?;
+                domain_id.encode(w)?;
+                w.write_option(group_id)?;
+                budget.encode(w)?;
+                placement.encode(w)
+            }
+            Self::RebindSlots {
+                target,
+                mutation_count,
+                mutations,
+            } => {
+                w.write_u32(3)?;
+                target.encode(w)?;
+                w.write_bounded_slice(mutations, *mutation_count, MAX_REBIND_MUTATIONS)
+            }
+        }
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match r.read_u32()? {
+            0 => Ok(Self::RestartProcess {
+                target: ProcessId::decode(r)?,
+                mode: RestartMode::decode(r)?,
+                reason_hint: r.read_u32()?,
+            }),
+            1 => Ok(Self::TeardownProcess {
+                target: ProcessId::decode(r)?,
+                reason_hint: r.read_u32()?,
+            }),
+            2 => Ok(Self::StartProgram {
+                module_id: ModuleId::decode(r)?,
+                domain_id: DomainId::decode(r)?,
+                group_id: r.read_option()?,
+                budget: ResourceBudget::decode(r)?,
+                placement: PlacementHint::decode(r)?,
+            }),
+            3 => {
+                let target = ProcessId::decode(r)?;
+                let mut mutations = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+                let mutation_count = r.read_bounded_array(&mut mutations)?;
+                Ok(Self::RebindSlots {
+                    target,
+                    mutation_count,
+                    mutations,
+                })
+            }
+            other => Err(WireError::InvalidDiscriminant(other)),
+        }
+    }
+}
+
+impl WireCodec for TopologyActionBatch {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        let count = self.action_count as usize;
+        if count > MAX_TOPOLOGY_ACTIONS {
+            return Err(WireError::CountExceedsMax {
+                count: self.action_count,
+                max: MAX_TOPOLOGY_ACTIONS as u32,
+            });
+        }
+        w.write_u32(self.action_count)?;
+        for slot in &self.actions[..count] {
+            let action = slot.ok_or(WireError::ZeroSentinelForbidden)?;
+            action.encode(w)?;
+        }
+        Ok(())
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let action_count = r.read_count(MAX_TOPOLOGY_ACTIONS)?;
+        let mut actions = [None; MAX_TOPOLOGY_ACTIONS];
+        for slot in actions.iter_mut().take(action_count as usize) {
+            *slot = Some(TopologyAction::decode(r)?);
+        }
+        Ok(Self {
+            action_count,
+            actions,
+        })
+    }
+}
+
+impl WireCodec for LogicActionReply {
+    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        self.vm_status.encode(w)?;
+        w.write_u32(self.fuel_remaining)?;
+        self.batch.encode(w)
+    }
+
+    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        Ok(Self {
+            vm_status: LogicVmStatus::decode(r)?,
+            fuel_remaining: r.read_u32()?,
+            batch: TopologyActionBatch::decode(r)?,
         })
     }
 }

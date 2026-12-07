@@ -8,28 +8,29 @@
 use core::mem::{align_of, size_of};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use halos_abi::cap::CSpaceLayout;
 use halos_abi::privileged::{
-    ManifestBuf, ProgramAbi, Relocation, RelocationKind, RuneMode, Segment, SegmentPerms,
-    StackRequest, TlsTemplate,
+    ManifestBuf, ProgramAbi, Relocation, RelocationKind, Segment, SegmentPerms, StackRequest,
+    TlsTemplate,
 };
 use halos_abi::{
-    CapSlot, DmaPerm, DomainId, DomainPolicy, Epoch, FRAME_SIZE, FrameHeader, HandleKind, IoClass,
-    IoVa, MAX_REGIONS, MAX_START_HANDLES, MountRights, PageRange, PciBdf, ProcessId, Protection,
-    RegionAttrs, RegionBacking, RegionId, ResourceBudget, START_RECORD_MAGIC, START_RECORD_VERSION,
-    StartHandle, StartRecord, SyscallStatus, TraceClass, TraceScope, VirtAddr, VolumeId,
+    CAPTURED_FRAME_HEADER_SIZE, CapSlot, CapturedFrameHeader, DmaPerm, DomainId, DomainPolicy,
+    Epoch, FRAME_SIZE, HandleKind, IoClass, IoVa, MAX_REGIONS, MAX_START_HANDLES, MountRights,
+    PageRange, PciBdf, ProcessId, Protection, RegionAttrs, RegionBacking, RegionId,
+    ResourceBudget, START_RECORD_MAGIC, START_RECORD_VERSION, StartHandle, StartRecord,
+    SyscallStatus, TraceClass, TraceScope, VirtAddr, VolumeId,
 };
 use halos_cap::{
     CSpace, CapError, CapReclaimer, DomainTable, OwnedVfsMount, TraceSessionHandle, VfsMountHandle,
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, OwnedFrameChain, PhysFrameId};
 use halos_mem::{
-    AddressSpace, CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE,
-    FRAME_HEADER_BYTES, MemError, PageMapper, Region, START_RECORD_BYTES,
-    SoftwarePageMapper, StacklessPollStackSpec, USER_SPACE_VA_LIMIT, USER_VA_LIMIT, USER_VA_MIN,
-    construct_address_space, decode_auxv_handle, decode_frame_header_bytes,
-    decode_start_record_bytes, encode_auxv_handle, encode_frame_header_bytes,
-    encode_start_record_bytes, read_virt_bytes, synthesized_region_count,
-    write_staging_virt_bytes, write_virt_bytes,
+    AddressSpace, CORE_POLL_GUARD_LOWER_VA, CORE_POLL_STACK_PAGES, CORE_POLL_STACK_TOP_VA,
+    CORE_POLL_STACK_VA, CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE,
+    MemError, PageMapper, Region, START_RECORD_BYTES, SoftwarePageMapper, USER_SPACE_VA_LIMIT,
+    USER_VA_LIMIT, USER_VA_MIN, construct_address_space, decode_auxv_handle,
+    decode_start_record_bytes, encode_auxv_handle, encode_start_record_bytes, read_virt_bytes,
+    synthesized_region_count, write_staging_virt_bytes, write_virt_bytes,
 };
 
 struct NoopReclaimer;
@@ -83,11 +84,15 @@ fn epoch(v: u64) -> Epoch {
 fn no_std_layout_and_constants_hygiene() {
     assert_eq!(USER_SPACE_VA_LIMIT, 0x0000_7F80_0000_0000);
     assert_eq!(USER_VA_LIMIT, USER_SPACE_VA_LIMIT);
+    assert_eq!(CORE_POLL_GUARD_LOWER_VA, 0x0000_7F80_0000_0000);
+    assert_eq!(CORE_POLL_STACK_VA, 0x0000_7F80_0000_1000);
+    assert_eq!(CORE_POLL_STACK_TOP_VA, 0x0000_7F80_0000_5000);
+    assert_eq!(CORE_POLL_STACK_PAGES, 4);
     assert_eq!(START_RECORD_BYTES, size_of::<StartRecord>());
     assert_eq!(START_RECORD_BYTES, 160);
     assert_eq!(START_RECORD_VERSION, 2);
     assert_eq!(align_of::<StartRecord>(), 8);
-    assert_eq!(FRAME_HEADER_BYTES, size_of::<FrameHeader>());
+    assert_eq!(CAPTURED_FRAME_HEADER_SIZE, 56);
     assert_eq!(USER_VA_MIN, FRAME_SIZE);
     const {
         assert!(DEFAULT_SYNTH_VA_BASE >= USER_VA_MIN);
@@ -95,31 +100,19 @@ fn no_std_layout_and_constants_hygiene() {
     }
 
     assert_eq!(
-        synthesized_region_count(
-            ProgramAbi::HalosNative {
-                root_frame_size: 64,
-                initial_state: 0,
-            },
-            false
-        ),
+        synthesized_region_count(ProgramAbi::halos_native_stackless(64, 0, [0x42; 32]), false),
         1
     );
     assert_eq!(
-        synthesized_region_count(
-            ProgramAbi::HalosRune(RuneMode::Stackless {
-                root_frame_size: 64,
-                initial_state: 0,
-            }),
-            false
-        ),
+        synthesized_region_count(ProgramAbi::halos_rune_stackless(64, 0, [0x42; 32]), false),
         1
     );
     assert_eq!(
-        synthesized_region_count(ProgramAbi::HalosRune(RuneMode::Stackful), false),
+        synthesized_region_count(ProgramAbi::halos_rune_stackful(4), false),
         3
     );
     assert_eq!(
-        synthesized_region_count(ProgramAbi::SystemVAmd64, true),
+        synthesized_region_count(ProgramAbi::systemv_amd64(4), true),
         4
     );
 }
@@ -155,13 +148,9 @@ fn start_record_v2_frame_header_and_auxv_handle_roundtrip() {
     assert_eq!(decoded.rehydrated_from_epoch, 42);
     assert_eq!(decoded.handles().len(), kinds.len());
 
-    let hdr = FrameHeader {
-        state: 7,
-        size: 128,
-        poll_entry: 0x0040_1234,
-    };
-    let hdr_bytes = encode_frame_header_bytes(&hdr);
-    assert_eq!(decode_frame_header_bytes(&hdr_bytes), hdr);
+    let hdr = CapturedFrameHeader::new(epoch(5), 7, 128, [0xAB; 32]);
+    let hdr_bytes = hdr.to_le_bytes();
+    assert_eq!(CapturedFrameHeader::from_le_bytes(&hdr_bytes), Some(hdr));
 
     for (i, &kind) in kinds.iter().enumerate() {
         let h = StartHandle {
@@ -407,10 +396,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     let image = [0x90u8; 256];
     let p = pid(5);
     let e = epoch(1);
-    let abi_native = ProgramAbi::HalosNative {
-        root_frame_size: 128,
-        initial_state: 0,
-    };
+    let abi_native = ProgramAbi::halos_native_stackless(128, 0, [0x42; 32]);
     let budget = ResourceBudget {
         arena_bytes: 8192,
         stack_bytes: 0,
@@ -433,6 +419,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
 
     // 1. Identity mismatch
     let mut m_bad_id = ManifestBuf::new(pid(99), e, abi_native, 0x0040_1000);
+    m_bad_id.set_cspace_layout(&CSpaceLayout::heap_only());
     m_bad_id
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -456,7 +443,6 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         synth_va_limit: USER_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     assert_eq!(
         construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
@@ -468,6 +454,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
 
     // 2. PT_TLS on stackless ABI -> TlsForbiddenInStackless (InvalidArgument)
     let mut m_tls_sl = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
+    m_tls_sl.set_cspace_layout(&CSpaceLayout::heap_only());
     m_tls_sl
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -500,6 +487,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
 
     // 3. NO-TEXT-RELOC-EVER: Absolute64 into `.text` -> TextRelocationForbidden (PermissionDenied)
     let mut m_text_reloc = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
+    m_text_reloc.set_cspace_layout(&CSpaceLayout::heap_only());
     m_text_reloc
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -533,6 +521,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
 
     // 4. Unaligned manifest.load_bias rejected pre-allocation
     let mut m_unaligned_bias = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
+    m_unaligned_bias.set_cspace_layout(&CSpaceLayout::heap_only());
     m_unaligned_bias.load_bias = 0x123;
     m_unaligned_bias
         .push_segment(Segment {
@@ -560,7 +549,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     );
 
     // 5. Dormant SystemVAmd64 rejected unless explicitly enabled
-    let mut m_sysv = ManifestBuf::new(p, e, ProgramAbi::SystemVAmd64, 0x0040_1000);
+    let mut m_sysv = ManifestBuf::new(p, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
     m_sysv.stack = StackRequest { size: 4096 };
     m_sysv
         .push_segment(Segment {

@@ -10,17 +10,18 @@
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use halos_abi::cap::{CSpaceLayout, CSpaceSlotSpec, ExpectedCapKind, SLOT_FLAG_OPTIONAL};
 use halos_abi::privileged::{
-    ManifestBuf, ProgramAbi, Relocation, RelocationKind, RuneMode, Segment, SegmentPerms,
-    StackRequest, TlsTemplate,
+    ManifestBuf, ProgramAbi, Relocation, RelocationKind, Segment, SegmentPerms, StackRequest,
+    TlsTemplate,
 };
 use halos_abi::{
     AT_HALOS_HANDLE_BASE, AT_HALOS_HANDLE_COUNT, AT_HALOS_HEAP_LEN, AT_HALOS_HEAP_START, AT_NULL,
-    AT_PAGESZ, CAP_SLOT_HEAP, CapClass, CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId,
-    EpRights, Epoch, FRAME_SIZE, FrameHeader, HandleKind, IoClass, MAX_REGIONS,
-    MountRights, PageRange, PciBdf, ProcessId, Protection, RegionBacking, RegionId, ResourceBudget,
-    ResumeContext, START_RECORD_VERSION, SlotMutation, SlotOp, StartHandle, SyscallStatus,
-    TraceClass, TraceScope, VirtAddr, VolumeId,
+    AT_PAGESZ, CAP_SLOT_HEAP, CAPTURED_FRAME_HEADER_SIZE, CapClass, CapGrantSpec, CapSlot,
+    CapturedFrameHeader, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, FRAME_SIZE,
+    HandleKind, IoClass, MAX_REGIONS, MountRights, PageRange, PciBdf, ProcessId, Protection,
+    RegionBacking, RegionId, ResourceBudget, START_RECORD_VERSION, SlotMutation, SlotOp,
+    StartHandle, SyscallStatus, TraceClass, TraceScope, VirtAddr, VolumeId,
 };
 use halos_cap::{
     AuthorityScope, CSpace, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle, DomainTable,
@@ -28,12 +29,13 @@ use halos_cap::{
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, PhysFrameId};
 use halos_mem::{
-    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, MemError, PageMapper,
-    Region, SoftwarePageMapper, StacklessPollStackSpec, USER_SPACE_VA_LIMIT,
-    construct_address_space, construct_address_space_with_rehydration, decode_auxv_handle,
-    encode_frame_header_bytes, read_frame_header, read_start_record, read_virt_bytes,
-    reclaim_published_memory, write_virt_bytes,
+    CacheMode, ConstructRequest, ConstructServices, DEFAULT_SYNTH_VA_BASE, ExecState, MemError,
+    PageMapper, Region, SoftwarePageMapper, USER_SPACE_VA_LIMIT, construct_address_space,
+    construct_address_space_with_rehydration, decode_auxv_handle, read_start_record,
+    read_virt_bytes, reclaim_published_memory, write_virt_bytes,
 };
+
+const TEST_SCHEMA_HASH: [u8; 32] = [0x42; 32];
 
 struct TestReclaimer;
 
@@ -299,6 +301,7 @@ fn build_relro_stackless_fixture(
     }
 
     let mut manifest = ManifestBuf::new(p, e, abi, 0x0040_1010);
+    manifest.set_cspace_layout(&CSpaceLayout::heap_only());
     // Seg 0: .text (ReadExecute)
     manifest
         .push_segment(Segment {
@@ -391,11 +394,20 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
     let p = pid(10);
     // Exercise 64-bit Epoch beyond 2^32 (no 32-bit truncation!).
     let e = epoch((1u64 << 32) + 5);
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size: 128,
-        initial_state: 3,
-    };
-    let (manifest, image) = build_relro_stackless_fixture(p, e, abi);
+    let abi = ProgramAbi::halos_native_stackless(128, 3, TEST_SCHEMA_HASH);
+    let (mut manifest, image) = build_relro_stackless_fixture(p, e, abi);
+    let layout = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        CSpaceSlotSpec::new(
+            2,
+            ExpectedCapKind::SupervisorCore,
+            CapClass::OBSERVE.bits(),
+            0,
+        ),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&layout);
 
     let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
@@ -433,7 +445,6 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     let mut services = ConstructServices {
@@ -452,7 +463,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
         |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
     .expect("stackless RelRo construction succeeds");
-    let resume = pm.resume;
+    let exec = pm.exec;
 
     // Zero-Writable-Instant W^X proof!
     assert!(
@@ -546,7 +557,7 @@ fn stackless_zero_writable_instant_wx_relro_and_64bit_epoch_validation() {
         .validate_memory_cap(&cspace, services.domains, CAP_SLOT_HEAP, heap_reg.id, Protection::ReadWrite)
         .expect("HEAP cap valid");
     assert_eq!(grant.epoch, e);
-    assert!(matches!(resume, ResumeContext::Stackless { .. }));
+    assert!(matches!(exec, ExecState::Stackless(meta) if meta.resume_state == 3 && meta.frame_bytes == 128));
 
     // Destroy reclaims all 8 frames cleanly!
     reclaim_published_memory(pm, services.mapper, &alloc, services.domains);
@@ -579,7 +590,13 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     image[0..64].fill(0xC3);
     image[64..80].copy_from_slice(b"HALOS-TLS-INIT!!");
 
-    let mut manifest = ManifestBuf::new(p, e, ProgramAbi::HalosRune(RuneMode::Stackful), 0x0040_1000);
+    let mut manifest = ManifestBuf::new(p, e, ProgramAbi::halos_rune_stackful(2), 0x0040_1000);
+    let sf_layout = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&sf_layout);
     manifest.stack = StackRequest {
         size: (2 * FRAME_SIZE) as u64,
     };
@@ -626,7 +643,6 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     let mut services = ConstructServices {
@@ -645,7 +661,7 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
         |spec, _| resolve_test_grant(spec, root_dom, &ep_minter),
     )
     .expect("stackful construction succeeds");
-    let resume = pm.resume;
+    let exec = pm.exec;
 
     // 1 (.text) + 0 (GUARD!) + 2 (STACK) + 1 (TLS) + 1 (HEAP) = 5 frames.
     assert_eq!(alloc.free_frame_count(), 32 - 5);
@@ -674,9 +690,10 @@ fn stackful_protection_none_guard_tls_auxv_and_topology_state_preservation() {
     assert!(tls_out[16..].iter().all(|&b| b == 0));
 
     // Verify System V auxv carries AT_HALOS_HANDLE_BASE with Slot 0 & Slot 1.
-    let ResumeContext::Stackful { entry_sp, .. } = resume else {
-        panic!("expected Stackful resume");
+    let ExecState::Stackful { initial_sp, .. } = exec else {
+        panic!("expected Stackful exec");
     };
+    let entry_sp = initial_sp.as_usize();
     assert_eq!(entry_sp % 16, 0);
     let mut stack_words = [0u8; 16 * 8];
     read_virt_bytes(services.mapper, &pm.space.root, entry_sp as u64, &mut stack_words).unwrap();
@@ -764,10 +781,7 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
 
     let p = pid(30);
     let e = Epoch::INITIAL;
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size: 128,
-        initial_state: 0,
-    };
+    let abi = ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH);
     let (base_manifest, image) = build_relro_stackless_fixture(p, e, abi);
     let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
@@ -805,7 +819,6 @@ fn adversarial_text_rodata_straddle_relocs_and_berth_zero_privilege_rollback() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     assert_eq!(
         construct_address_space(&req1, &mut services, &mut cspace, None, |spec, _| {
@@ -907,12 +920,10 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
     let mut manifest = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH),
         0x0040_1000,
     );
+    manifest.set_cspace_layout(&CSpaceLayout::heap_only());
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -953,7 +964,6 @@ fn unbounded_over_64_frame_staging_and_oom_rollback_zero_leaks() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // 1. OOM at 75 frames (< 81 needed): stages >64 frames via OwnedFrameChain and rolls back 100%!
@@ -1020,10 +1030,7 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
 
     let p = pid(50);
     let e1 = Epoch::INITIAL;
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size: 128,
-        initial_state: 0,
-    };
+    let abi = ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH);
     let (mut manifest1, image) = build_relro_stackless_fixture(p, e1, abi);
     manifest1.load_bias = 0x0001_0000;
 
@@ -1047,7 +1054,6 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1057,7 +1063,7 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     };
     let mut cspace1 = CSpace::new();
 
-    let pm1 = construct_address_space(
+    let mut pm1 = construct_address_space(
         &req1,
         &mut services,
         &mut cspace1,
@@ -1065,9 +1071,12 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         |_, _| Err(CapError::InvalidGrantSpec),
     )
     .unwrap();
-    let ResumeContext::Stackless { frame: f1 } = pm1.resume else {
+    let ExecState::Stackless(meta1) = pm1.exec else {
         panic!("expected Stackless");
     };
+    assert_eq!(meta1.poll_entry, VirtAddr(0x0041_1010));
+    assert_eq!(meta1.schema_hash, TEST_SCHEMA_HASH);
+    assert_eq!(meta1.frame_bytes, 128);
 
     // Check cross-page Relative64 relocation inside biased RelRo: B + A = 0x10000 + 0x401010!
     let mut cross_val = [0u8; 8];
@@ -1080,35 +1089,61 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
     .unwrap();
     assert_eq!(u64::from_le_bytes(cross_val), 0x0041_1010);
 
-    // Mutate state & payload inside frame, capture, destroy e1, and rehydrate into e2 at shifted load_bias!
-    let frame_va1 = (pm1.heap_range.start.as_usize() + f1.offset) as u64;
-    let updated_hdr = FrameHeader {
-        state: 9,
-        size: 128,
-        poll_entry: 0x0041_1010,
-    };
+    // Update Ring-0 authoritative FrameMeta.resume_state (as PollPark does) and write payload bytes,
+    // capture into canonical 56B CapturedFrameHeader + 128B payload, destroy e1, and rehydrate into e2!
+    pm1.frame_meta_mut().unwrap().resume_state = 9;
     write_virt_bytes(
         services.mapper,
         &pm1.space.root,
-        frame_va1,
-        &encode_frame_header_bytes(&updated_hdr),
-    )
-    .unwrap();
-    write_virt_bytes(
-        services.mapper,
-        &pm1.space.root,
-        frame_va1 + 16,
+        meta1.frame_va.as_usize() as u64,
         b"CONTINUATION-OK!",
     )
     .unwrap();
 
-    let mut captured = [0u8; 128];
+    let mut captured = [0u8; CAPTURED_FRAME_HEADER_SIZE + 128];
     let n = pm1.capture_frame(services.mapper, &mut captured).unwrap();
-    assert_eq!(n, 128);
+    assert_eq!(n, CAPTURED_FRAME_HEADER_SIZE + 128);
+    let cap_hdr = CapturedFrameHeader::from_le_bytes(
+        captured[..CAPTURED_FRAME_HEADER_SIZE].try_into().unwrap(),
+    )
+    .expect("valid CapturedFrameHeader");
+    assert_eq!(cap_hdr.prior_epoch, e1);
+    assert_eq!(cap_hdr.resume_state, 9);
+    assert_eq!(cap_hdr.frame_bytes, 128);
+    assert_eq!(cap_hdr.schema_hash, TEST_SCHEMA_HASH);
 
     reclaim_published_memory(pm1, services.mapper, &alloc, services.domains);
     let e2 = e1.checked_next().unwrap();
     cspace1.drain_all(services.reclaimer);
+
+    // Rehydration with mismatched schema_hash MUST fail closed with FrameSchemaMismatch -> SchemaMismatch!
+    let wrong_abi = ProgramAbi::halos_native_stackless(128, 0, [0x99; 32]);
+    let (mut manifest_bad, _) = build_relro_stackless_fixture(p, e2, wrong_abi);
+    manifest_bad.load_bias = 0x0002_0000;
+    let req_bad = ConstructRequest {
+        pid: p,
+        epoch: e2,
+        manifest: &manifest_bad,
+        synth_va_base: DEFAULT_SYNTH_VA_BASE + 0x0100_0000,
+        rehydrated_from_epoch: Some(e1),
+        ..req1
+    };
+    let mut cspace_bad = CSpace::new();
+    let mismatch_err = construct_address_space_with_rehydration(
+        &req_bad,
+        Some(&captured),
+        &mut services,
+        &mut cspace_bad,
+        None,
+        |_, _| Err(CapError::InvalidGrantSpec),
+    )
+    .unwrap_err();
+    assert_eq!(mismatch_err, MemError::FrameSchemaMismatch);
+    assert_eq!(
+        mismatch_err.to_syscall_status(),
+        SyscallStatus::SchemaMismatch
+    );
+    assert_eq!(alloc.free_frame_count(), 32);
 
     let (mut manifest2, _) = build_relro_stackless_fixture(p, e2, abi);
     manifest2.load_bias = 0x0002_0000;
@@ -1130,24 +1165,24 @@ fn pie_load_bias_relro_and_stackless_rehydration_roundtrip() {
         |_, _| Err(CapError::InvalidGrantSpec),
     )
     .expect("rehydration succeeds");
-    let ResumeContext::Stackless { frame: f2 } = pm2.resume else {
+    let ExecState::Stackless(meta2) = pm2.exec else {
         panic!("expected Stackless");
     };
 
     let sr2 = read_start_record(services.mapper, &pm2.space.root, pm2.heap_range.start).unwrap();
     assert_eq!(sr2.rehydrated_from_epoch, e1.get());
 
-    let frame_va2 = VirtAddr(pm2.heap_range.start.as_usize() + f2.offset);
-    let hdr2 = read_frame_header(services.mapper, &pm2.space.root, frame_va2).unwrap();
-    assert_eq!(hdr2.state, 9);
-    assert_eq!(hdr2.size, 128);
-    assert_eq!(hdr2.poll_entry, 0x0042_1010);
+    assert_eq!(meta2.resume_state, 9);
+    assert_eq!(meta2.frame_bytes, 128);
+    assert_eq!(meta2.arena_bump_off, 0);
+    assert_eq!(meta2.poll_entry, VirtAddr(0x0042_1010));
+    assert_eq!(meta2.schema_hash, TEST_SCHEMA_HASH);
 
     let mut payload2 = [0u8; 16];
     read_virt_bytes(
         services.mapper,
         &pm2.space.root,
-        (frame_va2.as_usize() + 16) as u64,
+        meta2.frame_va.as_usize() as u64,
         &mut payload2,
     )
     .unwrap();
@@ -1174,10 +1209,7 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
 
     let p = pid(61);
     let e = Epoch::INITIAL;
-    let abi = ProgramAbi::HalosNative {
-        root_frame_size: 128,
-        initial_state: 0,
-    };
+    let abi = ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH);
     let (manifest, image) = build_relro_stackless_fixture(p, e, abi);
     // 4 manifest segments + 1 HEAP = 5 regions; set max_regions = 6 so only 1 extra slot fits!
     let budget = ResourceBudget {
@@ -1200,7 +1232,6 @@ fn mf1_detach_region_reuses_slots_enforces_max_regions_and_never_leaks_chain() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1492,12 +1523,10 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
     let mut manifest = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH),
         0x0040_1000,
     );
+    manifest.set_cspace_layout(&CSpaceLayout::heap_only());
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -1530,7 +1559,6 @@ fn mf4_domain_policy_max_memory_frames_enforced_with_zero_leaks() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -1620,14 +1648,17 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
 
     let p = pid(63);
     let e = Epoch::INITIAL;
-    let (manifest, image) = build_relro_stackless_fixture(
+    let (mut manifest, image) = build_relro_stackless_fixture(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH),
     );
+    let layout_mf5 = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&layout_mf5);
     let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
         stack_bytes: 0,
@@ -1656,7 +1687,6 @@ fn mf5_rollback_atomic_construct_leaves_caller_and_target_cspace_untouched() {
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // Case 1: OOM during memory staging -> NEITHER caller_cspace NOR target_cspace (incl. slot 0) mutated!
@@ -1809,12 +1839,15 @@ fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable()
     let mut manifest = ManifestBuf::new(
         p,
         e,
-        ProgramAbi::HalosNative {
-            root_frame_size: 128,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(128, 0, TEST_SCHEMA_HASH),
         0x0040_1000,
     );
+    let dev_layout = CSpaceLayout::from_validated_slice(&[
+        CSpaceSlotSpec::SELF_HEAP,
+        CSpaceSlotSpec::new(2, ExpectedCapKind::DeviceIo, IoClass::MMIO.bits(), 0),
+    ])
+    .unwrap();
+    manifest.set_cspace_layout(&dev_layout);
     manifest
         .push_segment(Segment {
             virt_addr: 0x0040_1000,
@@ -1824,7 +1857,6 @@ fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable()
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
-
     let muts = [SlotMutation {
         target_slot: CapSlot(2),
         op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
@@ -1852,7 +1884,6 @@ fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable()
         synth_va_limit: USER_SPACE_VA_LIMIT,
         core: 0,
         rehydrated_from_epoch: None,
-        stackless_poll_stack: StacklessPollStackSpec::OptionBCoreLocal,
     };
 
     // Inject publish_root failure: must rollback staging (0 IPIs, 0 frame leaks) AND

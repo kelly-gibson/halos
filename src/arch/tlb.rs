@@ -125,6 +125,14 @@ fn flush_local(mode: u8, pcid: u16, va: u64) {
     }
 }
 
+/// Flush local TLB and paging-structure caches for a single address-space `pcid`
+/// on the executing CPU ONLY (`0` cross-core IPIs, `0` `SHOOTDOWN_IPI_COUNT` increments;
+/// `HALOS-MEMORY-SPEC §4.7`, `QA-015`, `QA-020`).
+#[inline]
+pub fn flush_local_pcid(pcid: u16) {
+    flush_local(MODE_PCID, pcid, 0);
+}
+
 /// Synchronize a newly booted AP before it publishes itself online (clear its bit
 /// in `SHOOTDOWN_PENDING_MASK` if any stale bit was ever set).
 pub fn sync_ap_generation(core_id: usize) {

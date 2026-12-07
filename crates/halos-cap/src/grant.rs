@@ -3,9 +3,9 @@
 //! (`HALOS-MEMORY-SPEC-v0_6_0.md §5.2`, `ARCH-QA-LOG QA-004`).
 
 use halos_abi::{
-    CapClass, DomainId, DomainPolicy, EpRights, Epoch, IoClass, ModuleId, MountRights,
-    NonZeroEpoch, PciBdf, ProcessId, Protection, RegionId, RightsAttenuation, TraceClass,
-    TraceScope, TraceScopeCeiling, VolumeId,
+    CSpaceSlotSpec, CapClass, DomainId, DomainPolicy, EpRights, Epoch, ExpectedCapKind, IoClass,
+    ModuleId, MountRights, NonZeroEpoch, PciBdf, ProcessId, Protection, RegionId,
+    RightsAttenuation, TraceClass, TraceScope, TraceScopeCeiling, VolumeId,
 };
 
 use crate::error::CapError;
@@ -861,6 +861,179 @@ impl KernelCap {
             // Any non-Keep arm whose kind does not match `self` (including IoQueue / SystemShutdown)
             // fails closed with KindMismatch (`SyscallStatus::InvalidCapability`, `QA-006`).
             _ => Err(CapError::KindMismatch),
+        }
+    }
+
+    /// Verify whether `self` satisfies a declared [`CSpaceSlotSpec`] under the
+    /// exact `QA-018` §3 `ExpectedCapKind` / `rights_mask` / `flags` matching matrix.
+    pub const fn matches_slot_spec(&self, spec: &CSpaceSlotSpec) -> bool {
+        if !spec.is_well_formed() {
+            return false;
+        }
+        match (spec.expected_kind, self) {
+            (
+                ExpectedCapKind::HeapGrant,
+                Self::Memory {
+                    rights: Protection::ReadWrite,
+                    ..
+                },
+            ) => spec.slot == 0 && spec.rights_mask == (Protection::ReadWrite as u8) && spec.flags == 0,
+            (
+                ExpectedCapKind::EndpointSend,
+                Self::Endpoint {
+                    rights: EpRights::Send,
+                    ..
+                },
+            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
+            (
+                ExpectedCapKind::EndpointRecv,
+                Self::Endpoint {
+                    rights: EpRights::Recv,
+                    ..
+                },
+            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
+            (
+                ExpectedCapKind::EndpointSendRecv,
+                Self::Endpoint {
+                    rights: EpRights::SendRecv,
+                    ..
+                },
+            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
+            (
+                ExpectedCapKind::ImageRead,
+                Self::ImageRead { lease_reply_ep, .. },
+            ) => spec.rights_mask == 0 && lease_reply_ep.is_some() == spec.is_lease_target(),
+            (ExpectedCapKind::SupervisorCore, Self::Authority { rights, .. }) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match CapClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(*rights),
+                    _ => false,
+                }
+            }
+            (ExpectedCapKind::DeviceIo, Self::DeviceIo { rights, .. }) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match IoClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(*rights),
+                    _ => false,
+                }
+            }
+            (ExpectedCapKind::IoQueue, Self::IoQueue { .. }) => {
+                spec.rights_mask == 0 && !spec.is_lease_target()
+            }
+            (ExpectedCapKind::TraceSession, Self::Trace { rights, .. }) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match TraceClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(*rights),
+                    _ => false,
+                }
+            }
+            (ExpectedCapKind::SystemShutdown, Self::SystemShutdown { .. }) => {
+                spec.rights_mask == 0 && !spec.is_lease_target()
+            }
+            (ExpectedCapKind::VfsMount, Self::VfsMount { mount }) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match MountRights::from_u8(spec.rights_mask) {
+                    Some(req) => req.is_subset_of(mount.rights()),
+                    None => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Verify whether `self` will satisfy `spec` after applying a validated
+    /// move attenuation `attenuate_rights`, without mutating `self`.
+    pub(crate) const fn matches_slot_spec_after_move_attenuation(
+        &self,
+        attenuate_rights: RightsAttenuation,
+        spec: &CSpaceSlotSpec,
+    ) -> bool {
+        if !spec.is_well_formed() {
+            return false;
+        }
+        match (spec.expected_kind, self, attenuate_rights) {
+            (_, _, RightsAttenuation::Keep) => self.matches_slot_spec(spec),
+            (
+                ExpectedCapKind::EndpointSend,
+                Self::Endpoint { .. },
+                RightsAttenuation::Endpoint(EpRights::Send),
+            )
+            | (
+                ExpectedCapKind::EndpointRecv,
+                Self::Endpoint { .. },
+                RightsAttenuation::Endpoint(EpRights::Recv),
+            )
+            | (
+                ExpectedCapKind::EndpointSendRecv,
+                Self::Endpoint { .. },
+                RightsAttenuation::Endpoint(EpRights::SendRecv),
+            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
+            (
+                ExpectedCapKind::ImageRead,
+                Self::ImageRead { lease_reply_ep, .. },
+                RightsAttenuation::ImageRead,
+            ) => spec.rights_mask == 0 && lease_reply_ep.is_some() == spec.is_lease_target(),
+            (
+                ExpectedCapKind::SupervisorCore,
+                Self::Authority { .. },
+                RightsAttenuation::Authority(att),
+            ) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match CapClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(att),
+                    _ => false,
+                }
+            }
+            (
+                ExpectedCapKind::DeviceIo,
+                Self::DeviceIo { .. },
+                RightsAttenuation::DeviceIo(att),
+            ) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match IoClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(att),
+                    _ => false,
+                }
+            }
+            (
+                ExpectedCapKind::TraceSession,
+                Self::Trace { .. },
+                RightsAttenuation::Trace(att),
+            ) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match TraceClass::from_bits(spec.rights_mask) {
+                    Some(req) if !req.is_empty() => req.is_subset_of(att),
+                    _ => false,
+                }
+            }
+            (
+                ExpectedCapKind::VfsMount,
+                Self::VfsMount { .. },
+                RightsAttenuation::VfsMount(att),
+            ) => {
+                if spec.is_lease_target() {
+                    return false;
+                }
+                match MountRights::from_u8(spec.rights_mask) {
+                    Some(req) => req.is_subset_of(att),
+                    None => false,
+                }
+            }
+            _ => false,
         }
     }
 

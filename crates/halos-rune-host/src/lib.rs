@@ -1,63 +1,263 @@
-//! HALOS v0.6.0 Normative Rune Bound-Native Host Module (`halos-rune-host`).
+//! HALOS v0.6.0 Mandatory Unified Rune Host Choke Point (`halos-rune-host`).
 //!
-//! Implements `SENTINEL-SPEC v0.6.0 §4.4` and `EXEC-MODEL-SPEC v0.6.0 §5.6`:
-//! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`.
-//! - Zero external crates (depends solely on `halos-abi`, `halos-cap`, and
-//!   `halos-rune-vm`).
-//! - Exposes [`bound_native`], containing **exclusively** the 4 normative
-//!   functions (`propose_restart`, `propose_teardown`, `cap_invoke`, `trace`).
-//! - Exposes the compile-time CSpace-slot-bounds-checked [`invoke!`] macro.
+//! Implements `SENTINELPROC-CONTRACT-v0_6_0.md §1, §5`, `HTRACE-SPEC-v0_6_0.md §5`,
+//! `ARCH-QA-LOG QA-018 §3`, and `ARCH-QA-LOG QA-019 §1, §3`:
+//! - Strictly `#![no_std]` and `#![forbid(unsafe_code)]`, zero external crates,
+//!   zero heap allocations.
+//! - Owns the four strongly typed host execution engines:
+//!   1. [`PolicyEngine`] (`UnitKind::Policy` -> `services/sentinel-logic`)
+//!   2. [`StacklessProcEngine`] (`UnitKind::SentinelProcStackless` -> `apps/rune-stackless`)
+//!   3. [`StackfulEngine`] (`UnitKind::Stackful` -> `apps/rune-stackful`)
+//!   4. [`TraceProbeEngine`] (`UnitKind::TraceProbe` -> `services/trace-svc`)
+//! - Enforces `UnitKind` separation and unit-vs-host `CSpaceLayout` verification
+//!   at load time (allowing host `EndpointSendRecv` to satisfy unit `EndpointSend`
+//!   or `EndpointRecv` per `QA-018 §3`).
+//! - **Pure-Transducer vs. Capability-Bearing Scoping (`SENTINELPROC-CONTRACT §2.1`):**
+//!   - [`PolicyEngine`] (`UnitKind::Policy`) and [`TraceProbeEngine`] (`UnitKind::TraceProbe`)
+//!     are pure transducers: they never accept a [`CapInvokeHost`], their units
+//!     statically reject `Opcode::NativeCapInvoke` at parse time, and the underlying
+//!     VM executes them against its private `NoCapHost` sentinel so every trap rolls
+//!     back 100% cleanly with zero external side effects.
+//!   - [`StacklessProcEngine`] (`UnitKind::SentinelProcStackless`) and [`StackfulEngine`]
+//!     (`UnitKind::Stackful`) are capability-bearing hosts: they verify the unit's
+//!     declarative `CSpaceLayout` against the host ELF's layout at load time and
+//!     dispatch `Opcode::NativeCapInvoke` through a caller-supplied [`CapInvokeHost`]
+//!     bridge (`StacklessHostBridge` / `StackfulHostBridge`).
+//! - Commits transactional [`StepEffects`] atomically **if and only if** the VM
+//!   step returns `Ok(...)`, leaving globals, frame bytes, scratch maps, and
+//!   aggregations bit-for-bit unchanged on any [`VmError`].
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub use halos_abi::MAX_CSPACE_SLOTS;
-use halos_abi::{CapSlot, ProcessId, SyscallStatus, TraceRecord};
-use halos_cap::{CSpace, CapReclaimer, DomainTable};
-pub use halos_rune_vm::{BOUND_NATIVE_EXPORTS, BoundNativeHost, MAX_CAP_INVOKE_ARGS, bound_native};
+use halos_abi::{
+    CSpaceLayout, CSpaceSlotSpec, CapClass, CapSlot, ExpectedCapKind, IoClass, LogicActionReply,
+    LogicVmStatus, MountRights, PolicyEvent, PollDisposition, PollInput, SyscallStatus,
+    TopologyActionBatch, TraceClass, TraceLevel, TraceRecord,
+};
+use halos_cap::{CSpace, DomainTable};
+use halos_rune_vm::{
+    CapInvokeHost, OwnedUnit, SentinelProcOutcome, SentinelProcStepInput, StagedIpcMsg,
+    StepEffects, UnitError, UnitHeader, UnitKind, UnitView, Vm, VmError,
+};
+use halos_trace::{
+    AggregationTableV2, DEFAULT_SCRATCH_MAP_CAP, NUM_SCRATCH_MAPS, ProbeEvent, ProbeOutcome,
+    ScratchMap,
+};
 
-/// Invoke a capability held in CSpace `slot` with a **compile-time**
-/// CSpace-slot-bounds check (`SENTINEL §4.4`, `EXEC-MODEL §5.6`).
-///
-/// Any slot index `>= MAX_CSPACE_SLOTS` (`64`) is rejected at compile time
-/// rather than reaching the kernel at runtime.
-///
-/// # Examples
-///
-/// Valid slot compiles and dispatches to `bound_native::cap_invoke`:
-/// ```
-/// use halos_rune_host::{RecordingHost, invoke};
-/// let mut host = RecordingHost::new();
-/// let (ret, status) = invoke!(host, 3, 1, &[42]);
-/// assert_eq!(status, 0);
-/// assert_eq!(ret, 42);
-/// ```
-///
-/// Out-of-bounds CSpace slot fails at compile time:
-/// ```compile_fail
-/// use halos_rune_host::{RecordingHost, invoke};
-/// let mut host = RecordingHost::new();
-/// let _ = invoke!(host, 64, 0, &[]);
-/// ```
-#[macro_export]
-macro_rules! invoke {
-    ($host:expr, $slot:expr, $selector:expr, $args:expr $(,)?) => {{
-        const __HALOS_SLOT: u32 = $slot;
-        const {
-            assert!(
-                __HALOS_SLOT < $crate::MAX_CSPACE_SLOTS as u32,
-                "HALOS invoke!: CSpace slot index exceeds MAX_CSPACE_SLOTS"
-            );
-        }
-        $crate::bound_native::cap_invoke(&mut $host, __HALOS_SLOT, $selector, $args)
-    }};
+pub use halos_abi::{MAX_CSPACE_SLOTS, POLL_PARK_SELF_WAKE_MASK as SELF_WAKE_IMMEDIATE};
+pub use halos_rune_vm::{
+    CapInvokeHost as RuneCapInvokeHost, MAX_CAP_INVOKE_ARGS, MAX_FRAME_SLOTS, MAX_GLOBALS,
+    OwnedUnit as HostOwnedUnit, StagedIpcMsg as HostStagedIpcMsg, StepEffects as HostStepEffects,
+    UnitError as HostUnitError, UnitHeader as HostUnitHeader, UnitKind as HostUnitKind,
+    VmError as HostVmError,
+};
+pub use halos_trace::{
+    AggEntryV2, AggKey, AggKind, AggregationTableV2 as HostAggregationTableV2, ProbeEvent as HostProbeEvent,
+    ProbeOutcome as HostProbeOutcome, ScratchMap as HostScratchMap,
+};
+
+/// Errors returned when loading a `HRNEUNIT` v2 binary into one of the four
+/// typed `halos-rune-host` engines.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HostLoadError {
+    /// Underlying `HRNEUNIT` v2 parse, digest, capability matrix, or kind mismatch error.
+    Unit(UnitError),
+    /// Host ELF's declared [`CSpaceLayout`] itself failed `is_valid()`.
+    InvalidHostCSpaceLayout,
+    /// Unit declared a CSpace slot incompatible with or absent from the host's [`CSpaceLayout`].
+    CSpaceSchemaMismatch { slot: u8 },
 }
 
-/// Validate a CSpace slot index against a process's [`CSpace`] and live
-/// [`DomainTable`] before forwarding a capability invocation.
+impl From<UnitError> for HostLoadError {
+    #[inline]
+    fn from(err: UnitError) -> Self {
+        Self::Unit(err)
+    }
+}
+
+/// Zero-authority USDT trace sink flushed strictly AFTER a VM step commits `Ok(...)`.
+pub trait TraceSink {
+    fn emit_trace(&mut self, record: &TraceRecord);
+}
+
+impl<T: TraceSink + ?Sized> TraceSink for &mut T {
+    #[inline]
+    fn emit_trace(&mut self, record: &TraceRecord) {
+        (**self).emit_trace(record);
+    }
+}
+
+/// No-op [`TraceSink`] for callers that do not record USDT traces.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct NoopTraceSink;
+
+impl TraceSink for NoopTraceSink {
+    #[inline]
+    fn emit_trace(&mut self, _record: &TraceRecord) {}
+}
+
+/// Fixed-capacity `#![no_std]` [`TraceSink`] capturing committed trace records
+/// for tests and deterministic replay harnesses.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct RecordingTraceSink<const MAX_TRACES: usize = 32> {
+    records: [TraceRecord; MAX_TRACES],
+    len: usize,
+}
+
+const EMPTY_TRACE: TraceRecord = TraceRecord {
+    event_id: 0,
+    level: TraceLevel::Info,
+    arg_count: 0,
+    timestamp: 0,
+    args: [0; 4],
+};
+
+impl<const MAX_TRACES: usize> Default for RecordingTraceSink<MAX_TRACES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_TRACES: usize> RecordingTraceSink<MAX_TRACES> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            records: [EMPTY_TRACE; MAX_TRACES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn records(&self) -> &[TraceRecord] {
+        &self.records[..self.len]
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+}
+
+impl<const MAX_TRACES: usize> TraceSink for RecordingTraceSink<MAX_TRACES> {
+    fn emit_trace(&mut self, record: &TraceRecord) {
+        if self.len < MAX_TRACES {
+            self.records[self.len] = *record;
+            self.len += 1;
+        }
+    }
+}
+
+/// Host bridge required by [`StacklessProcEngine`]: combines verified capability
+/// invocation, non-blocking endpoint drain for `await ipc_recv(SLOT)`, and
+/// post-commit USDT trace flushing.
+pub trait StacklessHostBridge: CapInvokeHost + TraceSink {
+    /// Drain one non-blocking IPC message from `ep_slot` when woken from
+    /// `QuiescentAwait`, returning `Some(StagedIpcMsg)` if a message was ready.
+    fn try_recv_nonblocking(&mut self, ep_slot: u16) -> Option<StagedIpcMsg>;
+}
+
+/// Host bridge required by [`StackfulEngine`]: combines verified capability
+/// invocation and post-commit USDT trace flushing.
+pub trait StackfulHostBridge: CapInvokeHost + TraceSink {}
+
+impl<T: CapInvokeHost + TraceSink + ?Sized> StackfulHostBridge for T {}
+
+/// Verify that every [`CSpaceSlotSpec`] required by a `HRNEUNIT` v2 unit is
+/// satisfied by the host process's `.note.halos` [`CSpaceLayout`]
+/// (`SENTINELPROC-CONTRACT §3.2, §5`, `ARCH-QA-LOG QA-018 §3`).
 ///
-/// Returns `Ok(())` if `slot` is in-bounds, occupied, and backed by a live
-/// granting domain, or the corresponding [`SyscallStatus`] error code otherwise.
+/// Per `QA-018 §3`, a host slot declared `ExpectedCapKind::EndpointSendRecv`
+/// satisfies a unit slot requesting `EndpointSend` or `EndpointRecv`.
+pub fn verify_unit_cspace_against_host(
+    unit: &UnitView<'_>,
+    host_layout: &CSpaceLayout,
+) -> Result<(), HostLoadError> {
+    if !host_layout.is_valid() {
+        return Err(HostLoadError::InvalidHostCSpaceLayout);
+    }
+    for i in 0..unit.cspace_slot_count() {
+        let Some(unit_spec) = unit.cspace_slot(i) else {
+            return Err(HostLoadError::Unit(UnitError::InvalidCSpaceLayout));
+        };
+        let Some(host_spec) = host_layout.find_slot(CapSlot(unit_spec.slot as u32)) else {
+            return Err(HostLoadError::CSpaceSchemaMismatch {
+                slot: unit_spec.slot,
+            });
+        };
+        if !unit_slot_satisfied_by_host(unit_spec, *host_spec) {
+            return Err(HostLoadError::CSpaceSchemaMismatch {
+                slot: unit_spec.slot,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn unit_slot_satisfied_by_host(unit_spec: CSpaceSlotSpec, host_spec: CSpaceSlotSpec) -> bool {
+    if unit_spec.slot != host_spec.slot || unit_spec.is_lease_target() != host_spec.is_lease_target()
+    {
+        return false;
+    }
+    // If the unit requires a mandatory slot, the host may not leave it optional.
+    if !unit_spec.is_optional() && host_spec.is_optional() {
+        return false;
+    }
+    let kind_ok = match (unit_spec.expected_kind, host_spec.expected_kind) {
+        (a, b) if a == b => true,
+        // QA-018 §3: host `EndpointSendRecv` satisfies unit `EndpointSend` or `EndpointRecv`.
+        (
+            ExpectedCapKind::EndpointSend | ExpectedCapKind::EndpointRecv,
+            ExpectedCapKind::EndpointSendRecv,
+        ) => true,
+        _ => false,
+    };
+    if !kind_ok {
+        return false;
+    }
+    match unit_spec.expected_kind {
+        ExpectedCapKind::SupervisorCore => {
+            match (
+                CapClass::from_bits(unit_spec.rights_mask),
+                CapClass::from_bits(host_spec.rights_mask),
+            ) {
+                (Some(u), Some(h)) => u.is_subset_of(h),
+                _ => false,
+            }
+        }
+        ExpectedCapKind::DeviceIo => {
+            match (
+                IoClass::from_bits(unit_spec.rights_mask),
+                IoClass::from_bits(host_spec.rights_mask),
+            ) {
+                (Some(u), Some(h)) => u.is_subset_of(h),
+                _ => false,
+            }
+        }
+        ExpectedCapKind::TraceSession => {
+            match (
+                TraceClass::from_bits(unit_spec.rights_mask),
+                TraceClass::from_bits(host_spec.rights_mask),
+            ) {
+                (Some(u), Some(h)) => u.is_subset_of(h),
+                _ => false,
+            }
+        }
+        ExpectedCapKind::VfsMount => {
+            match (
+                MountRights::from_u8(unit_spec.rights_mask),
+                MountRights::from_u8(host_spec.rights_mask),
+            ) {
+                (Some(u), Some(h)) => u.is_subset_of(h),
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Validate a runtime CSpace slot index against a process's [`CSpace`] and live
+/// [`DomainTable`] before forwarding a capability invocation.
 #[inline]
 pub fn check_cspace_slot(
     cspace: &CSpace,
@@ -74,310 +274,445 @@ pub fn check_cspace_slot(
     }
 }
 
-/// Maximum recorded proposals or traces in [`RecordingHost`].
-pub const MAX_RECORDED_EVENTS: usize = 32;
-
-/// Recorded proposal emitted via `propose_restart` or `propose_teardown`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub struct RecordedProposal {
-    pub target: ProcessId,
-    pub reason_hint: u32,
+#[inline]
+fn flush_traces(effects: &StepEffects, sink: &mut impl TraceSink) {
+    for rec in effects.traces() {
+        sink.emit_trace(rec);
+    }
 }
 
-/// Recorded capability invocation emitted via `cap_invoke` / `invoke!`.
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct RecordedCapInvoke {
-    pub slot: u32,
-    pub selector: u32,
-    pub arg_count: u8,
-    pub first_arg: u64,
-}
+// ── Engine 1: `PolicyEngine` (`UnitKind::Policy`, `services/sentinel-logic`) ──
 
-/// Zero-allocation `#![no_std]` [`BoundNativeHost`] implementation for host
-/// tests, doctests, and deterministic replay harnesses.
+/// Mandatory host choke-point engine for `UnitKind::Policy` (`SENTINELPROC-CONTRACT §5`).
 ///
-/// Optionally binds a `(DomainTable, CSpace)` pair to reject empty or revoked
-/// capability slots with the exact [`SyscallStatus`] code.
-#[derive(Debug)]
-pub struct RecordingHost {
-    restarts: [Option<RecordedProposal>; MAX_RECORDED_EVENTS],
-    restart_len: usize,
-    teardowns: [Option<RecordedProposal>; MAX_RECORDED_EVENTS],
-    teardown_len: usize,
-    cap_invokes: [RecordedCapInvoke; MAX_RECORDED_EVENTS],
-    cap_invoke_len: usize,
-    traces: [TraceRecord; MAX_RECORDED_EVENTS],
-    trace_len: usize,
-    cspace: Option<(DomainTable, CSpace)>,
+/// Structurally forbids `CapInvokeHost`, commits `globals` and flushes USDT
+/// traces strictly on `Ok`, and produces a canonical [`LogicActionReply`].
+pub struct PolicyEngine<const MAX_UNIT_BYTES: usize> {
+    unit: OwnedUnit<MAX_UNIT_BYTES>,
+    vm: Vm,
 }
 
-impl Default for RecordingHost {
+impl<const MAX_UNIT_BYTES: usize> Default for PolicyEngine<MAX_UNIT_BYTES> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RecordingHost {
-    /// Create a fresh [`RecordingHost`] without a strict `CSpace` filter.
+impl<const MAX_UNIT_BYTES: usize> PolicyEngine<MAX_UNIT_BYTES> {
+    /// Construct an empty, unloaded [`PolicyEngine`].
     pub const fn new() -> Self {
         Self {
-            restarts: [None; MAX_RECORDED_EVENTS],
-            restart_len: 0,
-            teardowns: [None; MAX_RECORDED_EVENTS],
-            teardown_len: 0,
-            cap_invokes: [RecordedCapInvoke {
-                slot: 0,
-                selector: 0,
-                arg_count: 0,
-                first_arg: 0,
-            }; MAX_RECORDED_EVENTS],
-            cap_invoke_len: 0,
-            traces: [TraceRecord {
-                event_id: 0,
-                level: halos_abi::TraceLevel::Info,
-                arg_count: 0,
-                timestamp: 0,
-                args: [0; 4],
-            }; MAX_RECORDED_EVENTS],
-            trace_len: 0,
-            cspace: None,
+            unit: OwnedUnit::empty(),
+            vm: Vm::new(),
         }
     }
 
-    /// Create a [`RecordingHost`] backed by an explicit `(DomainTable, CSpace)`
-    /// so unoccupied or domain-revoked slots fail with their exact
-    /// [`SyscallStatus`].
-    pub const fn with_cspace(domains: DomainTable, cspace: CSpace) -> Self {
-        Self {
-            restarts: [None; MAX_RECORDED_EVENTS],
-            restart_len: 0,
-            teardowns: [None; MAX_RECORDED_EVENTS],
-            teardown_len: 0,
-            cap_invokes: [RecordedCapInvoke {
-                slot: 0,
-                selector: 0,
-                arg_count: 0,
-                first_arg: 0,
-            }; MAX_RECORDED_EVENTS],
-            cap_invoke_len: 0,
-            traces: [TraceRecord {
-                event_id: 0,
-                level: halos_abi::TraceLevel::Info,
-                arg_count: 0,
-                timestamp: 0,
-                args: [0; 4],
-            }; MAX_RECORDED_EVENTS],
-            trace_len: 0,
-            cspace: Some((domains, cspace)),
-        }
-    }
-
-    /// Deterministically drain any bound `CSpace` via `reclaimer` before drop.
-    pub fn drain_cspace(&mut self, reclaimer: &mut impl CapReclaimer) {
-        if let Some((_, ref mut cspace)) = self.cspace {
-            cspace.drain_all(reclaimer);
-        }
-    }
-
-    /// Slice of recorded `propose_restart` calls (`Some` for `0..len`).
+    /// Returns `true` if a verified `UnitKind::Policy` unit is loaded.
     #[inline]
-    pub fn restarts(&self) -> &[Option<RecordedProposal>] {
-        &self.restarts[..self.restart_len]
+    pub const fn is_loaded(&self) -> bool {
+        self.unit.is_loaded()
     }
 
-    /// Slice of recorded `propose_teardown` calls (`Some` for `0..len`).
+    /// Header of the currently loaded policy unit, if any.
     #[inline]
-    pub fn teardowns(&self) -> &[Option<RecordedProposal>] {
-        &self.teardowns[..self.teardown_len]
+    pub fn header(&self) -> Option<UnitHeader> {
+        self.unit.view().map(|v| *v.header())
     }
 
-    /// Slice of recorded `cap_invoke` calls.
+    /// Inspect committed persistent global slot `idx`.
     #[inline]
-    pub fn cap_invokes(&self) -> &[RecordedCapInvoke] {
-        &self.cap_invokes[..self.cap_invoke_len]
+    pub fn global(&self, idx: u16) -> Option<i64> {
+        self.vm.global(idx)
     }
 
-    /// Slice of recorded `trace` calls.
-    #[inline]
-    pub fn traces(&self) -> &[TraceRecord] {
-        &self.traces[..self.trace_len]
-    }
-}
-
-impl BoundNativeHost for RecordingHost {
-    fn propose_restart(&mut self, target: ProcessId, reason_hint: u32) {
-        if self.restart_len < MAX_RECORDED_EVENTS {
-            self.restarts[self.restart_len] = Some(RecordedProposal {
-                target,
-                reason_hint,
-            });
-            self.restart_len += 1;
-        }
+    /// Parse, BLAKE3-verify, and install a `UnitKind::Policy` `HRNEUNIT` v2 unit,
+    /// initializing persistent globals verbatim from `init_globals`.
+    ///
+    /// On error, any previously loaded policy and its globals remain intact.
+    pub fn load_unit(&mut self, bytes: &[u8]) -> Result<UnitHeader, HostLoadError> {
+        let view = self.unit.load_checked(bytes, Some(UnitKind::Policy))?;
+        let hdr = *view.header();
+        self.vm.load_unit_globals(&view);
+        Ok(hdr)
     }
 
-    fn propose_teardown(&mut self, target: ProcessId, reason_hint: u32) {
-        if self.teardown_len < MAX_RECORDED_EVENTS {
-            self.teardowns[self.teardown_len] = Some(RecordedProposal {
-                target,
-                reason_hint,
-            });
-            self.teardown_len += 1;
-        }
-    }
-
-    fn cap_invoke(&mut self, slot: u32, selector: u32, args: &[u64]) -> (u64, u32) {
-        if args.len() > MAX_CAP_INVOKE_ARGS {
-            return (0, SyscallStatus::InvalidArgument as u32);
-        }
-        if let Some((ref domains, ref cspace)) = self.cspace
-            && let Err(status) = check_cspace_slot(cspace, domains, slot)
-        {
-            return (0, status as u32);
-        }
-        if self.cap_invoke_len < MAX_RECORDED_EVENTS {
-            self.cap_invokes[self.cap_invoke_len] = RecordedCapInvoke {
-                slot,
-                selector,
-                arg_count: args.len().min(u8::MAX as usize) as u8,
-                first_arg: args.first().copied().unwrap_or(0),
+    /// Evaluate one [`PolicyEvent`] transactionally under `fuel`.
+    ///
+    /// Commits `globals_staging` and flushes `StepEffects.traces` iff `Ok`.
+    /// On any VM error (`FuelExhausted`, `EffectsOverflow`, `DivisionByZero`,
+    /// `GroupIndexOutOfBounds`, etc.), drops `StepEffects` with zero state mutation
+    /// and returns an empty [`TopologyActionBatch`].
+    pub fn eval_event(
+        &mut self,
+        event: &PolicyEvent,
+        fuel: u32,
+        trace_sink: &mut impl TraceSink,
+    ) -> LogicActionReply {
+        let Some(view) = self.unit.view() else {
+            return LogicActionReply {
+                vm_status: LogicVmStatus::NoUnit,
+                fuel_remaining: fuel,
+                batch: TopologyActionBatch::empty(),
             };
-            self.cap_invoke_len += 1;
-        }
-        let sum = args.iter().copied().fold(0u64, u64::wrapping_add);
-        (sum, SyscallStatus::Ok as u32)
-    }
-
-    fn trace(&mut self, record: &TraceRecord) {
-        if self.trace_len < MAX_RECORDED_EVENTS {
-            self.traces[self.trace_len] = *record;
-            self.trace_len += 1;
+        };
+        match self.vm.eval_policy_step(&view, event, fuel) {
+            Ok(effects) => {
+                self.vm.commit_globals(&effects);
+                flush_traces(&effects, trace_sink);
+                LogicActionReply {
+                    vm_status: LogicVmStatus::Ok,
+                    fuel_remaining: self.vm.last_fuel_remaining(),
+                    batch: effects.actions,
+                }
+            }
+            Err(err) => {
+                let vm_status = match err {
+                    VmError::FuelExhausted => LogicVmStatus::FuelExhausted,
+                    VmError::EffectsOverflow => LogicVmStatus::EffectsOverflow,
+                    _ => LogicVmStatus::TrapError,
+                };
+                LogicActionReply {
+                    vm_status,
+                    fuel_remaining: self.vm.last_fuel_remaining(),
+                    batch: TopologyActionBatch::empty(),
+                }
+            }
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use halos_abi::{
-        DomainId, DomainPolicy, EpRights, Epoch, IoClass, MountRights, PciBdf, TraceClass,
-        TraceLevel, TraceScope, VolumeId,
-    };
-    use halos_cap::{
-        CSpaceSlotEntry, CapError, EndpointTag, KernelCap, OwnedVfsMount, TableMinter,
-        TraceSessionHandle, VfsMountHandle,
-    };
+// ── Engine 2: `StacklessProcEngine` (`UnitKind::SentinelProcStackless`, `apps/rune-stackless`) ──
 
-    struct NoopReclaimer;
+/// Mandatory host choke-point engine for `UnitKind::SentinelProcStackless`
+/// (`SENTINELPROC-CONTRACT §5`, `EXEC-MODEL-SPEC §5.4`).
+///
+/// Loads and verifies the `HRNEUNIT` v2 unit **once** per epoch against the host
+/// ELF's [`CSpaceLayout`], executes `PodContinuation`-backed frame bytes
+/// transactionally (`&[u8]` during VM execution -> atomic commit on `Ok`), and
+/// maps `ParkAwait` / `YieldCoop` directly to [`PollDisposition`].
+///
+/// Messages are pulled lazily on `Opcode::TryRecvEndpoint(ep_slot)` and buffered
+/// in `pending_msg` until `poll_sentinelproc_step` commits `Ok` with
+/// `msg_consumed == true`, guaranteeing zero message drops on traps, unconsumed
+/// wakeups, or multi-bit `ready_ep_mask` dispatch.
+pub struct StacklessProcEngine<const MAX_UNIT_BYTES: usize> {
+    unit: OwnedUnit<MAX_UNIT_BYTES>,
+    vm: Vm,
+    effects: StepEffects,
+    pending_msg: Option<(CapSlot, StagedIpcMsg)>,
+}
 
-    impl CapReclaimer for NoopReclaimer {
-        fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
-        fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
-        fn reclaim_trace_session(
-            &mut self,
-            _handle: TraceSessionHandle,
-            _scope: TraceScope,
-            _owner_domain: DomainId,
-            _ring_pages_per_cpu: u16,
-            _exclude_owner_domain: bool,
-            _rights: TraceClass,
-        ) {
-        }
-        fn reclaim_vfs_mount(
-            &mut self,
-            _handle: VfsMountHandle,
-            _volume_id: VolumeId,
-            _volume_epoch: Epoch,
-            _rights: MountRights,
-        ) {
-        }
-        fn reclaim_shutdown(&mut self) {}
-        fn clone_vfs_mount(
-            &mut self,
-            handle: VfsMountHandle,
-            volume_id: VolumeId,
-            volume_epoch: Epoch,
-            new_rights: MountRights,
-        ) -> Result<OwnedVfsMount, CapError> {
-            Ok(OwnedVfsMount::new(handle, volume_id, volume_epoch, new_rights))
+impl<const MAX_UNIT_BYTES: usize> Default for StacklessProcEngine<MAX_UNIT_BYTES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_UNIT_BYTES: usize> StacklessProcEngine<MAX_UNIT_BYTES> {
+    /// Construct an empty, unloaded [`StacklessProcEngine`].
+    pub const fn new() -> Self {
+        Self {
+            unit: OwnedUnit::empty(),
+            vm: Vm::new(),
+            effects: StepEffects::EMPTY,
+            pending_msg: None,
         }
     }
 
-    #[test]
-    fn bound_native_exports_is_strictly_4_functions() {
-        assert_eq!(BOUND_NATIVE_EXPORTS.len(), 4);
-        assert_eq!(
-            BOUND_NATIVE_EXPORTS,
-            ["propose_restart", "propose_teardown", "cap_invoke", "trace"]
-        );
+    #[inline]
+    pub const fn is_loaded(&self) -> bool {
+        self.unit.is_loaded()
     }
 
-    #[test]
-    fn invoke_macro_valid_slot_dispatches_cleanly() {
-        let mut host = RecordingHost::new();
-        let (ret, status) = invoke!(host, 3, 1, &[42]);
-        assert_eq!(ret, 42);
-        assert_eq!(status, SyscallStatus::Ok as u32);
-        assert_eq!(host.cap_invokes().len(), 1);
-        assert_eq!(host.cap_invokes()[0].slot, 3);
-        assert_eq!(host.cap_invokes()[0].selector, 1);
-        assert_eq!(host.cap_invokes()[0].first_arg, 42);
+    #[inline]
+    pub fn header(&self) -> Option<UnitHeader> {
+        self.unit.view().map(|v| *v.header())
     }
 
-    #[test]
-    fn bound_native_all_four_functions_and_cspace_validation() {
-        let mut domains = DomainTable::new();
-        let dom = domains
-            .create_root(
-                DomainId::new(1).unwrap(),
-                DomainPolicy::SENTINEL_CORE_ROOT,
-            )
-            .unwrap();
-        let ep_minter: TableMinter<EndpointTag> = TableMinter::new();
-        let ep_handle = ep_minter.mint(0, Epoch::INITIAL);
-        let mut reclaimer = NoopReclaimer;
+    #[inline]
+    pub fn global(&self, idx: u16) -> Option<i64> {
+        self.vm.global(idx)
+    }
 
-        let mut cspace = CSpace::new();
-        cspace
-            .install_at(
-                &domains,
-                dom,
-                CapSlot(3),
-                CSpaceSlotEntry::new(
-                    dom,
-                    KernelCap::Endpoint {
-                        ep: ep_handle,
-                        rights: EpRights::Send,
-                    },
-                ),
-                &mut reclaimer,
-            )
-            .unwrap();
+    /// Remaining fuel from the most recent poll step.
+    #[inline]
+    pub const fn last_fuel_remaining(&self) -> u32 {
+        self.vm.last_fuel_remaining()
+    }
 
-        let mut host = RecordingHost::with_cspace(domains, cspace);
+    /// Parse, BLAKE3-verify, and cross-check a `UnitKind::SentinelProcStackless`
+    /// unit against `host_cspace` **once** per epoch (`QA-018 §3`), initializing
+    /// globals from `init_globals`.
+    pub fn load_unit(
+        &mut self,
+        bytes: &[u8],
+        host_cspace: &CSpaceLayout,
+    ) -> Result<UnitHeader, HostLoadError> {
+        // Parse & cross-check CSpace BEFORE replacing self.unit so errors preserve prior unit.
+        let parsed = halos_rune_vm::Unit::parse(bytes)?;
+        if parsed.kind() != UnitKind::SentinelProcStackless {
+            return Err(HostLoadError::Unit(UnitError::InvalidKind));
+        }
+        verify_unit_cspace_against_host(&parsed, host_cspace)?;
+        let view = self
+            .unit
+            .load_checked(bytes, Some(UnitKind::SentinelProcStackless))?;
+        let hdr = *view.header();
+        self.vm.load_unit_globals(&view);
+        self.pending_msg = None;
+        Ok(hdr)
+    }
 
-        let p7 = ProcessId::new(7).unwrap();
-        let p9 = ProcessId::new(9).unwrap();
-        bound_native::propose_restart(&mut host, p7, 0x1001);
-        bound_native::propose_teardown(&mut host, p9, 0x10FF);
-        let rec = TraceRecord::new(0x5001, TraceLevel::Info, 123, &[1, 2]);
-        bound_native::trace(&mut host, &rec);
+    /// Inspect any buffered IPC message preserved across an unconsumed or trapped
+    /// poll step, if present.
+    #[inline]
+    pub const fn pending_msg(&self) -> Option<(CapSlot, StagedIpcMsg)> {
+        self.pending_msg
+    }
 
-        // Slot 3 is occupied & live -> Ok.
-        let (val, st_ok) = invoke!(host, 3, 1, &[42]);
-        assert_eq!(val, 42);
-        assert_eq!(st_ok, SyscallStatus::Ok as u32);
+    /// Execute one transactional poll step over `frame_bytes` (`frame_slots * 8` bytes,
+    /// zero user `FrameHeader`) driven by `input`.
+    ///
+    /// On `Ok`, commits `globals_staging` and `frame_slot_writes`, clears any
+    /// buffered `pending_msg` **only** when `msg_consumed == true`, and flushes
+    /// USDT traces before returning [`PollDisposition`]. On `Err(VmError)`, leaves
+    /// `frame_bytes`, `globals`, and any buffered `pending_msg` intact.
+    pub fn poll_step(
+        &mut self,
+        frame_bytes: &mut [u8],
+        input: PollInput,
+        fuel: u32,
+        bridge: &mut impl StacklessHostBridge,
+    ) -> Result<PollDisposition, VmError> {
+        let view = self.unit.view().ok_or(VmError::WrongUnitKind)?;
+        let resume_state = match input {
+            PollInput::Initial => 0u32,
+            PollInput::Ready { resume_state, .. }
+            | PollInput::Rehydrated { resume_state, .. } => resume_state,
+        };
 
-        // Slot 4 is empty in CSpace -> InvalidCapability at runtime.
-        let (_, st_empty) = invoke!(host, 4, 1, &[42]);
-        assert_eq!(st_empty, SyscallStatus::InvalidCapability as u32);
+        let mut tx_host = TransactionalStacklessHost {
+            bridge,
+            pending: &mut self.pending_msg,
+        };
 
-        assert_eq!(host.restarts().len(), 1);
-        assert_eq!(host.restarts()[0].unwrap().target, p7);
-        assert_eq!(host.teardowns().len(), 1);
-        assert_eq!(host.teardowns()[0].unwrap().target, p9);
-        assert_eq!(host.traces().len(), 1);
-        assert_eq!(host.traces()[0].event_id, 0x5001);
+        let outcome = self.vm.poll_sentinelproc_step_into(
+            &view,
+            &mut tx_host,
+            SentinelProcStepInput {
+                committed_frame_bytes: &*frame_bytes,
+                resume_state,
+                staged_msg: None,
+                fuel,
+            },
+            &mut self.effects,
+        )?;
 
-        host.drain_cspace(&mut reclaimer);
+        let msg_consumed = match outcome {
+            SentinelProcOutcome::Park { msg_consumed, .. }
+            | SentinelProcOutcome::Exit { msg_consumed, .. } => msg_consumed,
+        };
+        if msg_consumed {
+            self.pending_msg = None;
+        }
+
+        self.vm.commit_globals(&self.effects);
+        self.effects
+            .commit_frame_writes(frame_bytes, view.frame_slots());
+        flush_traces(&self.effects, bridge);
+
+        match outcome {
+            SentinelProcOutcome::Park {
+                next_state,
+                wait_ep_mask,
+                ..
+            } => Ok(PollDisposition::WaitEndpoints {
+                mask: wait_ep_mask,
+                next_state,
+            }),
+            SentinelProcOutcome::Exit { code, .. } => Ok(PollDisposition::Exit(code)),
+        }
+    }
+}
+
+struct TransactionalStacklessHost<'a, B: StacklessHostBridge> {
+    bridge: &'a mut B,
+    pending: &'a mut Option<(CapSlot, StagedIpcMsg)>,
+}
+
+impl<B: StacklessHostBridge> CapInvokeHost for TransactionalStacklessHost<'_, B> {
+    #[inline]
+    fn cap_invoke(&mut self, slot: u16, selector: u32, args: &[u64]) -> (i64, u32) {
+        self.bridge.cap_invoke(slot, selector, args)
+    }
+
+    #[inline]
+    fn try_recv_endpoint(&mut self, ep_slot: u16) -> Option<StagedIpcMsg> {
+        if let Some((buffered_slot, msg)) = *self.pending {
+            return if buffered_slot.0 == ep_slot as u32 && msg.ep_slot == ep_slot {
+                Some(msg)
+            } else {
+                None
+            };
+        }
+        if let Some(msg) = self.bridge.try_recv_nonblocking(ep_slot) {
+            let normalized = StagedIpcMsg { ep_slot, ..msg };
+            *self.pending = Some((CapSlot(ep_slot as u32), normalized));
+            Some(normalized)
+        } else {
+            None
+        }
+    }
+}
+
+// ── Engine 3: `StackfulEngine` (`UnitKind::Stackful`, `apps/rune-stackful`) ──
+
+/// Mandatory host choke-point engine for `UnitKind::Stackful` (`SENTINELPROC-CONTRACT §5`).
+pub struct StackfulEngine<const MAX_UNIT_BYTES: usize> {
+    unit: OwnedUnit<MAX_UNIT_BYTES>,
+    vm: Vm,
+}
+
+impl<const MAX_UNIT_BYTES: usize> Default for StackfulEngine<MAX_UNIT_BYTES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_UNIT_BYTES: usize> StackfulEngine<MAX_UNIT_BYTES> {
+    /// Construct an empty, unloaded [`StackfulEngine`].
+    pub const fn new() -> Self {
+        Self {
+            unit: OwnedUnit::empty(),
+            vm: Vm::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn is_loaded(&self) -> bool {
+        self.unit.is_loaded()
+    }
+
+    #[inline]
+    pub fn header(&self) -> Option<UnitHeader> {
+        self.unit.view().map(|v| *v.header())
+    }
+
+    #[inline]
+    pub fn global(&self, idx: u16) -> Option<i64> {
+        self.vm.global(idx)
+    }
+
+    #[inline]
+    pub const fn last_fuel_remaining(&self) -> u32 {
+        self.vm.last_fuel_remaining()
+    }
+
+    /// Parse, BLAKE3-verify, and cross-check a `UnitKind::Stackful` unit against
+    /// `host_cspace` (`QA-018 §3`), initializing globals from `init_globals`.
+    pub fn load_unit(
+        &mut self,
+        bytes: &[u8],
+        host_cspace: &CSpaceLayout,
+    ) -> Result<UnitHeader, HostLoadError> {
+        let parsed = halos_rune_vm::Unit::parse(bytes)?;
+        if parsed.kind() != UnitKind::Stackful {
+            return Err(HostLoadError::Unit(UnitError::InvalidKind));
+        }
+        verify_unit_cspace_against_host(&parsed, host_cspace)?;
+        let view = self.unit.load_checked(bytes, Some(UnitKind::Stackful))?;
+        let hdr = *view.header();
+        self.vm.load_unit_globals(&view);
+        Ok(hdr)
+    }
+
+    /// Execute `fn main() -> i32` transactionally under `fuel`.
+    pub fn run_main(
+        &mut self,
+        fuel: u32,
+        bridge: &mut impl StackfulHostBridge,
+    ) -> Result<i32, VmError> {
+        let view = self.unit.view().ok_or(VmError::WrongUnitKind)?;
+        let (code, effects) = self.vm.run_stackful_step(&view, bridge, fuel)?;
+        self.vm.commit_globals(&effects);
+        flush_traces(&effects, bridge);
+        Ok(code)
+    }
+}
+
+// ── Engine 4: `TraceProbeEngine` (`UnitKind::TraceProbe`, `services/trace-svc`) ──
+
+/// Mandatory host choke-point engine for `UnitKind::TraceProbe`
+/// (`SENTINELPROC-CONTRACT §5`, `HTRACE-SPEC §5`).
+///
+/// Executes lossless 64-byte [`ProbeEvent`]s directly with zero `PolicyEvent`
+/// type-punning and zero `CapInvokeHost` surface, committing `globals`,
+/// `[ScratchMap<256>; 4]`, [`AggregationTableV2`], and USDT traces atomically iff `Ok`.
+pub struct TraceProbeEngine<const MAX_UNIT_BYTES: usize> {
+    unit: OwnedUnit<MAX_UNIT_BYTES>,
+    vm: Vm,
+}
+
+impl<const MAX_UNIT_BYTES: usize> Default for TraceProbeEngine<MAX_UNIT_BYTES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_UNIT_BYTES: usize> TraceProbeEngine<MAX_UNIT_BYTES> {
+    /// Construct an empty, unloaded [`TraceProbeEngine`].
+    pub const fn new() -> Self {
+        Self {
+            unit: OwnedUnit::empty(),
+            vm: Vm::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn is_loaded(&self) -> bool {
+        self.unit.is_loaded()
+    }
+
+    #[inline]
+    pub fn header(&self) -> Option<UnitHeader> {
+        self.unit.view().map(|v| *v.header())
+    }
+
+    #[inline]
+    pub fn global(&self, idx: u16) -> Option<i64> {
+        self.vm.global(idx)
+    }
+
+    #[inline]
+    pub const fn last_fuel_remaining(&self) -> u32 {
+        self.vm.last_fuel_remaining()
+    }
+
+    /// Parse, BLAKE3-verify, and install a `UnitKind::TraceProbe` unit,
+    /// initializing globals verbatim from `init_globals`.
+    pub fn load_unit(&mut self, bytes: &[u8]) -> Result<UnitHeader, HostLoadError> {
+        let view = self.unit.load_checked(bytes, Some(UnitKind::TraceProbe))?;
+        let hdr = *view.header();
+        self.vm.load_unit_globals(&view);
+        Ok(hdr)
+    }
+
+    /// Evaluate one 64-byte [`ProbeEvent`] transactionally against `scratch` and
+    /// `agg` under `fuel`, committing all staged mutations iff `Ok`.
+    pub fn eval_probe(
+        &mut self,
+        event: &ProbeEvent,
+        scratch: &mut [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS],
+        agg: &mut AggregationTableV2,
+        fuel: u32,
+        trace_sink: &mut impl TraceSink,
+    ) -> Result<ProbeOutcome, VmError> {
+        let view = self.unit.view().ok_or(VmError::WrongUnitKind)?;
+        let (outcome, effects) = self.vm.eval_probe_step(&view, event, &*scratch, fuel)?;
+        self.vm.commit_globals(&effects);
+        effects.commit_scratch_ops(scratch);
+        effects.commit_probe_emissions(agg);
+        flush_traces(&effects, trace_sink);
+        Ok(outcome)
     }
 }

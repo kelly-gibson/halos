@@ -27,25 +27,45 @@ use core::panic::PanicInfo;
 use halos_abi::{
     BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
     BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, Epoch, HandleKind, RecvMode, RegionId,
-    SyscallStatus, TraceLevel, TraceRecord, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG,
-    VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec,
+    SLOT_FLAG_OPTIONAL, SyscallStatus, TraceLevel, TraceRecord, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE,
+    VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec,
 };
 use halos_rt::{
-    ClaimOnceStatic, find_handle_nth, parse_stackful_auxv, syscall_exit, syscall_recv,
-    syscall_send, syscall_trace, syscall_yield,
+    ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, TYPED_SLOT_HEAP, TypedSlot,
+    find_handle_nth, parse_stackful_auxv, syscall_exit, syscall_recv, syscall_send, syscall_trace,
+    syscall_yield,
 };
 use halos_vfs_svc::wal::{WalRecord, decode_frame};
 use halos_vfs_svc::{
     DomainVolume, FileId, SnapshotId, WalLog, WalOp, crc32c, recover_domain,
 };
 
-halos_rt::halos_note_stackful!();
-halos_rt::halos_entry_stackful!(vfs_svc_main);
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
+/// - Slot 0: `HeapGrant` (`ReadWrite`)
+/// - Slot 1: `VFS_CMD_EP` (`EndpointRecv`)
+/// - Slot 2: `VFS_REPLY_EP` (`EndpointSend`)
+/// - Slot 3: Initial `BLK_REQ_EP` (`EndpointSend`)
+/// - Slot 4: Initial `BLK_REPLY_EP` (`EndpointRecv`)
+/// - Slot 5: Rebound `BLK_REQ_EP` (`EndpointSend`, optional for M4 driver recovery)
+/// - Slot 6: Rebound `BLK_REPLY_EP` (`EndpointRecv`, optional for M4 driver recovery)
+const SLOT_VFS_CMD: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_VFS_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
+const SLOT_BLK_REQ_INIT: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(3));
+const SLOT_BLK_REPLY_INIT: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(4));
+const SLOT_BLK_REQ_REBOUND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(5));
+const SLOT_BLK_REPLY_REBOUND: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(6));
 
-/// Initial CSpace slots where Sentinel-Core installs `BLK_REQ_EP` (Send) and
-/// `BLK_REPLY_EP` (Recv) right after `ConstructAddressSpace(&[VFS_CMD_EP, VFS_REPLY_EP])`.
-const INITIAL_BLK_REQ_SLOT: CapSlot = CapSlot(3);
-const INITIAL_BLK_REPLY_SLOT: CapSlot = CapSlot(4);
+halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_cspace_schema!([
+    TYPED_SLOT_HEAP.default_spec(),
+    SLOT_VFS_CMD.default_spec(),
+    SLOT_VFS_REPLY.default_spec(),
+    SLOT_BLK_REQ_INIT.default_spec(),
+    SLOT_BLK_REPLY_INIT.default_spec(),
+    SLOT_BLK_REQ_REBOUND.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_BLK_REPLY_REBOUND.spec(0, SLOT_FLAG_OPTIONAL),
+]);
+halos_rt::halos_entry_stackful!(vfs_svc_main);
 
 const SUPERBLOCK_MAGIC: [u8; 8] = *b"HALOSVFS";
 const SUPERBLOCK_VERSION: u32 = 1;
@@ -184,8 +204,8 @@ fn decode_superblock(block0: &[u8; BLK_BLOCK_SIZE]) -> Option<Superblock> {
 }
 
 struct BlkClient<'a> {
-    req_slot: CapSlot,
-    reply_slot: CapSlot,
+    req_slot: TypedSlot<EndpointSendRole>,
+    reply_slot: TypedSlot<EndpointRecvRole>,
     tx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
     rx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
 }
@@ -193,7 +213,7 @@ struct BlkClient<'a> {
 impl BlkClient<'_> {
     fn recv_ack(&self, err_base: u32) -> Result<BlkRespHeader, u32> {
         let mut resp_buf = [0u8; BLK_RESP_HEADER_WIRE_SIZE];
-        let meta = syscall_recv(self.reply_slot, RecvMode::Blocking, &mut resp_buf)
+        let meta = syscall_recv(self.reply_slot.slot(), RecvMode::Blocking, &mut resp_buf)
             .map_err(|_| err_base + 2)?;
         if meta.tag != BLK_RESP_TAG || (meta.len as usize) != BLK_RESP_HEADER_WIRE_SIZE {
             return Err(err_base + 3);
@@ -209,7 +229,8 @@ impl BlkClient<'_> {
         let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
         let req = BlkReqHeader { op, block_idx };
         req.encode_to_slice(&mut req_buf).map_err(|_| err_base)?;
-        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| err_base + 1)?;
+        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0)
+            .map_err(|_| err_base + 1)?;
         self.recv_ack(err_base)
     }
 
@@ -224,10 +245,10 @@ impl BlkClient<'_> {
             block_idx,
         };
         req.encode_to_slice(&mut req_buf).map_err(|_| 110u32)?;
-        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 111u32)?;
+        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 111u32)?;
 
-        let meta =
-            syscall_recv(self.reply_slot, RecvMode::Blocking, self.rx_buf).map_err(|_| 112u32)?;
+        let meta = syscall_recv(self.reply_slot.slot(), RecvMode::Blocking, self.rx_buf)
+            .map_err(|_| 112u32)?;
         if meta.tag != BLK_RESP_TAG
             || (meta.len as usize) != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE
         {
@@ -253,7 +274,8 @@ impl BlkClient<'_> {
             .map_err(|_| 120u32)?;
         self.tx_buf[BLK_REQ_HEADER_WIRE_SIZE..BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE]
             .copy_from_slice(src);
-        syscall_send(self.req_slot, BLK_REQ_TAG, self.tx_buf, None, 0).map_err(|_| 121u32)?;
+        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, self.tx_buf, None, 0)
+            .map_err(|_| 121u32)?;
         let _ = self.recv_ack(120)?;
         Ok(())
     }
@@ -271,7 +293,7 @@ impl BlkClient<'_> {
             block_idx: 0,
         };
         req.encode_to_slice(&mut req_buf).map_err(|_| 140u32)?;
-        syscall_send(self.req_slot, BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 141u32)?;
+        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 141u32)?;
         Ok(())
     }
 }
@@ -334,10 +356,10 @@ fn persist_wal_and_superblock(
     Ok(target_slot)
 }
 
-fn send_reply(reply_ep: CapSlot, reply: &VfsReply) {
+fn send_reply(reply_ep: TypedSlot<EndpointSendRole>, reply: &VfsReply) {
     let mut wire = [0u8; VFS_REPLY_WIRE_SIZE];
     if reply.encode_to_slice(&mut wire).is_ok() {
-        let _ = syscall_send(reply_ep, VFS_REPLY_TAG, &wire, None, 0);
+        let _ = syscall_send(reply_ep.slot(), VFS_REPLY_TAG, &wire, None, 0);
     }
 }
 
@@ -828,16 +850,21 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
-    let Some(cmd_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+    let Some(cmd_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
-    let Some(reply_ep) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+    let Some(reply_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
         unsafe { asm!("ud2", options(noreturn)) }
     };
+    if cmd_ep_raw != SLOT_VFS_CMD.slot() || reply_ep_raw != SLOT_VFS_REPLY.slot() {
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+    let cmd_ep = SLOT_VFS_CMD;
+    let reply_ep = SLOT_VFS_REPLY;
 
     let mut blk = BlkClient {
-        req_slot: INITIAL_BLK_REQ_SLOT,
-        reply_slot: INITIAL_BLK_REPLY_SLOT,
+        req_slot: SLOT_BLK_REQ_INIT,
+        reply_slot: SLOT_BLK_REPLY_INIT,
         tx_buf: BLK_TX_BUF.claim_or_abort().into_mut(),
         rx_buf: BLK_RX_BUF.claim_or_abort().into_mut(),
     };
@@ -860,16 +887,16 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
         TraceLevel::Info,
         0,
         &[
-            cmd_ep.0 as u64,
-            reply_ep.0 as u64,
-            blk.req_slot.0 as u64,
-            blk.reply_slot.0 as u64,
+            cmd_ep.raw() as u64,
+            reply_ep.raw() as u64,
+            blk.req_slot.raw() as u64,
+            blk.reply_slot.raw() as u64,
         ],
     ));
 
     let mut cmd_buf = [0u8; 256];
     loop {
-        let meta = match syscall_recv(cmd_ep, RecvMode::Blocking, &mut cmd_buf) {
+        let meta = match syscall_recv(cmd_ep.slot(), RecvMode::Blocking, &mut cmd_buf) {
             Ok(m) => m,
             Err(
                 SyscallStatus::NotFound
@@ -985,20 +1012,28 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
                     block_idx: 0,
                 })
                 .encode_to_slice(&mut probe);
-                let stale_status = match syscall_send(blk.req_slot, BLK_REQ_TAG, &probe, None, 0) {
-                    Err(SyscallStatus::StaleEpoch) => SyscallStatus::StaleEpoch as u64,
-                    Ok(_) => 0xFFFF,
-                    Err(other) => other as u64,
-                };
+                let stale_status =
+                    match syscall_send(blk.req_slot.slot(), BLK_REQ_TAG, &probe, None, 0) {
+                        Err(SyscallStatus::StaleEpoch) => SyscallStatus::StaleEpoch as u64,
+                        Ok(_) => 0xFFFF,
+                        Err(other) => other as u64,
+                    };
                 if stale_status != SyscallStatus::StaleEpoch as u64 {
                     VfsReply {
                         status: 610,
                         aux1: stale_status,
                         ..Default::default()
                     }
+                } else if blk_req_slot != SLOT_BLK_REQ_REBOUND.slot()
+                    || blk_reply_slot != SLOT_BLK_REPLY_REBOUND.slot()
+                {
+                    VfsReply {
+                        status: 611,
+                        ..Default::default()
+                    }
                 } else {
-                    blk.req_slot = blk_req_slot;
-                    blk.reply_slot = blk_reply_slot;
+                    blk.req_slot = SLOT_BLK_REQ_REBOUND;
+                    blk.reply_slot = SLOT_BLK_REPLY_REBOUND;
                     match blk.capacity() {
                         Ok(cap) => {
                             let _ = syscall_trace(&TraceRecord::new(

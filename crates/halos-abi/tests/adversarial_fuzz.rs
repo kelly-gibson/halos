@@ -13,11 +13,10 @@ use halos_abi::privileged::{
 use halos_abi::{
     BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
     BundleEntry, BundleHeader, BundleKind, BundleView, CapGrantSpec, CapSlot, CapTransfer,
-    CapTransferMode, Decision, DomainId, DomainPolicy, EndpointId, EpRights, Epoch,
-    LogicDecisionReply, LogicProposal, LogicProposalKind, LogicVmStatus, ModuleId, ProcessId,
-    RecvMeta, ResourceBudget, RightsAttenuation, SlotMutation, SlotOp, VFS_FILE_BLOCK_SIZE,
-    VfsClientCmd, WireCodec,
-    WireWriter, encode_name, write_entry, write_header,
+    CapTransferMode, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, LogicActionReply,
+    LogicVmStatus, ModuleId, ProcessId, RecvMeta, ResourceBudget, RestartMode, RightsAttenuation,
+    SlotMutation, SlotOp, TopologyAction, TopologyActionBatch, VFS_FILE_BLOCK_SIZE, VfsClientCmd,
+    WireCodec, WireWriter, encode_name, write_entry, write_header,
 };
 
 fn mutate_bytes(rng: &mut XorShift64, seed: &[u8], mode: usize) -> Vec<u8> {
@@ -98,12 +97,10 @@ fn build_seed_manifest() -> ManifestBuf {
     let mut m = ManifestBuf::new(
         ProcessId::new(3).unwrap(),
         Epoch::new(1).unwrap(),
-        ProgramAbi::HalosNative {
-            root_frame_size: 64,
-            initial_state: 0,
-        },
+        ProgramAbi::halos_native_stackless(64, 0, [0x5A; 32]),
         0x0040_1000,
     );
+    m.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
     m.load_bias = 0x0010_0000;
     m.push_segment(Segment {
         virt_addr: 0x0040_1000,
@@ -220,20 +217,19 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
     ];
 
     let logic_seed = {
-        let reply = LogicDecisionReply::new(
-            LogicVmStatus::Ok,
-            Decision::Restart {
-                pid: ProcessId::new(5).unwrap(),
-                reason: 0x5002,
-            },
-            9_500,
-            false,
-            &[LogicProposal {
-                kind: LogicProposalKind::Restart,
-                target_pid: ProcessId::new(5).unwrap(),
+        let mut batch = TopologyActionBatch::empty();
+        batch
+            .push(TopologyAction::RestartProcess {
+                target: ProcessId::new(5).unwrap(),
+                mode: RestartMode::RehydrateIfAvailable,
                 reason_hint: 0x5002,
-            }],
-        );
+            })
+            .unwrap();
+        let reply = LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 9_500,
+            batch,
+        };
         let n = reply.encode_to_slice(&mut enc_buf).unwrap();
         enc_buf[..n].to_vec()
     };
@@ -302,7 +298,7 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
         }
 
         let l_in = mutate_bytes(&mut rng, &logic_seed, mode);
-        if let Ok(decoded) = LogicDecisionReply::decode_exact(&l_in) {
+        if let Ok(decoded) = LogicActionReply::decode_exact(&l_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
             assert_eq!(&reenc[..n], l_in.as_slice());
         }

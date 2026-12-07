@@ -191,12 +191,13 @@ Every HALOS v0.6.0 binary embeds a `.note.halos` `PT_NOTE` section (`owner = b"H
        pub substrate: u8,               // RuntimeSubstrate (0 = HalosNative, 1 = HalosRune, 2 = SystemVAmd64)
        pub flavour: u8,                 // 0 = Stackless, 1 = Stackful
        pub flags: u16,                  // Must be 0
-       pub size_param: u32,             // `frame_bytes` if Stackless; `stack_pages` if Stackful (maps to `StackRequest`)
+       pub size_param: u32,             // `frame_bytes` (1..=4096, % 8 == 0) if Stackless; `stack_pages` (> 0) if Stackful
        pub initial_state: u32,          // `initial_state` if Stackless; `0` if Stackful
-       pub schema_hash: [u8; 32],       // `PodContinuation::SCHEMA_HASH` or `HRNEUNIT` frame schema hash; `[0; 32]` if Stackful
+       pub schema_hash: [u8; 32],       // Non-zero `PodContinuation::SCHEMA_HASH` or `HRNEUNIT` schema hash; `[0; 32]` if Stackful
    }
    ```
-2. **`HALOS_NOTE_TYPE_CSPACE_SCHEMA` (`0x4841_0003`, mandatory declarative `CSpaceLayout` contract):** Declares `[CSpaceSlotSpec { slot: u8, expected_kind: ExpectedCapKind, rights_mask: u8, flags: u8 }; K]` (`SENTINEL-SPEC-v0_6_0.md §3.4`) so `sentinel-core`, `halos-runec`, and `ConstructAddressSpace` verify `CSpace` slot bindings declaratively at build and construction time without positional magic numbers.
+   For `Stackful` images, `HalosAbiDescV2.size_param` (`stack_pages`) is authoritative and maps 1:1 to `ManifestBuf.stack.size == (stack_pages as u64) * 4096` (`ARCH-QA-LOG QA-018`).
+2. **`HALOS_NOTE_TYPE_CSPACE_SCHEMA` (`0x4841_0003`, mandatory declarative `CSpaceLayout` contract):** Carries `K` packed 4-byte `[CSpaceSlotSpec { slot: u8, expected_kind: ExpectedCapKind, rights_mask: u8, flags: u8 }; K]` entries (`n_descsz == 4 * K`, `1 <= K <= 64`, no count prefix, sorted strictly ascending by `slot` with `specs[0]` declaring `CapSlot(0)` `HeapGrant` `ReadWrite`; `SENTINEL-SPEC-v0_6_0.md §3.4`, `QA-018`). Mandatory alongside `0x4841_0002` on every `HalosNative` and `HalosRune` binary (`cspace_slot_count == 0` is permitted solely on foreign `SystemVAmd64` compatibility binaries).
 3. **Strict `PT_TLS` Rejection on Stackless Images:** Any ELF image carrying `PT_TLS` alongside `ExecFlavour::Stackless` is rejected immediately with `ParseError::TlsForbiddenInStackless` (in `halos-berth`), `ValidationError::TlsForbiddenInStackless` (in `sentinel-core`), and `MemError::TlsForbiddenOnStackless` (`SyscallStatus::InvalidArgument` in Ring 0).
 
 ---
@@ -308,18 +309,23 @@ pub enum OwnedIpcPayload {
 Stackless programs (`HalosNative + Stackless` and the runtime harness of `HalosRune + Stackless`) **never** use diverging `-> !` entry functions. They implement a pure returning step over a flat, pointer-free `PodContinuation` struct:
 
 ```rust
-/// Statically verified flat continuation record.
+/// Statically verified flat continuation record (`ARCH-QA-LOG QA-018`).
 ///
 /// # Safety
-/// Derived exclusively via `#[derive(PodContinuation)]`, which enforces at compile time:
-/// 1. `#[repr(C)]` struct layout with deterministic field offsets and explicit zeroed padding.
-/// 2. Every field implements `PodContinuation` (primitives `u8..u128`, `i8..i128`, `bool`,
+/// Derived exclusively via `#[derive(PodContinuation)]` (`crates/halos-rt-macros`, zero external crates),
+/// which enforces at compile time:
+/// 1. `#[repr(C)]` named-field struct layout with deterministic field offsets and zero implicit padding
+///    (`sum(size_of::<Field>()) == size_of::<Self>()`; padding must be explicit `_pad: [u8; N]`).
+/// 2. Every field implements `PodContinuation` (primitives `u8..u128`, `i8..i128`, `usize`, `isize`, `bool`,
 ///    fixed arrays `[T; N]`, and nested `PodContinuation` structs — NEVER references, raw pointers,
 ///    `Box`, `Vec`, `NonNull`, or `FrameRef`).
-/// 3. Computes `SCHEMA_HASH = BLAKE3_derive("HALOS-v0.6.0-NATIVE-FRAME-SCHEMA-v2", type_layout_descriptor)` at compile time.
+/// 3. Computes `SCHEMA_HASH = BLAKE3_derive("HALOS-v0.6.0-NATIVE-FRAME-SCHEMA-v2", type_layout_descriptor)` at compile time
+///    and verifies inhabited bit patterns via `validate_bytes` before `_halos_poll_entry` forms `&mut Self`.
 pub unsafe trait PodContinuation: Copy + Sized + 'static {
     const SCHEMA_HASH: [u8; 32];
     const INITIAL_STATE: u32 = 0;
+
+    fn validate_bytes(bytes: &[u8]) -> bool;
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -359,15 +365,15 @@ pub type PollStepFn<S> = fn(
 
 ### 4.2 Entry & Unwind Epilogue (`halos_entry_stackless!`)
 
-`halos_entry_stackless!(StateType, poll_step)` emits both `HalosAbiDescV2` (carrying `size_of::<StateType>()` and `StateType::SCHEMA_HASH`) and the `_halos_poll_entry` thunk entered by Ring 0 with:
+`halos_entry_stackless!` supports both two-argument (`halos_entry_stackless!(StateType, poll_step)` → `RuntimeSubstrate::HalosNative`) and three-argument (`halos_entry_stackless!(substrate, StateType, poll_step)` → explicit `RuntimeSubstrate::HalosNative` or `RuntimeSubstrate::HalosRune`, `ARCH-QA-LOG QA-021`) forms. It emits both `HalosAbiDescV2` (carrying `substrate`, `size_of::<StateType>()`, `StateType::INITIAL_STATE`, and `StateType::SCHEMA_HASH`) and the `_halos_poll_entry` thunk entered by Ring 0 with:
 - `RSP = CORE_POLL_STACK_TOP_VA - 8` (`0x0000_7F80_0000_4FF8`, 16-byte System V call-aligned)
 - `RDI = start_record_va` (`*const StartRecord`)
-- `RSI = frame_va` (`*mut StateType`)
-- `RDX = packed_state_and_kind` (`resume_state: u32` in low 32 bits, `poll_kind: u32` in high 32 bits)
+- `RSI = frame_va` (`*mut u8`, validated via `StateType::validate_bytes` before casting to `&mut StateType`)
+- `RDX = packed_state_and_kind` (`resume_state: u32` in low 32 bits, `PollKind: u32` in high 32 bits: `0 = Initial`, `1 = Ready`, `2 = Rehydrated`; on `Rehydrated`, `prior_epoch` is read from `StartRecord.rehydrated_from_epoch`, `QA-018`)
 - `R8  = ready_ep_mask` (`u64`) *(passed in `R8` rather than `RCX` so `SYSRETQ` entry never clobbers arguments)*
 
 Inside `_halos_poll_entry`:
-1. **One-Time Per-Epoch Runtime Initialization:** Uses `static EPOCH_CTX: ClaimOnceStatic<StartContext>` (`ADR-0001-frame-and-arena-ordering.md §5`). On the first poll of an epoch (whether cold start or rehydrated into a new epoch), `EPOCH_CTX.claim()` parses `StartRecord` **once** and initializes `ProcessArena` at `StartRecord.heap_start` (`bump_off = 0`). On all subsequent polls within the same epoch, `EPOCH_CTX` is already initialized and `StartRecord` is **never read again**, nor is `ProcessArena` reset.
+1. **One-Time Per-Epoch Runtime Initialization & Scoped Per-Poll Mutable State (`EpochRuntime` & `PollScopedStatic<T>`, `QA-021`):** Uses `static __HALOS_EPOCH_RUNTIME: EpochRuntime` (`OnceInit<StartContext>` + `OnceInit<ProcessArena>`). On the first poll of an epoch (whether cold start or rehydrated into a new epoch), `EpochRuntime` parses `StartRecord` **once** and initializes `ProcessArena` at `StartRecord.heap_start` (`bump_off = 0`). On all subsequent polls within the same epoch, `EpochRuntime` is already initialized and `StartRecord` is **never read again**, nor is `ProcessArena` reset. Because `poll_step` returns on every `PollPark` (unlike diverging stackful `fn main() -> !` which holds a one-shot `ClaimOnceStatic<T>` for process life), mutable per-epoch cached state such as `StacklessProcEngine<MAX_UNIT_BYTES>` in `HalosRune + Stackless` actors uses `PollScopedStatic<T>` (`AtomicBool` Acquire-on-borrow / Release-on-`Drop` guard in `halos-rt::pod`), ensuring cross-core SMP happens-before safety and fail-closed non-reentrancy across returning polls. For `HalosRune + Stackless` hosts (`apps/rune-stackless`), the `PodContinuation` wrapper (`RuneStacklessFrame { unit_schema_hash: [u8; 32], slots: [i64; N] }`) enforces **two-layer schema verification**: Ring 0 verifies `RuneStacklessFrame::SCHEMA_HASH` on `ConstructAddressSpace` rehydration, and Ring 3 loads the `HRNEUNIT` v2 binary once per epoch from its mandatory `ImageRead` slot, recording `unit_hdr.schema_hash` on `PollInput::Initial` and verifying `ct_eq_32(&state.unit_schema_hash, &unit_hdr.schema_hash)` on `PollInput::Rehydrated` before polling `&mut slot_bytes[..unit_hdr.frame_bytes]`.
 2. **Step Execution & Stack Unwind:** Calls `let disp = poll_step(&ctx, unsafe { &mut *frame_ptr }, input);`. When `poll_step` returns, all stack frames inside `CorePollStack` have unwound cleanly to `_halos_poll_entry`.
 3. **Terminal Park or Exit Syscall:**
    - `PollDisposition::WaitEndpoints { mask, next_state }` → reads `arena_bump_off = process_arena().used_offset()` and executes `SYSCALL(OpSelector::PollPark, next_state, mask, arena_bump_off)`.
@@ -385,9 +391,9 @@ v0.5.0 contained a contradiction between `SENTINEL-SPEC §5.5` ("arena backs the
 
 While a stackless process $P$ executes in `RunningMode::StacklessPolling { poll_deadline_tsc }` on CPU $c$:
 
-1. **Bounded Poll Slice (`MAX_POLL_SLICE_US` / `ResourceBudget.poll_quota_tsc`):** Default `500 µs` (`ResourceBudget.poll_quota_tsc`, capped by the system ceiling `MAX_POLL_SLICE_US = 5_000 µs`). CPU $c$ programs its LAPIC TSC-deadline watchdog timer to `poll_deadline_tsc`.
-2. **Zero Cross-Domain Mid-Poll Preemption:** Hardware interrupts (MSI-X, IPIs) execute on `PerCpu.kernel_rsp` and `IRETQ` directly back to $P$ on CPU $c$ while `rdtsc() < poll_deadline_tsc`. Blocking syscalls (`EndpointRecv(Blocking)`, `EndpointWait` with `timeout_ns > 0`, `Yield`) are **rejected** with `SyscallStatus::InvalidArgument` while `StacklessPolling`.
-3. **Watchdog Enforcement (`FaultKind::PollTimeout`):** If $P$ spins or livelocks past `poll_deadline_tsc` without calling `PollPark` or `Exit`, the LAPIC watchdog ISR aborts the poll, runs the `CorePollStack` Scrub & Unmap Protocol (`HALOS-MEMORY-SPEC-v0_6_0.md §4.7`), drops `LiveProcBody`, transitions $P$ to `ProcessSlotState::Faulted` with **`FaultKind::PollTimeout`**, and notifies `sentinel-core`.
+1. **Bounded Poll Slice (`MAX_POLL_SLICE_US` / `ResourceBudget.poll_quota_tsc`, `ARCH-QA-LOG QA-020`):** `ResourceBudget.poll_quota_tsc` (`u32`, `0` -> calibrated system ceiling `MAX_POLL_SLICE_US = 5_000 µs`; explicit non-zero values clamped to `[50 µs, 5_000 µs]`) arms CPU $c$'s PIT-calibrated xAPIC one-shot watchdog timer (`LAPIC_TICKS_PER_MS`).
+2. **Zero Cross-Domain Mid-Poll Preemption:** Hardware interrupts (MSI-X, IPIs including `0x41` wake IPIs) and synchronous syscall returns execute on `PerCpu.kernel_rsp` and `IRETQ` directly back to $P$ on CPU $c$ without preempting or saving a `CORE_POLL_STACK_VA` `RSP`. Blocking syscalls (`EndpointRecv(Blocking)`, `EndpointWait` with `timeout_ns > 0`, `Yield`) are **rejected** with `SyscallStatus::InvalidState` while `StacklessPolling`, and invalid `OpSelector::PollPark` arguments return their structured `SyscallStatus` via `ReturnToRing3` (`QA-020`).
+3. **Watchdog Enforcement (`FaultKind::PollTimeout`):** If $P$'s calibrated one-shot LAPIC watchdog expires (`REG_TIMER_CURRENT == 0` on `0x20` ISR) before `PollPark` or `ProcessExit`, the ISR aborts the poll, runs the `CorePollStack` Scrub & Unmap Protocol (`HALOS-MEMORY-SPEC-v0_6_0.md §4.7`), drops `LiveProcBody`, transitions $P$ to `ProcessSlotState::Faulted` with **`FaultKind::PollTimeout`**, and notifies `sentinel-core`.
 4. **Deferred Administrative `SuspendProcess`:** If `sentinel-core` invokes `SuspendProcess(P)` while $P$ is actively `StacklessPolling` on a remote core, Ring 0 sets `body.pending_suspend = true`. Within at most `MAX_POLL_SLICE_US`, $P$ either reaches `PollPark` (transitioning cleanly to `Suspended { body, was_quiescent: true }` after `CorePollStack` is scrubbed and unmapped) or faults with `FaultKind::PollTimeout`.
 
 ### 4.5 `QuiescentAwait`-Only `OpSelector::CaptureFrame`
@@ -396,7 +402,7 @@ While a stackless process $P$ executes in `RunningMode::StacklessPolling { poll_
 
 - If `ProcessTable[pid]` is in **`ProcessSlotState::QuiescentAwait`**:
   - **Normative Rule:** `OpSelector::CaptureFrame` succeeds **exclusively** when the target slot is in **`ProcessSlotState::QuiescentAwait`**. Any call against `Suspended`, `Running`, `Runnable`, `Constructed`, `ParkedRecv`, `ParkedWaitSet`, `ShellReserved`, `Faulted`, or `Empty` fails immediately with `SyscallStatus::InvalidState`.
-- When in `QuiescentAwait`, `PML4[255]` is already `0`, `CorePollStack` holds zero bytes from `pid`, and `exec::FrameMeta` holds the authoritative `(schema_hash, frame_bytes, resume_state)`. Ring 0 writes a canonical `CapturedFrameHeader` (`magic = b"HFRM"`, `version = 2`, `prior_epoch`, `resume_state`, `frame_bytes`, `schema_hash`) followed by `frame_bytes` copied directly from `[frame_va .. frame_va + frame_bytes)` via `PHYS_MAP_BASE` into the caller's `ValidatedUserSliceMut`.
+- When in `QuiescentAwait`, `PML4[255]` is already `0`, `CorePollStack` holds zero bytes from `pid`, and `exec::FrameMeta` holds the authoritative `(schema_hash, frame_bytes, resume_state)`. Ring 0 writes a canonical **56-byte little-endian `CapturedFrameHeader`** (`CAPTURED_FRAME_HEADER_SIZE = 56`, `ARCH-QA-LOG QA-018`: `magic: [u8; 4] = *b"HFRM"` at `0..4`, `version: u32 = 2` at `4..8`, `prior_epoch: Epoch` at `8..16`, `resume_state: u32` at `16..20`, `frame_bytes: u32` at `20..24`, `schema_hash: [u8; 32]` at `24..56`) followed immediately by `frame_bytes` (`1..=4096`, 8-byte aligned; max wire length `4152` B) copied directly from `[frame_va .. frame_va + frame_bytes)` via `PHYS_MAP_BASE` into the caller's `ValidatedUserSliceMut`.
 
 ---
 

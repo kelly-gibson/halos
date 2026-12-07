@@ -20,13 +20,16 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use halos_abi::{DomainId, Epoch, FaultKind, FaultNotification, ProcessId, SyscallStatus};
+use halos_abi::{
+    CORE_POLL_STACK_TOP_VA, DomainId, Epoch, FaultKind, FaultNotification, ProcessId, SyscallStatus,
+};
 use halos_ipc::{InvariantError, MAX_PROCESSES, Priority, ProcessState, WokenWaiters};
 use halos_kmem::FrameAllocator;
+use halos_mem::ExecState;
 use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
 
 use crate::arch::acpi::MAX_CPUS;
-use crate::arch::context::{self, FxSaveArea, SavedProcessCtx, TrapFrame};
+use crate::arch::context::{self, FxSaveArea, SavedProcessCtx, SavedRegs, TrapFrame};
 use crate::arch::idt::{self, HardwareFaultRecord};
 use crate::arch::paging::{self, X86PageMapper};
 use crate::arch::percpu::{self, PerCpu};
@@ -283,13 +286,15 @@ pub fn enqueue_runnable_under_lock(
     let mut preempt_target = false;
     let target = if online <= 1 {
         let cpu0 = percpu::by_id(0);
-        let running_prio = ProcessId::new(cpu0.current_pid.load(Ordering::Acquire))
-            .and_then(|p| state.coord.runtime().processes().get(p))
-            .and_then(|s| s.priority());
-        if let Some(rp) = running_prio
-            && rp > priority
-        {
-            preempt_target = true;
+        if !cpu0.is_in_stackless_poll() {
+            let running_prio = ProcessId::new(cpu0.current_pid.load(Ordering::Acquire))
+                .and_then(|p| state.coord.runtime().processes().get(p))
+                .and_then(|s| s.priority());
+            if let Some(rp) = running_prio
+                && rp > priority
+            {
+                preempt_target = true;
+            }
         }
         0
     } else {
@@ -308,7 +313,8 @@ pub fn enqueue_runnable_under_lock(
                 idle_choice = Some(c);
                 break;
             }
-            if let Some(cur_pid) = ProcessId::new(cur_raw)
+            if !cpu.is_in_stackless_poll()
+                && let Some(cur_pid) = ProcessId::new(cur_raw)
                 && let Some(slot) = state.coord.runtime().processes().get(cur_pid)
                 && let Some(rp) = slot.priority()
                 && rp > priority
@@ -439,6 +445,23 @@ pub fn finish_deferred_io_reclaim(
     }
 }
 
+/// If `cpu` is executing a `RunningMode::StacklessPolling` poll, atomically clear
+/// `in_stackless_poll`, consume `poll_stack_kernel_dirty`, unmap `PML4[255]`, zero
+/// all dirty `CorePollStack` frames, and flush local TLB/paging caches for `root.pcid()`
+/// (`0` remote IPIs; `HALOS-MEMORY-SPEC §4.7`, `QA-020`).
+#[inline]
+pub fn ungraft_stackless_if_active(
+    cpu: &'static PerCpu,
+    root: &crate::arch::paging::X86PublishedRoot,
+) {
+    if cpu.in_stackless_poll.swap(false, Ordering::AcqRel) {
+        let kdirty = cpu.take_poll_stack_kernel_dirty();
+        unsafe {
+            let _ = cpu.core_poll_stack().ungraft_and_scrub(root, kdirty);
+        }
+    }
+}
+
 /// Atomically save the caller's Ring-3 GPRs + x87/SSE state into `body.ctx`,
 /// switch `CR3` back to `master_pml4` and Release-clear `active_cpus` bit `core`,
 /// and clear `cpu.current_proc` — MUST be called inside the EXACT SAME `KERNEL_STATE`
@@ -475,12 +498,18 @@ pub fn save_and_leave_running_under_lock(
     if let Ok(slot) = st.coord.runtime_mut().processes_mut().get_live_mut(pid, epoch)
         && let Some(body) = slot.body_mut()
     {
-        body.ctx.regs = regs;
+        if !cpu.is_in_stackless_poll() {
+            body.ctx.regs = regs;
+            unsafe {
+                context::fxsave(&mut body.ctx.fpu);
+            }
+        }
+        ungraft_stackless_if_active(cpu, &body.mem.space.root);
         unsafe {
-            context::fxsave(&mut body.ctx.fpu);
             body.mem.space.root.leave_published_root(my_core);
         }
     } else {
+        cpu.in_stackless_poll.store(false, Ordering::Release);
         let master = paging::boot_cr3_phys();
         unsafe {
             if paging::active_cr3_phys() != master {
@@ -751,34 +780,94 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
             };
             let mut dispatch = None;
             while let Some(entry) = pop_or_steal_under_lock(cpu, single_core_only) {
-                // Note: `deadline_tsc = 0` here; `FaultKind::PollTimeout` LAPIC watchdog
-                // arming lands in `v0.6-M3` (`Audit A-1.4` / `B-1.2`).
-                if let Some((pid, epoch, _resume, is_state0)) =
-                    st.coord
-                        .dispatch_slot_on_core(entry.slot, entry.epoch, my_core as u32, 0)
-                {
+                // Compute calibrated LAPIC PollTimeout watchdog parameters for stackless
+                // actors BEFORE transitioning into `RunningMode::StacklessPolling` (`QA-020`).
+                let (is_stackless_cand, watchdog_lapic_ticks, deadline_tsc) = st
+                    .coord
+                    .runtime()
+                    .processes()
+                    .slots()
+                    .get(entry.slot)
+                    .and_then(|s| s.body())
+                    .map_or((false, 0u32, 0u64), |b| match b.exec {
+                        ExecState::Stackless(_) => {
+                            let (lapic_ticks, slice_tsc) =
+                                crate::arch::compute_poll_watchdog(b.poll_quota_tsc);
+                            let deadline = idt::read_tsc().saturating_add(slice_tsc);
+                            (true, lapic_ticks, deadline)
+                        }
+                        ExecState::Stackful { .. } => (false, 0, 0),
+                    });
+
+                if let Some((pid, epoch, exec, is_state0)) = st.coord.dispatch_slot_on_core(
+                    entry.slot,
+                    entry.epoch,
+                    my_core as u32,
+                    deadline_tsc,
+                ) {
                     if let Ok(slot) = st.coord.runtime().processes().get_live(pid, epoch)
                         && let Some(body) = slot.body()
                     {
                         let domain = body.domain;
                         let cr3_phys = body.mem.space.root.pml4_phys();
-                        let mut ctx = body.ctx;
-                        let quantum = st.timer_quantum;
+                        let (mut ctx, timer_ticks, is_stackless) = match exec {
+                            ExecState::Stackless(meta) => {
+                                let poll_disp = body
+                                    .last_poll_dispatch()
+                                    .expect("stackless dispatch must latch StacklessPollDispatch");
+                                // Synthesize fresh `_halos_poll_entry` registers on EVERY poll
+                                // (`EXEC-MODEL-SPEC §4.3`, `QA-018 §2`) — never resume past `syscall`.
+                                let mut regs = SavedRegs::new_user(
+                                    meta.poll_entry.as_usize() as u64,
+                                    (CORE_POLL_STACK_TOP_VA - 8) as u64,
+                                );
+                                regs.rdi = body.mem.heap_range.start.as_usize() as u64;
+                                regs.rsi = meta.frame_va.as_usize() as u64;
+                                regs.rdx = poll_disp.packed_rdx();
+                                regs.r8 = poll_disp.ready_ep_mask;
+                                let c = SavedProcessCtx {
+                                    regs,
+                                    fpu: FxSaveArea::new_clean(),
+                                };
+                                let ticks = if is_stackless_cand {
+                                    watchdog_lapic_ticks
+                                } else {
+                                    crate::arch::compute_poll_watchdog(body.poll_quota_tsc).0
+                                };
+                                (c, ticks, true)
+                            }
+                            ExecState::Stackful { .. } => (body.ctx, st.timer_quantum, false),
+                        };
                         let regs_valid = ctx.regs.sanitize_for_ring3();
                         if regs_valid {
-                            // Golden SMP invariant: set `current_proc` AND `enter_published_root`
-                            // atomically BEFORE releasing `KERNEL_STATE`!
+                            // Golden SMP invariant: set `current_proc`, graft `CorePollStack`
+                            // (if stackless), and `enter_published_root` atomically BEFORE
+                            // releasing `KERNEL_STATE`!
                             cpu.resched_pending.store(false, Ordering::Release);
+                            cpu.poll_stack_kernel_dirty.store(0, Ordering::Release);
+                            cpu.in_stackless_poll.store(is_stackless, Ordering::Release);
                             cpu.set_current_proc(pid, epoch, Some(domain));
                             unsafe {
+                                if is_stackless {
+                                    cpu.core_poll_stack().graft(&body.mem.space.root);
+                                }
                                 body.mem.space.root.enter_published_root(my_core);
                             }
                         } else {
+                            cpu.in_stackless_poll.store(false, Ordering::Release);
                             cpu.set_current_proc(pid, epoch, Some(domain));
                         }
                         st.slices = st.slices.saturating_add(1);
-                        dispatch =
-                            Some((pid, epoch, domain, cr3_phys, ctx, quantum, is_state0, regs_valid));
+                        dispatch = Some((
+                            pid,
+                            epoch,
+                            domain,
+                            cr3_phys,
+                            ctx,
+                            timer_ticks,
+                            is_state0,
+                            regs_valid,
+                        ));
                     }
                     break;
                 }
@@ -891,8 +980,10 @@ pub fn handle_syscall_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
             }
         }
         SyscallDisposition::ReturnToRing3 => {
-            let interrupted_by_resched = SMP_SCHEDULER_STOP.load(Ordering::Acquire)
-                || cpu.resched_pending.swap(false, Ordering::AcqRel);
+            // QA-020 rule 3: never preempt mid-poll during non-preemptible `StacklessPolling`!
+            let interrupted_by_resched = !cpu.is_in_stackless_poll()
+                && (SMP_SCHEDULER_STOP.load(Ordering::Acquire)
+                    || cpu.resched_pending.swap(false, Ordering::AcqRel));
             if !interrupted_by_resched {
                 // Fast synchronous syscall return via canonical IRETQ!
                 // Verify canonical RIP/RSP so Ring-0 #GP on IRETQ is impossible (`QA-017` rule 3).
@@ -1020,6 +1111,34 @@ struct Ring3FaultInfo {
     error_code: u64,
 }
 
+/// Handle authoritative LAPIC one-shot `PollTimeout` watchdog expiry (`0x20`)
+/// while executing a non-preemptible `RunningMode::StacklessPolling` poll (`QA-020` rule 1).
+pub fn handle_stackless_poll_timeout_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
+    apic::stop_timer();
+    let Some((pid, epoch, domain)) = cpu.current_proc() else {
+        cpu.in_stackless_poll.store(false, Ordering::Release);
+        let master = paging::boot_cr3_phys();
+        unsafe {
+            if paging::active_cr3_phys() != master {
+                paging::write_cr3_kernel(master);
+            }
+            context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
+        }
+    };
+    handle_ring3_fault_common(
+        cpu,
+        pid,
+        epoch,
+        domain,
+        Ring3FaultInfo {
+            kind: FaultKind::PollTimeout,
+            rip: tf.rip,
+            cr2: 0,
+            error_code: 0,
+        },
+    )
+}
+
 /// Handle Ring-3 architectural hardware exceptions (`#PF`, `#UD`, `#GP`, `#DE`, etc.) on `cpu`.
 pub fn handle_ring3_exception_trap(
     cpu: &'static PerCpu,
@@ -1103,10 +1222,12 @@ fn handle_ring3_fault_common(
         if let Ok(slot) = st.coord.runtime().processes().get_live(pid, epoch)
             && let Some(body) = slot.body()
         {
+            ungraft_stackless_if_active(cpu, &body.mem.space.root);
             unsafe {
                 body.mem.space.root.leave_published_root(my_core);
             }
         } else {
+            cpu.in_stackless_poll.store(false, Ordering::Release);
             let master = paging::boot_cr3_phys();
             unsafe {
                 if paging::active_cr3_phys() != master {
