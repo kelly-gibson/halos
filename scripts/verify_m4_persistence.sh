@@ -120,6 +120,21 @@ def check_common(text, label):
         sys.exit(f"FAIL ({label}): missing HLOSSIG2 qual=true BootModuleRegistry banner")
     if "event=0x60ff " not in text:
         sys.exit(f"FAIL ({label}): missing qual-runner ALL_PASSED trace (0x60ff)")
+    m_v5 = re.search(
+        r"event=0x6060 args=\[(0x[0-9a-f]+), (0x[0-9a-f]+), (0x[0-9a-f]+), (0x[0-9a-f]+)\]",
+        text,
+    )
+    if not m_v5:
+        sys.exit(f"FAIL ({label}): missing TRACE_M5_VIRTIO_SUITE_OK (0x6060)")
+    blk_ios = int(m_v5.group(1), 16)
+    spin_iters = int(m_v5.group(2), 16)
+    drv_mask = int(m_v5.group(3), 16)
+    htrace_port = int(m_v5.group(4), 16)
+    if blk_ios < 10_000 or spin_iters != 0 or drv_mask != 0xF:
+        sys.exit(
+            f"FAIL ({label}): invalid M5 VirtIO suite stats "
+            f"(blk_ios={blk_ios}, spin_iters={spin_iters}, drv_mask={drv_mask:#x}, htrace_port={htrace_port})"
+        )
     m_shut = re.search(
         r"\[SHUTDOWN\] BSP exiting after authorized SystemShutdown "
         r"\(pid=(\d+), exit_code=(\d+), teardown_ok=(true|false), slices=(\d+), "
@@ -166,6 +181,7 @@ if root1 != root2:
 
 print(f"  [PASS] Boot 1 + Boot 2 SMP={expected_smp}/{expected_smp}, leaked_frames=0, core_recoveries=({r1}, {r2})")
 print(f"  [PASS] Boot 1 dispatches={c1}, Boot 2 dispatches={c2}")
+print(f"  [PASS] Boot 1 + Boot 2 M5 VirtIO 1.2 suite: 10,000 pipelined 4 KiB I/Os (0 spins), live RNG + multiport Console + Net")
 print(f"  [PASS] Boot 1 Ring-3 virtio-blk #UD crash isolated & restarted Epoch 1 -> 2 (StaleEpoch proved)")
 print(f"  [PASS] Boot 2 cold-reboot WAL replay + torn-tail sweep exact 32-byte BLAKE3 Merkle root:")
 print(f"         {root1}")

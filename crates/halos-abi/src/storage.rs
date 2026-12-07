@@ -12,6 +12,10 @@ use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 /// Fixed 4 KiB storage block size (8 × 512-byte VirtIO disk sectors).
 pub const BLK_BLOCK_SIZE: usize = 4096;
 
+/// Maximum concurrent pipelined requests supported by `services/virtio-blk`
+/// (`IOMMU-IO-SPEC §7.1`, `QA-027 §1a`).
+pub const MAX_BLK_INFLIGHT: usize = 32;
+
 /// Fixed 64-byte logical VFS file block size (replaced by 4 KiB CoW extents in `v0.6-M6`).
 pub const VFS_FILE_BLOCK_SIZE: usize = 64;
 
@@ -24,11 +28,11 @@ pub const VFS_CMD_TAG: u32 = 0x7101;
 /// IPC message tag: Ring-3 `vfs-svc` -> Sentinel-Core / client reply.
 pub const VFS_REPLY_TAG: u32 = 0x7102;
 
-/// Canonical LE wire byte size of [`BlkReqHeader`].
-pub const BLK_REQ_HEADER_WIRE_SIZE: usize = 12;
+/// Canonical LE wire byte size of [`BlkReqHeader`] (`req_id: u64` + `op: u32` + `block_idx: u64`).
+pub const BLK_REQ_HEADER_WIRE_SIZE: usize = 20;
 
-/// Canonical LE wire byte size of [`BlkRespHeader`].
-pub const BLK_RESP_HEADER_WIRE_SIZE: usize = 12;
+/// Canonical LE wire byte size of [`BlkRespHeader`] (`req_id: u64` + `status: u32` + `capacity_blocks: u64`).
+pub const BLK_RESP_HEADER_WIRE_SIZE: usize = 20;
 
 /// Canonical LE wire byte size of [`VfsReply`].
 pub const VFS_REPLY_WIRE_SIZE: usize = 120;
@@ -60,42 +64,54 @@ impl BlkOp {
     }
 }
 
-/// Wire header for a Ring-3 block device IPC request (`12` bytes LE).
+/// Wire header for a pipelined Ring-3 block device IPC request (`20` bytes LE;
+/// `IOMMU-IO-SPEC §7.1`, `QA-027 §1a`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct BlkReqHeader {
+    pub req_id: u64,
     pub op: BlkOp,
     pub block_idx: u64,
 }
 
 impl WireCodec for BlkReqHeader {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_u64(self.req_id)?;
         w.write_u32(self.op as u32)?;
         w.write_u64(self.block_idx)
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
+        let req_id = r.read_u64()?;
         let raw_op = r.read_u32()?;
         let op = BlkOp::from_u32(raw_op).ok_or(WireError::InvalidDiscriminant(raw_op))?;
         let block_idx = r.read_u64()?;
-        Ok(Self { op, block_idx })
+        Ok(Self {
+            req_id,
+            op,
+            block_idx,
+        })
     }
 }
 
-/// Wire header for a Ring-3 block device IPC response (`12` bytes LE).
+/// Wire header for a pipelined Ring-3 block device IPC response (`20` bytes LE;
+/// `IOMMU-IO-SPEC §7.1`, `QA-027 §1a`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct BlkRespHeader {
+    pub req_id: u64,
     pub status: u32,
     pub capacity_blocks: u64,
 }
 
 impl WireCodec for BlkRespHeader {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
+        w.write_u64(self.req_id)?;
         w.write_u32(self.status)?;
         w.write_u64(self.capacity_blocks)
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
         Ok(Self {
+            req_id: r.read_u64()?,
             status: r.read_u32()?,
             capacity_blocks: r.read_u64()?,
         })

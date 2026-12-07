@@ -83,6 +83,34 @@ fn repr_c_handoff_and_wire_struct_sizes_match_specs() {
     assert_eq!(size_of::<IoQueueChainHeader>(), IO_QUEUE_CHAIN_HEADER_WIRE_SIZE);
     assert_eq!(size_of::<IoQueueBufSeg>(), IO_QUEUE_BUF_SEG_WIRE_SIZE);
     assert_eq!(size_of::<IoQueueCqe>(), IO_QUEUE_CQE_WIRE_SIZE);
+    assert_eq!(size_of::<halos_abi::IrqBindInfo>(), halos_abi::IRQ_BIND_INFO_WIRE_SIZE);
+    assert_eq!(halos_abi::IRQ_BIND_INFO_WIRE_SIZE, 16);
+    assert_eq!(halos_abi::BLK_REQ_HEADER_WIRE_SIZE, 20);
+    assert_eq!(halos_abi::BLK_RESP_HEADER_WIRE_SIZE, 20);
+    assert_eq!(halos_abi::MAX_BLK_INFLIGHT, 32);
+    assert_eq!(halos_abi::MAX_DMA_PAGES_PER_GRANT, 64);
+    assert_eq!(halos_abi::MAX_IO_QUEUE_POOL_PAGES, 64);
+    assert_eq!(halos_abi::IOVA_ARENA_BASE, 0x0000_0001_0000_0000);
+    assert_eq!(halos_abi::IOVA_ARENA_END, 0x0000_007F_FFFF_F000);
+    assert_eq!(halos_abi::MAX_PCI_BAR_BYTES, 64 * 1024 * 1024);
+    assert_eq!(halos_abi::MAX_PCI_FUNCTIONS, 64);
+    assert_eq!(halos_abi::MAX_IO_QUEUES_PER_DEV, 4);
+    assert_eq!(halos_abi::MAX_IO_QUEUE_SIZE, 256);
+    assert_eq!(halos_abi::MAX_IO_QUEUE_CHAIN_SEGS, 8);
+    assert_eq!(halos_abi::MAX_IO_QUEUE_SUBMIT_CHAINS, 32);
+    assert_eq!(halos_abi::MAX_IO_QUEUE_CQE_BATCH, 64);
+    assert_eq!(halos_abi::FaultKind::DmaViolation as u32, 7);
+    assert_eq!(halos_abi::FaultKind::from_u32(7), Some(halos_abi::FaultKind::DmaViolation));
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_MAP_MMIO, 0x10);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_ALLOC_DMA, 0x11);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_FREE_DMA, 0x12);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_BIND_IRQ, 0x13);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_ACK_IRQ, 0x14);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_RESET_DEVICE, 0x15);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_QUEUE_SETUP, 0x16);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_QUEUE_SUBMIT, 0x17);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_QUEUE_COMPLETE, 0x18);
+    assert_eq!(halos_abi::syscall::cap_invoke::IO_READ_DEVICE_CFG, 0x19);
 }
 
 #[test]

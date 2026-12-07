@@ -206,12 +206,20 @@ fn decode_superblock(block0: &[u8; BLK_BLOCK_SIZE]) -> Option<Superblock> {
 struct BlkClient<'a> {
     req_slot: TypedSlot<EndpointSendRole>,
     reply_slot: TypedSlot<EndpointRecvRole>,
+    next_req_id: u64,
     tx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
     rx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
 }
 
 impl BlkClient<'_> {
-    fn recv_ack(&self, err_base: u32) -> Result<BlkRespHeader, u32> {
+    #[inline]
+    fn alloc_req_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn recv_ack(&self, expected_req_id: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
         let mut resp_buf = [0u8; BLK_RESP_HEADER_WIRE_SIZE];
         let meta = syscall_recv(self.reply_slot.slot(), RecvMode::Blocking, &mut resp_buf)
             .map_err(|_| err_base + 2)?;
@@ -219,28 +227,35 @@ impl BlkClient<'_> {
             return Err(err_base + 3);
         }
         let resp = BlkRespHeader::decode_exact(&resp_buf).map_err(|_| err_base + 4)?;
-        if resp.status != 0 {
+        if resp.req_id != expected_req_id || resp.status != 0 {
             return Err(err_base + 5);
         }
         Ok(resp)
     }
 
-    fn call_nodata(&self, op: BlkOp, block_idx: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
+    fn call_nodata(&mut self, op: BlkOp, block_idx: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
+        let req_id = self.alloc_req_id();
         let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-        let req = BlkReqHeader { op, block_idx };
+        let req = BlkReqHeader {
+            req_id,
+            op,
+            block_idx,
+        };
         req.encode_to_slice(&mut req_buf).map_err(|_| err_base)?;
         syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0)
             .map_err(|_| err_base + 1)?;
-        self.recv_ack(err_base)
+        self.recv_ack(req_id, err_base)
     }
 
-    fn capacity(&self) -> Result<u64, u32> {
+    fn capacity(&mut self) -> Result<u64, u32> {
         Ok(self.call_nodata(BlkOp::Capacity, 0, 101)?.capacity_blocks)
     }
 
     fn read_block(&mut self, block_idx: u64, dst: &mut [u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
+        let req_id = self.alloc_req_id();
         let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
         let req = BlkReqHeader {
+            req_id,
             op: BlkOp::Read,
             block_idx,
         };
@@ -256,7 +271,7 @@ impl BlkClient<'_> {
         }
         let resp = BlkRespHeader::decode_exact(&self.rx_buf[..BLK_RESP_HEADER_WIRE_SIZE])
             .map_err(|_| 114u32)?;
-        if resp.status != 0 {
+        if resp.req_id != req_id || resp.status != 0 {
             return Err(115);
         }
         dst.copy_from_slice(
@@ -266,7 +281,9 @@ impl BlkClient<'_> {
     }
 
     fn write_block(&mut self, block_idx: u64, src: &[u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
+        let req_id = self.alloc_req_id();
         let req = BlkReqHeader {
+            req_id,
             op: BlkOp::Write,
             block_idx,
         };
@@ -276,19 +293,21 @@ impl BlkClient<'_> {
             .copy_from_slice(src);
         syscall_send(self.req_slot.slot(), BLK_REQ_TAG, self.tx_buf, None, 0)
             .map_err(|_| 121u32)?;
-        let _ = self.recv_ack(120)?;
+        let _ = self.recv_ack(req_id, 120)?;
         Ok(())
     }
 
-    fn flush(&self) -> Result<(), u32> {
+    fn flush(&mut self) -> Result<(), u32> {
         let _ = self.call_nodata(BlkOp::Flush, 0, 130)?;
         Ok(())
     }
 
     #[cfg(feature = "fault-injection")]
-    fn send_fault_trigger(&self) -> Result<(), u32> {
+    fn send_fault_trigger(&mut self) -> Result<(), u32> {
+        let req_id = self.alloc_req_id();
         let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
         let req = BlkReqHeader {
+            req_id,
             op: BlkOp::FaultTrigger,
             block_idx: 0,
         };
@@ -865,6 +884,7 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
     let mut blk = BlkClient {
         req_slot: SLOT_BLK_REQ_INIT,
         reply_slot: SLOT_BLK_REPLY_INIT,
+        next_req_id: 1,
         tx_buf: BLK_TX_BUF.claim_or_abort().into_mut(),
         rx_buf: BLK_RX_BUF.claim_or_abort().into_mut(),
     };
@@ -1011,6 +1031,7 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
                 // First prove old Epoch(1) endpoint cap is strictly rejected with StaleEpoch!
                 let mut probe = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
                 let _ = (BlkReqHeader {
+                    req_id: 0,
                     op: BlkOp::Capacity,
                     block_idx: 0,
                 })

@@ -26,6 +26,10 @@ pub enum AuthorityScope {
 
 /// Linear hardware PCIe/IOMMU device grant (`IOMMU-IO-SPEC`).
 ///
+/// Stamped with a kernel-wide monotonic `grant_epoch: NonZeroEpoch` on minting
+/// so stale/unactivated grant drops never clobber a newer active binding of the
+/// same BDF (`NEW-MF-1`).
+///
 /// Armed on creation; `Drop` unconditionally asserts `!self.armed` in both
 /// debug and release builds so no code path can silently leak an `IommuDomain`
 /// or leave PCI Bus Master enabled without running [`CapReclaimer::reclaim_device_io`].
@@ -33,15 +37,17 @@ pub enum AuthorityScope {
 pub struct OwnedDeviceGrant {
     bdf: PciBdf,
     iommu_domain: DomainId,
+    grant_epoch: NonZeroEpoch,
     armed: bool,
 }
 
 impl OwnedDeviceGrant {
     #[inline]
-    pub const fn new(bdf: PciBdf, iommu_domain: DomainId) -> Self {
+    pub const fn mint(bdf: PciBdf, iommu_domain: DomainId, grant_epoch: NonZeroEpoch) -> Self {
         Self {
             bdf,
             iommu_domain,
+            grant_epoch,
             armed: true,
         }
     }
@@ -57,9 +63,14 @@ impl OwnedDeviceGrant {
     }
 
     #[inline]
-    pub(crate) fn disarm(mut self) -> (PciBdf, DomainId) {
+    pub const fn grant_epoch(&self) -> NonZeroEpoch {
+        self.grant_epoch
+    }
+
+    #[inline]
+    pub(crate) fn disarm(mut self) -> (PciBdf, DomainId, NonZeroEpoch) {
         self.armed = false;
-        (self.bdf, self.iommu_domain)
+        (self.bdf, self.iommu_domain, self.grant_epoch)
     }
 }
 
@@ -74,21 +85,32 @@ impl Drop for OwnedDeviceGrant {
 }
 
 /// Linear paravirtual VirtIO `IoQueue` grant (`IOMMU-IO-SPEC §4`).
+///
+/// Stamped with a kernel-wide monotonic `grant_epoch: NonZeroEpoch` on minting
+/// so stale/unactivated grant drops never clobber a newer active binding of the
+/// same BDF (`NEW-MF-1`).
 #[derive(Eq, PartialEq, Debug)]
 pub struct OwnedIoQueueGrant {
     bdf: PciBdf,
     queue_index: u16,
     max_descriptors: u16,
+    grant_epoch: NonZeroEpoch,
     armed: bool,
 }
 
 impl OwnedIoQueueGrant {
     #[inline]
-    pub const fn new(bdf: PciBdf, queue_index: u16, max_descriptors: u16) -> Self {
+    pub const fn mint(
+        bdf: PciBdf,
+        queue_index: u16,
+        max_descriptors: u16,
+        grant_epoch: NonZeroEpoch,
+    ) -> Self {
         Self {
             bdf,
             queue_index,
             max_descriptors,
+            grant_epoch,
             armed: true,
         }
     }
@@ -109,9 +131,19 @@ impl OwnedIoQueueGrant {
     }
 
     #[inline]
-    pub(crate) fn disarm(mut self) -> (PciBdf, u16, u16) {
+    pub const fn grant_epoch(&self) -> NonZeroEpoch {
+        self.grant_epoch
+    }
+
+    #[inline]
+    pub(crate) fn disarm(mut self) -> (PciBdf, u16, u16, NonZeroEpoch) {
         self.armed = false;
-        (self.bdf, self.queue_index, self.max_descriptors)
+        (
+            self.bdf,
+            self.queue_index,
+            self.max_descriptors,
+            self.grant_epoch,
+        )
     }
 }
 
@@ -372,8 +404,20 @@ impl Drop for OwnedShutdownGrant {
 /// Ring 0 performs synchronous SLPT/IOTLB teardown, device reset, trace-ring
 /// frame freeing, or VFS mount invalidation deterministically.
 pub trait CapReclaimer {
-    fn reclaim_device_io(&mut self, bdf: PciBdf, iommu_domain: DomainId, rights: IoClass);
-    fn reclaim_io_queue(&mut self, bdf: PciBdf, queue_index: u16, max_descriptors: u16);
+    fn reclaim_device_io(
+        &mut self,
+        bdf: PciBdf,
+        iommu_domain: DomainId,
+        grant_epoch: NonZeroEpoch,
+        rights: IoClass,
+    );
+    fn reclaim_io_queue(
+        &mut self,
+        bdf: PciBdf,
+        queue_index: u16,
+        max_descriptors: u16,
+        grant_epoch: NonZeroEpoch,
+    );
     fn reclaim_trace_session(
         &mut self,
         handle: TraceSessionHandle,
@@ -631,12 +675,12 @@ impl KernelCap {
             | Self::ImageRead { .. }
             | Self::Authority { .. } => {}
             Self::DeviceIo { grant, rights } => {
-                let (bdf, iommu_domain) = grant.disarm();
-                reclaimer.reclaim_device_io(bdf, iommu_domain, rights);
+                let (bdf, iommu_domain, grant_epoch) = grant.disarm();
+                reclaimer.reclaim_device_io(bdf, iommu_domain, grant_epoch, rights);
             }
             Self::IoQueue { grant } => {
-                let (bdf, queue_index, max_descriptors) = grant.disarm();
-                reclaimer.reclaim_io_queue(bdf, queue_index, max_descriptors);
+                let (bdf, queue_index, max_descriptors, grant_epoch) = grant.disarm();
+                reclaimer.reclaim_io_queue(bdf, queue_index, max_descriptors, grant_epoch);
             }
             Self::Trace { session, rights } => {
                 let (handle, scope, owner_domain, ring_pages_per_cpu, exclude_owner_domain) =

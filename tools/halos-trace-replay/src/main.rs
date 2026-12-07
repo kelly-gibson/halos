@@ -48,6 +48,7 @@ const HTRACE_EVENT_REVOCATION: u64 = 0x8105;
 const TRACE_CORE_SYSTEM_READY: u64 = 0x1000;
 const TRACE_QUAL_OTP_AND_CORE_RECOVERY_OK: u64 = 0x6040;
 const TRACE_QUAL_ACTORS_REHYDRATION_OK: u64 = 0x6050;
+const TRACE_M5_VIRTIO_SUITE_OK: u64 = 0x6060;
 const TRACE_QUAL_ALL_PASSED: u64 = 0x60FF;
 
 const MAX_PROVIDER_MASK: u64 = ProbeProvider::ALL.bits() as u64;
@@ -1005,6 +1006,7 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
     let mut qual_core_ready = false;
     let mut qual_actors_ok = false;
     let mut qual_otp_rec_ok = false;
+    let mut qual_m5_virtio_ok = false;
     let mut qual_fi_enabled = false;
     let mut shutdown_exit_code: Option<u64> = None;
 
@@ -1044,6 +1046,7 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             qual_core_ready = false;
             qual_actors_ok = false;
             qual_otp_rec_ok = false;
+            qual_m5_virtio_ok = false;
             qual_fi_enabled = false;
             shutdown_exit_code = None;
             continue;
@@ -1076,6 +1079,21 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                 }
                 if event_id == TRACE_QUAL_OTP_AND_CORE_RECOVERY_OK {
                     qual_otp_rec_ok = true;
+                }
+                if event_id == TRACE_M5_VIRTIO_SUITE_OK {
+                    let completed_blk_ios = args[0];
+                    let spin_iters = args[1];
+                    let drivers_ok_mask = args[2];
+                    if completed_blk_ios >= 10_000
+                        && spin_iters == 0
+                        && drivers_ok_mask == 0xF
+                    {
+                        qual_m5_virtio_ok = true;
+                    } else {
+                        violations.push(format!(
+                            "line {line_no}: invalid TRACE_M5_VIRTIO_SUITE_OK (0x6060): blk_ios={completed_blk_ios} (need >=10000), spin_iters={spin_iters} (need 0), drivers_mask={drivers_ok_mask:#x} (need 0xf)"
+                        ));
+                    }
                 }
                 if event_id == TRACE_QUAL_ALL_PASSED {
                     milestone = Some("QUAL".to_owned());
@@ -1272,6 +1290,12 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                     "QUAL requires persistent VFS TRACE_M4_MERKLE_ROOT (0x6010)".to_owned(),
                 );
             }
+            if !qual_m5_virtio_ok {
+                violations.push(
+                    "QUAL requires TRACE_M5_VIRTIO_SUITE_OK (0x6060) with >=10000 blk I/Os, 0 spin_iters, drivers_ok_mask=0xF"
+                        .to_owned(),
+                );
+            }
             if shutdown_exit_code != Some(0) {
                 violations.push(format!(
                     "QUAL requires authorized [SHUTDOWN] exit_code=0 (observed {shutdown_exit_code:?})"
@@ -1328,9 +1352,13 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
 fn probe_event_metric(evt: &ProbeEvent) -> u64 {
     match evt.probe_id {
         probe_id::SYSCALL_EXIT => evt.arg2,
-        probe_id::IPC_SEND | probe_id::IPC_RECV | probe_id::IPC_PARK | probe_id::USDT_USER => {
-            evt.arg1
-        }
+        probe_id::IPC_SEND
+        | probe_id::IPC_RECV
+        | probe_id::IPC_PARK
+        | probe_id::USDT_USER
+        | probe_id::IO_DMA_MAP
+        | probe_id::IO_DMA_UNMAP
+        | probe_id::IO_IRQ_DELIVER => evt.arg1,
         _ => evt.arg0,
     }
 }
@@ -1433,7 +1461,9 @@ fn audit_binary(bytes: &[u8], kind: BinaryKind) -> AuditReport {
                             if evt.pid != 0 {
                                 pids.insert(evt.pid);
                             }
-                            if evt.probe_id == probe_id::FAULT_RING3 {
+                            if evt.probe_id == probe_id::FAULT_RING3
+                                || evt.probe_id == probe_id::FAULT_IOMMU_DMA
+                            {
                                 faults += 1;
                             }
                             let _ = agg_from_events
@@ -1515,7 +1545,9 @@ fn audit_binary(bytes: &[u8], kind: BinaryKind) -> AuditReport {
                 if evt.pid != 0 {
                     pids.insert(evt.pid);
                 }
-                if evt.probe_id == probe_id::FAULT_RING3 {
+                if evt.probe_id == probe_id::FAULT_RING3
+                    || evt.probe_id == probe_id::FAULT_IOMMU_DMA
+                {
                     faults += 1;
                 }
                 let _ = agg.record(evt.probe_id as u64, probe_event_metric(&evt));
@@ -1661,6 +1693,7 @@ BootModuleRegistry OK (19 BLAKE3-verified v2 entries, HLOSSIG2 Ed25519 pubkey=a1
   [R3-TRACE] pid=1 ep=1 event=0x1000 args=[0xd, 0xd, 0x1, 0x1]
   [R3-TRACE] pid=14 ep=1 event=0x6050 args=[0x2, 0x3, 0x4, 0x1]
   [R3-TRACE] pid=14 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]
+  [R3-TRACE] pid=14 ep=1 event=0x6060 args=[0x2710, 0x0, 0xf, 0x1]
 [INIT] Ring-3 hardware fault isolated: pid=1 epoch=1 kind=IllegalInstruction rip=0x401234 cr2=0x0
 [INIT] GATE 4 BLAKE3 Core Recovery OK: pid=1 epoch 1 -> 2 (CR3=0x200000, sibling processes untouched)
   [R3-TRACE] pid=14 ep=1 event=0x6040 args=[0x1, 0x2, 0x1, 0x2]
@@ -1836,6 +1869,13 @@ SMP OK (online=4/4 CPUs)\n\
             "cold reboot must reset qual_otp_rec_ok: {:?}",
             rep.violations
         );
+        assert!(
+            rep.violations
+                .iter()
+                .any(|v| v.contains("TRACE_M5_VIRTIO_SUITE_OK")),
+            "cold reboot must reset qual_m5_virtio_ok: {:?}",
+            rep.violations
+        );
     }
 
     #[test]
@@ -1929,16 +1969,46 @@ SMP OK (online=4/4 CPUs)\n\
         assert!(!r_bsum.passed());
         assert!(r_bsum.violations.iter().any(|v| v.contains("bucket sum mismatch")));
 
-        // 8. Invalid active_mask > 0x7F, online_cpus == 0, ring_cap == 0, bad hotswap!
+        // 8. Invalid active_mask > 0xFF (`ProbeProvider::ALL`), online_cpus == 0, ring_cap == 0, bad hotswap!
         let bad_mask = SAMPLE_QUAL_LOG.replace(
             "event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]",
-            "event=0x8100 args=[0x0, 0x80, 0x0, 0x0]",
+            "event=0x8100 args=[0x0, 0x100, 0x0, 0x0]",
         );
         let r_mask = audit_log(&bad_mask, &opts);
         assert!(!r_mask.passed());
         assert!(r_mask.violations.iter().any(|v| v.contains("active_mask")));
         assert!(r_mask.violations.iter().any(|v| v.contains("online_cpus")));
         assert!(r_mask.violations.iter().any(|v| v.contains("ring_cap")));
+
+        // 9. Missing or invalid TRACE_M5_VIRTIO_SUITE_OK (0x6060) MUST fail under QUAL!
+        let missing_m5 = SAMPLE_QUAL_LOG.replace(
+            "  [R3-TRACE] pid=14 ep=1 event=0x6060 args=[0x2710, 0x0, 0xf, 0x1]\n",
+            "",
+        );
+        let r_m5_miss = audit_log(&missing_m5, &opts);
+        assert!(!r_m5_miss.passed());
+        assert!(
+            r_m5_miss
+                .violations
+                .iter()
+                .any(|v| v.contains("TRACE_M5_VIRTIO_SUITE_OK"))
+        );
+
+        let bad_m5_spin = SAMPLE_QUAL_LOG.replace(
+            "event=0x6060 args=[0x2710, 0x0, 0xf, 0x1]",
+            "event=0x6060 args=[0x2710, 0x1, 0xf, 0x1]",
+        );
+        let r_m5_spin = audit_log(&bad_m5_spin, &opts);
+        assert!(!r_m5_spin.passed());
+        assert!(r_m5_spin.violations.iter().any(|v| v.contains("spin_iters")));
+
+        let bad_m5_low = SAMPLE_QUAL_LOG.replace(
+            "event=0x6060 args=[0x2710, 0x0, 0xf, 0x1]",
+            "event=0x6060 args=[0x100, 0x0, 0x7, 0x1]",
+        );
+        let r_m5_low = audit_log(&bad_m5_low, &opts);
+        assert!(!r_m5_low.passed());
+        assert!(r_m5_low.violations.iter().any(|v| v.contains("blk_ios")));
 
         let bad_hs = SAMPLE_QUAL_LOG.replace(
             "event=0x8103 args=[0x1, 0x2, 0x180, 0x1]",
@@ -1979,6 +2049,54 @@ SMP OK (online=4/4 CPUs)\n\
         assert_eq!(rep_ev.htrace.summaries.len(), 2);
         assert!(rep_ev.render_text().contains("syscall:exit"));
         assert!(rep_ev.render_text().contains("ipc:send"));
+
+        // 1b. M5 `ProbeProvider::IO` (`io:*`) & `fault:iommu_dma` binary probe replay
+        let mut ev_dma_map = ProbeEvent::new(
+            ProbeProvider::IO,
+            probe_id::IO_DMA_MAP,
+            ProcessId::new(10).unwrap(),
+            DomainId::new(10).unwrap(),
+            [0x1000_0000, 32, 0x1, 0],
+        );
+        ev_dma_map.timestamp_tsc = 3000;
+        let mut ev_dma_unmap = ProbeEvent::new(
+            ProbeProvider::IO,
+            probe_id::IO_DMA_UNMAP,
+            ProcessId::new(10).unwrap(),
+            DomainId::new(10).unwrap(),
+            [0x1000_0000, 32, 0, 0],
+        );
+        ev_dma_unmap.timestamp_tsc = 3100;
+        let mut ev_irq = ProbeEvent::new(
+            ProbeProvider::IO,
+            probe_id::IO_IRQ_DELIVER,
+            ProcessId::new(10).unwrap(),
+            DomainId::new(10).unwrap(),
+            [0x0018, 0x50, 76, 0],
+        );
+        ev_irq.timestamp_tsc = 3200;
+        let mut ev_iommu_fault = ProbeEvent::new(
+            ProbeProvider::FAULT,
+            probe_id::FAULT_IOMMU_DMA,
+            ProcessId::new(10).unwrap(),
+            DomainId::new(10).unwrap(),
+            [0x0018, 0xDEAD_0000, 0x6, 0],
+        );
+        ev_iommu_fault.timestamp_tsc = 3300;
+        let mut io_raw = Vec::new();
+        io_raw.extend_from_slice(&ev_dma_map.to_bytes());
+        io_raw.extend_from_slice(&ev_dma_unmap.to_bytes());
+        io_raw.extend_from_slice(&ev_irq.to_bytes());
+        io_raw.extend_from_slice(&ev_iommu_fault.to_bytes());
+        let rep_io = audit_binary(&io_raw, BinaryKind::Events);
+        assert!(rep_io.passed(), "violations: {:?}", rep_io.violations);
+        assert_eq!(rep_io.events, 4);
+        assert_eq!(rep_io.faults, 1);
+        let io_txt = rep_io.render_text();
+        assert!(io_txt.contains("io:dma_map"));
+        assert!(io_txt.contains("io:dma_unmap"));
+        assert!(io_txt.contains("io:irq_deliver"));
+        assert!(io_txt.contains("fault:iommu_dma"));
 
         // 2. Raw AggEntry full (552 B) & summary (40 B)
         let mut tbl = AggregationTable::new();

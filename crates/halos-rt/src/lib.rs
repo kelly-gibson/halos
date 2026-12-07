@@ -28,6 +28,7 @@ extern crate self as halos_rt;
 pub mod alloc;
 pub mod arena;
 pub mod entry;
+pub mod io_mem;
 pub mod note;
 pub mod pod;
 pub mod reactor;
@@ -54,17 +55,21 @@ pub mod abi {
 pub use halos_abi::{
     CAP_SLOT_HEAP, CAP_TRANSFER_WIRE_SIZE, CAPTURED_FRAME_HEADER_SIZE, CAPTURED_FRAME_MAGIC,
     CAPTURED_FRAME_MAX_WIRE_SIZE, CAPTURED_FRAME_VERSION, CSpaceLayout, CSpaceSlotSpec, CapClass,
-    CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, CapturedFrameHeader, DomainId,
-    DomainPolicy, EndpointId, EpRights, Epoch, ExecFlavour, ExpectedCapKind, FRAME_SIZE, GroupId,
-    HALOS_ABI_DESC_V2_SIZE, HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2,
-    HandleKind, IoClass, MAX_CSPACE_SLOTS, MAX_FRAME_BYTES, MAX_REGIONS, MAX_START_HANDLES,
-    MemoryGrant, ModuleId, MountRights, OpSelector, POLL_PARK_SELF_WAKE_MASK, PageRange, PollKind,
-    ProcessId, ProcessSnapshotRecord, ProcessState, ProgramAbi, Protection, RECV_META_WIRE_SIZE,
+    CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, CapturedFrameHeader, DmaGrantInfo,
+    DmaPerm, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExecFlavour, ExpectedCapKind,
+    FRAME_SIZE, GroupId, HALOS_ABI_DESC_V2_SIZE, HALOS_NOTE_TYPE_ABI_V2,
+    HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2, HandleKind, IO_IRQ_VECTOR_MAX,
+    IO_IRQ_VECTOR_MIN, IoClass, IoIrqTriggerMode,
+    IoQueueBufSeg, IoQueueChainHeader, IoQueueChainWire, IoQueueCqe, IoQueueSegWire,
+    IoQueueSetupInfo, IoQueueSetupReq, IoVa, IrqBindInfo, MAX_CSPACE_SLOTS, MAX_FRAME_BYTES,
+    MAX_REGIONS, MAX_START_HANDLES, MemoryGrant, ModuleId, MountRights, OpSelector,
+    POLL_PARK_SELF_WAKE_MASK, PageRange, PciBarMapInfo, PciBdf, PollKind, ProcessId,
+    ProcessSnapshotRecord, ProcessState, ProgramAbi, Protection, RECV_META_WIRE_SIZE,
     RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionAttrs, RegionId, RightsAttenuation,
     RuntimeSubstrate, SELF_WAKE_IMMEDIATE, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
     SLOT_SELF_HEAP, START_RECORD_MAGIC, START_RECORD_VERSION, SlotMutation, SlotOp, StartHandle,
-    StartRecord, SyscallStatus, TraceClass, TraceScope, TraceScopeCeiling, VirtAddr, VolumeId,
-    ct_eq_32,
+    StartRecord, SyscallStatus, TraceClass, TraceScope, TraceScopeCeiling, TriggerMode, VirtAddr,
+    VolumeId, ct_eq_32,
 };
 
 // Re-export shared no_std synchronization & alignment primitives from `halos-kmem`.
@@ -80,6 +85,7 @@ pub use crate::alloc::{
 };
 pub use crate::arena::ProcessArena;
 pub use crate::entry::{StartRecordError, ValidatedStartRecord, parse_start_record};
+pub use crate::io_mem::{DmaRegion, IoMemError, MmioRegion, with_host_dma, with_host_mmio};
 pub use crate::note::{CSpaceSchemaNote, HalosAbiNoteV2, validate_cspace_specs};
 pub use crate::pod::{
     EpochRuntime, POD_SCHEMA_HASH_CONTEXT, PodContinuation, PollDispatchError, PollDisposition,
@@ -104,8 +110,13 @@ pub use crate::syscall::{
     read_image_cap, syscall_activate_process, syscall_bound_cap_invoke, syscall_bound_trace,
     syscall_cap_invoke, syscall_cap_invoke5, syscall_capture_frame,
     syscall_commit_topology_region, syscall_create_endpoint, syscall_destroy_process,
-    syscall_endpoint_wait, syscall_exit, syscall_find_pci_device, syscall_poll_park,
-    syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
+    syscall_endpoint_wait, syscall_exit, syscall_find_pci_device, syscall_io_ack_irq,
+    syscall_io_alloc_dma, syscall_io_alloc_dma_region, syscall_io_bind_irq, syscall_io_free_dma,
+    syscall_io_free_dma_region, syscall_io_map_mmio, syscall_io_map_mmio_region,
+    syscall_io_queue_complete, syscall_io_queue_setup, syscall_io_queue_setup_region,
+    syscall_io_queue_submit, syscall_io_queue_submit_wire, syscall_io_read_device_cfg,
+    syscall_io_reset_device,
+    syscall_poll_park, syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
     syscall_recv_with_meta, syscall_send, syscall_suspend_process, syscall_system_shutdown,
     syscall_trace, syscall_trace_configure, syscall_trace_drain, syscall_yield, trap_invalid_poll,
 };

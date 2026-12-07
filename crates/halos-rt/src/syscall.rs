@@ -11,12 +11,18 @@ use core::arch::asm;
 
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
-    CAP_TRANSFER_WIRE_SIZE, CapSlot, CapTransfer, DomainId, EndpointId, Epoch, OpSelector, PciBdf,
-    ProcessId, RECV_META_WIRE_SIZE, RecvMeta, RecvMode, SyscallStatus, TraceRecord, WireCodec,
+    CAP_TRANSFER_WIRE_SIZE, CapSlot, CapTransfer, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm,
+    DomainId, EndpointId, Epoch, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN,
+    IO_QUEUE_CHAIN_WIRE_MAX_SIZE, IO_QUEUE_CQE_WIRE_SIZE, IO_QUEUE_SETUP_INFO_WIRE_SIZE,
+    IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoQueueChainWire, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq,
+    MAX_DMA_PAGES_PER_GRANT, MAX_IO_QUEUE_CQE_BATCH, MAX_IO_QUEUE_SUBMIT_CHAINS, OpSelector,
+    PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, PciBdf, ProcessId, RECV_META_WIRE_SIZE, RecvMeta,
+    RecvMode, SyscallStatus, TraceRecord, WireCodec, WireReader, WireWriter,
 };
 
+use crate::io_mem::{DmaRegion, MmioRegion};
 use crate::reactor::{EndpointPoller, RecvOutcome};
-use crate::typed_slot::{SystemShutdownRole, TypedSlot};
+use crate::typed_slot::{DeviceIoRole, IoQueueRole, SystemShutdownRole, TypedSlot};
 
 /// Execute a raw HALOS `SYSCALL` instruction with up to 6 arguments (`SENTINEL §5.1`).
 ///
@@ -251,6 +257,335 @@ pub fn syscall_find_pci_device(
         class_code_mask as u64,
     )?;
     Ok(PciBdf::from_u32(raw as u32))
+}
+
+// ── Hardware I/O & Mediated `IoQueue` Syscall Wrappers (`0x10..=0x19`) ────
+
+/// Map PCIe Memory BAR `bar_idx` (`0..=5`) into Ring 3 (excluding MSI-X Table/PBA
+/// pages) and decode the 48-byte LE [`PciBarMapInfo`] (`cap_invoke::IO_MAP_MMIO = 0x10`,
+/// `IOMMU-IO-SPEC §6.2–§6.3`).
+#[inline]
+pub fn syscall_io_map_mmio(
+    slot: TypedSlot<DeviceIoRole>,
+    bar_idx: u8,
+) -> Result<PciBarMapInfo, SyscallStatus> {
+    if bar_idx > 5 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut out_buf = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
+    let va = syscall_cap_invoke(
+        slot.slot(),
+        cap_invoke::IO_MAP_MMIO,
+        u64::from(bar_idx),
+        out_buf.as_mut_ptr().expose_provenance() as u64,
+        out_buf.len() as u64,
+    )?;
+    let info = PciBarMapInfo::decode_exact(&out_buf).map_err(|_| SyscallStatus::IntegrityError)?;
+    if va != info.mmio_base_va {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok(info)
+}
+
+/// Safe linear wrapper combining [`syscall_io_map_mmio`] with [`MmioRegion`]
+/// construction so Ring-3 drivers never need `unsafe` to map a PCIe Memory BAR.
+#[inline]
+pub fn syscall_io_map_mmio_region(
+    slot: TypedSlot<DeviceIoRole>,
+    bar_idx: u8,
+) -> Result<(PciBarMapInfo, MmioRegion), SyscallStatus> {
+    let info = syscall_io_map_mmio(slot, bar_idx)?;
+    // SAFETY: `syscall_io_map_mmio` just mapped `[info.mmio_base_va,
+    // info.mmio_base_va + info.bar_size)` in this address space and verified
+    // `RAX == info.mmio_base_va`.
+    let region =
+        unsafe { MmioRegion::from_bar_map_info(&info) }.map_err(|_| SyscallStatus::IntegrityError)?;
+    Ok((info, region))
+}
+
+/// Allocate `num_pages` (`1..=MAX_DMA_PAGES_PER_GRANT`) zeroed IOMMU-isolated DMA
+/// pages with directional [`DmaPerm`], returning the 32-byte LE [`DmaGrantInfo`]
+/// containing strictly opaque `IoVa` (ZERO `PhysAddr`; `cap_invoke::IO_ALLOC_DMA = 0x11`).
+#[inline]
+pub fn syscall_io_alloc_dma(
+    slot: TypedSlot<DeviceIoRole>,
+    num_pages: u32,
+    perm: DmaPerm,
+) -> Result<DmaGrantInfo, SyscallStatus> {
+    if num_pages == 0 || (num_pages as usize) > MAX_DMA_PAGES_PER_GRANT {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut out_buf = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+    let iova = syscall_cap_invoke5(
+        slot.slot(),
+        cap_invoke::IO_ALLOC_DMA,
+        u64::from(num_pages),
+        u64::from(perm as u8),
+        out_buf.as_mut_ptr().expose_provenance() as u64,
+        out_buf.len() as u64,
+    )?;
+    let grant = DmaGrantInfo::decode_exact(&out_buf).map_err(|_| SyscallStatus::IntegrityError)?;
+    if iova != grant.iova.0 {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok(grant)
+}
+
+/// Safe linear wrapper combining [`syscall_io_alloc_dma`] with [`DmaRegion`]
+/// construction (`1..=MAX_DMA_PAGES_PER_GRANT` zeroed IOMMU-isolated pages).
+#[inline]
+pub fn syscall_io_alloc_dma_region(
+    slot: TypedSlot<DeviceIoRole>,
+    num_pages: usize,
+    perm: DmaPerm,
+) -> Result<(DmaGrantInfo, DmaRegion), SyscallStatus> {
+    if num_pages == 0 || num_pages > MAX_DMA_PAGES_PER_GRANT {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let grant = syscall_io_alloc_dma(slot, num_pages as u32, perm)?;
+    // SAFETY: `syscall_io_alloc_dma` just created a fresh `RegionBacking::DmaPinned`
+    // grant owned exclusively by this newly constructed linear `DmaRegion`.
+    let region =
+        unsafe { DmaRegion::from_dma_grant(&grant) }.map_err(|_| SyscallStatus::IntegrityError)?;
+    Ok((grant, region))
+}
+
+/// Unmap and reclaim a previously allocated DMA region (`region_id` from
+/// [`DmaGrantInfo::region_id`]), returning `pages_freed` (`cap_invoke::IO_FREE_DMA = 0x12`).
+///
+/// Prefer the safe linear wrapper [`syscall_io_free_dma_region`] in Ring-3 drivers.
+///
+/// # Safety
+/// - Caller MUST ensure NO live [`DmaRegion`] handle, reference, or raw pointer
+///   targeting `region_id`'s mapped virtual address range can ever be dereferenced
+///   after this call.
+/// - Caller MUST ensure the hardware device is no longer actively issuing DMA
+///   against the reclaimed grant's `IoVa`.
+#[inline]
+pub unsafe fn syscall_io_free_dma(
+    slot: TypedSlot<DeviceIoRole>,
+    region_id: u64,
+) -> Result<usize, SyscallStatus> {
+    let freed = syscall_cap_invoke(slot.slot(), cap_invoke::IO_FREE_DMA, region_id, 0, 0)?;
+    Ok(freed as usize)
+}
+
+/// Safe linear wrapper consuming a [`DmaRegion`] allocated by
+/// [`syscall_io_alloc_dma_region`] and reclaiming it via `cap_invoke::IO_FREE_DMA`.
+///
+/// Returns `Err(SyscallStatus::InvalidArgument)` if `region` is an `IoQueuePool`
+/// or host-emulated region without a DMA `region_id`.
+#[inline]
+pub fn syscall_io_free_dma_region(
+    slot: TypedSlot<DeviceIoRole>,
+    region: DmaRegion,
+) -> Result<usize, SyscallStatus> {
+    let Some(region_id) = region.region_id() else {
+        return Err(SyscallStatus::InvalidArgument);
+    };
+    // SAFETY: `DmaRegion` is non-`Copy` and consumed by value here, so no safe
+    // handle to its mapped virtual addresses survives past `IO_FREE_DMA`.
+    unsafe { syscall_io_free_dma(slot, region_id) }
+}
+
+/// Bind hardware interrupt source `irq_src_idx` on a `DeviceIo(IRQ)` or `IoQueue`
+/// capability slot to `notify_ep_slot` (`EndpointRecv`/`EndpointSendRecv`) with
+/// notification `signal_bit` (`0..64`), returning the allocated IDT vector
+/// (`0x50..=0xDF`; `cap_invoke::IO_BIND_IRQ = 0x13`).
+#[inline]
+pub fn syscall_io_bind_irq(
+    io_slot: CapSlot,
+    irq_src_idx: u16,
+    notify_ep_slot: CapSlot,
+    signal_bit: u8,
+) -> Result<u8, SyscallStatus> {
+    if signal_bit >= 64 || !notify_ep_slot.is_valid() {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let vec = syscall_cap_invoke(
+        io_slot,
+        cap_invoke::IO_BIND_IRQ,
+        u64::from(irq_src_idx),
+        u64::from(notify_ep_slot.0),
+        u64::from(signal_bit),
+    )?;
+    let vec_u8 = u8::try_from(vec).map_err(|_| SyscallStatus::IntegrityError)?;
+    if !(IO_IRQ_VECTOR_MIN..=IO_IRQ_VECTOR_MAX).contains(&vec_u8) {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok(vec_u8)
+}
+
+/// Acknowledge and unmask a level-triggered IOAPIC GSI (`O(1)` no-op for MSI-X)
+/// on a `DeviceIo(IRQ)` or `IoQueue` capability slot (`cap_invoke::IO_ACK_IRQ = 0x14`).
+#[inline]
+pub fn syscall_io_ack_irq(io_slot: CapSlot, irq_src_idx: u16) -> Result<(), SyscallStatus> {
+    let _ = syscall_cap_invoke(
+        io_slot,
+        cap_invoke::IO_ACK_IRQ,
+        u64::from(irq_src_idx),
+        0,
+        0,
+    )?;
+    Ok(())
+}
+
+/// Perform hardware FLR / VirtIO `device_status = 0` reset while preserving the
+/// active `IommuDomain` (`cap_invoke::IO_RESET_DEVICE = 0x15`).
+#[inline]
+pub fn syscall_io_reset_device(slot: TypedSlot<DeviceIoRole>) -> Result<(), SyscallStatus> {
+    let _ = syscall_cap_invoke(slot.slot(), cap_invoke::IO_RESET_DEVICE, 0, 0, 0)?;
+    Ok(())
+}
+
+/// Configure a kernel-mediated paravirtual `IoQueue` device (feature negotiation,
+/// kernel virtqueues, and user `RegionBacking::IoQueuePool`), returning the 32-byte
+/// LE [`IoQueueSetupInfo`] (`cap_invoke::IO_QUEUE_SETUP = 0x16`).
+#[inline]
+pub fn syscall_io_queue_setup(
+    slot: TypedSlot<IoQueueRole>,
+    req: &IoQueueSetupReq,
+) -> Result<IoQueueSetupInfo, SyscallStatus> {
+    let mut req_buf = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    req.encode_to_slice(&mut req_buf)
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    let mut out_buf = [0u8; IO_QUEUE_SETUP_INFO_WIRE_SIZE];
+    let pool_va = syscall_cap_invoke5(
+        slot.slot(),
+        cap_invoke::IO_QUEUE_SETUP,
+        req_buf.as_ptr().expose_provenance() as u64,
+        req_buf.len() as u64,
+        out_buf.as_mut_ptr().expose_provenance() as u64,
+        out_buf.len() as u64,
+    )?;
+    let _ = core::hint::black_box(&req_buf);
+    let info = IoQueueSetupInfo::decode_exact(&out_buf).map_err(|_| SyscallStatus::IntegrityError)?;
+    if pool_va != info.pool_user_va {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok(info)
+}
+
+/// Safe linear wrapper combining [`syscall_io_queue_setup`] with [`DmaRegion`]
+/// construction over the mapped `RegionBacking::IoQueuePool`.
+#[inline]
+pub fn syscall_io_queue_setup_region(
+    slot: TypedSlot<IoQueueRole>,
+    req: &IoQueueSetupReq,
+) -> Result<(IoQueueSetupInfo, DmaRegion), SyscallStatus> {
+    let info = syscall_io_queue_setup(slot, req)?;
+    // SAFETY: `syscall_io_queue_setup` just mapped `[info.pool_user_va,
+    // info.pool_user_va + info.pool_byte_len)` as `RegionBacking::IoQueuePool`
+    // and verified `RAX == info.pool_user_va`.
+    let region = unsafe { DmaRegion::from_io_queue_pool(&info) }
+        .map_err(|_| SyscallStatus::IntegrityError)?;
+    Ok((info, region))
+}
+
+/// Submit a pre-encoded batch of `chain_count` (`1..=MAX_IO_QUEUE_SUBMIT_CHAINS`)
+/// [`IoQueueChainWire`] records on `queue_idx` (`cap_invoke::IO_QUEUE_SUBMIT = 0x17`).
+///
+/// Validates all `chain_count` records inside `chains_wire` upfront via
+/// [`IoQueueChainWire::decode`] so Ring 0 can never read past `chains_wire.len()`.
+#[inline]
+pub fn syscall_io_queue_submit_wire(
+    slot: TypedSlot<IoQueueRole>,
+    queue_idx: u16,
+    chains_wire: &[u8],
+    chain_count: usize,
+    flags: u64,
+) -> Result<usize, SyscallStatus> {
+    if chain_count == 0 || chain_count > MAX_IO_QUEUE_SUBMIT_CHAINS || chains_wire.is_empty() {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut r = WireReader::new(chains_wire);
+    for _ in 0..chain_count {
+        let _ = IoQueueChainWire::decode(&mut r).map_err(|_| SyscallStatus::InvalidArgument)?;
+    }
+    let submitted = syscall_cap_invoke5(
+        slot.slot(),
+        cap_invoke::IO_QUEUE_SUBMIT,
+        u64::from(queue_idx),
+        chains_wire.as_ptr().expose_provenance() as u64,
+        chain_count as u64,
+        flags,
+    )?;
+    let _ = core::hint::black_box(chains_wire);
+    Ok(submitted as usize)
+}
+
+/// Encode and submit `1..=MAX_IO_QUEUE_SUBMIT_CHAINS` [`IoQueueChainWire`]
+/// descriptor chains on `queue_idx` (`cap_invoke::IO_QUEUE_SUBMIT = 0x17`).
+pub fn syscall_io_queue_submit(
+    slot: TypedSlot<IoQueueRole>,
+    queue_idx: u16,
+    chains: &[IoQueueChainWire],
+    flags: u64,
+) -> Result<usize, SyscallStatus> {
+    if chains.is_empty() || chains.len() > MAX_IO_QUEUE_SUBMIT_CHAINS {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut wire = [0u8; MAX_IO_QUEUE_SUBMIT_CHAINS * IO_QUEUE_CHAIN_WIRE_MAX_SIZE];
+    let mut w = WireWriter::new(&mut wire);
+    for chain in chains {
+        chain
+            .encode(&mut w)
+            .map_err(|_| SyscallStatus::InvalidArgument)?;
+    }
+    let written = w.written().len();
+    let res = syscall_io_queue_submit_wire(slot, queue_idx, &wire[..written], chains.len(), flags);
+    let _ = core::hint::black_box(&wire);
+    res
+}
+
+/// Drain up to `out_cqes.len()` (`1..=MAX_IO_QUEUE_CQE_BATCH`) completed
+/// [`IoQueueCqe`] entries from `queue_idx` (`cap_invoke::IO_QUEUE_COMPLETE = 0x18`).
+pub fn syscall_io_queue_complete(
+    slot: TypedSlot<IoQueueRole>,
+    queue_idx: u16,
+    out_cqes: &mut [IoQueueCqe],
+) -> Result<usize, SyscallStatus> {
+    if out_cqes.is_empty() || out_cqes.len() > MAX_IO_QUEUE_CQE_BATCH {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut wire = [0u8; MAX_IO_QUEUE_CQE_BATCH * IO_QUEUE_CQE_WIRE_SIZE];
+    let drained = syscall_cap_invoke(
+        slot.slot(),
+        cap_invoke::IO_QUEUE_COMPLETE,
+        u64::from(queue_idx),
+        wire.as_mut_ptr().expose_provenance() as u64,
+        out_cqes.len() as u64,
+    )? as usize;
+    if drained > out_cqes.len() {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    let byte_len = drained * IO_QUEUE_CQE_WIRE_SIZE;
+    let mut r = WireReader::new(&wire[..byte_len]);
+    for cqe in &mut out_cqes[..drained] {
+        *cqe = IoQueueCqe::decode(&mut r).map_err(|_| SyscallStatus::IntegrityError)?;
+    }
+    Ok(drained)
+}
+
+/// Safely read `1..=64` bytes from read-only VirtIO `DEVICE_CFG` at `cfg_offset`
+/// (`<= 256`) on a `DeviceIo(MMIO)` or `IoQueue` slot (`cap_invoke::IO_READ_DEVICE_CFG = 0x19`).
+#[inline]
+pub fn syscall_io_read_device_cfg(
+    io_slot: CapSlot,
+    cfg_offset: u16,
+    dst: &mut [u8],
+) -> Result<usize, SyscallStatus> {
+    if cfg_offset > 256 || dst.is_empty() || dst.len() > 64 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let copied = syscall_cap_invoke(
+        io_slot,
+        cap_invoke::IO_READ_DEVICE_CFG,
+        u64::from(cfg_offset),
+        dst.as_mut_ptr().expose_provenance() as u64,
+        dst.len() as u64,
+    )? as usize;
+    Ok(copied)
 }
 
 /// Configure or query a capability-owned HTrace session (`cap_invoke::TRACE_SESSION_CONFIGURE`).

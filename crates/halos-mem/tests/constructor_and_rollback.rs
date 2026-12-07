@@ -40,8 +40,22 @@ const TEST_SCHEMA_HASH: [u8; 32] = [0x42; 32];
 struct TestReclaimer;
 
 impl CapReclaimer for TestReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
+    }
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
+    }
     fn reclaim_trace_session(
         &mut self,
         _handle: TraceSessionHandle,
@@ -1758,10 +1772,23 @@ fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable()
         reclaimed_devices: usize,
     }
     impl CapReclaimer for DeviceCountingReclaimer {
-        fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+        fn reclaim_device_io(
+            &mut self,
+            _bdf: PciBdf,
+            _iommu_domain: DomainId,
+            _grant_epoch: Epoch,
+            _rights: IoClass,
+        ) {
             self.reclaimed_devices += 1;
         }
-        fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+        fn reclaim_io_queue(
+            &mut self,
+            _bdf: PciBdf,
+            _queue_index: u16,
+            _max_descriptors: u16,
+            _grant_epoch: Epoch,
+        ) {
+        }
         fn reclaim_trace_session(
             &mut self,
             _handle: TraceSessionHandle,
@@ -1825,7 +1852,7 @@ fn publish_root_failure_preserves_caller_moved_cap_and_target_cspace_retryable()
             CSpaceSlotEntry::new(
                 root_dom,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(bdf, dom(2)),
+                    grant: OwnedDeviceGrant::mint(bdf, dom(2), Epoch::INITIAL),
                     rights: IoClass::MMIO,
                 },
             ),

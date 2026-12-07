@@ -33,8 +33,7 @@ use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, TopologyState
 
 use crate::arch::paging::X86PageMapper;
 use crate::boot::modules::BootModuleRegistry;
-use crate::kernel::io_caps::DeferredIoReclaim;
-use crate::kernel::pcb::ResolvedGrantTable;
+use crate::kernel::pcb::{DeferredMemSlot, ResolvedGrantTable};
 use crate::kernel::{KernelCoordinator, KernelError};
 
 /// Domain-separation prefix for Sentinel-Core BLAKE3 boot-image measurements.
@@ -103,7 +102,7 @@ pub struct CoreRecoveryContext<'a> {
     pub frame_alloc: &'a FrameAllocator,
     pub manifest_scratch: &'a mut ManifestBuf,
     pub topology_frames: Option<&'a TopologyStateFrames>,
-    pub deferred_io: &'a mut DeferredIoReclaim,
+    pub deferred: &'a mut DeferredMemSlot,
 }
 
 /// Build the canonical initial `SlotMutation` array for `SentinelCore` (`CapSlot(1..=3)`),
@@ -304,7 +303,7 @@ fn close_core_entry_ep_into(
     woken_out: &mut WokenWaiters,
 ) -> Result<(), CoreRecoveryError> {
     *woken_out = coord
-        .close_endpoint_deferred(ep, (ctx.mapper, ctx.frame_alloc), ctx.deferred_io)
+        .close_endpoint_deferred(ep, (ctx.mapper, ctx.frame_alloc), &mut ctx.deferred.io)
         .map_err(|e| CoreRecoveryError::Kernel(KernelError::Ipc(e)))?;
     Ok(())
 }
@@ -348,17 +347,18 @@ fn construct_and_activate_core(
         core: crate::arch::core_id(),
         rehydrated_from_epoch: None,
     };
-    if let Err(err) = coord.construct_supervisor_process(
+    if let Err(err) = coord.construct_supervisor_process_deferred(
         &req,
         ctx.topology_frames,
         (ctx.mapper, ctx.frame_alloc),
         |spec, rec| resolved.resolve(spec, rec),
+        ctx.deferred,
     ) {
-        let _ = coord.destroy_process(
+        let _ = coord.destroy_process_deferred(
             measured.core_pid,
             next_epoch,
-            ctx.mapper,
-            ctx.frame_alloc,
+            (ctx.mapper, ctx.frame_alloc),
+            ctx.deferred,
         );
         return Err(err.into());
     }
@@ -368,11 +368,11 @@ fn construct_and_activate_core(
         measured.core_entry_ep,
         priority,
     ) {
-        let _ = coord.destroy_process(
+        let _ = coord.destroy_process_deferred(
             measured.core_pid,
             next_epoch,
-            ctx.mapper,
-            ctx.frame_alloc,
+            (ctx.mapper, ctx.frame_alloc),
+            ctx.deferred,
         );
         return Err(err.into());
     }
@@ -463,11 +463,11 @@ pub fn recover_sentinel_core_into(
     let peer_domain_handle = ep.peer_domain_handle;
 
     // 6. Tear down faulted Core instance and rotate its entry endpoint to `next_epoch`.
-    let destroyed_next = coord.destroy_process(
+    let destroyed_next = coord.destroy_process_deferred(
         measured.core_pid,
         faulted_epoch,
-        ctx.mapper,
-        ctx.frame_alloc,
+        (ctx.mapper, ctx.frame_alloc),
+        ctx.deferred,
     )?;
     debug_assert_eq!(destroyed_next, next_epoch);
 
@@ -497,7 +497,7 @@ pub fn recover_sentinel_core_into(
     // 8. Reserve Core shell as `SlotRole::SupervisorCore`, then install Slot 1 (`SupervisorCore`),
     //    Slot 2 (`core_entry_ep`), and Slot 3 (`ImageRead("system.topology")`, when present)
     //    atomically alongside `TopologyStateRegion` (`TOPOLOGY_REGION_VA`, 0 IPIs).
-    coord.create_process_shell_with_role(
+    coord.create_process_shell_with_role_deferred(
         CreateProcessShellSpec {
             pid: measured.core_pid,
             epoch: next_epoch,
@@ -508,8 +508,8 @@ pub fn recover_sentinel_core_into(
         },
         SlotRole::SupervisorCore,
         |_, _| Err(halos_cap::CapError::InvalidGrantSpec),
-        ctx.mapper,
-        ctx.frame_alloc,
+        (ctx.mapper, ctx.frame_alloc),
+        &mut ctx.deferred.io,
     )?;
 
     let cr3_phys =

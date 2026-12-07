@@ -27,12 +27,13 @@ use halos_abi::privileged::{
 };
 use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, cap_invoke};
 use halos_abi::{
-    CAP_TRANSFER_WIRE_SIZE, CapClass, CapSlot, CapTransfer, DmaPerm, DomainId, EndpointId, Epoch,
-    FRAME_SIZE, IoClass, MAX_SLOT_MUTATIONS, OpSelector, ProcessId, RECV_META_WIRE_SIZE, RecvMode,
-    ResourceBudget, SlotMutation, SyscallStatus, TopologyBankId, TraceClass, USER_SPACE_VA_LIMIT,
-    VirtAddr, WireCodec, WireError, WireReader, WireWriter,
+    CAP_TRANSFER_WIRE_SIZE, CapClass, CapSlot, CapTransfer, DmaPerm, DomainId, EndpointId,
+    EpRights, Epoch, FRAME_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoClass, IoQueueSetupReq,
+    MAX_SLOT_MUTATIONS, NonZeroEpoch, OpSelector, PciBdf, ProcessId, RECV_META_WIRE_SIZE,
+    RecvMode, ResourceBudget, SlotMutation, SyscallStatus, TopologyBankId, TraceClass,
+    USER_SPACE_VA_LIMIT, VirtAddr, WireCodec, WireError, WireReader, WireWriter,
 };
-use halos_cap::{AuthorityScope, DomainHandle, KernelCap, MAX_DOMAINS};
+use halos_cap::{AuthorityScope, DomainHandle, EndpointHandle, KernelCap, MAX_DOMAINS};
 use halos_ipc::{
     CreateProcessShellSpec, EndpointWaitOutcome, LivePhase, MAX_BULK_BYTES, PollParkOutcome,
     PollParkRequest, Priority, ProcessSlotState, ProcessSnapshot, RunningMode, SlotRole,
@@ -53,14 +54,15 @@ use crate::arch::{self, idt, pci, uaccess};
 use crate::kernel::KernelError;
 use crate::kernel::htrace::{self, MAX_DRAIN_EVENTS_PER_CALL, TraceDrainRequest};
 use crate::kernel::io_caps::DeferredIoReclaim;
+use crate::kernel::{io_queue, irq};
 use crate::kernel::pcb::{
     DeferredMemSlot, ResetOutcomeLog, ResolvedGrantTable, Ring0CapReclaimer,
 };
 use crate::kernel::scheduler::{
     GlobalKernelState, KERNEL_STATE, enqueue_runnable_under_lock, enqueue_woken_under_lock,
     evict_remote_running_core, finish_deferred_io_reclaim, finish_deferred_reclaim,
-    remove_from_runq_under_lock, request_scheduler_stop, save_and_leave_running_under_lock,
-    send_wake_ipis, ungraft_stackless_if_active,
+    isolate_running_async_fault_out_of_line, remove_from_runq_under_lock, request_scheduler_stop,
+    save_and_leave_running_under_lock, send_wake_ipis, ungraft_stackless_if_active,
 };
 
 /// Maximum single validated slice chunk copied per iteration of `IMAGE_READ_SLICE`
@@ -285,7 +287,7 @@ fn validate_caller_device_io(
     slot_raw: u64,
     required: IoClass,
     op: u64,
-) -> Result<(halos_abi::PciBdf, IoClass), SyscallStatus> {
+) -> Result<(halos_abi::PciBdf, IoClass, NonZeroEpoch), SyscallStatus> {
     let Ok(slot_u32) = u32::try_from(slot_raw) else {
         emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
         return Err(SyscallStatus::InvalidCapability);
@@ -308,10 +310,190 @@ fn validate_caller_device_io(
                 emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, op);
                 return Err(SyscallStatus::PermissionDenied);
             }
-            Ok((grant.bdf(), *rights))
+            Ok((grant.bdf(), *rights, grant.grant_epoch()))
         }
         _ => {
             emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+            Err(SyscallStatus::InvalidCapability)
+        }
+    }
+}
+
+fn validate_caller_io_queue(
+    st: &GlobalKernelState,
+    caller: CallerCtx,
+    slot_raw: u64,
+    op: u64,
+) -> Result<(PciBdf, u16, u16, NonZeroEpoch), SyscallStatus> {
+    let Ok(slot_u32) = u32::try_from(slot_raw) else {
+        emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    let cspace = st
+        .coord
+        .runtime()
+        .cspace(caller.pid, caller.epoch)
+        .map_err(|e| e.to_syscall_status())?;
+    let entry = cspace
+        .get_live(st.coord.domains(), CapSlot(slot_u32))
+        .map_err(|e| {
+            let s = e.to_syscall_status();
+            emit_cap_deny(caller, slot_raw, s, op);
+            s
+        })?;
+    match &entry.cap {
+        KernelCap::IoQueue { grant } => Ok((
+            grant.bdf(),
+            grant.queue_index(),
+            grant.max_descriptors(),
+            grant.grant_epoch(),
+        )),
+        _ => {
+            emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+            Err(SyscallStatus::InvalidCapability)
+        }
+    }
+}
+
+/// Validate a caller slot for `IO_BIND_IRQ` / `IO_ACK_IRQ`: accepts EITHER
+/// `KernelCap::DeviceIo` with `IoClass::IRQ` OR `KernelCap::IoQueue`.
+/// Returns `(bdf, is_io_queue, grant_epoch)`.
+fn validate_caller_irq_cap(
+    st: &GlobalKernelState,
+    caller: CallerCtx,
+    slot_raw: u64,
+    op: u64,
+) -> Result<(PciBdf, bool, NonZeroEpoch), SyscallStatus> {
+    let Ok(slot_u32) = u32::try_from(slot_raw) else {
+        emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    let cspace = st
+        .coord
+        .runtime()
+        .cspace(caller.pid, caller.epoch)
+        .map_err(|e| e.to_syscall_status())?;
+    let entry = cspace
+        .get_live(st.coord.domains(), CapSlot(slot_u32))
+        .map_err(|e| {
+            let s = e.to_syscall_status();
+            emit_cap_deny(caller, slot_raw, s, op);
+            s
+        })?;
+    match &entry.cap {
+        KernelCap::DeviceIo { grant, rights } => {
+            if !IoClass::IRQ.is_subset_of(*rights) {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, op);
+                return Err(SyscallStatus::PermissionDenied);
+            }
+            Ok((grant.bdf(), false, grant.grant_epoch()))
+        }
+        KernelCap::IoQueue { grant } => Ok((grant.bdf(), true, grant.grant_epoch())),
+        _ => {
+            emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+            Err(SyscallStatus::InvalidCapability)
+        }
+    }
+}
+
+/// Validate a caller slot for `IO_READ_DEVICE_CFG`: accepts EITHER
+/// `KernelCap::DeviceIo` with `IoClass::MMIO` OR `KernelCap::IoQueue`.
+fn validate_caller_dev_cfg_cap(
+    st: &GlobalKernelState,
+    caller: CallerCtx,
+    slot_raw: u64,
+    op: u64,
+) -> Result<PciBdf, SyscallStatus> {
+    let Ok(slot_u32) = u32::try_from(slot_raw) else {
+        emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    let cspace = st
+        .coord
+        .runtime()
+        .cspace(caller.pid, caller.epoch)
+        .map_err(|e| e.to_syscall_status())?;
+    let entry = cspace
+        .get_live(st.coord.domains(), CapSlot(slot_u32))
+        .map_err(|e| {
+            let s = e.to_syscall_status();
+            emit_cap_deny(caller, slot_raw, s, op);
+            s
+        })?;
+    match &entry.cap {
+        KernelCap::DeviceIo { grant, rights } => {
+            if !IoClass::MMIO.is_subset_of(*rights) {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, op);
+                return Err(SyscallStatus::PermissionDenied);
+            }
+            Ok(grant.bdf())
+        }
+        KernelCap::IoQueue { grant } => Ok(grant.bdf()),
+        _ => {
+            emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, op);
+            Err(SyscallStatus::InvalidCapability)
+        }
+    }
+}
+
+/// Validate that `notify_slot_raw` (`0..64`) holds a live `Endpoint` capability
+/// with `EpRights::RECV` targeting an open endpoint, returning `(EndpointHandle, EndpointId)`.
+fn validate_caller_notify_endpoint(
+    st: &GlobalKernelState,
+    caller: CallerCtx,
+    notify_slot_raw: u64,
+    op: u64,
+) -> Result<(EndpointHandle, EndpointId), SyscallStatus> {
+    let Ok(slot_u32) = u32::try_from(notify_slot_raw) else {
+        emit_cap_deny(caller, notify_slot_raw, SyscallStatus::InvalidCapability, op);
+        return Err(SyscallStatus::InvalidCapability);
+    };
+    if slot_u32 >= 64 {
+        emit_cap_deny(caller, notify_slot_raw, SyscallStatus::InvalidCapability, op);
+        return Err(SyscallStatus::InvalidCapability);
+    }
+    let cspace = st
+        .coord
+        .runtime()
+        .cspace(caller.pid, caller.epoch)
+        .map_err(|e| e.to_syscall_status())?;
+    let entry = cspace
+        .get_live(st.coord.domains(), CapSlot(slot_u32))
+        .map_err(|e| {
+            let s = e.to_syscall_status();
+            emit_cap_deny(caller, notify_slot_raw, s, op);
+            s
+        })?;
+    match &entry.cap {
+        KernelCap::Endpoint { ep, rights } => {
+            if !EpRights::Recv.is_subset_of(*rights) {
+                emit_cap_deny(caller, notify_slot_raw, SyscallStatus::PermissionDenied, op);
+                return Err(SyscallStatus::PermissionDenied);
+            }
+            let Some(ep_obj) = st.coord.runtime().endpoints().get_by_handle(*ep) else {
+                return Err(SyscallStatus::NotFound);
+            };
+            if !ep_obj.open {
+                return Err(SyscallStatus::NotFound);
+            }
+            // N-1: Defense-in-depth domain isolation check on IRQ notification endpoint.
+            let caller_domain_handle = st
+                .coord
+                .runtime()
+                .processes()
+                .get_live(caller.pid, caller.epoch)
+                .ok()
+                .and_then(|s| s.body())
+                .map(|b| b.domain_handle)
+                .ok_or(SyscallStatus::InvalidState)?;
+            if !ep_obj.is_domain_permitted(caller_domain_handle) {
+                emit_cap_deny(caller, notify_slot_raw, SyscallStatus::PermissionDenied, op);
+                return Err(SyscallStatus::PermissionDenied);
+            }
+            Ok((*ep, ep_obj.id))
+        }
+        _ => {
+            emit_cap_deny(caller, notify_slot_raw, SyscallStatus::InvalidCapability, op);
             Err(SyscallStatus::InvalidCapability)
         }
     }
@@ -465,7 +647,7 @@ fn handle_endpoint_send(
     }
 
     let mut wake_mask = 0u64;
-    let mut deferred_io = DeferredIoReclaim::new();
+    let mut deferred_io = DeferredIoReclaim::EMPTY;
     let res = {
         let mut st = KERNEL_STATE.lock();
         let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
@@ -491,7 +673,7 @@ fn handle_endpoint_send(
         let poll_frames = cpu
             .is_in_stackless_poll()
             .then(|| cpu.core_poll_stack_active_frames());
-        let reset_log = ResetOutcomeLog::new();
+        let reset_log = ResetOutcomeLog::new(&mut deferred_io);
         let send_res = {
             let (rt, io) = st.coord.split_mut();
             let mut cap = Ring0CapReclaimer::new(io, &reset_log);
@@ -514,11 +696,10 @@ fn handle_endpoint_send(
                 },
             )
         };
-        reset_log.flush_live_unpins_deferred(
+        reset_log.flush_live_unpins(
             st.coord.runtime_mut(),
             &mut mapper,
             caller.phys_alloc,
-            &mut deferred_io,
         );
         if let Ok((_, ref woken)) = send_res {
             wake_mask = enqueue_woken_under_lock(&mut st, woken);
@@ -526,7 +707,7 @@ fn handle_endpoint_send(
         send_res
     };
 
-    finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
+    finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -585,7 +766,7 @@ fn handle_endpoint_recv(
         return ok_ret(0, SyscallStatus::InvalidArgument);
     }
 
-    let mut deferred_io = DeferredIoReclaim::new();
+    let mut deferred_io = DeferredIoReclaim::EMPTY;
     let in_stackless = cpu.is_in_stackless_poll();
     let poll_frames = in_stackless.then(|| cpu.core_poll_stack_active_frames());
     // Mark CorePollStack write ranges dirty up front on synchronous non-blocking
@@ -597,51 +778,69 @@ fn handle_endpoint_recv(
             cpu.mark_poll_stack_dirty_range(frame.arg4, RECV_META_WIRE_SIZE);
         }
     }
+    let mut need_async_fault = false;
     let recv_res = {
         let mut st = KERNEL_STATE.lock();
-        let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-        let reset_log = ResetOutcomeLog::new();
-        let r = {
-            let (rt, io) = st.coord.split_mut();
-            let mut cap = Ring0CapReclaimer::new(io, &reset_log);
-            rt.park_on_recv_user_va(
-                caller.pid,
-                caller.epoch,
-                UserVaRecvRequest {
-                    slot: CapSlot(slot_u32),
-                    mode,
-                    dst_va: VirtAddr(dst_va_usize),
-                    dst_cap: user_buf_cap,
-                    meta_va: VirtAddr(meta_va_usize),
-                },
-                UserIpcServices {
-                    mapper: &mut mapper,
-                    frame_alloc: caller.phys_alloc,
-                    reclaimer: &mut cap,
-                    poll_stack: poll_frames.as_ref(),
-                },
-            )
-        };
-        reset_log.flush_live_unpins_deferred(
-            st.coord.runtime_mut(),
-            &mut mapper,
-            caller.phys_alloc,
-            &mut deferred_io,
-        );
-        if matches!(r, Ok(UserRecvOutcome::Parked)) {
-            save_and_leave_running_under_lock(
-                cpu,
-                &mut st,
-                caller.pid,
-                caller.epoch,
-                tf,
-                0,
-                SyscallStatus::WouldBlock,
+        // MF-3 Barrier 1: If a Case B async DMA fault latched while entering `EndpointRecv`,
+        // isolate out-of-line instead of parking as a zombie driver!
+        if st.has_pending_async_fault(caller.pid, caller.epoch) {
+            need_async_fault = true;
+            Ok(UserRecvOutcome::Parked)
+        } else {
+            let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+            let reset_log = ResetOutcomeLog::new(&mut deferred_io);
+            let r = {
+                let (rt, io) = st.coord.split_mut();
+                let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+                rt.park_on_recv_user_va(
+                    caller.pid,
+                    caller.epoch,
+                    UserVaRecvRequest {
+                        slot: CapSlot(slot_u32),
+                        mode,
+                        dst_va: VirtAddr(dst_va_usize),
+                        dst_cap: user_buf_cap,
+                        meta_va: VirtAddr(meta_va_usize),
+                    },
+                    UserIpcServices {
+                        mapper: &mut mapper,
+                        frame_alloc: caller.phys_alloc,
+                        reclaimer: &mut cap,
+                        poll_stack: poll_frames.as_ref(),
+                    },
+                )
+            };
+            reset_log.flush_live_unpins(
+                st.coord.runtime_mut(),
+                &mut mapper,
+                caller.phys_alloc,
             );
+            if matches!(r, Ok(UserRecvOutcome::Parked)) {
+                save_and_leave_running_under_lock(
+                    cpu,
+                    &mut st,
+                    caller.pid,
+                    caller.epoch,
+                    tf,
+                    0,
+                    SyscallStatus::WouldBlock,
+                );
+                cpu.async_fault_pending.store(false, Ordering::Release);
+            }
+            r
         }
-        r
     };
-    finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
+    finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+    if need_async_fault && isolate_running_async_fault_out_of_line(cpu, caller.pid, caller.epoch, tf)
+    {
+        return SyscallDispatchResult {
+            ret_val: 0,
+            status: SyscallStatus::InvalidState,
+            disposition: SyscallDisposition::Reschedule {
+                already_left_root: true,
+            },
+        };
+    }
 
     match recv_res {
         Ok(UserRecvOutcome::Delivered(meta)) => {
@@ -737,25 +936,44 @@ fn handle_endpoint_wait(
             deadline_tsc: idt::read_tsc().saturating_add(arch::ns_to_tsc(ns)),
         },
     };
+    let mut need_async_fault = false;
     let outcome = {
         let mut st = KERNEL_STATE.lock();
-        let r = st
-            .coord
-            .runtime_mut()
-            .endpoint_wait(caller.pid, caller.epoch, ep_slot_mask, timeout);
-        if matches!(r, Ok(EndpointWaitOutcome::Parked)) {
-            save_and_leave_running_under_lock(
-                cpu,
-                &mut st,
-                caller.pid,
-                caller.epoch,
-                tf,
-                0,
-                SyscallStatus::WouldBlock,
-            );
+        // MF-3 Barrier 1: Close Case B `EndpointWait` parking race — isolate immediately
+        // if an asynchronous DMA fault is latched rather than parking as an un-isolated zombie!
+        if st.has_pending_async_fault(caller.pid, caller.epoch) {
+            need_async_fault = true;
+            Ok(EndpointWaitOutcome::Parked)
+        } else {
+            let r = st
+                .coord
+                .runtime_mut()
+                .endpoint_wait(caller.pid, caller.epoch, ep_slot_mask, timeout);
+            if matches!(r, Ok(EndpointWaitOutcome::Parked)) {
+                save_and_leave_running_under_lock(
+                    cpu,
+                    &mut st,
+                    caller.pid,
+                    caller.epoch,
+                    tf,
+                    0,
+                    SyscallStatus::WouldBlock,
+                );
+                cpu.async_fault_pending.store(false, Ordering::Release);
+            }
+            r
         }
-        r
     };
+    if need_async_fault && isolate_running_async_fault_out_of_line(cpu, caller.pid, caller.epoch, tf)
+    {
+        return SyscallDispatchResult {
+            ret_val: 0,
+            status: SyscallStatus::InvalidState,
+            disposition: SyscallDisposition::Reschedule {
+                already_left_root: true,
+            },
+        };
+    }
     match outcome {
         Ok(EndpointWaitOutcome::Ready(ready_mask)) => ok_ret(ready_mask, SyscallStatus::Ok),
         Ok(EndpointWaitOutcome::WouldBlock) => ok_ret(0, SyscallStatus::WouldBlock),
@@ -893,27 +1111,37 @@ fn handle_yield(cpu: &'static PerCpu, caller: CallerCtx, tf: &TrapFrame) -> Sysc
             [caller.epoch.get(), 0, 0, 0],
         ));
     }
+    let mut need_async_fault = false;
     let wake_mask = {
         let mut st = KERNEL_STATE.lock();
-        save_and_leave_running_under_lock(
-            cpu,
-            &mut st,
-            caller.pid,
-            caller.epoch,
-            tf,
-            n,
-            SyscallStatus::Ok,
-        );
-        if let Ok(Some((slot_idx, ep, prio))) = st
-            .coord
-            .runtime_mut()
-            .yield_running_smp(caller.pid, caller.epoch)
-        {
-            enqueue_runnable_under_lock(&mut st, slot_idx, ep, prio)
-        } else {
+        if st.has_pending_async_fault(caller.pid, caller.epoch) {
+            need_async_fault = true;
             0
+        } else {
+            save_and_leave_running_under_lock(
+                cpu,
+                &mut st,
+                caller.pid,
+                caller.epoch,
+                tf,
+                n,
+                SyscallStatus::Ok,
+            );
+            cpu.async_fault_pending.store(false, Ordering::Release);
+            if let Ok(Some((slot_idx, ep, prio))) = st
+                .coord
+                .runtime_mut()
+                .yield_running_smp(caller.pid, caller.epoch)
+            {
+                enqueue_runnable_under_lock(&mut st, slot_idx, ep, prio)
+            } else {
+                0
+            }
         }
     };
+    if need_async_fault {
+        let _ = isolate_running_async_fault_out_of_line(cpu, caller.pid, caller.epoch, tf);
+    }
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -950,40 +1178,53 @@ fn handle_poll_park(
     };
 
     let mut wake_mask = 0u64;
+    let mut need_async_fault = false;
     let res = {
         let mut st = KERNEL_STATE.lock();
-        let r = st
-            .coord
-            .runtime_mut()
-            .poll_park_atomic(caller.pid, caller.epoch, req);
-        if let Ok(outcome) = r {
-            if let Ok(slot) = st
+        // MF-3 Barrier 1: Isolate latched Case B async DMA fault on `PollPark` before
+        // parking in `QuiescentAwait` or re-enqueuing `ReadyImmediate`!
+        if st.has_pending_async_fault(caller.pid, caller.epoch) {
+            need_async_fault = true;
+            Ok(PollParkOutcome::Parked)
+        } else {
+            let r = st
                 .coord
-                .runtime()
-                .processes()
-                .get_live(caller.pid, caller.epoch)
-                && let Some(body) = slot.body()
-            {
-                let prio = body.priority;
-                ungraft_stackless_if_active(cpu, &body.mem.space.root);
-                unsafe {
-                    body.mem.space.root.leave_published_root(caller.core);
+                .runtime_mut()
+                .poll_park_atomic(caller.pid, caller.epoch, req);
+            if let Ok(outcome) = r {
+                if let Ok(slot) = st
+                    .coord
+                    .runtime()
+                    .processes()
+                    .get_live(caller.pid, caller.epoch)
+                    && let Some(body) = slot.body()
+                {
+                    let prio = body.priority;
+                    ungraft_stackless_if_active(cpu, &body.mem.space.root);
+                    unsafe {
+                        body.mem.space.root.leave_published_root(caller.core);
+                    }
+                    if matches!(outcome, PollParkOutcome::ReadyImmediate { .. }) {
+                        wake_mask = enqueue_runnable_under_lock(
+                            &mut st,
+                            caller.pid.slot_index(),
+                            caller.epoch,
+                            prio,
+                        );
+                    }
+                } else {
+                    cpu.in_stackless_poll.store(false, Ordering::Release);
                 }
-                if matches!(outcome, PollParkOutcome::ReadyImmediate { .. }) {
-                    wake_mask = enqueue_runnable_under_lock(
-                        &mut st,
-                        caller.pid.slot_index(),
-                        caller.epoch,
-                        prio,
-                    );
-                }
-            } else {
-                cpu.in_stackless_poll.store(false, Ordering::Release);
+                cpu.clear_current_proc();
+                cpu.async_fault_pending.store(false, Ordering::Release);
             }
-            cpu.clear_current_proc();
+            r
         }
-        r
     };
+    if need_async_fault {
+        let zero_tf = TrapFrame::default();
+        let _ = isolate_running_async_fault_out_of_line(cpu, caller.pid, caller.epoch, &zero_tf);
+    }
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -1005,7 +1246,7 @@ fn handle_process_exit(
     frame: &SyscallFrame,
 ) -> SyscallDispatchResult {
     let exit_code = frame.arg0 as i32;
-    let mut deferred = DeferredMemSlot::new();
+    let mut deferred = DeferredMemSlot::EMPTY;
     let mut wake_mask = 0u64;
     {
         let mut st = KERNEL_STATE.lock();
@@ -1052,7 +1293,7 @@ fn handle_process_exit(
     }
 
     // Execute batched shootdown IPI + frame free STRICTLY OUTSIDE KERNEL_STATE (`QA-017` rule 2).
-    finish_deferred_reclaim(deferred, caller.phys_alloc);
+    finish_deferred_reclaim(&mut deferred, caller.phys_alloc);
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -1239,7 +1480,7 @@ fn handle_cap_invoke(
                 return ok_ret(0, SyscallStatus::InvalidArgument);
             };
             let mut wake_mask = 0u64;
-            let mut deferred_io = DeferredIoReclaim::new();
+            let mut deferred_io = DeferredIoReclaim::EMPTY;
             let res = {
                 let mut st = KERNEL_STATE.lock();
                 if let Err(status) =
@@ -1248,24 +1489,23 @@ fn handle_cap_invoke(
                     return ok_ret(0, status);
                 }
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let reset_log = ResetOutcomeLog::new();
+                let reset_log = ResetOutcomeLog::new(&mut deferred_io);
                 let close_res = {
                     let (rt, io) = st.coord.split_mut();
                     let mut cap = Ring0CapReclaimer::new(io, &reset_log);
                     rt.close_endpoint_with(ep_id, &mut cap, Some(caller.phys_alloc))
                 };
-                reset_log.flush_live_unpins_deferred(
+                reset_log.flush_live_unpins(
                     st.coord.runtime_mut(),
                     &mut mapper,
                     caller.phys_alloc,
-                    &mut deferred_io,
                 );
                 if let Ok((_, ref woken)) = close_res {
                     wake_mask = enqueue_woken_under_lock(&mut st, woken);
                 }
                 close_res
             };
-            finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
             if wake_mask != 0 {
                 send_wake_ipis(wake_mask);
             }
@@ -1329,139 +1569,24 @@ fn handle_cap_invoke(
             let Ok(class_code_mask) = u32::try_from(frame.arg5) else {
                 return ok_ret(0, SyscallStatus::InvalidArgument);
             };
-            if vendor_id == 0 || instance_ordinal != 0 {
+            if vendor_id == 0 {
                 return ok_ret(0, SyscallStatus::NotFound);
             }
-            let Some(dev) = pci::virtio_blk_device() else {
-                return ok_ret(0, SyscallStatus::NotFound);
-            };
-            if dev.vendor_id != vendor_id {
-                return ok_ret(0, SyscallStatus::NotFound);
-            }
-            if device_id != 0 && dev.device_id != device_id {
-                return ok_ret(0, SyscallStatus::NotFound);
-            }
-            if class_code_mask != 0 && (class_code_mask >> 16) != 0x01 {
-                return ok_ret(0, SyscallStatus::NotFound);
-            }
-            ok_ret(dev.bdf().to_u32() as u64, SyscallStatus::Ok)
-        }
-        cap_invoke::IO_MAP_MMIO => {
-            let bar_idx = frame.arg2;
-            let user_info_ptr = frame.arg3;
-            let Ok(user_info_cap) = usize::try_from(frame.arg4) else {
-                return ok_ret(0, SyscallStatus::InvalidArgument);
-            };
-            let mut deferred_io = DeferredIoReclaim::new();
-            let res = {
-                let mut st = KERNEL_STATE.lock();
-                let (bdf, _) =
-                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::MMIO, sub_sel) {
-                        Ok(pair) => pair,
-                        Err(status) => return ok_ret(0, status),
-                    };
-                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
-                let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
-                else {
-                    return ok_ret(0, SyscallStatus::NotFound);
-                };
-                io.map_mmio(
-                    (caller.pid, caller.epoch, bdf),
-                    bar_idx,
-                    (user_info_ptr, user_info_cap),
-                    mem,
-                    domains,
-                    (&mut mapper, &mut deferred_io),
-                )
-            };
-            finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
-            match res {
-                Ok(va) => ok_ret(va, SyscallStatus::Ok),
-                Err(status) => ok_ret(0, status),
+            match pci::find_device(vendor_id, device_id, instance_ordinal, class_code_mask) {
+                Some(dev) => ok_ret(dev.bdf.to_u32() as u64, SyscallStatus::Ok),
+                None => ok_ret(0, SyscallStatus::NotFound),
             }
         }
-        cap_invoke::IO_ALLOC_DMA => {
-            let num_pages = frame.arg2;
-            let Ok(perm_u8) = u8::try_from(frame.arg3) else {
-                return ok_ret(0, SyscallStatus::InvalidArgument);
-            };
-            let Some(perm) = DmaPerm::from_u8(perm_u8) else {
-                return ok_ret(0, SyscallStatus::InvalidArgument);
-            };
-            let user_out_ptr = frame.arg4;
-            let Ok(user_out_cap) = usize::try_from(frame.arg5) else {
-                return ok_ret(0, SyscallStatus::InvalidArgument);
-            };
-            let mut deferred_io = DeferredIoReclaim::new();
-            let res = {
-                let mut st = KERNEL_STATE.lock();
-                let (bdf, _) =
-                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::DMA, sub_sel) {
-                        Ok(pair) => pair,
-                        Err(status) => return ok_ret(0, status),
-                    };
-                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
-                let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
-                else {
-                    return ok_ret(0, SyscallStatus::NotFound);
-                };
-                io.alloc_dma_page(
-                    (caller.pid, caller.epoch, bdf),
-                    (num_pages, perm),
-                    (user_out_ptr, user_out_cap),
-                    mem,
-                    domains,
-                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
-                )
-            };
-            finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
-            match res {
-                Ok(iova_raw) => ok_ret(iova_raw, SyscallStatus::Ok),
-                Err(status) => ok_ret(0, status),
-            }
-        }
-        cap_invoke::IO_FREE_DMA => {
-            let mut deferred_io = DeferredIoReclaim::new();
-            let res = {
-                let mut st = KERNEL_STATE.lock();
-                let (bdf, _) =
-                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::DMA, sub_sel) {
-                        Ok(pair) => pair,
-                        Err(status) => return ok_ret(0, status),
-                    };
-                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
-                let Ok((_domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
-                else {
-                    return ok_ret(0, SyscallStatus::NotFound);
-                };
-                io.free_dma_region(
-                    (caller.pid, caller.epoch, bdf),
-                    frame.arg2,
-                    mem,
-                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
-                )
-            };
-            finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
-            match res {
-                Ok(()) => ok_ret(0, SyscallStatus::Ok),
-                Err(status) => ok_ret(0, status),
-            }
-        }
-        cap_invoke::IO_RESET_DEVICE => {
-            let st = KERNEL_STATE.lock();
-            let (bdf, _) = match validate_caller_device_io(&st, caller, slot_raw, IoClass::MMIO, sub_sel)
-            {
-                Ok(pair) => pair,
-                Err(status) => return ok_ret(0, status),
-            };
-            match st.coord.io_tracker().reset_device(bdf) {
-                Ok(()) => ok_ret(0, SyscallStatus::Ok),
-                Err(status) => ok_ret(0, status),
-            }
-        }
+        cap_invoke::IO_MAP_MMIO
+        | cap_invoke::IO_ALLOC_DMA
+        | cap_invoke::IO_FREE_DMA
+        | cap_invoke::IO_BIND_IRQ
+        | cap_invoke::IO_ACK_IRQ
+        | cap_invoke::IO_RESET_DEVICE
+        | cap_invoke::IO_QUEUE_SETUP
+        | cap_invoke::IO_QUEUE_SUBMIT
+        | cap_invoke::IO_QUEUE_COMPLETE
+        | cap_invoke::IO_READ_DEVICE_CFG => handle_cap_invoke_io(caller, frame, slot_raw, sub_sel),
         cap_invoke::TRACE_SESSION_CONFIGURE => {
             let new_mask_raw = frame.arg2;
             let out_status_ptr = frame.arg3;
@@ -1697,6 +1822,394 @@ fn handle_cap_invoke(
                     already_left_root: true,
                 },
             }
+        }
+        _ => ok_ret(0, SyscallStatus::InvalidArgument),
+    }
+}
+
+/// Out-of-line hardware I/O & `IoQueue` `CapInvoke` dispatcher (`0x10..=0x19`)
+/// keeping `handle_cap_invoke`'s stack frame compact even in debug builds.
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn handle_cap_invoke_io(
+    caller: CallerCtx,
+    frame: &SyscallFrame,
+    slot_raw: u64,
+    sub_sel: u64,
+) -> SyscallDispatchResult {
+    let mut deferred_io = DeferredIoReclaim::EMPTY;
+    match sub_sel {
+        cap_invoke::IO_MAP_MMIO => {
+            let bar_idx = frame.arg2;
+            let user_info_ptr = frame.arg3;
+            let Ok(user_info_cap) = usize::try_from(frame.arg4) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let res = {
+                let mut st = KERNEL_STATE.lock();
+                let (bdf, held_rights, grant_epoch) =
+                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::MMIO, sub_sel) {
+                        Ok(t) => t,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                let (rt, io) = st.coord.split_mut();
+                let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
+                else {
+                    return ok_ret(0, SyscallStatus::NotFound);
+                };
+                io.map_mmio(
+                    (caller.pid, caller.epoch, bdf, held_rights, grant_epoch),
+                    bar_idx,
+                    (user_info_ptr, user_info_cap),
+                    mem,
+                    domains,
+                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
+                )
+            };
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            match res {
+                Ok(va) => ok_ret(va, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_ALLOC_DMA => {
+            let num_pages = frame.arg2;
+            let Ok(perm_u8) = u8::try_from(frame.arg3) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let Some(perm) = DmaPerm::from_u8(perm_u8) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let user_out_ptr = frame.arg4;
+            let Ok(user_out_cap) = usize::try_from(frame.arg5) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let res = {
+                let mut st = KERNEL_STATE.lock();
+                let (bdf, _, grant_epoch) =
+                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::DMA, sub_sel) {
+                        Ok(t) => t,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                let (rt, io) = st.coord.split_mut();
+                let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
+                else {
+                    return ok_ret(0, SyscallStatus::NotFound);
+                };
+                io.alloc_dma_pages(
+                    (caller.pid, caller.epoch, bdf, grant_epoch),
+                    (num_pages, perm),
+                    (user_out_ptr, user_out_cap),
+                    mem,
+                    domains,
+                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
+                )
+            };
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            match res {
+                Ok(iova_raw) => ok_ret(iova_raw, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_FREE_DMA => {
+            if (frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let res = {
+                let mut st = KERNEL_STATE.lock();
+                let (bdf, _, grant_epoch) =
+                    match validate_caller_device_io(&st, caller, slot_raw, IoClass::DMA, sub_sel) {
+                        Ok(t) => t,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                let (rt, io) = st.coord.split_mut();
+                let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
+                else {
+                    return ok_ret(0, SyscallStatus::NotFound);
+                };
+                io.free_dma_region(
+                    (caller.pid, caller.epoch, bdf, grant_epoch),
+                    frame.arg2,
+                    mem,
+                    domains,
+                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
+                )
+            };
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            match res {
+                Ok(pages_freed) => ok_ret(pages_freed, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_BIND_IRQ => {
+            if frame.arg5 != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let Ok(irq_src_idx) = u16::try_from(frame.arg2) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let Ok(signal_bit) = u8::try_from(frame.arg4) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            if signal_bit >= 64 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let bind_res = {
+                let mut st = KERNEL_STATE.lock();
+                let (bdf, is_io_queue, grant_epoch) =
+                    match validate_caller_irq_cap(&st, caller, slot_raw, sub_sel) {
+                        Ok(t) => t,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                let (ep_handle, ep_id) =
+                    match validate_caller_notify_endpoint(&st, caller, frame.arg3, sub_sel) {
+                        Ok(pair) => pair,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                if is_io_queue {
+                    if let Err(status) =
+                        io_queue::verify_active_grant(bdf, caller.pid, caller.epoch, grant_epoch)
+                    {
+                        Err(status)
+                    } else {
+                        match irq::bind_irq(
+                            bdf,
+                            irq_src_idx,
+                            (caller.pid, caller.epoch),
+                            (ep_handle, ep_id, signal_bit),
+                        ) {
+                            Ok(vector) => {
+                                io_queue::attach_msix_vector(bdf, irq_src_idx);
+                                Ok(vector)
+                            }
+                            Err(status) => Err(status),
+                        }
+                    }
+                } else {
+                    let (rt, io) = st.coord.split_mut();
+                    let Ok(mem) = rt.proc_mem(caller.pid, caller.epoch) else {
+                        return ok_ret(0, SyscallStatus::NotFound);
+                    };
+                    io.bind_irq_for_grant(
+                        (caller.pid, caller.epoch, mem.domain, bdf, grant_epoch),
+                        irq_src_idx,
+                        (ep_handle, ep_id, signal_bit),
+                        mem,
+                        &mut deferred_io,
+                    )
+                }
+            };
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            match bind_res {
+                Ok(vector) => ok_ret(vector as u64, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_ACK_IRQ => {
+            if (frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let Ok(irq_src_idx) = u16::try_from(frame.arg2) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let st = KERNEL_STATE.lock();
+            let (bdf, is_io_queue, grant_epoch) =
+                match validate_caller_irq_cap(&st, caller, slot_raw, sub_sel) {
+                    Ok(t) => t,
+                    Err(status) => return ok_ret(0, status),
+                };
+            let check = if is_io_queue {
+                io_queue::verify_active_grant(bdf, caller.pid, caller.epoch, grant_epoch)
+            } else {
+                st.coord.io_tracker().verify_grant_for_irq_ack(
+                    caller.pid,
+                    caller.epoch,
+                    bdf,
+                    grant_epoch,
+                )
+            };
+            if let Err(status) = check {
+                return ok_ret(0, status);
+            }
+            match irq::ack_irq(bdf, (caller.pid, caller.epoch), irq_src_idx) {
+                Ok(()) => ok_ret(0, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_RESET_DEVICE => {
+            if (frame.arg2 | frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let mut st = KERNEL_STATE.lock();
+            let (bdf, _, grant_epoch) =
+                match validate_caller_device_io(&st, caller, slot_raw, IoClass::MMIO, sub_sel) {
+                    Ok(t) => t,
+                    Err(status) => return ok_ret(0, status),
+                };
+            let Ok(dom) = st
+                .coord
+                .runtime()
+                .proc_mem(caller.pid, caller.epoch)
+                .map(|m| m.domain)
+            else {
+                return ok_ret(0, SyscallStatus::NotFound);
+            };
+            let (_, io) = st.coord.split_mut();
+            match io.reset_device((caller.pid, caller.epoch, dom, bdf, grant_epoch)) {
+                Ok(()) => ok_ret(0, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_QUEUE_SETUP => {
+            let req_ptr = frame.arg2;
+            let Ok(req_len) = usize::try_from(frame.arg3) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let out_ptr = frame.arg4;
+            let Ok(out_cap) = usize::try_from(frame.arg5) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            if req_len != IO_QUEUE_SETUP_REQ_WIRE_SIZE {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let res = {
+                let mut st = KERNEL_STATE.lock();
+                let (bdf, _queue_index, max_desc_grant, grant_epoch) =
+                    match validate_caller_io_queue(&st, caller, slot_raw, sub_sel) {
+                        Ok(t) => t,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                if st.coord.io_tracker().owner_of_bdf(bdf).is_some() {
+                    return ok_ret(0, SyscallStatus::PermissionDenied);
+                }
+                let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                let req_slice = match validate_caller_read(&st, &mapper, caller, req_ptr, req_len) {
+                    Ok(s) => s,
+                    Err(status) => return ok_ret(0, status),
+                };
+                let mut req_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+                if uaccess::copy_from_validated(&req_slice, &mut req_wire).is_err() {
+                    return ok_ret(0, SyscallStatus::InvalidArgument);
+                }
+                let Ok(req_preview) = IoQueueSetupReq::decode_exact(&req_wire) else {
+                    return ok_ret(0, SyscallStatus::InvalidArgument);
+                };
+                let notify_ep_resolved = if req_preview.notify_ep_slot == u32::MAX {
+                    None
+                } else {
+                    match validate_caller_notify_endpoint(
+                        &st,
+                        caller,
+                        u64::from(req_preview.notify_ep_slot),
+                        sub_sel,
+                    ) {
+                        Ok(pair) => Some(pair),
+                        Err(status) => return ok_ret(0, status),
+                    }
+                };
+                let Ok((domains, mem)) = st
+                    .coord
+                    .runtime_mut()
+                    .domains_and_proc_mem_mut(caller.pid, caller.epoch)
+                else {
+                    return ok_ret(0, SyscallStatus::NotFound);
+                };
+                io_queue::setup_io_queue(
+                    (caller.pid, caller.epoch, bdf, max_desc_grant, grant_epoch),
+                    (req_ptr, req_len, out_ptr, out_cap),
+                    notify_ep_resolved,
+                    mem,
+                    domains,
+                    (&mut mapper, caller.phys_alloc, &mut deferred_io),
+                )
+            };
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            match res {
+                Ok(pool_va) => ok_ret(pool_va, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_QUEUE_SUBMIT => {
+            let st = KERNEL_STATE.lock();
+            let (bdf, _, _, grant_epoch) =
+                match validate_caller_io_queue(&st, caller, slot_raw, sub_sel) {
+                    Ok(t) => t,
+                    Err(status) => return ok_ret(0, status),
+                };
+            let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+            let Ok(mem) = st.coord.runtime().proc_mem(caller.pid, caller.epoch) else {
+                return ok_ret(0, SyscallStatus::NotFound);
+            };
+            match io_queue::submit_io_queue(
+                (caller.pid, caller.epoch, bdf, grant_epoch),
+                (frame.arg2, frame.arg3, frame.arg4, frame.arg5),
+                mem,
+                &mapper,
+            ) {
+                Ok(submitted) => ok_ret(submitted, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_QUEUE_COMPLETE => {
+            if frame.arg5 != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let st = KERNEL_STATE.lock();
+            let (bdf, _, _, grant_epoch) =
+                match validate_caller_io_queue(&st, caller, slot_raw, sub_sel) {
+                    Ok(t) => t,
+                    Err(status) => return ok_ret(0, status),
+                };
+            let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+            let Ok(mem) = st.coord.runtime().proc_mem(caller.pid, caller.epoch) else {
+                return ok_ret(0, SyscallStatus::NotFound);
+            };
+            match io_queue::complete_io_queue(
+                (caller.pid, caller.epoch, bdf, grant_epoch),
+                (frame.arg2, frame.arg3, frame.arg4),
+                mem,
+                &mapper,
+            ) {
+                Ok(drained) => ok_ret(drained, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
+            }
+        }
+        cap_invoke::IO_READ_DEVICE_CFG => {
+            if frame.arg5 != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let Ok(cfg_offset) = u16::try_from(frame.arg2) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let dst_ptr = frame.arg3;
+            let Ok(dst_len) = usize::try_from(frame.arg4) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            if cfg_offset > 256 || dst_len == 0 || dst_len > 64 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let st = KERNEL_STATE.lock();
+            let bdf = match validate_caller_dev_cfg_cap(&st, caller, slot_raw, sub_sel) {
+                Ok(b) => b,
+                Err(status) => return ok_ret(0, status),
+            };
+            let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+            let dst_slice = match validate_caller_write(&st, &mapper, caller, dst_ptr, dst_len) {
+                Ok(s) => s,
+                Err(status) => return ok_ret(0, status),
+            };
+            let mut tmp = [0u8; 64];
+            let copied = match pci::read_virtio_device_cfg(bdf, cfg_offset, &mut tmp[..dst_len]) {
+                Ok(n) => n,
+                Err(status) => return ok_ret(0, status),
+            };
+            if uaccess::copy_to_validated(&dst_slice, &tmp[..copied]).is_err() {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            ok_ret(copied as u64, SyscallStatus::Ok)
         }
         _ => ok_ret(0, SyscallStatus::InvalidArgument),
     }
@@ -1969,60 +2482,79 @@ fn handle_direct_lifecycle(
                     }
                 }
             }
-            let mut st = KERNEL_STATE.lock();
-            if let Err(status) = validate_caller_authority(
-                &st,
-                caller,
-                frame.arg0,
-                CapClass::PROC_LIFECYCLE,
-                selector as u64,
-            ) {
-                return ok_ret(0, status);
-            }
-            remove_from_runq_under_lock(&mut st, target_pid.slot_index());
-            match st
-                .coord
-                .runtime_mut()
-                .suspend_process(target_pid, target_epoch)
-            {
-                Ok(()) => {
-                    if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
-                        let dom = process_domain(&st, target_pid, target_epoch);
-                        htrace::emit_probe(ProbeEvent::new_optional(
-                            ProbeProvider::LIFECYCLE,
-                            probe_id::LIFECYCLE_SUSPEND,
-                            Some(target_pid),
-                            dom,
-                            [target_epoch.get(), 0, 0, 0],
-                        ));
-                    }
-                    let resched = (target_pid, target_epoch) == (caller.pid, caller.epoch)
-                        && !cpu.is_in_stackless_poll();
-                    if resched {
-                        save_and_leave_running_under_lock(
-                            cpu,
-                            &mut st,
-                            caller.pid,
-                            caller.epoch,
-                            tf,
-                            target_pid.get(),
-                            SyscallStatus::Ok,
-                        );
-                    }
+            let mut need_async_fault = false;
+            let res = {
+                let mut st = KERNEL_STATE.lock();
+                if let Err(status) = validate_caller_authority(
+                    &st,
+                    caller,
+                    frame.arg0,
+                    CapClass::PROC_LIFECYCLE,
+                    selector as u64,
+                ) {
+                    return ok_ret(0, status);
+                }
+                let is_self_stackful = (target_pid, target_epoch) == (caller.pid, caller.epoch)
+                    && !cpu.is_in_stackless_poll();
+                if is_self_stackful && st.has_pending_async_fault(caller.pid, caller.epoch) {
+                    need_async_fault = true;
                     SyscallDispatchResult {
-                        ret_val: target_pid.get(),
-                        status: SyscallStatus::Ok,
-                        disposition: if resched {
-                            SyscallDisposition::Reschedule {
-                                already_left_root: true,
-                            }
-                        } else {
-                            SyscallDisposition::ReturnToRing3
+                        ret_val: 0,
+                        status: SyscallStatus::InvalidState,
+                        disposition: SyscallDisposition::Reschedule {
+                            already_left_root: true,
                         },
                     }
+                } else {
+                    remove_from_runq_under_lock(&mut st, target_pid.slot_index());
+                    match st
+                        .coord
+                        .runtime_mut()
+                        .suspend_process(target_pid, target_epoch)
+                    {
+                        Ok(()) => {
+                            if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                                let dom = process_domain(&st, target_pid, target_epoch);
+                                htrace::emit_probe(ProbeEvent::new_optional(
+                                    ProbeProvider::LIFECYCLE,
+                                    probe_id::LIFECYCLE_SUSPEND,
+                                    Some(target_pid),
+                                    dom,
+                                    [target_epoch.get(), 0, 0, 0],
+                                ));
+                            }
+                            if is_self_stackful {
+                                save_and_leave_running_under_lock(
+                                    cpu,
+                                    &mut st,
+                                    caller.pid,
+                                    caller.epoch,
+                                    tf,
+                                    target_pid.get(),
+                                    SyscallStatus::Ok,
+                                );
+                                cpu.async_fault_pending.store(false, Ordering::Release);
+                            }
+                            SyscallDispatchResult {
+                                ret_val: target_pid.get(),
+                                status: SyscallStatus::Ok,
+                                disposition: if is_self_stackful {
+                                    SyscallDisposition::Reschedule {
+                                        already_left_root: true,
+                                    }
+                                } else {
+                                    SyscallDisposition::ReturnToRing3
+                                },
+                            }
+                        }
+                        Err(err) => ok_ret(0, err.to_syscall_status()),
+                    }
                 }
-                Err(err) => ok_ret(0, err.to_syscall_status()),
+            };
+            if need_async_fault {
+                let _ = isolate_running_async_fault_out_of_line(cpu, caller.pid, caller.epoch, tf);
             }
+            res
         }
         OpSelector::DestroyProcess => {
             if target_pid == caller.pid {
@@ -2067,7 +2599,7 @@ fn destroy_process_smp_with_auth(
 ) -> (Result<Epoch, SyscallStatus>, Option<DomainId>) {
     let mut marked_teardown = false;
     loop {
-        let mut deferred = DeferredMemSlot::new();
+        let mut deferred = DeferredMemSlot::EMPTY;
         let mut wake_mask = 0u64;
         let step = {
             let mut st = KERNEL_STATE.lock();
@@ -2149,7 +2681,7 @@ fn destroy_process_smp_with_auth(
             }
             Err(Err(status)) => return (Err(status), None),
             Ok((res, dom)) => {
-                finish_deferred_reclaim(deferred, caller.phys_alloc);
+                finish_deferred_reclaim(&mut deferred, caller.phys_alloc);
                 return match res {
                     Ok(next_epoch) => (Ok(next_epoch), dom),
                     Err(KernelError::Ipc(e)) => (Err(e.to_syscall_status()), dom),
@@ -2210,7 +2742,8 @@ fn handle_privileged_wire_command(
             caller,
             caller_rights,
             caller_grant_domain,
-            &scratch.wire[..user_len],
+            &mut scratch,
+            user_len,
         ),
         OpSelector::ConstructAddressSpace => handle_construct_address_space_wire(
             caller,
@@ -2223,7 +2756,8 @@ fn handle_privileged_wire_command(
             caller,
             caller_rights,
             caller_grant_domain,
-            &scratch.wire[..user_len],
+            &mut scratch,
+            user_len,
         ),
         OpSelector::ManageDomain => {
             // Decode small ManageDomainCmd and drop scratch BEFORE any cross-core loop.
@@ -2243,57 +2777,61 @@ fn handle_create_process_wire(
     caller: CallerCtx,
     caller_rights: CapClass,
     caller_grant_domain: DomainHandle,
-    payload: &[u8],
+    scratch: &mut crate::arch::percpu::SyscallScratchArena,
+    payload_len: usize,
 ) -> SyscallDispatchResult {
-    let Ok(cmd) = CreateProcessCmd::decode_exact(payload) else {
+    let Ok(cmd) = CreateProcessCmd::decode_exact(&scratch.wire[..payload_len]) else {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     };
     let Some(prio) = Priority::new(cmd.priority) else {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     };
 
-    let mut st = KERNEL_STATE.lock();
-    let Some(domain_handle) = st.coord.domains().lookup_by_id(cmd.domain) else {
-        return ok_ret(0, SyscallStatus::NotFound);
-    };
-    let resolved = match ResolvedGrantTable::prepare(
-        st.coord.runtime(),
-        st.modules,
-        caller_grant_domain,
-        domain_handle,
-        Some(caller_rights),
-        cmd.initial_mutations(),
-    ) {
-        Ok(t) => t,
-        Err(e) => return ok_ret(0, e.to_syscall_status()),
-    };
-    let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-    let create_res = st.coord.create_process_shell(
-        CreateProcessShellSpec {
-            pid: cmd.pid,
-            epoch: cmd.epoch,
-            domain: domain_handle,
-            priority: prio,
-            caller: Some((caller.pid, caller.epoch)),
-            initial_mutations: cmd.initial_mutations(),
-        },
-        |spec, rec| resolved.resolve(spec, rec),
-        &mut mapper,
-        caller.phys_alloc,
-    );
-    match create_res {
-        Ok(()) => {
-            if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
-                htrace::emit_probe(ProbeEvent::new(
-                    ProbeProvider::LIFECYCLE,
-                    probe_id::LIFECYCLE_CREATE,
-                    cmd.pid,
-                    cmd.domain,
-                    [cmd.epoch.get(), caller.pid.get(), cmd.priority as u64, 0],
-                ));
-            }
-            ok_ret(cmd.pid.get(), SyscallStatus::Ok)
+    let deferred_io = &mut scratch.deferred.io;
+    let create_res = {
+        let mut st = KERNEL_STATE.lock();
+        let Some(domain_handle) = st.coord.domains().lookup_by_id(cmd.domain) else {
+            return ok_ret(0, SyscallStatus::NotFound);
+        };
+        let resolved = match ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            st.modules,
+            caller_grant_domain,
+            domain_handle,
+            Some(caller_rights),
+            cmd.initial_mutations(),
+        ) {
+            Ok(t) => t,
+            Err(e) => return ok_ret(0, e.to_syscall_status()),
+        };
+        let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+        let res = st.coord.create_process_shell_deferred(
+            CreateProcessShellSpec {
+                pid: cmd.pid,
+                epoch: cmd.epoch,
+                domain: domain_handle,
+                priority: prio,
+                caller: Some((caller.pid, caller.epoch)),
+                initial_mutations: cmd.initial_mutations(),
+            },
+            |spec, rec| resolved.resolve(spec, rec),
+            (&mut mapper, caller.phys_alloc),
+            deferred_io,
+        );
+        if res.is_ok() && htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+            htrace::emit_probe(ProbeEvent::new(
+                ProbeProvider::LIFECYCLE,
+                probe_id::LIFECYCLE_CREATE,
+                cmd.pid,
+                cmd.domain,
+                [cmd.epoch.get(), caller.pid.get(), cmd.priority as u64, 0],
+            ));
         }
+        res
+    };
+    finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
+    match create_res {
+        Ok(()) => ok_ret(cmd.pid.get(), SyscallStatus::Ok),
         Err(KernelError::Ipc(e)) => ok_ret(0, e.to_syscall_status()),
         Err(KernelError::Mem(e)) => ok_ret(0, e.to_syscall_status()),
     }
@@ -2327,113 +2865,122 @@ fn handle_construct_address_space_wire(
         decoded.synth_va_base as usize
     };
 
-    let mut st = KERNEL_STATE.lock();
-    let img_handle = match validate_caller_image_read(
-        &st,
-        caller,
-        decoded.source_image_slot.0 as u64,
-        OpSelector::ConstructAddressSpace as u64,
-    ) {
-        Ok(h) => h,
-        Err(status) => return ok_ret(0, status),
-    };
-    let Some(reg) = st.modules else {
-        return ok_ret(0, SyscallStatus::NotFound);
-    };
-    let Some(rec) = reg.get_by_handle(img_handle) else {
-        return ok_ret(0, SyscallStatus::NotFound);
-    };
-    let image_bytes: &[u8] = rec.bytes;
-
-    let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-    let initial_frame: Option<&[u8]> = if let Some(slice_ref) = decoded.rehydrate_frame {
-        let flen = slice_ref.len as usize;
-        if slice_ref.ptr == 0 || flen == 0 {
-            return ok_ret(0, SyscallStatus::InvalidArgument);
-        }
-        if flen > FRAME_SCRATCH_BYTES {
-            return ok_ret(0, SyscallStatus::CapacityExceeded);
-        }
-        let frame_slice = match validate_caller_read(&st, &mapper, caller, slice_ref.ptr, flen) {
-            Ok(s) => s,
+    let construct_res: Result<(), SyscallStatus> = {
+        let mut st = KERNEL_STATE.lock();
+        let img_handle = match validate_caller_image_read(
+            &st,
+            caller,
+            decoded.source_image_slot.0 as u64,
+            OpSelector::ConstructAddressSpace as u64,
+        ) {
+            Ok(h) => h,
             Err(status) => return ok_ret(0, status),
         };
-        if uaccess::copy_from_validated(&frame_slice, &mut scratch.frame[..flen]).is_err() {
-            return ok_ret(0, SyscallStatus::InvalidArgument);
-        }
-        Some(&scratch.frame[..flen])
-    } else {
-        None
-    };
+        let Some(reg) = st.modules else {
+            return ok_ret(0, SyscallStatus::NotFound);
+        };
+        let Some(rec) = reg.get_by_handle(img_handle) else {
+            return ok_ret(0, SyscallStatus::NotFound);
+        };
+        let image_bytes: &[u8] = rec.bytes;
 
-    let target_domain = match st
-        .coord
-        .runtime()
-        .processes()
-        .get_live(decoded.pid, decoded.epoch)
-        .ok()
-        .and_then(|p| p.domain_handle())
-    {
-        Some(dh) => dh,
-        None => return ok_ret(0, SyscallStatus::NotFound),
-    };
-
-    let install_muts = &decoded.install_mutations[..decoded.mutation_count];
-    let resolved = match ResolvedGrantTable::prepare(
-        st.coord.runtime(),
-        st.modules,
-        caller_grant_domain,
-        target_domain,
-        Some(caller_rights),
-        install_muts,
-    ) {
-        Ok(t) => t,
-        Err(e) => return ok_ret(0, e.to_syscall_status()),
-    };
-
-    let req = ConstructRequest {
-        pid: decoded.pid,
-        epoch: decoded.epoch,
-        target_domain,
-        grant_domain: caller_grant_domain,
-        manifest: &scratch.manifest,
-        budget: decoded.budget,
-        image_bytes,
-        install_mutations: install_muts,
-        allow_systemv_amd64: false,
-        synth_va_base,
-        synth_va_limit: USER_SPACE_VA_LIMIT,
-        core: caller.core,
-        // `CapturedFrameHeader.prior_epoch` is authoritative when `initial_frame.is_some()`.
-        rehydrated_from_epoch: None,
-    };
-
-    match st.coord.construct_process_with_rehydration(
-        &req,
-        (initial_frame, Some((caller.pid, caller.epoch))),
-        (&mut mapper, caller.phys_alloc),
-        |spec, rec| resolved.resolve(spec, rec),
-    ) {
-        Ok(_) => {
-            if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
-                let dom = process_domain(&st, decoded.pid, decoded.epoch);
-                htrace::emit_probe(ProbeEvent::new_optional(
-                    ProbeProvider::LIFECYCLE,
-                    probe_id::LIFECYCLE_CONSTRUCT,
-                    Some(decoded.pid),
-                    dom,
-                    [
-                        decoded.epoch.get(),
-                        decoded.source_image_slot.0 as u64,
-                        0,
-                        0,
-                    ],
-                ));
+        let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+        let initial_frame: Option<&[u8]> = if let Some(slice_ref) = decoded.rehydrate_frame {
+            let flen = slice_ref.len as usize;
+            if slice_ref.ptr == 0 || flen == 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
             }
-            ok_ret(decoded.pid.get(), SyscallStatus::Ok)
+            if flen > FRAME_SCRATCH_BYTES {
+                return ok_ret(0, SyscallStatus::CapacityExceeded);
+            }
+            let frame_slice = match validate_caller_read(&st, &mapper, caller, slice_ref.ptr, flen)
+            {
+                Ok(s) => s,
+                Err(status) => return ok_ret(0, status),
+            };
+            if uaccess::copy_from_validated(&frame_slice, &mut scratch.frame[..flen]).is_err() {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            Some(&scratch.frame[..flen])
+        } else {
+            None
+        };
+
+        let target_domain = match st
+            .coord
+            .runtime()
+            .processes()
+            .get_live(decoded.pid, decoded.epoch)
+            .ok()
+            .and_then(|p| p.domain_handle())
+        {
+            Some(dh) => dh,
+            None => return ok_ret(0, SyscallStatus::NotFound),
+        };
+
+        let install_muts = &decoded.install_mutations[..decoded.mutation_count];
+        let resolved = match ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            st.modules,
+            caller_grant_domain,
+            target_domain,
+            Some(caller_rights),
+            install_muts,
+        ) {
+            Ok(t) => t,
+            Err(e) => return ok_ret(0, e.to_syscall_status()),
+        };
+
+        let req = ConstructRequest {
+            pid: decoded.pid,
+            epoch: decoded.epoch,
+            target_domain,
+            grant_domain: caller_grant_domain,
+            manifest: &scratch.manifest,
+            budget: decoded.budget,
+            image_bytes,
+            install_mutations: install_muts,
+            allow_systemv_amd64: false,
+            synth_va_base,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: caller.core,
+            // `CapturedFrameHeader.prior_epoch` is authoritative when `initial_frame.is_some()`.
+            rehydrated_from_epoch: None,
+        };
+
+        match st.coord.construct_process_with_rehydration_deferred(
+            &req,
+            (initial_frame, Some((caller.pid, caller.epoch))),
+            (&mut mapper, caller.phys_alloc),
+            |spec, rec| resolved.resolve(spec, rec),
+            &mut scratch.deferred,
+        ) {
+            Ok(_) => {
+                if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
+                    let dom = process_domain(&st, decoded.pid, decoded.epoch);
+                    htrace::emit_probe(ProbeEvent::new_optional(
+                        ProbeProvider::LIFECYCLE,
+                        probe_id::LIFECYCLE_CONSTRUCT,
+                        Some(decoded.pid),
+                        dom,
+                        [
+                            decoded.epoch.get(),
+                            decoded.source_image_slot.0 as u64,
+                            0,
+                            0,
+                        ],
+                    ));
+                }
+                Ok(())
+            }
+            Err(KernelError::Ipc(e)) => Err(e.to_syscall_status()),
+            Err(KernelError::Mem(e)) => Err(e.to_syscall_status()),
         }
-        Err(KernelError::Ipc(e)) => ok_ret(0, e.to_syscall_status()),
-        Err(KernelError::Mem(e)) => ok_ret(0, e.to_syscall_status()),
+    };
+    finish_deferred_reclaim(&mut scratch.deferred, caller.phys_alloc);
+    match construct_res {
+        Ok(()) => ok_ret(decoded.pid.get(), SyscallStatus::Ok),
+        Err(status) => ok_ret(0, status),
     }
 }
 
@@ -2442,14 +2989,15 @@ fn handle_rebind_capabilities_wire(
     caller: CallerCtx,
     caller_rights: CapClass,
     caller_grant_domain: DomainHandle,
-    payload: &[u8],
+    scratch: &mut crate::arch::percpu::SyscallScratchArena,
+    payload_len: usize,
 ) -> SyscallDispatchResult {
-    let Ok(cmd) = RebindCapabilitiesCmd::decode_exact(payload) else {
+    let Ok(cmd) = RebindCapabilitiesCmd::decode_exact(&scratch.wire[..payload_len]) else {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     };
 
     let mut wake_mask = 0u64;
-    let mut deferred_io = DeferredIoReclaim::new();
+    let deferred_io = &mut scratch.deferred.io;
     let res = {
         let mut st = KERNEL_STATE.lock();
         let target_domain = match st
@@ -2475,7 +3023,7 @@ fn handle_rebind_capabilities_wire(
             Err(e) => return ok_ret(0, e.to_syscall_status()),
         };
         let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-        let reset_log = ResetOutcomeLog::new();
+        let reset_log = ResetOutcomeLog::new(deferred_io);
         let rebind_res = {
             let (rt, io) = st.coord.split_mut();
             let mut cap = Ring0CapReclaimer::new(io, &reset_log);
@@ -2493,11 +3041,10 @@ fn handle_rebind_capabilities_wire(
                 &mut cap,
             )
         };
-        reset_log.flush_live_unpins_deferred(
+        reset_log.flush_live_unpins(
             st.coord.runtime_mut(),
             &mut mapper,
             caller.phys_alloc,
-            &mut deferred_io,
         );
         match rebind_res {
             Ok((n, woken)) => {
@@ -2571,8 +3118,8 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
 
             // Phase 1: Revoke subtree + close endpoints + wake surviving waiters upfront!
             let mut revoked: [Option<DomainHandle>; MAX_DOMAINS] = [None; MAX_DOMAINS];
-            let mut deferred_io = DeferredIoReclaim::new();
-            let (revoked_count, wake_mask) = {
+            let mut deferred_io = DeferredIoReclaim::EMPTY;
+            let phase1_res: Result<(usize, u64), SyscallStatus> = {
                 let mut st = KERNEL_STATE.lock();
                 let Some(dom_h) = st.coord.domains().lookup_by_id(domain) else {
                     return ok_ret(0, SyscallStatus::NotFound);
@@ -2581,7 +3128,7 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
                     return ok_ret(0, SyscallStatus::StaleEpoch);
                 }
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let reset_log = ResetOutcomeLog::new();
+                let reset_log = ResetOutcomeLog::new(&mut deferred_io);
                 let begin_res = {
                     let (rt, io) = st.coord.split_mut();
                     let mut cap = Ring0CapReclaimer::new(io, &reset_log);
@@ -2592,22 +3139,25 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
                         Some(caller.phys_alloc),
                     )
                 };
-                reset_log.flush_live_unpins_deferred(
+                reset_log.flush_live_unpins(
                     st.coord.runtime_mut(),
                     &mut mapper,
                     caller.phys_alloc,
-                    &mut deferred_io,
                 );
                 match begin_res {
                     Ok((count, woken)) => {
                         let wm = enqueue_woken_under_lock(&mut st, &woken);
-                        (count, wm)
+                        Ok((count, wm))
                     }
-                    Err(e) => return ok_ret(0, e.to_syscall_status()),
+                    Err(e) => Err(e.to_syscall_status()),
                 }
             };
 
-            finish_deferred_io_reclaim(deferred_io, caller.phys_alloc);
+            finish_deferred_io_reclaim(&mut deferred_io, caller.phys_alloc);
+            let (revoked_count, wake_mask) = match phase1_res {
+                Ok(pair) => pair,
+                Err(status) => return ok_ret(0, status),
+            };
             if wake_mask != 0 {
                 send_wake_ipis(wake_mask);
             }
@@ -2615,7 +3165,7 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
             // Phase 2: Iteratively destroy processes in `revoked[..revoked_count]` ONE
             // `ProcessMemory<X86PublishedRoot>` per lock drop/re-acquire (`QA-017` rule 2).
             loop {
-                let mut deferred = DeferredMemSlot::new();
+                let mut deferred = DeferredMemSlot::EMPTY;
                 let next_step = {
                     let mut st = KERNEL_STATE.lock();
                     let Some((pid, epoch)) = st
@@ -2643,7 +3193,7 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
                 if let Some((remote_core, pid)) = next_step {
                     evict_remote_running_core(remote_core, pid);
                 } else {
-                    finish_deferred_reclaim(deferred, caller.phys_alloc);
+                    finish_deferred_reclaim(&mut deferred, caller.phys_alloc);
                 }
             }
 

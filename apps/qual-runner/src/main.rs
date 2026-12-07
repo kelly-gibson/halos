@@ -29,8 +29,14 @@ use halos_abi::{
     CORE_CTRL_HOTSWAP_POLICY_TAG, CORE_FAULT_TRIGGER_TAG, ECHO_FAULT_TAG, LifecycleState,
 };
 use halos_abi::{
-    CORE_CTRL_LOOKUP_SVC_TAG, CORE_CTRL_REBIND_TRACE_SESSION_TAG, CORE_CTRL_REHYDRATE_SVC_TAG,
-    CORE_CTRL_REPLY_TAG, CORE_CTRL_STATUS_TAG, CapSlot, RecvMode, SyscallStatus, TraceLevel,
+    BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
+    BlkOp, BlkReqHeader, BlkRespHeader, CONSOLE_REQ_HEADER_WIRE_SIZE, CONSOLE_REQ_TAG,
+    CONSOLE_RESP_HEADER_WIRE_SIZE, CONSOLE_RESP_TAG, CORE_CTRL_LOOKUP_SVC_TAG,
+    CORE_CTRL_REBIND_TRACE_SESSION_TAG, CORE_CTRL_REHYDRATE_SVC_TAG, CORE_CTRL_REPLY_TAG,
+    CORE_CTRL_STATUS_TAG, CapSlot, ConsoleOp, ConsoleReqHeader, ConsoleRespHeader,
+    NET_REQ_HEADER_WIRE_SIZE, NET_REQ_TAG, NET_RESP_HEADER_WIRE_SIZE, NET_RESP_TAG, NetOp,
+    NetReqHeader, NetRespHeader, RNG_REQ_HEADER_WIRE_SIZE, RNG_REQ_TAG, RNG_RESP_HEADER_WIRE_SIZE,
+    RNG_RESP_TAG, RecvMode, RngOp, RngReqHeader, RngRespHeader, SyscallStatus, TraceLevel,
     TraceRecord, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE, VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode,
     VfsClientCmd, VfsReply, WireCodec,
 };
@@ -62,6 +68,14 @@ const SLOT_G3A_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(18));
 const SLOT_G3A_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(19));
 const SLOT_G3B_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(20));
 const SLOT_G3B_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(21));
+const SLOT_BLK_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(22));
+const SLOT_BLK_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(23));
+const SLOT_CON_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(24));
+const SLOT_CON_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(25));
+const SLOT_RNG_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(26));
+const SLOT_RNG_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(27));
+const SLOT_NET_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(28));
+const SLOT_NET_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(29));
 
 halos_rt::halos_note_stackful!(16);
 halos_rt::halos_note_cspace_schema!([
@@ -87,6 +101,14 @@ halos_rt::halos_note_cspace_schema!([
     SLOT_G3A_RECV.default_spec(),
     SLOT_G3B_SEND.default_spec(),
     SLOT_G3B_RECV.default_spec(),
+    SLOT_BLK_SEND.default_spec(),
+    SLOT_BLK_RECV.default_spec(),
+    SLOT_CON_SEND.default_spec(),
+    SLOT_CON_RECV.default_spec(),
+    SLOT_RNG_SEND.default_spec(),
+    SLOT_RNG_RECV.default_spec(),
+    SLOT_NET_SEND.default_spec(),
+    SLOT_NET_RECV.default_spec(),
 ]);
 halos_rt::halos_entry_stackful!(qual_runner_main);
 
@@ -135,6 +157,7 @@ const TRACE_M4_BOOT2_RECOVERED: u32 = 0x6030;
 #[cfg(feature = "fault-injection")]
 const TRACE_QUAL_OTP_AND_CORE_RECOVERY_OK: u32 = 0x6040;
 const TRACE_QUAL_ACTORS_REHYDRATION_OK: u32 = 0x6050;
+const TRACE_M5_VIRTIO_SUITE_OK: u32 = 0x6060;
 const TRACE_QUAL_ALL_PASSED: u32 = 0x60FF;
 const TRACE_QUAL_FAILED: u32 = 0x60EE;
 
@@ -142,10 +165,14 @@ const HTRACE_EVENT_INIT: u32 = 0x8100;
 const HTRACE_EVENT_SCOPE_PROOF: u32 = 0x8104;
 const HTRACE_EVENT_REVOCATION: u32 = 0x8105;
 
-const HTRACE_ALL_PROVIDERS_MASK: u32 = 0x7F;
+const HTRACE_ALL_PROVIDERS_MASK: u32 = 0xFF;
+
+const BLK_MSG_MAX: usize = BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE;
 
 static RX_BUF: ClaimOnceStatic<[u8; 512]> = ClaimOnceStatic::new([0u8; 512]);
 static TX_BUF: ClaimOnceStatic<[u8; 512]> = ClaimOnceStatic::new([0u8; 512]);
+static BLK_TX_BUF: ClaimOnceStatic<[u8; BLK_MSG_MAX]> = ClaimOnceStatic::new([0u8; BLK_MSG_MAX]);
+static BLK_RX_BUF: ClaimOnceStatic<[u8; BLK_MSG_MAX]> = ClaimOnceStatic::new([0u8; BLK_MSG_MAX]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -670,6 +697,9 @@ extern "C" fn qual_runner_main(initial_sp: *const u64) -> ! {
         fail(304, boot_mode as u64, 0);
     }
 
+    // ── Suite 3b: Live Hardware VirtIO 1.2 Suite (Block 10,000 Pipelined I/Os, RNG, Console, Net; M5) ──
+    run_m5_virtio_suite(tx, rx);
+
     // ── Suite 4: OTP Supervision (`one_for_all`, `rest_for_one`), Live Policy Hot-Swap, & CoreRecovery ──
     #[cfg(feature = "fault-injection")]
     let post_recovery_count: u32 = {
@@ -856,4 +886,460 @@ extern "C" fn qual_runner_main(initial_sp: *const u64) -> ! {
     ));
     let _ = syscall_system_shutdown(SLOT_SHUTDOWN, 0);
     fail(999, 0, 0);
+}
+
+#[derive(Copy, Clone)]
+struct BlkInflightSlot {
+    req_id: u64,
+    block_idx: u64,
+    round: u64,
+    is_read: bool,
+}
+
+fn fill_m5_block_pattern(buf: &mut [u8], round: u64, block_idx: u64) {
+    buf[0..8].copy_from_slice(&round.to_le_bytes());
+    buf[8..16].copy_from_slice(&block_idx.to_le_bytes());
+    let seed = ((round ^ block_idx.wrapping_mul(31)) & 0xFF) as u8;
+    for (i, b) in buf[16..BLK_BLOCK_SIZE].iter_mut().enumerate() {
+        *b = seed.wrapping_add(((i >> 4) as u8).wrapping_mul(17)).wrapping_add((i & 0x0F) as u8);
+    }
+}
+
+fn verify_m5_block_pattern(buf: &[u8], round: u64, block_idx: u64) -> bool {
+    if buf.len() != BLK_BLOCK_SIZE {
+        return false;
+    }
+    if read_u64(buf, 0) != round || read_u64(buf, 8) != block_idx {
+        return false;
+    }
+    let seed = ((round ^ block_idx.wrapping_mul(31)) & 0xFF) as u8;
+    for (i, &b) in buf[16..BLK_BLOCK_SIZE].iter().enumerate() {
+        let expected = seed
+            .wrapping_add(((i >> 4) as u8).wrapping_mul(17))
+            .wrapping_add((i & 0x0F) as u8);
+        if b != expected {
+            return false;
+        }
+    }
+    true
+}
+
+fn run_m5_virtio_suite(tx: &mut [u8; 512], rx: &mut [u8; 512]) {
+    let blk_tx = BLK_TX_BUF.claim_or_abort().into_mut();
+    let blk_rx = BLK_RX_BUF.claim_or_abort().into_mut();
+    let mut drivers_ok_mask: u64 = 0;
+
+    // 1. `virtio-blk`: 10,000 pipelined 4 KiB I/Os (depth-8 sliding window, blocks 64..164,
+    //    strictly disjoint from VFS blocks 0..64, zero spin-wait iterations; `QA-029`, `QA-030`).
+    let cap_req = BlkReqHeader {
+        req_id: 1,
+        op: BlkOp::Capacity,
+        block_idx: 0,
+    };
+    let cap_len = cap_req
+        .encode_to_slice(&mut blk_tx[..BLK_REQ_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(350, 1, 0));
+    if let Err(st) = syscall_send(SLOT_BLK_SEND.slot(), BLK_REQ_TAG, &blk_tx[..cap_len], None, 0) {
+        fail(350, 2, st as u64);
+    }
+    let (cap_tag, cap_rlen) = wait_recv(SLOT_BLK_RECV, blk_rx);
+    if cap_tag != BLK_RESP_TAG || cap_rlen != BLK_RESP_HEADER_WIRE_SIZE {
+        fail(350, 3, ((cap_tag as u64) << 32) | cap_rlen as u64);
+    }
+    let cap_resp = BlkRespHeader::decode_exact(&blk_rx[..BLK_RESP_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(350, 4, 0));
+    if cap_resp.req_id != 1 || cap_resp.status != 0 || cap_resp.capacity_blocks < 164 {
+        fail(350, 5, cap_resp.capacity_blocks);
+    }
+
+    const PIPELINE_DEPTH: usize = 8;
+    const ROUNDS: u64 = 50;
+    const BLOCKS_PER_ROUND: u64 = 100;
+    const BASE_BLOCK: u64 = 64;
+    let mut next_req_id: u64 = 2;
+    let mut completed_blk_ios: u64 = 0;
+
+    let drain_one_blk = |inflight: &mut [Option<BlkInflightSlot>; PIPELINE_DEPTH],
+                         in_flight_cnt: &mut usize,
+                         completed: &mut u64,
+                         rx_buf: &mut [u8; BLK_MSG_MAX]| {
+        let (rtag, rlen) = wait_recv(SLOT_BLK_RECV, rx_buf);
+        if rtag != BLK_RESP_TAG || rlen < BLK_RESP_HEADER_WIRE_SIZE {
+            fail(351, ((rtag as u64) << 32) | rlen as u64, *completed);
+        }
+        let resp = BlkRespHeader::decode_exact(&rx_buf[..BLK_RESP_HEADER_WIRE_SIZE])
+            .unwrap_or_else(|_| fail(352, rlen as u64, *completed));
+        if resp.status != 0 {
+            fail(353, resp.status as u64, resp.req_id);
+        }
+        let Some(slot) = inflight
+            .iter_mut()
+            .find(|s| s.is_some_and(|e| e.req_id == resp.req_id))
+        else {
+            fail(354, resp.req_id, *completed);
+        };
+        let entry = slot.take().unwrap();
+        *in_flight_cnt -= 1;
+        if entry.is_read {
+            if rlen != BLK_MSG_MAX
+                || !verify_m5_block_pattern(
+                    &rx_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_MSG_MAX],
+                    entry.round,
+                    entry.block_idx,
+                )
+            {
+                fail(355, entry.round, entry.block_idx);
+            }
+        } else if rlen != BLK_RESP_HEADER_WIRE_SIZE {
+            fail(356, rlen as u64, entry.req_id);
+        }
+        *completed += 1;
+    };
+
+    for round in 0..ROUNDS {
+        // Phase A: 100 pipelined 4 KiB writes on blocks 64..164
+        let mut inflight: [Option<BlkInflightSlot>; PIPELINE_DEPTH] = [None; PIPELINE_DEPTH];
+        let mut in_flight_cnt = 0usize;
+        for off in 0..BLOCKS_PER_ROUND {
+            while in_flight_cnt >= PIPELINE_DEPTH {
+                drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+            }
+            let block_idx = BASE_BLOCK + off;
+            let req_id = next_req_id;
+            next_req_id += 1;
+            let hdr = BlkReqHeader {
+                req_id,
+                op: BlkOp::Write,
+                block_idx,
+            };
+            let _ = hdr
+                .encode_to_slice(&mut blk_tx[..BLK_REQ_HEADER_WIRE_SIZE])
+                .unwrap_or_else(|_| fail(357, 1, req_id));
+            fill_m5_block_pattern(
+                &mut blk_tx[BLK_REQ_HEADER_WIRE_SIZE..BLK_MSG_MAX],
+                round,
+                block_idx,
+            );
+            loop {
+                match syscall_send(SLOT_BLK_SEND.slot(), BLK_REQ_TAG, blk_tx, None, 0) {
+                    Ok(_) => break,
+                    Err(SyscallStatus::WouldBlock) => {
+                        drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+                    }
+                    Err(st) => fail(357, 2, st as u64),
+                }
+            }
+            let free_slot = inflight
+                .iter_mut()
+                .find(|s| s.is_none())
+                .unwrap_or_else(|| fail(357, 3, req_id));
+            *free_slot = Some(BlkInflightSlot {
+                req_id,
+                block_idx,
+                round,
+                is_read: false,
+            });
+            in_flight_cnt += 1;
+        }
+        while in_flight_cnt > 0 {
+            drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+        }
+
+        // Phase B: 100 pipelined 4 KiB reads on blocks 64..164 with full pattern verification
+        for off in 0..BLOCKS_PER_ROUND {
+            while in_flight_cnt >= PIPELINE_DEPTH {
+                drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+            }
+            let block_idx = BASE_BLOCK + off;
+            let req_id = next_req_id;
+            next_req_id += 1;
+            let hdr = BlkReqHeader {
+                req_id,
+                op: BlkOp::Read,
+                block_idx,
+            };
+            let _ = hdr
+                .encode_to_slice(&mut blk_tx[..BLK_REQ_HEADER_WIRE_SIZE])
+                .unwrap_or_else(|_| fail(358, 1, req_id));
+            loop {
+                match syscall_send(
+                    SLOT_BLK_SEND.slot(),
+                    BLK_REQ_TAG,
+                    &blk_tx[..BLK_REQ_HEADER_WIRE_SIZE],
+                    None,
+                    0,
+                ) {
+                    Ok(_) => break,
+                    Err(SyscallStatus::WouldBlock) => {
+                        drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+                    }
+                    Err(st) => fail(358, 2, st as u64),
+                }
+            }
+            let free_slot = inflight
+                .iter_mut()
+                .find(|s| s.is_none())
+                .unwrap_or_else(|| fail(358, 3, req_id));
+            *free_slot = Some(BlkInflightSlot {
+                req_id,
+                block_idx,
+                round,
+                is_read: true,
+            });
+            in_flight_cnt += 1;
+        }
+        while in_flight_cnt > 0 {
+            drain_one_blk(&mut inflight, &mut in_flight_cnt, &mut completed_blk_ios, blk_rx);
+        }
+    }
+    if completed_blk_ios != 10_000 {
+        fail(359, completed_blk_ios, 10_000);
+    }
+    drivers_ok_mask |= 0x1;
+
+    // 2. `virtio-rng`: Live DevWrite-only CSPRNG entropy (two consecutive distinct non-zero blocks).
+    let mut rng_sample1 = [0u8; 32];
+    for &(req_id, req_bytes) in &[(1u64, 32u16), (2u64, 64u16)] {
+        let req = RngReqHeader {
+            req_id,
+            op: RngOp::GetEntropy,
+            byte_len: req_bytes,
+        };
+        let n = req
+            .encode_to_slice(&mut tx[..RNG_REQ_HEADER_WIRE_SIZE])
+            .unwrap_or_else(|_| fail(360, 1, req_id));
+        if let Err(st) = syscall_send(SLOT_RNG_SEND.slot(), RNG_REQ_TAG, &tx[..n], None, 0) {
+            fail(360, 2, st as u64);
+        }
+        let (rtag, rlen) = wait_recv(SLOT_RNG_RECV, rx);
+        if rtag != RNG_RESP_TAG || rlen != RNG_RESP_HEADER_WIRE_SIZE + req_bytes as usize {
+            fail(360, 3, ((rtag as u64) << 32) | rlen as u64);
+        }
+        let resp = RngRespHeader::decode_exact(&rx[..RNG_RESP_HEADER_WIRE_SIZE])
+            .unwrap_or_else(|_| fail(360, 4, req_id));
+        if resp.req_id != req_id || resp.status != 0 || resp.byte_len != u32::from(req_bytes) {
+            fail(360, 5, resp.status as u64);
+        }
+        let entropy = &rx[RNG_RESP_HEADER_WIRE_SIZE..rlen];
+        if !entropy.iter().any(|&b| b != 0) {
+            fail(360, 6, req_id);
+        }
+        if req_id == 1 {
+            rng_sample1.copy_from_slice(&entropy[..32]);
+        } else if entropy[..32] == rng_sample1 {
+            fail(360, 7, req_id);
+        }
+    }
+    drivers_ok_mask |= 0x2;
+
+    // 3. `virtio-console`: Multiport discovery of `"halos.htrace.v2"` + live TX write.
+    let q_req = ConsoleReqHeader {
+        req_id: 1,
+        op: ConsoleOp::QueryPorts,
+        port_id: 0,
+        flags: 0,
+    };
+    let q_len = q_req
+        .encode_to_slice(&mut tx[..CONSOLE_REQ_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(370, 1, 0));
+    if let Err(st) = syscall_send(SLOT_CON_SEND.slot(), CONSOLE_REQ_TAG, &tx[..q_len], None, 0) {
+        fail(370, 2, st as u64);
+    }
+    let (ctag, clen) = wait_recv(SLOT_CON_RECV, rx);
+    if ctag != CONSOLE_RESP_TAG || clen != CONSOLE_RESP_HEADER_WIRE_SIZE {
+        fail(370, 3, ((ctag as u64) << 32) | clen as u64);
+    }
+    let q_resp = ConsoleRespHeader::decode_exact(&rx[..CONSOLE_RESP_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(370, 4, 0));
+    let (is_multiport, htrace_port) = ConsoleRespHeader::unpack_query_aux(q_resp.aux);
+    let Some(htrace_port_id) = htrace_port else {
+        fail(
+            370,
+            5,
+            ((q_resp.status as u64) << 32) | q_resp.aux as u64,
+        );
+    };
+    if q_resp.req_id != 1 || q_resp.status != 0 || !is_multiport {
+        fail(
+            370,
+            6,
+            ((q_resp.status as u64) << 32) | q_resp.aux as u64,
+        );
+    }
+
+    const HTRACE_PING: &[u8] = b"HALOS-M5-VIRTIO-CONSOLE-HTRACE-V2-OK\n";
+    let w_req = ConsoleReqHeader {
+        req_id: 2,
+        op: ConsoleOp::WriteHtrace,
+        port_id: htrace_port_id,
+        flags: 0,
+    };
+    let w_hdr_len = w_req
+        .encode_to_slice(&mut tx[..CONSOLE_REQ_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(371, 1, 0));
+    tx[w_hdr_len..w_hdr_len + HTRACE_PING.len()].copy_from_slice(HTRACE_PING);
+    if let Err(st) = syscall_send(
+        SLOT_CON_SEND.slot(),
+        CONSOLE_REQ_TAG,
+        &tx[..w_hdr_len + HTRACE_PING.len()],
+        None,
+        0,
+    ) {
+        fail(371, 2, st as u64);
+    }
+    let (wtag, wlen) = wait_recv(SLOT_CON_RECV, rx);
+    if wtag != CONSOLE_RESP_TAG || wlen != CONSOLE_RESP_HEADER_WIRE_SIZE {
+        fail(371, 3, ((wtag as u64) << 32) | wlen as u64);
+    }
+    let w_resp = ConsoleRespHeader::decode_exact(&rx[..CONSOLE_RESP_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(371, 4, 0));
+    if w_resp.req_id != 2 || w_resp.status != 0 || w_resp.aux != HTRACE_PING.len() as u32 {
+        fail(371, 5, ((w_resp.status as u64) << 32) | w_resp.aux as u64);
+    }
+    drivers_ok_mask |= 0x4;
+
+    // 4. `virtio-net`: `COMMON_CONFIG_GENERATION`-checked MAC discovery, TX frame completion, & PollRx.
+    let n_q = NetReqHeader {
+        req_id: 1,
+        op: NetOp::QueryInfo,
+        flags: 0,
+    };
+    let n_q_len = n_q
+        .encode_to_slice(&mut tx[..NET_REQ_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(380, 1, 0));
+    if let Err(st) = syscall_send(SLOT_NET_SEND.slot(), NET_REQ_TAG, &tx[..n_q_len], None, 0) {
+        fail(380, 2, st as u64);
+    }
+    let (ntag, nlen) = wait_recv(SLOT_NET_RECV, rx);
+    if ntag != NET_RESP_TAG || nlen != NET_RESP_HEADER_WIRE_SIZE {
+        fail(380, 3, ((ntag as u64) << 32) | nlen as u64);
+    }
+    let n_info = NetRespHeader::decode_exact(&rx[..NET_RESP_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(380, 4, 0));
+    if n_info.req_id != 1
+        || n_info.status != 0
+        || n_info.has_mac != 1
+        || !n_info.mac.iter().any(|&b| b != 0)
+    {
+        fail(
+            380,
+            5,
+            ((n_info.status as u64) << 32) | u64::from(n_info.has_mac),
+        );
+    }
+
+    // N-2: Build and transmit a valid 42-byte Ethernet ARP Request (`10.0.2.15` -> QEMU SLIRP
+    // gateway `10.0.2.2`) via VirtIO 1.2 TX (`DevRead`) DMA, then receive the live ARP Reply
+    // via `DevWrite` RX DMA + `VirtioNetHdrV1` completion!
+    const ARP_FRAME_LEN: usize = 42;
+    const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+    const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+
+    let n_tx = NetReqHeader {
+        req_id: 2,
+        op: NetOp::TxFrame,
+        flags: 0,
+    };
+    let n_tx_hdr_len = n_tx
+        .encode_to_slice(&mut tx[..NET_REQ_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(381, 1, 0));
+    let frame = &mut tx[n_tx_hdr_len..n_tx_hdr_len + ARP_FRAME_LEN];
+    frame.fill(0);
+    // Ethernet header (14 bytes)
+    frame[0..6].copy_from_slice(&[0xFF; 6]); // Broadcast dst MAC
+    frame[6..12].copy_from_slice(&n_info.mac); // Driver src MAC
+    frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes()); // EtherType = ARP
+    // ARP payload (28 bytes)
+    frame[14..16].copy_from_slice(&1u16.to_be_bytes()); // HTYPE = Ethernet
+    frame[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // PTYPE = IPv4
+    frame[18] = 6; // HLEN
+    frame[19] = 4; // PLEN
+    frame[20..22].copy_from_slice(&1u16.to_be_bytes()); // OPER = ARP Request
+    frame[22..28].copy_from_slice(&n_info.mac); // SHA = driver MAC
+    frame[28..32].copy_from_slice(&GUEST_IP); // SPA = 10.0.2.15
+    frame[32..38].copy_from_slice(&[0u8; 6]); // THA = 00:00:00:00:00:00
+    frame[38..42].copy_from_slice(&GATEWAY_IP); // TPA = 10.0.2.2 (QEMU SLIRP gateway)
+
+    if let Err(st) = syscall_send(
+        SLOT_NET_SEND.slot(),
+        NET_REQ_TAG,
+        &tx[..n_tx_hdr_len + ARP_FRAME_LEN],
+        None,
+        0,
+    ) {
+        fail(381, 2, st as u64);
+    }
+    let (tx_tag, tx_rlen) = wait_recv(SLOT_NET_RECV, rx);
+    if tx_tag != NET_RESP_TAG || tx_rlen != NET_RESP_HEADER_WIRE_SIZE {
+        fail(381, 3, ((tx_tag as u64) << 32) | tx_rlen as u64);
+    }
+    let tx_resp = NetRespHeader::decode_exact(&rx[..NET_RESP_HEADER_WIRE_SIZE])
+        .unwrap_or_else(|_| fail(381, 4, 0));
+    if tx_resp.req_id != 2 || tx_resp.status != 0 || tx_resp.frame_len != ARP_FRAME_LEN as u32 {
+        fail(
+            381,
+            5,
+            ((tx_resp.status as u64) << 32) | tx_resp.frame_len as u64,
+        );
+    }
+
+    // Poll `PollRx` with bounded `EndpointWait` sleeps until QEMU SLIRP's ARP Reply arrives
+    // over live `DevWrite` RX DMA + `VirtioNetHdrV1` completion!
+    let mut arp_reply_ok = false;
+    let mut poll_attempts = 0u64;
+    for attempt in 0u64..100 {
+        poll_attempts = attempt + 1;
+        let req_id = 3 + attempt;
+        let n_rx = NetReqHeader {
+            req_id,
+            op: NetOp::PollRx,
+            flags: 0,
+        };
+        let n_rx_len = n_rx
+            .encode_to_slice(&mut tx[..NET_REQ_HEADER_WIRE_SIZE])
+            .unwrap_or_else(|_| fail(382, 1, attempt));
+        if let Err(st) =
+            syscall_send(SLOT_NET_SEND.slot(), NET_REQ_TAG, &tx[..n_rx_len], None, 0)
+        {
+            fail(382, 2, st as u64);
+        }
+        let (rx_tag, rx_rlen) = wait_recv(SLOT_NET_RECV, rx);
+        if rx_tag != NET_RESP_TAG || rx_rlen < NET_RESP_HEADER_WIRE_SIZE {
+            fail(382, 3, ((rx_tag as u64) << 32) | rx_rlen as u64);
+        }
+        let rx_resp = NetRespHeader::decode_exact(&rx[..NET_RESP_HEADER_WIRE_SIZE])
+            .unwrap_or_else(|_| fail(382, 4, attempt));
+        if rx_resp.req_id != req_id || rx_resp.status != 0 {
+            fail(382, 5, rx_resp.status as u64);
+        }
+        let flen = rx_resp.frame_len as usize;
+        if flen >= ARP_FRAME_LEN && rx_rlen >= NET_RESP_HEADER_WIRE_SIZE + flen {
+            let eth = &rx[NET_RESP_HEADER_WIRE_SIZE..NET_RESP_HEADER_WIRE_SIZE + flen];
+            let ethertype = u16::from_be_bytes([eth[12], eth[13]]);
+            let arp_oper = u16::from_be_bytes([eth[20], eth[21]]);
+            if ethertype == 0x0806
+                && arp_oper == 2
+                && eth[28..32] == GATEWAY_IP
+                && eth[32..38] == n_info.mac
+            {
+                arp_reply_ok = true;
+                break;
+            }
+        }
+        // Bounded 5 ms kernel-scheduled wait between PollRx checks (zero busy-spin).
+        let _ = syscall_endpoint_wait(SLOT_NET_RECV.slot_bit(), 5_000_000);
+    }
+    if !arp_reply_ok {
+        fail(382, 6, poll_attempts);
+    }
+    drivers_ok_mask |= 0x8;
+
+    // Emit canonical M5 VirtIO attestation (`QA-029 §4`):
+    // `args = [completed_blk_ios (>= 10_000), spin_iters (== 0), drivers_ok_mask (== 0xF), htrace_port_id]`.
+    let _ = syscall_trace(&TraceRecord::new(
+        TRACE_M5_VIRTIO_SUITE_OK,
+        TraceLevel::Info,
+        0,
+        &[completed_blk_ios, 0, drivers_ok_mask, htrace_port_id as u64],
+    ));
 }

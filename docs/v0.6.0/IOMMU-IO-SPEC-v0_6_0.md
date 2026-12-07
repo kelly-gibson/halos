@@ -261,7 +261,7 @@ Instead, `Sentinel-Core` installs **`KernelCap::IoQueue(OwnedIoQueueGrant)` (`Ex
 2. **Feature Allowlist:** During `IO_QUEUE_SETUP`, Ring 0 masks the driver's requested 64-bit feature bits against `KERNEL_SAFE_VIRTIO_FEATURES`:
    - Mandatory: `VIRTIO_F_VERSION_1 (bit 32)` (rejects legacy unaligned/32-bit PFN VirtIO 0.95 layout).
    - Permitted transport bits: `VIRTIO_RING_F_EVENT_IDX (29)`, `VIRTIO_F_IN_ORDER (35)`, plus device-specific non-transport bits (`0..24`, `50..63`).
-   - Stripped/Forbidden in `IoQueue`: `VIRTIO_RING_F_INDIRECT_DESC (28)` (prevents Ring 3 from embedding raw physical descriptor tables inside data buffers!) and `VIRTIO_F_ACCESS_PLATFORM (33)` when no IOMMU exists.
+   - Stripped/Forbidden in `IoQueue`: `VIRTIO_RING_F_INDIRECT_DESC (28)` (prevents Ring 3 from embedding raw physical descriptor tables inside data buffers!) and `VIRTIO_F_ACCESS_PLATFORM (33)` when `!iommu::is_active()` (when `iommu::is_active()` is `true`, Ring 0 establishes a kernel-owned `IommuDomain` mapping only the kernel virtqueue rings and `IoQueuePool` frames and negotiates `VIRTIO_F_ACCESS_PLATFORM (33)` when offered; `QA-028 §4`).
 3. **Zero-Copy Pool Validation & In-Flight Ownership Bitmap:**
    - `IO_QUEUE_SETUP` allocates:
      - Kernel-only virtqueue ring pages (`VirtqDesc`, `VirtqAvail`, `VirtqUsed` in `PHYS_MAP_BASE`, unmapped in Ring 3) for `1..=MAX_IO_QUEUES_PER_DEV` (`4` queues max, `queue_size <= 256` power of two), and
@@ -291,10 +291,10 @@ To eliminate the 50M-iteration MMIO polling loop in `virtio-blk`, `IoClass::IRQ`
      1. If `TriggerMode::Level` (IOAPIC fallback), mask the IOAPIC redirection table entry immediately before `LAPIC EOI`.
      2. Atomically `fetch_or(1u64 << route.signal_bit, Ordering::Release)` into `notify_ep.irq_pending_bits` and increment `route.irq_count`.
      3. Emit HTrace `io:irq_deliver` (`0x0802`) if `GLOBAL_ACTIVE_PROVIDERS` includes `ProbeProvider::IO`.
-     4. If a Ring-3 driver is parked on `notify_ep` (via `OpSelector::EndpointRecv` or `OpSelector::EndpointWait` or stackless `QuiescentAwait`), transition the driver to `Runnable` on its target `PerCpu.local_runq` (sending `IPI_RESCHEDULE` if on a remote idle core).
+     4. If a Ring-3 driver is parked watching `notify_ep` via `OpSelector::EndpointWait` (`ParkedWaitSet`) or stackless `OpSelector::PollPark` (`QuiescentAwait`), atomically drain `notify_ep.irq_pending_bits` (`swap(0, Ordering::AcqRel)`) into that wakeup delivery and transition the driver to `Runnable` on its target `PerCpu.local_runq` (sending `IPI_RESCHEDULE` if on a remote idle core). (`ParkedRecv` waiters await an `IpcMessage` payload and are never woken by `irq_pending_bits`; `QA-027 §2`.)
      5. Issue `LAPIC EOI`.
-4. **Driver Wakeup & `EndpointWait` Consumption:**
-   - When the driver calls `OpSelector::EndpointWait(wait_slot_mask, timeout_tsc)` (or `EndpointRecv` on `irq_ep_slot`), Ring 0 atomically `swap(0, Acquire)`s `notify_ep.irq_pending_bits` and returns the drained 64-bit `irq_bits` alongside `ready_slot_mask`, eliminating race conditions between checking `VirtqUsed` and sleeping!
+4. **Driver Wakeup & Two-Pass `EndpointWait` / `PollPark` Consumption (`QA-027 §2`):**
+   - If the driver was `Running`/`Runnable` when the ISR fired (no `ParkedWaitSet`/`QuiescentAwait` waiter woken), `notify_ep.irq_pending_bits` remains latched. When the driver subsequently calls `OpSelector::EndpointWait(wait_slot_mask, timeout_tsc)` or `OpSelector::PollPark`, Ring 0 first validates **all** bits of `wait_slot_mask` with zero side effects (and checks `deferred_suspend` in `PollPark` before draining), then in Pass 2 unconditionally `swap(0, Ordering::AcqRel)`s `notify_ep.irq_pending_bits` on every open watched endpoint (`ready |= 1 << s` iff `!ep.is_mailbox_empty() || irq_drained != 0`), returning immediate `ready_slot_mask` readiness without parking and eliminating lost-wakeup and infinite-ready races across both MSI-X (`Edge`) and IOAPIC (`Level`).
 
 ---
 
@@ -376,7 +376,7 @@ Runtime driver invocations use `RAX = OpSelector::CapInvoke (0x02)`, `RDI = cap_
 | `0x1D` | 3 | `reserved: [u8; 3]` | Must be `[0; 3]` |
 
 #### `IoQueueSetupReq` (`32` bytes LE, naturally aligned `#[repr(C)]`) & `IoQueueSetupInfo` (`32` bytes LE)
-- **`IoQueueSetupReq`:** `requested_features: u64 (0x00)`, `pool_pages: u32 (0x08)`, `notify_ep_slot: u32 (0x0C)`, `queue_count: u16 (0x10)`, `flags: u16 (0x12, must be 0)`, `queue_sizes: [u16; 4] (0x14)`, `reserved: u32 (0x1C, must be 0)` (`size_of::<IoQueueSetupReq>() == 32` with zero implicit padding).
+- **`IoQueueSetupReq`:** `requested_features: u64 (0x00)`, `pool_pages: u32 (0x08)`, `notify_ep_slot: u32 (0x0C, u32::MAX = manual IO_BIND_IRQ, 0..64 = auto-bind irq_src_idx 0..queue_count to signal_bit 0..queue_count; QA-028 §4)`, `queue_count: u16 (0x10)`, `flags: u16 (0x12, must be 0)`, `queue_sizes: [u16; 4] (0x14)`, `reserved: u32 (0x1C, must be 0)` (`size_of::<IoQueueSetupReq>() == 32` with zero implicit padding).
 - **`IoQueueSetupInfo`:** `negotiated_features: u64 (0x00)`, `pool_user_va: u64 (0x08)`, `pool_byte_len: u32 (0x10)`, `pool_region_id: u32 (0x14)`, `actual_queue_sizes: [u16; 4] (0x18)`.
 
 #### `IoQueueChainWire` (`16 + 12 * seg_count` bytes LE) & `IoQueueCqe` (`16` bytes LE)
@@ -387,34 +387,34 @@ Runtime driver invocations use `RAX = OpSelector::CapInvoke (0x02)`, `RDI = cap_
 
 ## 7. Normative VirtIO 1.2 User-Space Driver Suite
 
-All VirtIO drivers share `crates/halos-virtio` (`#![no_std]`, `#![forbid(unsafe_code)]` protocol state machines; transport trait `VirtqueueTransport` implemented identically over IOMMU `DeviceIo` and mediated `IoQueue`) so **the exact same `services/virtio-*` ELF binaries run unmodified on bare-metal/QEMU VT-d/AMD-Vi (`DeviceIo`) and vIOMMU-less Firecracker (`IoQueue`)**, selected solely by which capability `Sentinel-Core` binds into `CapSlot(3)` at boot!
+All VirtIO drivers share `crates/halos-virtio` (`#![no_std]`, `#![forbid(unsafe_code)]` protocol state machines; transport trait `VirtqueueTransport` implemented identically over IOMMU `DeviceIo` and mediated `IoQueue`) and place 100% of driver/transport/IPC logic in `#![forbid(unsafe_code)]` `src/driver.rs` (`QA-029 §1`). Each driver ELF declares a unified dual-transport `.note.halos` `CSpaceLayout` (`CapSlot(0) = HeapGrant`, `CapSlot(1) = EndpointRecv`, `CapSlot(2) = EndpointSend`, `CapSlot(3) = optional DeviceIo(MMIO|DMA|IRQ)`, `CapSlot(4) = optional IoQueue`, `CapSlot(5) = mandatory self-owned irq_notify_ep`; `QA-029 §2`) so **the exact same `services/virtio-*` ELF binaries run unmodified on bare-metal/QEMU VT-d/AMD-Vi (`HardwareIommu` -> `CapSlot(3)`) and vIOMMU-less Firecracker (`ParavirtIoQueue` -> `CapSlot(4)`)** while `Sentinel-Core` enforces `HardwareIommu` strictly fail-closed under `require-iommu`!
 
 ### 7.1 `services/virtio-blk` (`PCI 0x1AF4:0x1042` / `0x1001`)
-- **Features:** `VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_RING_F_EVENT_IDX`.
+- **Features:** `VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM` (whenever offered by the device) `| VIRTIO_BLK_F_FLUSH | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_RING_F_EVENT_IDX`.
 - **Execution Loop:** Event-driven over `OpSelector::EndpointWait` waiting simultaneously on `client_req_ep` (`BLK_REQ_TAG = 0x7001`) and `irq_notify_ep` (`CAP_IRQ` MSI-X vector) — **zero busy-spin loops**.
-- **Pipelined Multi-Slot I/O:** Supports up to `MAX_BLK_INFLIGHT = 32` concurrent tagged `BlkReqHeader { req_id: u64, op: BlkOp, block_idx: u64 }` requests (`16` bytes LE header; `BlkOp::{Read = 1, Write = 2, Flush = 3, Capacity = 4}` — **`FaultTrigger = 0xFF` is permanently deleted**).
+- **Pipelined Multi-Slot I/O (`QA-027 §1a`):** Supports up to `MAX_BLK_INFLIGHT = 32` concurrent tagged `BlkReqHeader { req_id: u64, op: BlkOp, block_idx: u64 }` requests (`20` bytes LE header) paired with symmetric `20`-byte LE `BlkRespHeader { req_id: u64, status: u32, capacity_blocks: u64 }` responses for out-of-order completion correlation (`BlkOp::{Read = 1, Write = 2, Flush = 3, Capacity = 4}`; **`FaultTrigger = 0xFF` is compiled out of all default/production/release builds** and gated strictly behind `#[cfg(feature = "fault-injection")]` per `SENTINEL-SPEC-v0_6_0.md §6` and `QA-022 §5`).
 - **Directional DMA Hygiene:** Under `DeviceIo`, `VirtioBlkReqHdr` (16 B) and `Write` payload frames use `DmaPerm::DevRead`, while `Read` payload frames and 1-byte `status` regions use `DmaPerm::DevWrite`.
 
 ### 7.2 `services/virtio-console` (`PCI 0x1AF4:0x1043` / `0x1003`)
 - **Purpose:** High-bandwidth, zero-Ring-0-UART structured output & **primary binary `HTRACE02` streaming transport** (`HTRACE-SPEC-v0_6_0 §6`).
 - **Queues & Ports:** Initializes `receiveq0` / `transmitq0` (plus `control_rxq` / `control_txq` + `receiveq1` / `transmitq1` when `VIRTIO_CONSOLE_F_MULTIPORT` is negotiated, binding port name `"halos.htrace.v2"`).
-- **IPC Interface:** Accepts framed Tier-B `ConsoleWrite` chunks (`<= 61,440 B`) from authorized `trace-svc` and supervisor domains (verified via `EndpointRecv` `sender_domain`), transmitting non-blocking DMA chains with `CAP_IRQ` TX-completion reclamation. Never invokes `OpSelector::Trace` or kernel COM1 PIO.
+- **IPC Interface (`CONSOLE_REQ_TAG = 0x7201`, `CONSOLE_RESP_TAG = 0x7202`; `QA-029 §3`):** 20-byte LE `ConsoleReqHeader { req_id: u64, op: ConsoleOp /* QueryPorts=1, WritePort=2, WriteHtrace=3, ReadPort=4 */, port_id: u32, flags: u32 }` (+ Tier-B payload `<= 61,440 B`) and 20-byte LE `ConsoleRespHeader { req_id: u64, status: u32, port_id: u32, aux: u32 }`, transmitting non-blocking DMA chains with `CAP_IRQ` TX-completion reclamation. Never invokes `OpSelector::Trace` or kernel COM1 PIO.
 
 ### 7.3 `services/virtio-rng` (`PCI 0x1AF4:0x1044` / `0x1005`)
 - **Purpose:** Continuous host-backed CSPRNG entropy replenishment (`receiveq0`, `DmaPerm::DevWrite` `4 KiB` buffer).
-- **Protocol:** Fills a `4 KiB` domain-local BLAKE3 sponge pool via `CAP_IRQ` completions and serves `RngRequest::GetEntropy { byte_len: u16 /* <= 256 */ }` over authenticated Tier-A IPC with automatic per-caller key derivation (`halos_hash::derive_key`), ensuring zero cross-domain RNG state sharing.
+- **Protocol (`RNG_REQ_TAG = 0x7301`, `RNG_RESP_TAG = 0x7302`; `QA-029 §3`):** Fills a `4 KiB` domain-local BLAKE3 sponge pool via `CAP_IRQ` completions and serves 12-byte LE `RngReqHeader { req_id: u64, op: RngOp /* GetEntropy=1 */, byte_len: u16 /* 1..=256 */ }` -> 16-byte LE `RngRespHeader { req_id: u64, status: u32, byte_len: u32 }` + `byte_len` CSPRNG bytes over authenticated Tier-A IPC with automatic per-caller key derivation (`halos_hash::derive_key` keyed by `RecvMeta.sender_domain`), ensuring zero cross-domain RNG state sharing.
 
 ### 7.4 `services/virtio-net` (`PCI 0x1AF4:0x1041` / `0x1000`)
-- **Features:** `VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MRG_RXBUF | VIRTIO_RING_F_EVENT_IDX`.
-- **Directional SLPT Enforcement:** Allocates strictly disjoint `DmaPerm::DevWrite` RX ring buffers (`receiveq1`) and `DmaPerm::DevRead` TX ring buffers (`transmitq1`), proving hardware directional DMA isolation in CI qualification gates.
+- **Features:** `VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM` (when offered) `| VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS | VIRTIO_NET_F_MRG_RXBUF | VIRTIO_RING_F_EVENT_IDX`.
+- **Directional SLPT Enforcement & IPC (`NET_REQ_TAG = 0x7401`, `NET_RESP_TAG = 0x7402`; `QA-029 §3`):** Allocates strictly disjoint `DmaPerm::DevWrite` RX ring buffers (`receiveq0`) and `DmaPerm::DevRead` TX ring buffers (`transmitq0`), serving 16-byte LE `NetReqHeader { req_id: u64, op: NetOp /* QueryInfo=1, TxFrame=2, PollRx=3 */, flags: u32 }` (+ Ethernet frame `<= 1522 B`) and 24-byte LE `NetRespHeader { req_id: u64, status: u32, link_up: u8, has_mac: u8, mac: [u8; 6], frame_len: u32 }` (+ optional RX frame).
 
 ---
 
 ## 8. Verification & Qualification Exit Gates
 
-1. **Fail-Closed `require-iommu` & Adversarial Rogue-DMA Gate (`QEMU q35,iommu=on -device intel-iommu,intremap=on` + AMD-Vi):**
-   - Boot without IOMMU under `require-iommu`: `CapGrantSpec::MintDeviceIo { rights: IoClass::DMA, .. }` returns `SyscallStatus::PermissionDenied` (`100%` fail-closed).
-   - Boot with VT-d enabled: inject a rogue Ring-3 `virtio-blk` test binary that programs (a) kernel `.text` physical address, (b) another process's `HEAP` physical address, (c) an unmapped `IoVa` guard page, and (d) a `DmaPerm::DevRead` `IoVa` as a `BlkOp::Read` (`DevWrite`) target. Hardware VT-d blocks **100%** of illegal DMA transfers, raises `IOMMU_FAULT_VECTOR` (`fault:iommu_dma`), faults the rogue driver with `FaultKind::DmaViolation (7)` (`SENTINEL-SPEC-v0_6_0.md §5.6`), restarts under `epoch + 1`, and confirms zero target memory mutation and `leaked_frames == 0`.
+1. **Fail-Closed `require-iommu` & Adversarial Rogue-DMA Gate (`QEMU -machine q35,accel=kvm,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on` + `virtio-blk-pci,disable-legacy=on,iommu_platform=on` + AMD-Vi; `QA-028`):**
+   - Boot without IOMMU under `require-iommu` (`HALOS_IOMMU=off`): `CapGrantSpec::MintDeviceIo { rights: IoClass::DMA, .. }` returns `SyscallStatus::PermissionDenied` (`100%` fail-closed), while non-DMA `DeviceIo(MMIO|IRQ)` (`PCI_CMD_BUS_MASTER = 0`) and `MintIoQueue` remain operational (`QA-028 §1`).
+   - Boot with VT-d enabled: inject a rogue Ring-3 `virtio-blk` test binary that programs (a) kernel `.text` physical address, (b) another process's `HEAP` physical address, (c) an unmapped `IoVa` guard page, and (d) a `DmaPerm::DevRead` `IoVa` as a `BlkOp::Read` (`DevWrite`) target. Hardware VT-d blocks **100%** of illegal DMA transfers, raises `IOMMU_FAULT_VECTOR` (`fault:iommu_dma`), isolates the owning `(pid, epoch)` via the 3-way SMP `0x42` protocol (`QA-028 §3`, without disturbing any bystander process) with `FaultKind::DmaViolation (7)` (`SENTINEL-SPEC-v0_6_0.md §5.6`), restarts under `epoch + 1`, and confirms zero target memory mutation and `leaked_frames == 0`.
 2. **Firecracker (`--enable-pci`) & Cloud Hypervisor 64-Bit BAR + `IoQueue` Gate:**
    - Boot the identical signed `halos` PVH image on real **Firecracker** (`--enable-pci`, 64-bit BAR `>= 4 GiB`, no vIOMMU) using `CSpaceKind::IoQueue`, and on **Cloud Hypervisor** / **QEMU q35** (`virtio-iommu` / `intel-iommu`) using `CSpaceKind::DeviceIo`. Both pass full `virtio-blk` + `vfs-svc` + `virtio-console` `HTRACE02` smoke suites with zero code changes in driver binaries.
 3. **Zero-Spin `CAP_IRQ` & MSI-X Isolation Gate:**

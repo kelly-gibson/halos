@@ -30,7 +30,7 @@ fn layout_and_constants_match_spec() {
 
 #[test]
 fn provider_bitflags_and_probe_id_mapping() {
-    const ALL_INDIVIDUAL: [ProbeProvider; 7] = [
+    const ALL_INDIVIDUAL: [ProbeProvider; 8] = [
         ProbeProvider::SYSCALL,
         ProbeProvider::IPC,
         ProbeProvider::SCHED,
@@ -38,6 +38,7 @@ fn provider_bitflags_and_probe_id_mapping() {
         ProbeProvider::FAULT,
         ProbeProvider::LIFECYCLE,
         ProbeProvider::USDT,
+        ProbeProvider::IO,
     ];
     let mut combined = ProbeProvider::NONE;
     for p in ALL_INDIVIDUAL {
@@ -47,19 +48,36 @@ fn provider_bitflags_and_probe_id_mapping() {
         combined = combined.union(p);
     }
     assert_eq!(combined, ProbeProvider::ALL);
-    assert_eq!(ProbeProvider::from_bits(0x7F), Some(ProbeProvider::ALL));
-    assert_eq!(ProbeProvider::from_bits(0x80), None);
+    assert_eq!(ProbeProvider::IO.bits(), 1 << 7);
+    assert_eq!(ProbeProvider::IO.name(), "io");
+    assert_eq!(ProbeProvider::from_bits(0xFF), Some(ProbeProvider::ALL));
+    assert_eq!(ProbeProvider::from_bits(0x100), None);
     assert_eq!(ProbeProvider::from_bits(u32::MAX), None);
 
     assert_eq!(probe_id::provider_for(probe_id::SYSCALL_EXIT), ProbeProvider::SYSCALL);
     assert_eq!(probe_id::provider_for(probe_id::IPC_SEND), ProbeProvider::IPC);
+    assert_eq!(probe_id::provider_for(probe_id::IPC_WAIT), ProbeProvider::IPC);
     assert_eq!(probe_id::provider_for(probe_id::SCHED_SWITCH), ProbeProvider::SCHED);
+    assert_eq!(probe_id::provider_for(probe_id::SCHED_POLL_PARK), ProbeProvider::SCHED);
+    assert_eq!(probe_id::provider_for(probe_id::CAP_SLOT_MUTATE), ProbeProvider::CAP);
+    assert_eq!(probe_id::CAP_REBIND, probe_id::CAP_SLOT_MUTATE);
     assert_eq!(probe_id::provider_for(probe_id::CAP_DENY), ProbeProvider::CAP);
     assert_eq!(probe_id::provider_for(probe_id::FAULT_RING3), ProbeProvider::FAULT);
+    assert_eq!(probe_id::provider_for(probe_id::FAULT_IOMMU_DMA), ProbeProvider::FAULT);
     assert_eq!(probe_id::provider_for(probe_id::LIFECYCLE_CREATE), ProbeProvider::LIFECYCLE);
     assert_eq!(probe_id::provider_for(probe_id::USDT_USER), ProbeProvider::USDT);
+    assert_eq!(probe_id::provider_for(probe_id::IO_DMA_MAP), ProbeProvider::IO);
+    assert_eq!(probe_id::provider_for(probe_id::IO_DMA_UNMAP), ProbeProvider::IO);
+    assert_eq!(probe_id::provider_for(probe_id::IO_IRQ_DELIVER), ProbeProvider::IO);
     assert_eq!(probe_id::name(probe_id::SYSCALL_EXIT), "syscall:exit");
+    assert_eq!(probe_id::name(probe_id::IPC_WAIT), "ipc:wait");
+    assert_eq!(probe_id::name(probe_id::SCHED_POLL_PARK), "sched:poll_park");
+    assert_eq!(probe_id::name(probe_id::CAP_SLOT_MUTATE), "cap:slot_mutate");
+    assert_eq!(probe_id::name(probe_id::FAULT_IOMMU_DMA), "fault:iommu_dma");
     assert_eq!(probe_id::name(probe_id::USDT_USER), "usdt:user");
+    assert_eq!(probe_id::name(probe_id::IO_DMA_MAP), "io:dma_map");
+    assert_eq!(probe_id::name(probe_id::IO_DMA_UNMAP), "io:dma_unmap");
+    assert_eq!(probe_id::name(probe_id::IO_IRQ_DELIVER), "io:irq_deliver");
 }
 
 #[test]
@@ -84,9 +102,9 @@ fn probe_event_and_trace_status_wire_roundtrip() {
     assert_eq!(ProbeEvent::decode_bytes(&buf[..63]), None);
     assert_eq!(ProbeEvent::decode_bytes(&buf), Some(evt));
 
-    // Unknown provider bit in wire bytes is rejected.
+    // Unknown provider bit (0x0100) in wire bytes is rejected.
     let mut bad = buf;
-    bad[26] = 0x80;
+    bad[27] = 0x01;
     assert_eq!(ProbeEvent::decode_bytes(&bad), None);
 
     // Scope matching via unified TraceScope (including unscoped kernel events).

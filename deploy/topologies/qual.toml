@@ -46,6 +46,48 @@ max_processes = 2
 max_memory_frames = 2048
 
 [[domains]]
+id = 13
+name = "virtio-console"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = true
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 14
+name = "virtio-rng"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = true
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 1024
+
+[[domains]]
+id = 16
+name = "virtio-net"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = true
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
 id = 12
 name = "trace-svc"
 parent = 1
@@ -172,6 +214,74 @@ peer_domain = 10
 bulk_quota = 8
 
 [[endpoints]]
+id = 74
+owner_domain = 10
+peer_domain = 15
+bulk_quota = 32
+
+[[endpoints]]
+id = 75
+owner_domain = 15
+peer_domain = 10
+bulk_quota = 32
+
+[[endpoints]]
+id = 76
+owner_domain = 10
+bulk_quota = 4
+
+[[endpoints]]
+id = 100
+owner_domain = 13
+peer_domain = 15
+bulk_quota = 16
+
+[[endpoints]]
+id = 101
+owner_domain = 15
+peer_domain = 13
+bulk_quota = 4
+
+[[endpoints]]
+id = 102
+owner_domain = 13
+bulk_quota = 4
+
+[[endpoints]]
+id = 110
+owner_domain = 14
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 111
+owner_domain = 15
+peer_domain = 14
+bulk_quota = 4
+
+[[endpoints]]
+id = 112
+owner_domain = 14
+bulk_quota = 4
+
+[[endpoints]]
+id = 120
+owner_domain = 16
+peer_domain = 15
+bulk_quota = 8
+
+[[endpoints]]
+id = 121
+owner_domain = 15
+peer_domain = 16
+bulk_quota = 8
+
+[[endpoints]]
+id = 122
+owner_domain = 16
+bulk_quota = 4
+
+[[endpoints]]
 id = 80
 owner_domain = 12
 peer_domain = 15
@@ -291,7 +401,7 @@ owner_domain = 1
 peer_domain = 15
 bulk_quota = 4
 
-# ── Hardware PCIe Device Bindings (VirtIO 1.2 Block) ──
+# ── Hardware PCIe Device Bindings (VirtIO 1.2: Block, Console, RNG, Net) ──
 
 [[device_bindings]]
 name = "virtio-blk-dev"
@@ -301,6 +411,36 @@ class_code_mask = 0
 instance_ordinal = 0
 isolation = "HardwareIommu"
 iommu_domain = 10
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-console-dev"
+vendor_id = 0x1AF4
+device_id = 0x1043
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 13
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-rng-dev"
+vendor_id = 0x1AF4
+device_id = 0x1044
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 14
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-net-dev"
+vendor_id = 0x1AF4
+device_id = 0x1041
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 16
 io_rights = ["MMIO", "DMA", "IRQ"]
 
 # ── Services & Least-Privilege Initial CSpace Grants (QA-021 §3a & QA-022 §4) ──
@@ -341,7 +481,7 @@ slots = [
     { slot = 4, kind = "ImageRead", module = "policy_v2.unit" },
 ]
 
-# Wave 1: IOMMU-isolated VirtIO 1.2 block driver
+# Wave 1: IOMMU-isolated VirtIO 1.2 block driver (primary VFS + direct qual pipelining)
 [[services]]
 name = "virtio-blk"
 elf = "virtio-blk.elf"
@@ -350,13 +490,73 @@ entry_endpoint = 72
 boot_wave = 1
 priority = 20
 arena_bytes = 262144
-stack_bytes = 65536
+stack_bytes = 262144
 max_regions = 16
 poll_quota_tsc = 0
 slots = [
     { slot = 1, kind = "EndpointRecv", endpoint = 72 },
     { slot = 2, kind = "EndpointSend", endpoint = 73 },
     { slot = 3, kind = "DeviceBinding", binding = "virtio-blk-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 76 },
+    { slot = 6, kind = "EndpointRecv", endpoint = 74 },
+    { slot = 7, kind = "EndpointSend", endpoint = 75 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 multiport console driver (`halos.htrace.v2`)
+[[services]]
+name = "virtio-console"
+elf = "virtio-console.elf"
+domain = 13
+entry_endpoint = 100
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 100 },
+    { slot = 2, kind = "EndpointSend", endpoint = 101 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-console-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 102 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 CSPRNG entropy driver (DevWrite-only DMA)
+[[services]]
+name = "virtio-rng"
+elf = "virtio-rng.elf"
+domain = 14
+entry_endpoint = 110
+boot_wave = 1
+priority = 20
+arena_bytes = 131072
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 110 },
+    { slot = 2, kind = "EndpointSend", endpoint = 111 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-rng-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 112 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 network driver
+[[services]]
+name = "virtio-net"
+elf = "virtio-net.elf"
+domain = 16
+entry_endpoint = 120
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 120 },
+    { slot = 2, kind = "EndpointSend", endpoint = 121 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-net-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 122 },
 ]
 
 # Wave 1: Capability-scoped HTrace aggregation & probe service
@@ -556,6 +756,14 @@ slots = [
     { slot = 19, kind = "EndpointRecv", endpoint = 55 },
     { slot = 20, kind = "EndpointSend", endpoint = 56 },
     { slot = 21, kind = "EndpointRecv", endpoint = 57 },
+    { slot = 22, kind = "EndpointSend", endpoint = 74 },
+    { slot = 23, kind = "EndpointRecv", endpoint = 75 },
+    { slot = 24, kind = "EndpointSend", endpoint = 100 },
+    { slot = 25, kind = "EndpointRecv", endpoint = 101 },
+    { slot = 26, kind = "EndpointSend", endpoint = 110 },
+    { slot = 27, kind = "EndpointRecv", endpoint = 111 },
+    { slot = 28, kind = "EndpointSend", endpoint = 120 },
+    { slot = 29, kind = "EndpointRecv", endpoint = 121 },
 ]
 
 # ── Supervision Groups (`policy/default_policy.rn`: 1=one_for_one, 2=one_for_all, 3=rest_for_one) ──

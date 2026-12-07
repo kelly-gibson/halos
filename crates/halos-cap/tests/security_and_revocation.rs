@@ -29,11 +29,23 @@ struct AuditReclaimer {
 }
 
 impl CapReclaimer for AuditReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
         self.device_io += 1;
     }
 
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
         self.io_queue += 1;
     }
 
@@ -179,11 +191,11 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
             rights: CapClass::SANDBOX,
         },
         KernelCap::DeviceIo {
-            grant: OwnedDeviceGrant::new(bdf(3), dom_id(2)),
+            grant: OwnedDeviceGrant::mint(bdf(3), dom_id(2), Epoch::INITIAL),
             rights: IoClass::MMIO,
         },
         KernelCap::IoQueue {
-            grant: OwnedIoQueueGrant::new(bdf(4), 0, 128),
+            grant: OwnedIoQueueGrant::mint(bdf(4), 0, 128, Epoch::INITIAL),
         },
         KernelCap::Trace {
             session: OwnedTraceSession::new_domain(
@@ -234,11 +246,11 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
     // cleanly disarming any armed linear grant.
     let malformed_caps = [
         KernelCap::DeviceIo {
-            grant: OwnedDeviceGrant::new(bdf(6), dom_id(2)),
+            grant: OwnedDeviceGrant::mint(bdf(6), dom_id(2), Epoch::INITIAL),
             rights: IoClass::NONE,
         },
         KernelCap::DeviceIo {
-            grant: OwnedDeviceGrant::new(bdf(7), dom_id(2)),
+            grant: OwnedDeviceGrant::mint(bdf(7), dom_id(2), Epoch::INITIAL),
             rights: IoClass(0x80),
         },
         KernelCap::Authority {
@@ -350,7 +362,7 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
             CSpaceSlotEntry::new(
                 root,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(bdf(5), dom_id(1)),
+                    grant: OwnedDeviceGrant::mint(bdf(5), dom_id(1), Epoch::INITIAL),
                     rights: IoClass::ALL,
                 },
             ),
@@ -446,7 +458,7 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
         CSpaceSlotEntry::new(
             root,
             KernelCap::DeviceIo {
-                grant: OwnedDeviceGrant::new(bdf(1), dom_id(1)),
+                grant: OwnedDeviceGrant::mint(bdf(1), dom_id(1), Epoch::INITIAL),
                 rights: IoClass::MMIO,
             },
         ),
@@ -709,7 +721,7 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
             CSpaceSlotEntry::new(
                 root,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(bdf(9), dom_id(1)),
+                    grant: OwnedDeviceGrant::mint(bdf(9), dom_id(1), Epoch::INITIAL),
                     rights: IoClass::ALL,
                 },
             ),
@@ -1094,7 +1106,7 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         CSpaceSlotEntry::new(
             root,
             KernelCap::DeviceIo {
-                grant: OwnedDeviceGrant::new(bdf(2), dom_id(1)),
+                grant: OwnedDeviceGrant::mint(bdf(2), dom_id(1), Epoch::INITIAL),
                 rights: IoClass::ALL,
             },
         ),
@@ -1108,7 +1120,7 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         CSpaceSlotEntry::new(
             root,
             KernelCap::IoQueue {
-                grant: OwnedIoQueueGrant::new(bdf(2), 0, 64),
+                grant: OwnedIoQueueGrant::mint(bdf(2), 0, 64, Epoch::INITIAL),
             },
         ),
         &mut rec,
@@ -1850,13 +1862,13 @@ fn root_core_domain_epoch_matches_fresh_domain_table_create_root() {
 #[test]
 #[should_panic(expected = "OwnedDeviceGrant")]
 fn armed_device_grant_drop_without_reclaimer_panics_even_in_release() {
-    let _leaked = OwnedDeviceGrant::new(bdf(3), dom_id(1));
+    let _leaked = OwnedDeviceGrant::mint(bdf(3), dom_id(1), Epoch::INITIAL);
 }
 
 #[test]
 #[should_panic(expected = "OwnedIoQueueGrant")]
 fn armed_io_queue_grant_drop_without_reclaimer_panics_even_in_release() {
-    let _leaked = OwnedIoQueueGrant::new(bdf(4), 0, 128);
+    let _leaked = OwnedIoQueueGrant::mint(bdf(4), 0, 128, Epoch::INITIAL);
 }
 
 #[test]

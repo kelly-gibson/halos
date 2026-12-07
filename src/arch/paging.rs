@@ -83,8 +83,11 @@ static BOOT_CR3_PHYS: AtomicU64 = AtomicU64::new(0);
 static MASTER_CR3_ONCE: OnceInit<u64> = OnceInit::new();
 static DIRECT_MAP_LIMIT_BYTES: AtomicU64 = AtomicU64::new(BOOT_DIRECT_MAP_LIMIT);
 static MAX_USABLE_RAM_PHYS: AtomicU64 = AtomicU64::new(0);
+static MAX_PHYS_ADDR_ONCE: OnceInit<u64> = OnceInit::new();
+static CACHE_FLUSH_INFO_ONCE: OnceInit<(bool, usize)> = OnceInit::new();
 
-const MAX_MMIO_CACHED: usize = 32;
+const MAX_MMIO_CACHED: usize = 512;
+const MAX_MMIO_RANGES_CACHED: usize = 64;
 /// Maximum 4 KiB pages addressable within a single 512 GiB PML4 slot (`1 << 27`).
 const MAX_SINGLE_PML4_WINDOW_PAGES: u64 = 1u64 << 27;
 
@@ -92,6 +95,9 @@ struct KernelVmState {
     mmio_next_page: u64,
     mmio_cache: [(u64, u64); MAX_MMIO_CACHED],
     mmio_cache_len: usize,
+    mmio_range_cache: [(u64, u64, u64); MAX_MMIO_RANGES_CACHED],
+    mmio_range_cache_len: usize,
+    ecam_probe_va: u64,
     kstack_next_page: u64,
 }
 
@@ -99,6 +105,9 @@ static KERNEL_VM: IrqSpinLock<KernelVmState> = IrqSpinLock::new(KernelVmState {
     mmio_next_page: 0,
     mmio_cache: [(0, 0); MAX_MMIO_CACHED],
     mmio_cache_len: 0,
+    mmio_range_cache: [(0, 0, 0); MAX_MMIO_RANGES_CACHED],
+    mmio_range_cache_len: 0,
+    ecam_probe_va: 0,
     kstack_next_page: 0,
 });
 
@@ -142,6 +151,133 @@ pub fn direct_map_limit() -> u64 {
 #[inline]
 pub fn max_usable_ram_phys() -> u64 {
     MAX_USABLE_RAM_PHYS.load(Ordering::Acquire)
+}
+
+/// Architectural maximum physical address (`1u64 << cpuid_maxphyaddr()`, fallback
+/// `39` bits = `512 GiB` when CPUID leaf `0x8000_0008` is absent; `IOMMU-IO-SPEC §2.2`).
+#[inline]
+pub fn max_phys_addr() -> u64 {
+    *MAX_PHYS_ADDR_ONCE.init(|| {
+        let max_ext_leaf: u32;
+        unsafe {
+            asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 0x8000_0000u32 => max_ext_leaf,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem, preserves_flags),
+            );
+        }
+        let bits = if max_ext_leaf >= 0x8000_0008 {
+            let eax: u32;
+            unsafe {
+                asm!(
+                    "push rbx",
+                    "cpuid",
+                    "pop rbx",
+                    inout("eax") 0x8000_0008u32 => eax,
+                    out("ecx") _,
+                    out("edx") _,
+                    options(nomem, preserves_flags),
+                );
+            }
+            let raw = eax & 0xFF;
+            if (32..=52).contains(&raw) { raw } else { 39 }
+        } else {
+            39
+        };
+        1u64 << bits
+    })
+}
+
+/// Detect `(has_clflushopt, cache_line_bytes)` via CPUID (`0x01` & `0x07`) once.
+fn cache_flush_info() -> (bool, usize) {
+    *CACHE_FLUSH_INFO_ONCE.init(|| {
+        let (max_basic, ebx1, edx1): (u32, u32, u32);
+        unsafe {
+            asm!(
+                "push rbx",
+                "cpuid",
+                "pop rbx",
+                inout("eax") 0u32 => max_basic,
+                out("ecx") _,
+                out("edx") _,
+                options(nomem, preserves_flags),
+            );
+            asm!(
+                "push rbx",
+                "cpuid",
+                "mov {out_ebx:e}, ebx",
+                "pop rbx",
+                inout("eax") 1u32 => _,
+                out("ecx") _,
+                out("edx") edx1,
+                out_ebx = out(reg) ebx1,
+                options(nomem, preserves_flags),
+            );
+        }
+        let has_clfsh = (edx1 & (1 << 19)) != 0;
+        let line_size = if has_clfsh {
+            let raw = (((ebx1 >> 8) & 0xFF) as usize) * 8;
+            if raw.is_power_of_two() && (16..=256).contains(&raw) {
+                raw
+            } else {
+                64
+            }
+        } else {
+            64
+        };
+        let has_clflushopt = if max_basic >= 7 {
+            let ebx7: u32;
+            unsafe {
+                asm!(
+                    "push rbx",
+                    "cpuid",
+                    "mov {out_ebx:e}, ebx",
+                    "pop rbx",
+                    inout("eax") 7u32 => _,
+                    inout("ecx") 0u32 => _,
+                    out("edx") _,
+                    out_ebx = out(reg) ebx7,
+                    options(nomem, preserves_flags),
+                );
+            }
+            (ebx7 & (1 << 23)) != 0
+        } else {
+            false
+        };
+        (has_clflushopt, line_size)
+    })
+}
+
+/// Flush CPU data-cache lines covering `[va, va + len)` and issue `sfence`
+/// (`IOMMU-IO-SPEC §3.2`: mandatory before VT-d Context/IOTLB/IEC Queued
+/// Invalidation whenever `ECAP_REG.C == 0` non-coherent hardware walk).
+#[inline]
+pub fn clflush_range(va: u64, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let (has_clflushopt, line_size) = cache_flush_info();
+    let mask = (line_size as u64) - 1;
+    let mut cur = va & !mask;
+    let end = va.saturating_add(len as u64);
+    unsafe {
+        if has_clflushopt {
+            while cur < end {
+                asm!("clflushopt [{}]", in(reg) cur, options(nostack, preserves_flags));
+                cur = cur.saturating_add(line_size as u64);
+            }
+        } else {
+            while cur < end {
+                asm!("clflush [{}]", in(reg) cur, options(nostack, preserves_flags));
+                cur = cur.saturating_add(line_size as u64);
+            }
+        }
+        asm!("sfence", options(nostack, preserves_flags));
+    }
 }
 
 /// Translate a physical address covered by the direct-map into its higher-half virtual address.
@@ -913,10 +1049,6 @@ pub fn map_mmio_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64
         }
     }
 
-    assert!(
-        vm.mmio_cache_len < MAX_MMIO_CACHED,
-        "MMIO mapping cache exhausted"
-    );
     let next_page = vm
         .mmio_next_page
         .checked_add(1)
@@ -942,9 +1074,171 @@ pub fn map_mmio_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64
     map_kernel_4k_page(master_pml4, phys_alloc, va, phys_base, mmio_flags);
     tlb::flush(X86VirtAddr::new(va));
 
-    let idx = vm.mmio_cache_len;
-    vm.mmio_cache[idx] = (phys_base, va);
-    vm.mmio_cache_len += 1;
+    if vm.mmio_cache_len < MAX_MMIO_CACHED {
+        let idx = vm.mmio_cache_len;
+        vm.mmio_cache[idx] = (phys_base, va);
+        vm.mmio_cache_len += 1;
+    }
+    va
+}
+
+/// Map a contiguous physical MMIO span `[phys_base, phys_base + align_up(byte_len, 4096))`
+/// into contiguous supervisor virtual pages in [`MMIO_WINDOW_BASE`] (`UC + RW + NX`).
+///
+/// Idempotent for identical `(phys_base, page_count)` calls.
+pub fn map_mmio_range(
+    phys_alloc: &'static FrameAllocator,
+    phys_base: u64,
+    byte_len: usize,
+) -> u64 {
+    assert!(byte_len > 0, "map_mmio_range requires byte_len > 0");
+    let page = FRAME_SIZE as u64;
+    assert!(
+        phys_base.is_multiple_of(page),
+        "MMIO range physical base {:#x} must be 4 KiB aligned",
+        phys_base
+    );
+    let page_count = (byte_len as u64).div_ceil(page);
+    if page_count == 1 {
+        return map_mmio_page(phys_alloc, phys_base);
+    }
+
+    let master_pml4 = boot_cr3_phys();
+    assert!(
+        master_pml4 != 0,
+        "master kernel PML4 must be finalized before map_mmio_range"
+    );
+
+    let mut vm = KERNEL_VM.lock();
+    for &(c_phys, c_pages, c_va) in &vm.mmio_range_cache[..vm.mmio_range_cache_len] {
+        if c_phys == phys_base && c_pages == page_count {
+            return c_va;
+        }
+    }
+
+    let next_page = vm
+        .mmio_next_page
+        .checked_add(page_count)
+        .expect("MMIO range page count overflow");
+    assert!(
+        next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
+        "MMIO window exceeded single PML4 slot"
+    );
+    let base_offset = vm
+        .mmio_next_page
+        .checked_mul(page)
+        .expect("MMIO window byte offset overflow");
+    let base_va = MMIO_WINDOW_BASE
+        .checked_add(base_offset)
+        .expect("MMIO window virtual address overflow");
+    vm.mmio_next_page = next_page;
+
+    let mmio_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH;
+    for i in 0..page_count {
+        let va = base_va + i * page;
+        let pa = phys_base + i * page;
+        map_kernel_4k_page(master_pml4, phys_alloc, va, pa, mmio_flags);
+        tlb::flush(X86VirtAddr::new(va));
+    }
+
+    if vm.mmio_range_cache_len < MAX_MMIO_RANGES_CACHED {
+        let idx = vm.mmio_range_cache_len;
+        vm.mmio_range_cache[idx] = (phys_base, page_count, base_va);
+        vm.mmio_range_cache_len += 1;
+    }
+    base_va
+}
+
+/// Map or direct-resolve an arbitrary physical address span `[phys, phys + byte_len)`
+/// below [`max_phys_addr()`] (lifting the 4 GiB direct-map ceiling for 64-bit ACPI
+/// tables and high MMIO structures; `IOMMU-IO-SPEC §2.2`).
+pub fn map_phys_window(
+    phys_alloc: &'static FrameAllocator,
+    phys: u64,
+    byte_len: usize,
+) -> Option<u64> {
+    if byte_len == 0 {
+        return None;
+    }
+    let end = phys.checked_add(byte_len as u64)?;
+    if end > max_phys_addr() {
+        return None;
+    }
+    if end <= direct_map_limit() {
+        return Some(phys_to_virt(phys));
+    }
+    let page = FRAME_SIZE as u64;
+    let aligned_base = align_down_u64(phys, page);
+    let page_off = phys - aligned_base;
+    let aligned_end = align_up_u64(end, page);
+    let span = usize::try_from(aligned_end.checked_sub(aligned_base)?).ok()?;
+    let va_base = map_mmio_range(phys_alloc, aligned_base, span);
+    Some(va_base + page_off)
+}
+
+/// Repoint the single dedicated boot-time PCIe ECAM probe page in [`MMIO_WINDOW_BASE`]
+/// to `phys_base` (4 KiB aligned), flushing the local TLB entry via `INVLPG`.
+///
+/// Allows multi-bus PCIe ECAM probing across 0..=255 without permanently consuming
+/// thousands of MMIO page-table entries (`IOMMU-IO-SPEC §2.3`). Caller MUST hold
+/// `PCI_CFG_LOCK` (boot-time serialized access).
+pub fn remap_ecam_probe_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64 {
+    let page = FRAME_SIZE as u64;
+    assert!(
+        phys_base.is_multiple_of(page),
+        "ECAM probe physical base {:#x} must be 4 KiB aligned",
+        phys_base
+    );
+    let master_pml4 = boot_cr3_phys();
+    assert!(
+        master_pml4 != 0,
+        "master kernel PML4 must be finalized before remap_ecam_probe_page"
+    );
+
+    let mut vm = KERNEL_VM.lock();
+    let va = if vm.ecam_probe_va != 0 {
+        vm.ecam_probe_va
+    } else {
+        let next_page = vm
+            .mmio_next_page
+            .checked_add(1)
+            .expect("MMIO window page count overflow");
+        assert!(
+            next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
+            "MMIO window exceeded single PML4 slot"
+        );
+        let offset = vm
+            .mmio_next_page
+            .checked_mul(page)
+            .expect("MMIO window byte offset overflow");
+        let new_va = MMIO_WINDOW_BASE
+            .checked_add(offset)
+            .expect("MMIO window virtual address overflow");
+        vm.mmio_next_page = next_page;
+        vm.ecam_probe_va = new_va;
+        new_va
+    };
+
+    let p4 = ((va >> 39) & 0x1FF) as usize;
+    let p3 = ((va >> 30) & 0x1FF) as usize;
+    let p2 = ((va >> 21) & 0x1FF) as usize;
+    let p1 = ((va >> 12) & 0x1FF) as usize;
+    let pdpt_phys = kernel_get_or_create_table(phys_alloc, master_pml4, p4);
+    let pd_phys = kernel_get_or_create_table(phys_alloc, pdpt_phys, p3);
+    let pt_phys = kernel_get_or_create_table(phys_alloc, pd_phys, p2);
+    let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+    let mmio_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH;
+    pt[p1].set_addr(PhysAddr::new(phys_base), mmio_flags);
+    fence(Ordering::Release);
+    tlb::flush(X86VirtAddr::new(va));
     va
 }
 

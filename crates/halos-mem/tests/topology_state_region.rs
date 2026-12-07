@@ -33,6 +33,7 @@ impl CapReclaimer for NoopReclaimer {
         &mut self,
         _bdf: halos_abi::PciBdf,
         _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
         _rights: halos_abi::IoClass,
     ) {
     }
@@ -41,6 +42,7 @@ impl CapReclaimer for NoopReclaimer {
         _bdf: halos_abi::PciBdf,
         _queue_index: u16,
         _max_descriptors: u16,
+        _grant_epoch: Epoch,
     ) {
     }
     fn reclaim_trace_session(

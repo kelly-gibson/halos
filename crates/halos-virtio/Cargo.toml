@@ -1,0 +1,13 @@
+[package]
+name = "halos-virtio"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-dep, #![no_std], #![forbid(unsafe_code)] unified VirtIO 1.2 split-virtqueue transport (DeviceIo + IoQueue) and blk/console/rng/net driver suite for HALOS v0.6.0"
+
+[features]
+default = []
+rt = ["dep:halos-rt", "halos-rt/user-syscall"]
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-rt = { path = "../halos-rt", default-features = false, optional = true }

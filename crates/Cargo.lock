@@ -115,3 +115,11 @@ dependencies = [
  "halos-abi",
  "halos-hash",
 ]
+
+[[package]]
+name = "halos-virtio"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-rt",
+]

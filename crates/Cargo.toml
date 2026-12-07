@@ -16,4 +16,5 @@ members = [
     "halos-rune-vm",
     "halos-rune-host",
     "halos-trace",
+    "halos-virtio",
 ]

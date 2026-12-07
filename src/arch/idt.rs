@@ -10,7 +10,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
-use halos_abi::{FaultKind, FaultNotification};
+use halos_abi::{FaultKind, FaultNotification, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN};
 use lazy_static::lazy_static;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr2;
@@ -21,6 +21,7 @@ use crate::arch::context::{
     FORBIDDEN_USER_RFLAGS_MASK, TRAP_VECTOR_SYSCALL, TrapFrame, USER_PREEMPT_RFLAGS,
 };
 use crate::arch::gdt::DOUBLE_FAULT_IST_INDEX;
+use crate::arch::iommu;
 use crate::arch::percpu;
 use crate::arch::tlb;
 use crate::serial::serial_panic_write;
@@ -120,6 +121,11 @@ pub extern "C" fn halos_trap_entry(tf: &mut TrapFrame) {
         }
         v if v == apic::IPI_WORK_WAKE_VECTOR as u64 => {
             apic::eoi();
+            // QA-028 §3 Case B: asynchronous DMA fault isolation preempts even
+            // `StacklessPolling` safely (`handle_ring3_fault_common` ungrafts CorePollStack).
+            if tf.is_from_ring3() && cpu.async_fault_pending.load(Ordering::Acquire) {
+                crate::kernel::scheduler::handle_pending_async_fault_trap(cpu, tf);
+            }
             // If a Ring-3 process was interrupted and another core requested eviction
             // (`pending_teardown` or scheduler stop), preempt immediately (`QA-017` rule 2),
             // EXCEPT while executing a non-preemptible `StacklessPolling` poll (`QA-020` rule 3)!
@@ -130,9 +136,18 @@ pub extern "C" fn halos_trap_entry(tf: &mut TrapFrame) {
                 crate::kernel::scheduler::handle_preempt_trap(cpu, tf);
             }
         }
+        v if v == iommu::IOMMU_FAULT_VECTOR as u64 => {
+            crate::kernel::scheduler::handle_iommu_fault_trap(cpu, tf);
+        }
+        v if (IO_IRQ_VECTOR_MIN as u64..=IO_IRQ_VECTOR_MAX as u64).contains(&v) => {
+            crate::kernel::irq::handle_device_irq_vector(v as u8);
+        }
         v if v == apic::TIMER_IRQ_VECTOR as u64 => {
             apic::eoi();
             if tf.is_from_ring3() {
+                if cpu.async_fault_pending.load(Ordering::Acquire) {
+                    crate::kernel::scheduler::handle_pending_async_fault_trap(cpu, tf);
+                }
                 if cpu.is_in_stackless_poll() {
                     // Authoritative xAPIC one-shot PollTimeout watchdog (`QA-020` rule 1).
                     let remaining = apic::timer_current_count();
@@ -232,6 +247,8 @@ unsafe extern "C" {
     fn _halos_isr_0x20();
     fn _halos_isr_0x40();
     fn _halos_isr_0x41();
+    fn _halos_isr_0x42();
+    static _halos_irq_stub_table: [u64; 144];
     fn _halos_spurious_irq_entry();
 }
 
@@ -308,6 +325,11 @@ lazy_static! {
             idt[apic::TIMER_IRQ_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x20));
             idt[apic::IPI_TLB_SHOOTDOWN_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x40));
             idt[apic::IPI_WORK_WAKE_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x41));
+            idt[iommu::IOMMU_FAULT_VECTOR].set_handler_addr(fn_addr(_halos_isr_0x42));
+            for (i, &stub_addr) in _halos_irq_stub_table.iter().enumerate() {
+                let vec = IO_IRQ_VECTOR_MIN + (i as u8);
+                idt[vec].set_handler_addr(VirtAddr::new(stub_addr));
+            }
             idt[apic::SPURIOUS_IRQ_VECTOR].set_handler_addr(fn_addr(_halos_spurious_irq_entry));
             idt[apic::LEGACY_PIC1_SPURIOUS_VECTOR]
                 .set_handler_addr(fn_addr(_halos_spurious_irq_entry));
@@ -379,6 +401,24 @@ HALOS_ISR_NOERR 31,   _halos_isr_31
 HALOS_ISR_NOERR 0x20, _halos_isr_0x20
 HALOS_ISR_NOERR 0x40, _halos_isr_0x40
 HALOS_ISR_NOERR 0x41, _halos_isr_0x41
+HALOS_ISR_NOERR 0x42, _halos_isr_0x42
+
+.irp hi, 5,6,7,8,9,a,b,c,d
+  .irp lo, 0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f
+    HALOS_ISR_NOERR 0x\hi\lo, _halos_isr_0x\hi\lo
+  .endr
+.endr
+
+.section .rodata
+.global _halos_irq_stub_table
+.balign 8
+_halos_irq_stub_table:
+.irp hi, 5,6,7,8,9,a,b,c,d
+  .irp lo, 0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f
+    .quad _halos_isr_0x\hi\lo
+  .endr
+.endr
+.section .text
 
 /*
  * _halos_idt_common:

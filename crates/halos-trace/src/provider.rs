@@ -1,5 +1,5 @@
 //! Static SDT/USDT probe providers (`ProbeProvider`) and stable numeric
-//! probe identifiers (`probe_id`) for HALOS HTrace (`HTRACE-SPEC v0.5.0`).
+//! probe identifiers (`probe_id`) for HALOS HTrace (`HTRACE-SPEC-v0_6_0.md §2`).
 //!
 //! Hardware W^X is strictly preserved: probe sites are compiled statically into
 //! `.text` and gated by a relaxed atomic load against the active
@@ -27,8 +27,10 @@ impl ProbeProvider {
     pub const LIFECYCLE: Self = Self(1 << 5);
     /// User-space statically defined tracepoints emitted via `OpSelector::Trace` (`0x0700..`).
     pub const USDT: Self = Self(1 << 6);
-    /// All 7 defined HTrace probe providers (`0x7F`).
-    pub const ALL: Self = Self(0x7F);
+    /// Hardware IOMMU SLPT map/unmap, `IoQueue` submit, and MSI-X/IOAPIC `CAP_IRQ` probes (`0x0800..`).
+    pub const IO: Self = Self(1 << 7);
+    /// All 8 defined HTrace probe providers (`0xFF`).
+    pub const ALL: Self = Self(0xFF);
 
     /// Returns the raw underlying `u32` bitmask.
     #[inline]
@@ -105,6 +107,7 @@ impl ProbeProvider {
             Self::FAULT => "fault",
             Self::LIFECYCLE => "lifecycle",
             Self::USDT => "usdt",
+            Self::IO => "io",
             Self::NONE => "none",
             Self::ALL => "all",
             _ => "multi",
@@ -129,18 +132,24 @@ pub mod probe_id {
     pub const IPC_RECV: u16 = 0x0201;
     /// Endpoint blocking park probe (`arg0 = slot, arg1 = user_buf_cap`).
     pub const IPC_PARK: u16 = 0x0202;
+    /// Endpoint multi-slot wait probe (`arg0 = wait_slot_mask, arg1 = ready_slot_mask, arg2 = timeout_tsc, arg3 = status`).
+    pub const IPC_WAIT: u16 = 0x0203;
 
     // ── SCHED provider (0x0300..) ──
     /// Scheduler dispatch / context switch (`arg0 = epoch, arg1 = is_stackless`).
     pub const SCHED_SWITCH: u16 = 0x0300;
     /// Cooperative process yield (`arg0 = epoch`).
     pub const SCHED_YIELD: u16 = 0x0301;
+    /// Stackless `PollPark` quiescent suspension (`arg0 = epoch, arg1 = next_state, arg2 = wait_slot_mask`).
+    pub const SCHED_POLL_PARK: u16 = 0x0302;
 
     // ── CAP provider (0x0400..) ──
     /// Capability minted (`arg0 = cap_invoke_sub_sel, arg1 = target_pid, arg2 = target_epoch, arg3 = subject_or_slot`).
     pub const CAP_MINT: u16 = 0x0400;
-    /// Process CSpace rebound (`arg0 = target_pid, arg1 = target_epoch, arg2 = rebound_count`).
-    pub const CAP_REBIND: u16 = 0x0401;
+    /// Process CSpace atomic slot mutation (`arg0 = target_pid, arg1 = target_epoch, arg2 = mutated_count`).
+    pub const CAP_SLOT_MUTATE: u16 = 0x0401;
+    /// Transitional alias for [`CAP_SLOT_MUTATE`] (`QA-027 §4`).
+    pub const CAP_REBIND: u16 = CAP_SLOT_MUTATE;
     /// Capability validation/scope/rights denial (`arg0 = slot_raw, arg1 = syscall_status, arg2 = op_or_sub_sel`).
     pub const CAP_DENY: u16 = 0x0402;
 
@@ -149,6 +158,8 @@ pub mod probe_id {
     pub const FAULT_RING3: u16 = 0x0500;
     /// Kernel Sentinel-Core recovery event (`arg0 = faulted_epoch, arg1 = new_epoch, arg2 = success_flag`).
     pub const FAULT_CORE_RECOVERY: u16 = 0x0501;
+    /// Hardware IOMMU DMA/MSI fault (`arg0 = pci_bdf_u32, arg1 = fault_iova, arg2 = is_write, arg3 = reason_code`).
+    pub const FAULT_IOMMU_DMA: u16 = 0x0502;
 
     // ── LIFECYCLE provider (0x0600..) ──
     /// Process shell reserved (`arg0 = epoch, arg1 = creator_pid`).
@@ -168,6 +179,14 @@ pub mod probe_id {
     /// Ring-3 USDT probe emitted via `OpSelector::Trace` (`flags = level, arg0 = event_id, arg1..arg3 = args[0..3]`).
     pub const USDT_USER: u16 = 0x0700;
 
+    // ── IO provider (0x0800..) ──
+    /// Hardware IOMMU SLPT DMA mapping (`arg0 = pci_bdf_u32, arg1 = iova, arg2 = byte_len, arg3 = dma_perm`).
+    pub const IO_DMA_MAP: u16 = 0x0800;
+    /// Hardware IOMMU SLPT DMA unmap (`arg0 = pci_bdf_u32, arg1 = iova, arg2 = byte_len, arg3 = 0`).
+    pub const IO_DMA_UNMAP: u16 = 0x0801;
+    /// Hardware `CAP_IRQ` interrupt delivery (`arg0 = pci_bdf_u32, arg1 = idt_vector, arg2 = signal_bit, arg3 = notify_ep_id`).
+    pub const IO_IRQ_DELIVER: u16 = 0x0802;
+
     /// Map a numeric `probe_id` back to its owning [`ProbeProvider`].
     #[inline]
     pub const fn provider_for(id: u16) -> ProbeProvider {
@@ -179,6 +198,7 @@ pub mod probe_id {
             0x05 => ProbeProvider::FAULT,
             0x06 => ProbeProvider::LIFECYCLE,
             0x07 => ProbeProvider::USDT,
+            0x08 => ProbeProvider::IO,
             _ => ProbeProvider::NONE,
         }
     }
@@ -192,13 +212,16 @@ pub mod probe_id {
             IPC_SEND => "ipc:send",
             IPC_RECV => "ipc:recv",
             IPC_PARK => "ipc:park",
+            IPC_WAIT => "ipc:wait",
             SCHED_SWITCH => "sched:switch",
             SCHED_YIELD => "sched:yield",
+            SCHED_POLL_PARK => "sched:poll_park",
             CAP_MINT => "cap:mint",
-            CAP_REBIND => "cap:rebind",
+            CAP_SLOT_MUTATE => "cap:slot_mutate",
             CAP_DENY => "cap:deny",
             FAULT_RING3 => "fault:ring3",
             FAULT_CORE_RECOVERY => "fault:core_recovery",
+            FAULT_IOMMU_DMA => "fault:iommu_dma",
             LIFECYCLE_CREATE => "lifecycle:create",
             LIFECYCLE_CONSTRUCT => "lifecycle:construct",
             LIFECYCLE_ACTIVATE => "lifecycle:activate",
@@ -206,6 +229,9 @@ pub mod probe_id {
             LIFECYCLE_DESTROY => "lifecycle:destroy",
             LIFECYCLE_CAPTURE => "lifecycle:capture",
             USDT_USER => "usdt:user",
+            IO_DMA_MAP => "io:dma_map",
+            IO_DMA_UNMAP => "io:dma_unmap",
+            IO_IRQ_DELIVER => "io:irq_deliver",
             _ => "unknown:probe",
         }
     }

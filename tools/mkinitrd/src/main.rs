@@ -609,7 +609,7 @@ mod tests {
             ],
         );
 
-        // 4. virtio-blk.elf
+        // 4. virtio-blk.elf (M5 dual-transport + CAP_IRQ + optional direct qual client slots)
         add_elf(
             "virtio-blk.elf",
             stackful_abi(RuntimeSubstrate::HalosNative),
@@ -620,11 +620,36 @@ mod tests {
                 CSpaceSlotSpec::new(
                     3,
                     ExpectedCapKind::DeviceIo,
-                    IoClass::MMIO.0 | IoClass::DMA.0,
-                    0,
+                    IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
+                    SLOT_FLAG_OPTIONAL,
                 ),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
+
+        // 4b–4d. virtio-console.elf, virtio-rng.elf, virtio-net.elf (M5 dual-transport + CAP_IRQ)
+        for v_elf in ["virtio-console.elf", "virtio-rng.elf", "virtio-net.elf"] {
+            add_elf(
+                v_elf,
+                stackful_abi(RuntimeSubstrate::HalosNative),
+                &[
+                    CSpaceSlotSpec::SELF_HEAP,
+                    CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(
+                        3,
+                        ExpectedCapKind::DeviceIo,
+                        IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
+                        SLOT_FLAG_OPTIONAL,
+                    ),
+                    CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
+                    CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
+                ],
+            );
+        }
 
         // 5. trace-svc.elf
         add_elf(
@@ -726,6 +751,14 @@ mod tests {
                     CSpaceSlotSpec::new(19, ExpectedCapKind::EndpointRecv, 0, 0),
                     CSpaceSlotSpec::new(20, ExpectedCapKind::EndpointSend, 0, 0),
                     CSpaceSlotSpec::new(21, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(22, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(23, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(24, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(25, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(26, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(27, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(28, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(29, ExpectedCapKind::EndpointRecv, 0, 0),
                 ],
             );
         }
@@ -876,10 +909,10 @@ mod tests {
 
         assert!(!manifest.has_shutdown_grant());
         assert!(!manifest.has_shutdown_domain());
-        assert_eq!(manifest.domain_count, 9);
-        assert_eq!(manifest.service_count, 8);
+        assert_eq!(manifest.domain_count, 12);
+        assert_eq!(manifest.service_count, 11);
         assert_eq!(manifest.group_count, 1);
-        assert_eq!(manifest.device_binding_count, 1);
+        assert_eq!(manifest.device_binding_count, 4);
         assert_eq!(manifest.edge_count, 1);
 
         entries.push(PreparedEntry {
@@ -903,7 +936,7 @@ mod tests {
             .decode_exact_into(topo_bytes)
             .expect("decode_exact_into");
         decoded.validate().expect("decoded manifest valid");
-        assert_eq!(decoded.service_count, 8);
+        assert_eq!(decoded.service_count, 11);
         assert!(!decoded.has_shutdown_grant());
         assert!(!decoded.has_shutdown_domain());
     }
@@ -917,9 +950,10 @@ mod tests {
 
         assert!(manifest.has_shutdown_grant());
         assert!(manifest.has_shutdown_domain());
-        assert_eq!(manifest.domain_count, 12);
-        assert_eq!(manifest.service_count, 13);
+        assert_eq!(manifest.domain_count, 15);
+        assert_eq!(manifest.service_count, 16);
         assert_eq!(manifest.group_count, 3);
+        assert_eq!(manifest.device_binding_count, 4);
         assert!(manifest.find_group(GroupId::new(1).unwrap()).is_some());
         assert!(manifest.find_group(GroupId::new(2).unwrap()).is_some());
         assert!(manifest.find_group(GroupId::new(3).unwrap()).is_some());

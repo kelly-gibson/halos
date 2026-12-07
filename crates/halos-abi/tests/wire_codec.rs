@@ -862,3 +862,387 @@ fn round_trip_v06_m3_abi_v2_cspace_layout_captured_frame_and_logic_v2() {
     };
     assert_round_trip_and_truncation(&reply, &mut buf);
 }
+
+#[test]
+fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
+    use halos_abi::{
+        BLK_REQ_HEADER_WIRE_SIZE, BLK_RESP_HEADER_WIRE_SIZE, BlkOp, BlkReqHeader, BlkRespHeader,
+        IO_BUF_FLAG_DEV_READ, IO_BUF_FLAG_DEV_WRITE, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN,
+        IO_QUEUE_CHAIN_HEADER_WIRE_SIZE, IO_QUEUE_CHAIN_WIRE_MAX_SIZE, IRQ_BIND_INFO_WIRE_SIZE,
+        IoIrqTriggerMode, IoQueueBufSeg, IoQueueChainHeader, IoQueueChainWire, IoQueueSegWire,
+        IrqBindInfo, MAX_CSPACE_SLOTS, MAX_IO_QUEUE_CHAIN_SEGS, TriggerMode, WireError,
+    };
+
+    let mut buf = [0u8; 256];
+
+    // 1. IoQueueChainWire variable-length `16 + 12 * seg_count` encoding & sequential decoding.
+    let segs: [IoQueueSegWire; 3] = [
+        IoQueueBufSeg {
+            pool_offset: 0,
+            byte_len: 16,
+            buf_flags: IO_BUF_FLAG_DEV_READ,
+        },
+        IoQueueBufSeg {
+            pool_offset: 4096,
+            byte_len: 4096,
+            buf_flags: IO_BUF_FLAG_DEV_WRITE,
+        },
+        IoQueueBufSeg {
+            pool_offset: 64,
+            byte_len: 1,
+            buf_flags: IO_BUF_FLAG_DEV_WRITE,
+        },
+    ];
+    let chain = IoQueueChainWire::new(0xDEAD_BEEF_CAFE_0001, &segs).expect("valid 3-seg chain");
+    assert_eq!(chain.wire_len(), Some(16 + 3 * 12));
+    assert_eq!(chain.active_segs(), Some(&segs[..]));
+    let n = chain.encode_to_slice(&mut buf).unwrap();
+    assert_eq!(n, 52);
+    assert_round_trip_and_truncation(&chain, &mut buf);
+
+    // Max-segment chain (8 segs = 112 B).
+    let max_segs = [IoQueueBufSeg {
+        pool_offset: 128,
+        byte_len: 64,
+        buf_flags: IO_BUF_FLAG_DEV_READ,
+    }; MAX_IO_QUEUE_CHAIN_SEGS];
+    let max_chain = IoQueueChainWire::new(7, &max_segs).expect("valid 8-seg chain");
+    assert_eq!(max_chain.encode_to_slice(&mut buf).unwrap(), IO_QUEUE_CHAIN_WIRE_MAX_SIZE);
+    assert_round_trip_and_truncation(&max_chain, &mut buf);
+
+    // Packed multi-chain batch round-trip through a single WireWriter / WireReader.
+    {
+        let mut w = WireWriter::new(&mut buf);
+        chain.encode(&mut w).unwrap();
+        max_chain.encode(&mut w).unwrap();
+        let total = w.written().len();
+        assert_eq!(total, 52 + IO_QUEUE_CHAIN_WIRE_MAX_SIZE);
+        let mut r = WireReader::new(&buf[..total]);
+        assert_eq!(IoQueueChainWire::decode(&mut r).unwrap(), chain);
+        assert_eq!(IoQueueChainWire::decode(&mut r).unwrap(), max_chain);
+        assert_eq!(r.remaining(), 0);
+    }
+
+    // Adversarial IoQueueChainWire inputs rejected fail-closed.
+    assert!(IoQueueChainWire::new(1, &[]).is_none());
+    assert!(
+        IoQueueChainWire::new(
+            1,
+            &[IoQueueBufSeg {
+                pool_offset: 0,
+                byte_len: 0,
+                buf_flags: IO_BUF_FLAG_DEV_READ
+            }]
+        )
+        .is_none()
+    );
+    assert!(
+        IoQueueChainWire::new(
+            1,
+            &[IoQueueBufSeg {
+                pool_offset: 0,
+                byte_len: 16,
+                buf_flags: 3
+            }]
+        )
+        .is_none()
+    );
+
+    // Raw malformed wire bytes: seg_count == 0, seg_count == 9, reserved != 0, zero byte_len, bad flags.
+    let valid_len = chain.encode_to_slice(&mut buf).unwrap();
+    let mut bad = [0u8; 64];
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[8..10].copy_from_slice(&0u16.to_le_bytes()); // seg_count = 0
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..IO_QUEUE_CHAIN_HEADER_WIRE_SIZE]),
+        Err(WireError::CountExceedsMax { count: 0, max: 8 })
+    ));
+
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[8..10].copy_from_slice(&9u16.to_le_bytes()); // seg_count = 9
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..valid_len]),
+        Err(WireError::CountExceedsMax { count: 9, max: 8 })
+    ));
+
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[10..12].copy_from_slice(&1u16.to_le_bytes()); // header.flags != 0
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..valid_len]),
+        Err(WireError::InvalidFlags(1))
+    ));
+    let bad_hdr = IoQueueChainHeader {
+        req_cookie: 1,
+        seg_count: 1,
+        flags: 2,
+        reserved: 0,
+    };
+    assert!(matches!(
+        bad_hdr.encode_to_slice(&mut buf),
+        Err(WireError::InvalidFlags(2))
+    ));
+
+    // Direct IoQueueBufSeg validation: zero byte_len, bad flags, and u32 offset+len overflow.
+    let overflow_seg = IoQueueBufSeg {
+        pool_offset: u32::MAX - 8,
+        byte_len: 16,
+        buf_flags: IO_BUF_FLAG_DEV_READ,
+    };
+    assert!(overflow_seg.validate().is_err());
+    assert!(overflow_seg.encode_to_slice(&mut buf).is_err());
+    assert!(IoQueueChainWire::new(1, &[overflow_seg]).is_none());
+    let zero_len_seg = IoQueueBufSeg {
+        pool_offset: 0,
+        byte_len: 0,
+        buf_flags: IO_BUF_FLAG_DEV_READ,
+    };
+    assert!(zero_len_seg.encode_to_slice(&mut buf).is_err());
+    let bad_flag_seg = IoQueueBufSeg {
+        pool_offset: 0,
+        byte_len: 16,
+        buf_flags: 3,
+    };
+    assert!(bad_flag_seg.encode_to_slice(&mut buf).is_err());
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[16..20].copy_from_slice(&(u32::MAX - 4).to_le_bytes()); // seg[0].pool_offset overflows u32
+    bad[20..24].copy_from_slice(&16u32.to_le_bytes());
+    assert!(IoQueueChainWire::decode_exact(&bad[..valid_len]).is_err());
+    assert!(IoQueueBufSeg::decode_exact(&bad[16..28]).is_err());
+
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[12] = 1; // header.reserved != 0
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..valid_len]),
+        Err(WireError::InvalidFlags(1))
+    ));
+
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[20..24].copy_from_slice(&0u32.to_le_bytes()); // seg[0].byte_len = 0
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..valid_len]),
+        Err(WireError::InvalidFlags(0))
+    ));
+
+    bad[..valid_len].copy_from_slice(&buf[..valid_len]);
+    bad[24..28].copy_from_slice(&0u32.to_le_bytes()); // seg[0].buf_flags = 0
+    assert!(matches!(
+        IoQueueChainWire::decode_exact(&bad[..valid_len]),
+        Err(WireError::InvalidFlags(0))
+    ));
+
+    // 2. IrqBindInfo (16 B) & IoIrqTriggerMode / TriggerMode.
+    for trigger in [IoIrqTriggerMode::Edge, TriggerMode::Level] {
+        let info = IrqBindInfo {
+            bdf: PciBdf::new(0, 1, 2, 3).unwrap(),
+            irq_src_idx: 2,
+            vector: 0x52,
+            signal_bit: 63,
+            trigger,
+            _pad: [0; 3],
+            notify_ep_slot: CapSlot(4),
+        };
+        assert_eq!(info.encode_to_slice(&mut buf).unwrap(), IRQ_BIND_INFO_WIRE_SIZE);
+        assert_round_trip_and_truncation(&info, &mut buf);
+    }
+
+    // Adversarial IrqBindInfo: signal_bit >= 64, non-zero _pad, invalid trigger discriminant.
+    let mut bad_irq = IrqBindInfo {
+        bdf: PciBdf::new(0, 0, 4, 0).unwrap(),
+        irq_src_idx: 0,
+        vector: 0x50,
+        signal_bit: 64,
+        trigger: IoIrqTriggerMode::Edge,
+        _pad: [0; 3],
+        notify_ep_slot: CapSlot(2),
+    };
+    assert!(bad_irq.encode_to_slice(&mut buf).is_err());
+    bad_irq.signal_bit = 5;
+    bad_irq._pad = [0, 1, 0];
+    assert!(bad_irq.encode_to_slice(&mut buf).is_err());
+    bad_irq._pad = [0; 3];
+    let n = bad_irq.encode_to_slice(&mut buf).unwrap();
+    let mut raw_irq = [0u8; 16];
+    raw_irq.copy_from_slice(&buf[..n]);
+    raw_irq[7] = 64; // signal_bit = 64
+    assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
+    raw_irq[7] = 5;
+    raw_irq[8] = 2; // invalid trigger mode
+    assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
+    raw_irq[8] = 1;
+    raw_irq[10] = 0xFF; // non-zero pad
+    assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
+
+    // Out-of-range vector (< IO_IRQ_VECTOR_MIN or > IO_IRQ_VECTOR_MAX) and invalid notify_ep_slot.
+    for bad_vec in [0u8, IO_IRQ_VECTOR_MIN - 1, IO_IRQ_VECTOR_MAX + 1, 0xFF] {
+        let bad_v = IrqBindInfo {
+            vector: bad_vec,
+            ..bad_irq
+        };
+        assert!(bad_v.encode_to_slice(&mut buf).is_err());
+        let mut raw_v = [0u8; 16];
+        raw_v.copy_from_slice(&buf[..n]);
+        raw_v[6] = bad_vec;
+        assert!(IrqBindInfo::decode_exact(&raw_v).is_err());
+    }
+    let bad_slot = IrqBindInfo {
+        notify_ep_slot: CapSlot(MAX_CSPACE_SLOTS as u32),
+        ..bad_irq
+    };
+    assert!(bad_slot.encode_to_slice(&mut buf).is_err());
+    let mut raw_s = [0u8; 16];
+    raw_s.copy_from_slice(&buf[..n]);
+    raw_s[12..16].copy_from_slice(&(MAX_CSPACE_SLOTS as u32).to_le_bytes());
+    assert!(IrqBindInfo::decode_exact(&raw_s).is_err());
+
+    // 3. Adversarial DmaGrantInfo (non-zero reserved, bad DmaPerm) & IoQueueSetupReq (non-zero flags/reserved).
+    let dma = DmaGrantInfo {
+        region_id: 1,
+        user_va: 0x1000_0000,
+        iova: IoVa(0x0000_0001_0000_1000),
+        byte_len: 4096,
+        perm: DmaPerm::DevWrite,
+        reserved: [0; 3],
+    };
+    let n = dma.encode_to_slice(&mut buf).unwrap();
+    let mut raw_dma = [0u8; 32];
+    raw_dma.copy_from_slice(&buf[..n]);
+    raw_dma[28] = 4; // invalid DmaPerm
+    assert!(DmaGrantInfo::decode_exact(&raw_dma).is_err());
+    raw_dma[28] = 2;
+    raw_dma[31] = 1; // non-zero reserved
+    assert!(DmaGrantInfo::decode_exact(&raw_dma).is_err());
+
+    // 4. Pipelined 20-byte BlkReqHeader & BlkRespHeader (`QA-027 §1a`).
+    for op in [BlkOp::Read, BlkOp::Write, BlkOp::Flush, BlkOp::Capacity] {
+        let req = BlkReqHeader {
+            req_id: 0x1122_3344_5566_7788,
+            op,
+            block_idx: 0x0000_0000_0000_0400,
+        };
+        assert_eq!(req.encode_to_slice(&mut buf).unwrap(), BLK_REQ_HEADER_WIRE_SIZE);
+        assert_round_trip_and_truncation(&req, &mut buf);
+    }
+    let resp = BlkRespHeader {
+        req_id: 0x1122_3344_5566_7788,
+        status: 0,
+        capacity_blocks: 65_536,
+    };
+    assert_eq!(resp.encode_to_slice(&mut buf).unwrap(), BLK_RESP_HEADER_WIRE_SIZE);
+    assert_round_trip_and_truncation(&resp, &mut buf);
+
+    // Without `fault-injection`, discriminant 0xFF MUST fail closed.
+    #[cfg(not(feature = "fault-injection"))]
+    {
+        let mut raw_blk = [0u8; 20];
+        raw_blk[8..12].copy_from_slice(&0xFFu32.to_le_bytes());
+        assert!(matches!(
+            BlkReqHeader::decode_exact(&raw_blk),
+            Err(WireError::InvalidDiscriminant(0xFF))
+        ));
+    }
+
+    // 5. VirtIO Console, RNG, & Net canonical IPC wire headers (`QA-029 §3`).
+    use halos_abi::{
+        CONSOLE_REQ_HEADER_WIRE_SIZE, CONSOLE_RESP_HEADER_WIRE_SIZE, ConsoleOp, ConsoleReqHeader,
+        ConsoleRespHeader, NET_REQ_HEADER_WIRE_SIZE, NET_RESP_HEADER_WIRE_SIZE, NetOp,
+        NetReqHeader, NetRespHeader, RNG_REQ_HEADER_WIRE_SIZE, RNG_RESP_HEADER_WIRE_SIZE, RngOp,
+        RngReqHeader, RngRespHeader,
+    };
+
+    for op in [
+        ConsoleOp::QueryPorts,
+        ConsoleOp::WritePort,
+        ConsoleOp::WriteHtrace,
+        ConsoleOp::ReadPort,
+    ] {
+        let req = ConsoleReqHeader {
+            req_id: 0xABCD_EF01_2345_6789,
+            op,
+            port_id: 1,
+            flags: 0,
+        };
+        assert_eq!(
+            req.encode_to_slice(&mut buf).unwrap(),
+            CONSOLE_REQ_HEADER_WIRE_SIZE
+        );
+        assert_round_trip_and_truncation(&req, &mut buf);
+    }
+    let aux = ConsoleRespHeader::pack_query_aux(true, Some(1));
+    assert_eq!(ConsoleRespHeader::unpack_query_aux(aux), (true, Some(1)));
+    let cresp = ConsoleRespHeader {
+        req_id: 0xABCD_EF01_2345_6789,
+        status: 0,
+        port_id: 1,
+        aux,
+    };
+    assert_eq!(
+        cresp.encode_to_slice(&mut buf).unwrap(),
+        CONSOLE_RESP_HEADER_WIRE_SIZE
+    );
+    assert_round_trip_and_truncation(&cresp, &mut buf);
+    let mut bad_con = [0u8; CONSOLE_REQ_HEADER_WIRE_SIZE];
+    bad_con[8..12].copy_from_slice(&99u32.to_le_bytes());
+    assert!(matches!(
+        ConsoleReqHeader::decode_exact(&bad_con),
+        Err(WireError::InvalidDiscriminant(99))
+    ));
+
+    let rreq = RngReqHeader {
+        req_id: 0x42,
+        op: RngOp::GetEntropy,
+        byte_len: 64,
+    };
+    assert_eq!(
+        rreq.encode_to_slice(&mut buf).unwrap(),
+        RNG_REQ_HEADER_WIRE_SIZE
+    );
+    assert_round_trip_and_truncation(&rreq, &mut buf);
+    let rresp = RngRespHeader {
+        req_id: 0x42,
+        status: 0,
+        byte_len: 64,
+    };
+    assert_eq!(
+        rresp.encode_to_slice(&mut buf).unwrap(),
+        RNG_RESP_HEADER_WIRE_SIZE
+    );
+    assert_round_trip_and_truncation(&rresp, &mut buf);
+    let mut bad_rng = [0u8; RNG_REQ_HEADER_WIRE_SIZE];
+    bad_rng[8..10].copy_from_slice(&7u16.to_le_bytes());
+    assert!(matches!(
+        RngReqHeader::decode_exact(&bad_rng),
+        Err(WireError::InvalidDiscriminant(7))
+    ));
+
+    for op in [NetOp::QueryInfo, NetOp::TxFrame, NetOp::PollRx] {
+        let nreq = NetReqHeader {
+            req_id: 0x999,
+            op,
+            flags: 0,
+        };
+        assert_eq!(
+            nreq.encode_to_slice(&mut buf).unwrap(),
+            NET_REQ_HEADER_WIRE_SIZE
+        );
+        assert_round_trip_and_truncation(&nreq, &mut buf);
+    }
+    let nresp = NetRespHeader {
+        req_id: 0x999,
+        status: 0,
+        link_up: 1,
+        has_mac: 1,
+        mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56],
+        frame_len: 64,
+    };
+    assert_eq!(
+        nresp.encode_to_slice(&mut buf).unwrap(),
+        NET_RESP_HEADER_WIRE_SIZE
+    );
+    assert_round_trip_and_truncation(&nresp, &mut buf);
+    let mut bad_net = [0u8; NET_REQ_HEADER_WIRE_SIZE];
+    bad_net[8..12].copy_from_slice(&42u32.to_le_bytes());
+    assert!(matches!(
+        NetReqHeader::decode_exact(&bad_net),
+        Err(WireError::InvalidDiscriminant(42))
+    ));
+}

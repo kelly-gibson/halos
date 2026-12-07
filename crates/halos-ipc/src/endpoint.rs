@@ -5,6 +5,8 @@
 //! deterministic wait queues (`EXEC-MODEL-SPEC-v0_6_0.md §3.3–§3.4`,
 //! `SENTINEL-SPEC-v0_6_0.md §3.3, §3.5, Table 5.2e`, `ARCH-QA-LOG QA-007, QA-013`).
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
 use halos_abi::{
     CapSlot, CapTransfer, DomainId, EndpointId, EpRights, Epoch, FRAME_SIZE, ProcessId,
     RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode,
@@ -19,8 +21,9 @@ use halos_mem::{PageMapper, ValidatedUserSlice, ValidatedUserSliceMut};
 use crate::error::IpcError;
 use crate::scheduler::Priority;
 
-/// System upper bound on concurrently registered IPC endpoints.
-pub const MAX_ENDPOINTS: usize = 32;
+/// System upper bound on concurrently registered IPC endpoints
+/// (aligned 1:1 with `halos_abi::MAX_BOOT_ENDPOINTS`, `QA-030`).
+pub const MAX_ENDPOINTS: usize = 64;
 
 /// Maximum copy-only inline payload bytes per Tier-A IPC message (`0..=512` B;
 /// ZERO stolen envelope bytes; `EXEC-MODEL-SPEC §3.4`, `QA-013`).
@@ -736,6 +739,7 @@ pub struct Endpoint {
     ring_head: usize,
     ring_len: usize,
     waiter_count: usize,
+    irq_pending_bits: AtomicU64,
 }
 
 impl Endpoint {
@@ -768,7 +772,52 @@ impl Endpoint {
             ring_head: 0,
             ring_len: 0,
             waiter_count: 0,
+            irq_pending_bits: AtomicU64::new(0),
         }
+    }
+
+    /// Atomically latch hardware IRQ notification bit `signal_bit` (`0..64`)
+    /// into this endpoint's wait-free `irq_pending_bits` word (`IOMMU-IO-SPEC §5.1`,
+    /// `QA-027 §2`).
+    ///
+    /// Returns the previous bitmask prior to ORing `1u64 << signal_bit`, or
+    /// [`IpcError::InvalidArgument`] if `signal_bit >= 64`.
+    #[inline]
+    pub fn signal_irq_bit(&self, signal_bit: u8) -> Result<u64, IpcError> {
+        if signal_bit >= 64 {
+            return Err(IpcError::InvalidArgument);
+        }
+        Ok(self
+            .irq_pending_bits
+            .fetch_or(1u64 << signal_bit, Ordering::Release))
+    }
+
+    /// Returns `true` if any hardware IRQ notification bit is currently latched.
+    #[inline]
+    pub fn has_pending_irq(&self) -> bool {
+        self.irq_pending_bits.load(Ordering::Acquire) != 0
+    }
+
+    /// Snapshot of the currently latched 64-bit hardware IRQ notification mask.
+    #[inline]
+    pub fn irq_pending_bits(&self) -> u64 {
+        self.irq_pending_bits.load(Ordering::Acquire)
+    }
+
+    /// Atomically drain (`swap(0, AcqRel)`) and return all latched IRQ notification bits.
+    #[inline]
+    pub fn drain_irq_bits(&self) -> u64 {
+        self.irq_pending_bits.swap(0, Ordering::AcqRel)
+    }
+
+    /// Atomically clear a single IRQ notification bit (`0..64`), returning the previous mask.
+    #[inline]
+    pub fn clear_irq_bit(&self, signal_bit: u8) -> u64 {
+        if signal_bit >= 64 {
+            return self.irq_pending_bits.load(Ordering::Acquire);
+        }
+        self.irq_pending_bits
+            .fetch_and(!(1u64 << signal_bit), Ordering::AcqRel)
     }
 
     /// Number of messages currently queued in the ring mailbox.
@@ -976,6 +1025,7 @@ impl Endpoint {
         self.ring_head = 0;
         self.ring_len = 0;
         self.bulk_frames_held = 0;
+        self.irq_pending_bits.store(0, Ordering::Release);
     }
 }
 
@@ -1041,6 +1091,8 @@ impl Default for EndpointTable {
 impl EndpointTable {
     /// Create an empty [`EndpointTable`] in a `const` context.
     #[inline]
+    /// Const constructor for static `.bss` initialization of `KERNEL_STATE` (`QA-030`).
+    #[allow(clippy::large_unopt_stack_frames)]
     pub const fn new() -> Self {
         Self {
             minter: TableMinter::new(),
@@ -1057,7 +1109,10 @@ impl EndpointTable {
         for slot in &mut self.endpoints {
             if let Some(ep) = &slot.endpoint {
                 assert!(
-                    !ep.open && ep.is_mailbox_empty() && ep.waiter_count() == 0,
+                    !ep.open
+                        && ep.is_mailbox_empty()
+                        && ep.waiter_count() == 0
+                        && !ep.has_pending_irq(),
                     "EndpointTable::reset_empty_in_place requires prior teardown"
                 );
             }

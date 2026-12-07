@@ -15,7 +15,8 @@ panic = "abort"
 panic = "abort"
 
 [features]
-default = []
+default = ["require-iommu"]
+require-iommu = []
 insecure-tsc-entropy = []
 require-signed-boot = []
 insecure-ci-test-signing-key = []

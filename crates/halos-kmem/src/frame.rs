@@ -607,6 +607,98 @@ impl FrameAllocator {
         None
     }
 
+    /// Claim `count` physically contiguous free frames strictly below `max_phys_addr`
+    /// and seal every frame permanently as [`FrameState::KernelStatic`] (for early-boot
+    /// hardware tables such as AMD-Vi's `DeviceTable`).
+    ///
+    /// Atomically rolls back any partial claim if another CPU races for a frame in the
+    /// candidate run. Returns the base [`PhysFrameId`] of the contiguous run.
+    pub fn alloc_contiguous_static(&self, count: usize, max_phys_addr: u64) -> Option<PhysFrameId> {
+        if count == 0 {
+            return None;
+        }
+        let max_frames = usize::try_from(max_phys_addr / (FRAME_SIZE as u64))
+            .unwrap_or(self.frame_count)
+            .min(self.frame_count);
+        if count > max_frames {
+            return None;
+        }
+
+        let mut start = 0usize;
+        while start + count <= max_frames {
+            // Fast scan for a candidate contiguous run of `count` zero bits.
+            let mut run_ok = true;
+            let mut fail_idx = start;
+            for idx in start..(start + count) {
+                let word = self.bitmap[idx / 64].load(Ordering::Relaxed);
+                if (word & (1u64 << (idx % 64))) != 0 {
+                    run_ok = false;
+                    fail_idx = idx;
+                    break;
+                }
+            }
+            if !run_ok {
+                start = fail_idx + 1;
+                continue;
+            }
+
+            // Atomically claim all `count` frames in `[start, start + count)`.
+            let mut claimed = 0usize;
+            while claimed < count {
+                let idx = start + claimed;
+                let w = idx / 64;
+                let mask = 1u64 << (idx % 64);
+                let mut cur = self.bitmap[w].load(Ordering::Relaxed);
+                let mut ok = false;
+                while (cur & mask) == 0 {
+                    match self.bitmap[w].compare_exchange_weak(
+                        cur,
+                        cur | mask,
+                        Ordering::Acquire,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => {
+                            ok = true;
+                            break;
+                        }
+                        Err(obs) => cur = obs,
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                claimed += 1;
+            }
+
+            if claimed == count {
+                for (idx, meta) in self.meta.iter().enumerate().skip(start).take(count) {
+                    let prev = meta
+                        .state
+                        .swap(FrameState::KernelStatic as u8, Ordering::Relaxed);
+                    assert_eq!(
+                        prev,
+                        FrameState::Free as u8,
+                        "halos-kmem: contiguous frame {idx} had non-Free metadata state {prev}"
+                    );
+                    meta.next_frame.store(FRAME_LIST_END, Ordering::Relaxed);
+                    meta.owner_tag.store(0, Ordering::Relaxed);
+                    meta.flags.store(0, Ordering::Relaxed);
+                }
+                return Some(PhysFrameId(start as u64));
+            }
+
+            // Roll back partial claim (metadata was not yet touched).
+            for back in 0..claimed {
+                let idx = start + back;
+                let w = idx / 64;
+                let mask = 1u64 << (idx % 64);
+                self.bitmap[w].fetch_and(!mask, Ordering::Release);
+            }
+            start = start + claimed + 1;
+        }
+        None
+    }
+
     /// Return a linearly owned frame to the free pool (`ADR-0001 §2, §3.2`).
     ///
     /// Enforces **unconditional release-mode `assert!`** checks on:
@@ -713,6 +805,67 @@ impl FrameAllocator {
         meta.owner_tag.store(owner_tag, Ordering::Relaxed);
         chain.head = raw;
         chain.len = new_len;
+    }
+
+    /// Splice `src` onto the front of `dst` in place (consuming `src`), preserving
+    /// identical `FrameState` and zero-cycle intrusive chain invariants.
+    pub fn append_frame_chain(&self, dst: &mut OwnedFrameChain, src: OwnedFrameChain) {
+        assert_eq!(
+            dst.state, src.state,
+            "halos-kmem: append_frame_chain state mismatch ({:?} vs {:?})",
+            dst.state, src.state
+        );
+        if src.len == 0 {
+            assert_eq!(
+                src.head, FRAME_LIST_END,
+                "halos-kmem: corrupt empty src chain head ({:#x})",
+                src.head
+            );
+            return;
+        }
+        if dst.len == 0 {
+            assert_eq!(
+                dst.head, FRAME_LIST_END,
+                "halos-kmem: corrupt empty dst chain head ({:#x})",
+                dst.head
+            );
+            *dst = src;
+            return;
+        }
+        let new_len = dst
+            .len
+            .checked_add(src.len)
+            .expect("halos-kmem: append_frame_chain length overflow");
+        let mut cur = src.head;
+        let mut steps = 0u32;
+        loop {
+            let idx = usize::try_from(cur).expect("halos-kmem: frame id exceeds usize");
+            assert!(
+                idx < self.frame_count,
+                "halos-kmem: append_frame_chain out of bounds ({idx} >= {})",
+                self.frame_count
+            );
+            steps = steps
+                .checked_add(1)
+                .expect("halos-kmem: append_frame_chain step overflow");
+            assert!(
+                steps <= src.len,
+                "halos-kmem: append_frame_chain cycle detected on frame {idx}"
+            );
+            let next = self.meta[idx].next_frame.load(Ordering::Relaxed);
+            if next == FRAME_LIST_END {
+                assert_eq!(
+                    steps, src.len,
+                    "halos-kmem: append_frame_chain length mismatch ({steps} != {})",
+                    src.len
+                );
+                self.meta[idx].next_frame.store(dst.head, Ordering::Relaxed);
+                break;
+            }
+            cur = next;
+        }
+        dst.head = src.head;
+        dst.len = new_len;
     }
 
     /// Linearly consume and reclaim every frame in `chain`, verifying every
@@ -1145,6 +1298,36 @@ mod tests {
     }
 
     #[test]
+    fn append_frame_chain_splices_non_empty_and_empty_chains_with_zero_leaks() {
+        static BACKING: StaticBacking<64, 1, 1> = StaticBacking::new();
+        let alloc = BACKING.init();
+        let mut dst = OwnedFrameChain::empty(FrameState::UserRam);
+        let mut src = OwnedFrameChain::empty(FrameState::UserRam);
+        for _ in 0..3 {
+            let f = alloc.alloc_frame_from(0, FrameState::UserRam).unwrap();
+            alloc.link_frame_chain(&mut src, f, 1);
+        }
+        // Empty dst adopts src in O(1).
+        alloc.append_frame_chain(&mut dst, src);
+        assert_eq!(dst.len(), 3);
+
+        // Appending empty src is a no-op.
+        alloc.append_frame_chain(&mut dst, OwnedFrameChain::empty(FrameState::UserRam));
+        assert_eq!(dst.len(), 3);
+
+        // Non-empty src splices onto non-empty dst.
+        let mut src2 = OwnedFrameChain::empty(FrameState::UserRam);
+        for _ in 0..4 {
+            let f = alloc.alloc_frame_from(0, FrameState::UserRam).unwrap();
+            alloc.link_frame_chain(&mut src2, f, 2);
+        }
+        alloc.append_frame_chain(&mut dst, src2);
+        assert_eq!(dst.len(), 7);
+        assert_eq!(alloc.free_frame_chain(dst, FrameState::UserRam), 7);
+        assert_eq!(alloc.free_frame_count(), 64);
+    }
+
+    #[test]
     #[should_panic(expected = "illegal transition source state")]
     fn transition_from_kernel_static_panics_unconditionally() {
         static BACKING: StaticBacking<64, 1, 1> = StaticBacking::new();
@@ -1306,5 +1489,29 @@ mod tests {
         });
 
         assert_eq!(alloc.free_frame_count(), FRAMES);
+    }
+
+    #[test]
+    fn alloc_contiguous_static_skips_reserved_and_caps_phys() {
+        const FRAMES: usize = 32;
+        const WORDS: usize = 1;
+        static BACKING: StaticBacking<FRAMES, WORDS, 1> = StaticBacking::new();
+        static ALLOC: OnceInit<FrameAllocator> = OnceInit::new();
+        let alloc = ALLOC.init(|| BACKING.init());
+
+        // Reserve frame 2 so a 4-frame contiguous request must start at frame 3.
+        alloc.reserve_frame(PhysFrameId(2));
+        let base = alloc
+            .alloc_contiguous_static(4, (FRAMES as u64) * (FRAME_SIZE as u64))
+            .expect("4 contiguous frames");
+        assert_eq!(base, PhysFrameId(3));
+        for meta in &alloc.meta[3..7] {
+            assert_eq!(meta.state(), Some(FrameState::KernelStatic));
+        }
+        assert_eq!(alloc.free_frame_count(), FRAMES - 5);
+
+        // Request exceeding max_phys_addr cap must fail cleanly.
+        assert!(alloc.alloc_contiguous_static(8, 10 * (FRAME_SIZE as u64)).is_none());
+        assert_eq!(alloc.free_frame_count(), FRAMES - 5);
     }
 }

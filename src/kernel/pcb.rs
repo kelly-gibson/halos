@@ -6,13 +6,14 @@
 //! [`ProcessMemory<X86PublishedRoot>`] and [`SavedProcessCtx`] live inline
 //! inside [`Ring0Runtime`] (`KernelRuntime<ProcessMemory<X86PublishedRoot>, SavedProcessCtx>`).
 
-use core::cell::Cell;
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use halos_abi::{
     CORE_POLL_STACK_TOP_VA, CapClass, CapGrantSpec, DomainId, DomainPolicy, EndpointId, Epoch,
     FaultKind, FaultNotification, IoClass, KernelEvent, MAX_SLOT_MUTATIONS, ModuleId, MountRights,
-    PciBdf, ProcessId, SentinelFaultEvent, SlotMutation, SlotOp, SyscallStatus, TraceClass,
-    TraceScope, VolumeId,
+    NonZeroEpoch, PciBdf, ProcessId, SentinelFaultEvent, SlotMutation, SlotOp, SyscallStatus,
+    TraceClass, TraceScope, VolumeId,
 };
 use halos_cap::{
     AuthorityScope, BootImageHandle, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle,
@@ -24,21 +25,35 @@ use halos_ipc::{
     KernelReclaimers, KernelRuntime, MemReclaimer, Priority, ProcessSlotState, ProcessSnapshot,
     SlotRole, WakeReason, WokenWaiters,
 };
-use halos_kmem::{FrameAllocator, OnceInit};
+use halos_kmem::{FrameAllocator, OnceInit, OwnedFrameChain};
 use halos_mem::{
     ConstructRequest, ExecState, MemError, ProcessMemory, TopologyStateFrames,
     reclaim_published_memory, reclaim_published_root_and_frames, stage_address_space_standalone,
 };
 
 use crate::arch::context::SavedProcessCtx;
+use crate::arch::iommu::{self, DetachedIommuDomain};
 use crate::arch::paging::{X86PageMapper, X86PublishedRoot};
 use crate::arch::pci;
 use crate::boot::modules::BootModuleRegistry;
 use crate::kernel::htrace;
 use crate::kernel::io_caps::{
     DeferredDomainCredits, DeferredIoReclaim, IoResetRecord, IoResourceTracker,
-    MAX_IO_TRACKED_DEVICES,
+    MAX_DEFERRED_IO_BATCH,
 };
+use crate::kernel::io_queue;
+
+/// Kernel-wide monotonic 64-bit generation counter stamping every newly minted
+/// [`OwnedDeviceGrant`] and [`OwnedIoQueueGrant`] (`NEW-MF-1`).
+static NEXT_IO_GRANT_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate the next unique monotonic [`NonZeroEpoch`] for a newly minted
+/// `DeviceIo` or `IoQueue` grant (`NEW-MF-1`).
+#[inline]
+pub fn alloc_io_grant_epoch() -> NonZeroEpoch {
+    let raw = NEXT_IO_GRANT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    NonZeroEpoch::new(raw).expect("64-bit monotonic IO grant epoch never wraps to 0")
+}
 
 /// Single-root Ring-0 kernel runtime embedding both [`ProcessMemory<X86PublishedRoot>`]
 /// and [`SavedProcessCtx`] directly inside `ProcessSlotState` (`QA-013`, `QA-015`).
@@ -122,101 +137,124 @@ impl From<IpcError> for KernelError {
 
 /// Stack-local interior-mutable log sharing synchronous hardware-reset records
 /// between [`Ring0CapReclaimer`] (fires first during `cspace.drain_all`) and
-/// [`Ring0MemReclaimer`] / `flush_live_unpins` with zero globals and zero `unsafe`.
-pub struct ResetOutcomeLog {
-    entries: Cell<[Option<IoResetRecord>; MAX_IO_TRACKED_DEVICES]>,
+/// [`Ring0MemReclaimer`] / [`DeferredMemReclaimer`] / `flush_live_unpins`,
+/// streaming detached hardware `IommuDomain`s, deferred frame chains, and credits
+/// directly into the caller's [`DeferredIoReclaim`] with zero duplicate stack
+/// buffers, zero globals, and zero `unsafe` (`NEW-MF-2`).
+pub struct ResetOutcomeLog<'a> {
+    entries: RefCell<[Option<IoResetRecord>; MAX_DEFERRED_IO_BATCH]>,
+    deferred_io: RefCell<&'a mut DeferredIoReclaim>,
 }
 
-impl Default for ResetOutcomeLog {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ResetOutcomeLog {
+impl<'a> ResetOutcomeLog<'a> {
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new(deferred_io: &'a mut DeferredIoReclaim) -> Self {
         Self {
-            entries: Cell::new([None; MAX_IO_TRACKED_DEVICES]),
+            entries: RefCell::new([None; MAX_DEFERRED_IO_BATCH]),
+            deferred_io: RefCell::new(deferred_io),
         }
     }
 
     #[inline]
     pub fn push(&self, rec: IoResetRecord) {
-        let mut arr = self.entries.get();
-        for slot in &mut arr {
+        let mut arr = self.entries.borrow_mut();
+        for slot in arr.iter_mut() {
             if slot.is_none() {
                 *slot = Some(rec);
-                break;
+                return;
             }
         }
-        self.entries.set(arr);
+        panic!("ResetOutcomeLog entries capacity exceeded");
     }
 
-    /// Scenario A (process teardown): prepare `mem`'s `DmaPinned` regions using
-    /// any matching hardware-reset record and mark those records consumed.
+    #[inline]
+    pub fn push_detached_domain(&self, domain: DomainHandle, detached: DetachedIommuDomain) {
+        self.deferred_io
+            .borrow_mut()
+            .push_detached_domain(domain, detached);
+    }
+
+    #[inline]
+    pub fn push_deferred_chain(
+        &self,
+        domain: DomainHandle,
+        chain: OwnedFrameChain,
+        frame_alloc: &FrameAllocator,
+    ) {
+        self.deferred_io
+            .borrow_mut()
+            .push_dma_chain(domain, chain, frame_alloc);
+    }
+
+    #[inline]
+    pub fn push_credit(&self, domain: DomainHandle, freed: u32) {
+        self.deferred_io.borrow_mut().push_credit(domain, freed);
+    }
+
+    /// Synchronous helper strictly for single-core/test [`Ring0MemReclaimer`]:
+    /// flush detached `IommuDomain`s and apply credits BEFORE `reclaim_published_memory`
+    /// frees DMA RAM.
+    #[inline(never)]
+    pub fn flush_iommu_and_credits_sync(
+        &self,
+        domains: &mut DomainTable,
+        frame_alloc: &FrameAllocator,
+    ) {
+        self.deferred_io
+            .borrow_mut()
+            .reclaim_sync(domains, frame_alloc);
+    }
+
+    /// Scenario A (process teardown): prepare `mem`'s `DmaPinned`/`IoQueuePool` regions
+    /// using any matching hardware-reset record and mark those records consumed.
     pub fn prepare_teardown(
         &self,
         mem: &mut ProcessMemory<X86PublishedRoot>,
         frame_alloc: &FrameAllocator,
     ) {
-        let mut arr = self.entries.get();
-        IoResourceTracker::prepare_mem_for_teardown(mem, &mut arr, frame_alloc);
-        self.entries.set(arr);
+        let mut arr = self.entries.borrow_mut();
+        IoResourceTracker::prepare_mem_for_teardown(mem, &mut *arr, frame_alloc);
     }
 
-    /// Scenario B (live-process cap revocation, lock-safe SMP): detach & unmap
-    /// `MmioBar`/`DmaPinned` regions on still-live processes while deferring targeted
-    /// TLB shootdowns + physical DMA frees into `deferred_io` (`SIMPLIFY-1` / `QA-017`).
-    pub fn flush_live_unpins_deferred(
-        &self,
-        runtime: &mut Ring0Runtime,
-        mapper: &mut X86PageMapper,
-        frame_alloc: &FrameAllocator,
-        deferred_io: &mut DeferredIoReclaim,
-    ) {
-        let mut arr = self.entries.get();
-        for slot in &mut arr {
-            if let Some(rec) = slot.take()
-                && let Ok((_domains, mem)) = runtime.domains_and_proc_mem_mut(rec.pid, rec.epoch)
-            {
-                IoResourceTracker::unpin_bdf_in_live_mem(
-                    rec,
-                    mem,
-                    (mapper, frame_alloc, deferred_io),
-                );
-            }
-        }
-        self.entries.set(arr);
-    }
-
-    /// Scenario B synchronous helper (for single-core unit tests / standalone teardown):
-    /// unpin & reclaim `MmioBar`/`DmaPinned` regions immediately.
+    /// Scenario B (live-process cap revocation, lock-safe SMP): detach/unmap
+    /// `MmioBar`/`DmaPinned`/`IoQueuePool` regions on still-live processes directly
+    /// into the bound [`DeferredIoReclaim`] (`SIMPLIFY-1` / `QA-017` / `NEW-MF-2`).
     pub fn flush_live_unpins(
         &self,
         runtime: &mut Ring0Runtime,
         mapper: &mut X86PageMapper,
         frame_alloc: &FrameAllocator,
     ) {
-        let mut deferred_io = DeferredIoReclaim::new();
-        self.flush_live_unpins_deferred(runtime, mapper, frame_alloc, &mut deferred_io);
-        deferred_io.reclaim_sync(runtime.domains_mut(), frame_alloc);
+        let mut arr = self.entries.borrow_mut();
+        let mut deferred_io = self.deferred_io.borrow_mut();
+        for slot in arr.iter_mut() {
+            if let Some(rec) = slot.take()
+                && let Ok((_domains, mem)) = runtime.domains_and_proc_mem_mut(rec.pid, rec.epoch)
+            {
+                IoResourceTracker::unpin_bdf_in_live_mem(
+                    rec,
+                    mem,
+                    (mapper, frame_alloc, &mut deferred_io),
+                );
+            }
+        }
     }
 }
 
 /// Production Ring-0 [`CapReclaimer`] connecting every `CSpace` revocation,
 /// `RebindCapabilities` overwrite, `LeaseUntilReply` auto-revocation, and
-/// process/domain teardown unconditionally to hardware I/O reset
-/// (`IoResourceTracker::halt_and_detach_by_bdf`) and HTrace
-/// (`htrace::destroy_session`) (`HALOS-MEMORY §5.2`, `QA-004`, `QA-008`, `MF-2`).
-pub struct Ring0CapReclaimer<'a> {
+/// process/domain teardown unconditionally to generation-bound hardware I/O reset
+/// (`IoResourceTracker::halt_and_detach_by_grant`, `io_queue::halt_and_detach_by_grant`)
+/// and HTrace (`htrace::destroy_session`) (`HALOS-MEMORY §5.2`, `QA-004`, `QA-008`,
+/// `MF-2`, `NEW-MF-1`).
+pub struct Ring0CapReclaimer<'a, 'b> {
     io_tracker: &'a mut IoResourceTracker,
-    reset_log: &'a ResetOutcomeLog,
+    reset_log: &'a ResetOutcomeLog<'b>,
 }
 
-impl<'a> Ring0CapReclaimer<'a> {
+impl<'a, 'b> Ring0CapReclaimer<'a, 'b> {
     #[inline]
-    pub fn new(io_tracker: &'a mut IoResourceTracker, reset_log: &'a ResetOutcomeLog) -> Self {
+    pub fn new(io_tracker: &'a mut IoResourceTracker, reset_log: &'a ResetOutcomeLog<'b>) -> Self {
         Self {
             io_tracker,
             reset_log,
@@ -224,16 +262,40 @@ impl<'a> Ring0CapReclaimer<'a> {
     }
 }
 
-impl CapReclaimer for Ring0CapReclaimer<'_> {
-    fn reclaim_device_io(&mut self, bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
-        if let Some(rec) = self.io_tracker.halt_and_detach_by_bdf(bdf) {
+impl CapReclaimer for Ring0CapReclaimer<'_, '_> {
+    fn reclaim_device_io(
+        &mut self,
+        bdf: PciBdf,
+        _iommu_domain: DomainId,
+        grant_epoch: NonZeroEpoch,
+        _rights: IoClass,
+    ) {
+        if let Some((rec, detached)) = self.io_tracker.halt_and_detach_by_grant(bdf, grant_epoch) {
             self.reset_log.push(rec);
+            if let Some((dom, d)) = detached {
+                self.reset_log.push_detached_domain(dom, d);
+            }
         }
     }
 
-    fn reclaim_io_queue(&mut self, bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {
-        if pci::virtio_blk_device().is_some_and(|d| d.bdf() == bdf) {
-            let _ = pci::reset_virtio_blk_device(false);
+    fn reclaim_io_queue(
+        &mut self,
+        bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        grant_epoch: NonZeroEpoch,
+    ) {
+        if let Some(frame_alloc) = crate::arch::paging::phys_frame_allocator()
+            && let Some(outcome) = io_queue::halt_and_detach_by_grant(bdf, grant_epoch, frame_alloc)
+        {
+            self.reset_log.push(outcome.reset);
+            if let Some((dom, chain)) = outcome.vring_chain {
+                self.reset_log
+                    .push_deferred_chain(dom, chain, frame_alloc);
+            }
+            if let Some((dom, d)) = outcome.detached_iommu {
+                self.reset_log.push_detached_domain(dom, d);
+            }
         }
     }
 
@@ -272,22 +334,22 @@ impl CapReclaimer for Ring0CapReclaimer<'_> {
     }
 }
 
-/// Production Ring-0 [`MemReclaimer`] invoked synchronously whenever a
-/// `LiveProcBody<ProcessMemory<X86PublishedRoot>, SavedProcessCtx>` leaves its
-/// single-root slot (`fault`, `exit`, `destroy`, `revoke_domain_subtree`, or
-/// `commit_constructed_with` rollback; `QA-013`).
-pub struct Ring0MemReclaimer<'a> {
+/// Single-core/test synchronous Ring-0 [`MemReclaimer`] (`revoke_domain_subtree`,
+/// `report_fault`, `destroy_process`). Production SMP syscalls strictly use
+/// [`DeferredMemReclaimer`] so ZERO IOTLB flushes or TLB shootdowns ever execute
+/// while holding `KERNEL_STATE` (`QA-017`, `NEW-MF-2`).
+pub struct Ring0MemReclaimer<'a, 'b> {
     mapper: &'a mut X86PageMapper,
     frame_alloc: &'a FrameAllocator,
-    reset_log: &'a ResetOutcomeLog,
+    reset_log: &'a ResetOutcomeLog<'b>,
 }
 
-impl<'a> Ring0MemReclaimer<'a> {
+impl<'a, 'b> Ring0MemReclaimer<'a, 'b> {
     #[inline]
     pub fn new(
         mapper: &'a mut X86PageMapper,
         frame_alloc: &'a FrameAllocator,
-        reset_log: &'a ResetOutcomeLog,
+        reset_log: &'a ResetOutcomeLog<'b>,
     ) -> Self {
         Self {
             mapper,
@@ -297,27 +359,30 @@ impl<'a> Ring0MemReclaimer<'a> {
     }
 }
 
-impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for Ring0MemReclaimer<'_> {
+impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for Ring0MemReclaimer<'_, '_> {
     fn reclaim_mem(
         &mut self,
         mut mem: ProcessMemory<X86PublishedRoot>,
         domains: &mut DomainTable,
     ) {
+        // Hardware IOMMU IOTLB flush MUST execute BEFORE `reclaim_published_memory`
+        // returns DMA / `IoQueuePool` frames to `FrameAllocator` (`IOMMU-IO-SPEC §3.3`).
+        self.reset_log
+            .flush_iommu_and_credits_sync(domains, self.frame_alloc);
         self.reset_log.prepare_teardown(&mut mem, self.frame_alloc);
         reclaim_published_memory(mem, self.mapper, self.frame_alloc, domains);
     }
 }
 
-/// Stack-local single-process deferred reclamation holder (`QA-017` rule 2).
+/// Stack-local single-process deferred reclamation holder (`QA-017` rule 2, `NEW-MF-2`).
 ///
-/// Extracts a dead [`ProcessMemory<X86PublishedRoot>`] from `ProcessSlotState`
-/// while holding `KERNEL_STATE` without firing cross-core TLB shootdown IPIs
-/// under the lock. After releasing `KERNEL_STATE`, [`Self::reclaim_outside_lock`]
-/// executes the synchronous shootdown barrier and physical frame reclamation
-/// (`reclaim_published_root_and_frames`) and returns `Some((domain, charged))`
-/// so the caller credits `DomainTable` strictly AFTER physical frames are free!
+/// Extracts a dead or rolled-back [`ProcessMemory<X86PublishedRoot>`] while holding
+/// `KERNEL_STATE` without firing cross-core TLB shootdown IPIs or hardware IOTLB
+/// waits under the lock. After releasing `KERNEL_STATE`, [`Self::reclaim_outside_lock`]
+/// executes hardware IOTLB/Context flushes FIRST, then the synchronous CPU shootdown
+/// barrier and physical frame reclamation (`reclaim_published_root_and_frames`) in place.
 pub struct DeferredMemSlot {
-    mem: Option<ProcessMemory<X86PublishedRoot>>,
+    pub mem: Option<ProcessMemory<X86PublishedRoot>>,
     pub io: DeferredIoReclaim,
 }
 
@@ -329,6 +394,9 @@ impl Default for DeferredMemSlot {
 }
 
 impl DeferredMemSlot {
+    /// Constant empty initializer avoiding return-value stack copies in debug builds.
+    pub const EMPTY: Self = Self::new();
+
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -337,54 +405,70 @@ impl DeferredMemSlot {
         }
     }
 
-    /// Execute the batched targeted TLB shootdown (`<= 1` IPI) and return all
-    /// `PageTable` + `UserRam` frames (plus any deferred live-unpin DMA frames)
-    /// to `frame_alloc` STRICTLY OUTSIDE `KERNEL_STATE` (`QA-017` rule 2, `SIMPLIFY-1`).
+    /// Execute hardware IOTLB/Context invalidation & SLPT reclamation FIRST,
+    /// then the batched targeted CPU TLB shootdown (`<= 1` IPI) and physical
+    /// `PageTable` + `UserRam` + DMA/`IoQueuePool` frame free STRICTLY OUTSIDE
+    /// `KERNEL_STATE` (`QA-017` rule 2, `IOMMU-IO-SPEC §3.3, §6.4`).
     #[inline(never)]
     pub fn reclaim_outside_lock(
-        self,
+        &mut self,
         frame_alloc: &'static FrameAllocator,
     ) -> (Option<(DomainHandle, u32)>, DeferredDomainCredits) {
-        let mem_credit = self.mem.map(|mem| {
-            let mut mapper = X86PageMapper::new(frame_alloc, crate::arch::core_id());
-            reclaim_published_root_and_frames(mem, &mut mapper, frame_alloc)
-        });
+        // Step 1: Flush hardware IOTLBs & detached IOMMU domains FIRST!
         let io_credits = if self.io.is_empty() {
-            DeferredDomainCredits {
-                entries: [None; crate::kernel::io_caps::MAX_IO_DMA_PAGES_PER_PROC],
-                len: 0,
-            }
+            DeferredDomainCredits::empty()
         } else {
             self.io.reclaim_outside_lock(frame_alloc)
         };
+        // Step 2: ONLY AFTER hardware IOTLB has zero cached DMA translations,
+        // shoot down CPU TLB and free `ProcessMemory` PT/UserRam/DMA/IoQueuePool frames!
+        let mem_credit = self.mem.take().map(|mem| {
+            let mut mapper = X86PageMapper::new(frame_alloc, crate::arch::core_id());
+            reclaim_published_root_and_frames(mem, &mut mapper, frame_alloc)
+        });
         (mem_credit, io_credits)
+    }
+
+    /// Synchronous single-core/test helper: flush deferred I/O FIRST, then reclaim
+    /// any extracted `ProcessMemory` and credit `domains`.
+    #[inline(never)]
+    pub fn reclaim_sync(
+        &mut self,
+        mapper: &mut X86PageMapper,
+        domains: &mut DomainTable,
+        frame_alloc: &FrameAllocator,
+    ) {
+        self.io.reclaim_sync(domains, frame_alloc);
+        if let Some(mem) = self.mem.take() {
+            reclaim_published_memory(mem, mapper, frame_alloc, domains);
+        }
     }
 }
 
-/// [`MemReclaimer`] capturing one dead [`ProcessMemory<X86PublishedRoot>`] into
-/// a [`DeferredMemSlot`] for post-lock shootdown and frame reclamation (`QA-017` rule 2).
-pub struct DeferredMemReclaimer<'a> {
-    slot: &'a mut DeferredMemSlot,
+/// [`MemReclaimer`] capturing one dead or rolled-back [`ProcessMemory<X86PublishedRoot>`]
+/// into `DeferredMemSlot::mem` for post-lock shootdown and frame reclamation (`QA-017` rule 2).
+pub struct DeferredMemReclaimer<'a, 'b> {
+    mem_slot: &'a mut Option<ProcessMemory<X86PublishedRoot>>,
     frame_alloc: &'a FrameAllocator,
-    reset_log: &'a ResetOutcomeLog,
+    reset_log: &'a ResetOutcomeLog<'b>,
 }
 
-impl<'a> DeferredMemReclaimer<'a> {
+impl<'a, 'b> DeferredMemReclaimer<'a, 'b> {
     #[inline]
     pub fn new(
-        slot: &'a mut DeferredMemSlot,
+        mem_slot: &'a mut Option<ProcessMemory<X86PublishedRoot>>,
         frame_alloc: &'a FrameAllocator,
-        reset_log: &'a ResetOutcomeLog,
+        reset_log: &'a ResetOutcomeLog<'b>,
     ) -> Self {
         Self {
-            slot,
+            mem_slot,
             frame_alloc,
             reset_log,
         }
     }
 }
 
-impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for DeferredMemReclaimer<'_> {
+impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for DeferredMemReclaimer<'_, '_> {
     fn reclaim_mem(
         &mut self,
         mut mem: ProcessMemory<X86PublishedRoot>,
@@ -392,10 +476,10 @@ impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for DeferredMemReclaimer<'_> 
     ) {
         self.reset_log.prepare_teardown(&mut mem, self.frame_alloc);
         assert!(
-            self.slot.mem.is_none(),
+            self.mem_slot.is_none(),
             "DeferredMemSlot can hold at most one ProcessMemory per lock drop"
         );
-        self.slot.mem = Some(mem);
+        *self.mem_slot = Some(mem);
     }
 }
 
@@ -414,7 +498,6 @@ pub struct ResolvedGrantTable {
     dom_len: usize,
     trace_proc_domains: [Option<(ProcessId, DomainId)>; MAX_SLOT_MUTATIONS],
     trace_proc_len: usize,
-    virtio_bdf: Option<PciBdf>,
 }
 
 impl ResolvedGrantTable {
@@ -440,7 +523,6 @@ impl ResolvedGrantTable {
             dom_len: 0,
             trace_proc_domains: [None; MAX_SLOT_MUTATIONS],
             trace_proc_len: 0,
-            virtio_bdf: pci::virtio_blk_device().map(|d| d.bdf()),
         };
 
         for m in mutations {
@@ -494,7 +576,25 @@ impl ResolvedGrantTable {
                     {
                         return Err(CapError::InsufficientRights);
                     }
-                    if rights.is_empty() || out.virtio_bdf != Some(bdf) {
+                    if rights.is_empty() {
+                        return Err(CapError::InvalidGrantSpec);
+                    }
+                    // Binding QA-028 §1: `require-iommu` (default) fails closed on DMA grants
+                    // whenever no hardware IOMMU is active, while permitting MMIO/IRQ-only grants.
+                    if cfg!(feature = "require-iommu")
+                        && rights.contains(IoClass::DMA)
+                        && !iommu::is_active()
+                    {
+                        return Err(CapError::DomainCeilingExceeded);
+                    }
+                    let desc = pci::find_by_bdf(bdf).ok_or(CapError::InvalidGrantSpec)?;
+                    if desc.is_bridge()
+                        || desc.in_rmrr
+                        || iommu::is_bdf_reserved_by_iommu(bdf)
+                    {
+                        return Err(CapError::InvalidGrantSpec);
+                    }
+                    if rights.contains(IoClass::MMIO) && desc.has_msix_virtio_collision() {
                         return Err(CapError::InvalidGrantSpec);
                     }
                 }
@@ -508,7 +608,15 @@ impl ResolvedGrantTable {
                     {
                         return Err(CapError::InsufficientRights);
                     }
-                    if max_descriptors == 0 || out.virtio_bdf != Some(bdf) {
+                    if max_descriptors == 0 || max_descriptors > halos_abi::MAX_IO_QUEUE_SIZE {
+                        return Err(CapError::InvalidGrantSpec);
+                    }
+                    let desc = pci::find_by_bdf(bdf).ok_or(CapError::InvalidGrantSpec)?;
+                    if desc.is_bridge()
+                        || desc.in_rmrr
+                        || iommu::is_bdf_reserved_by_iommu(bdf)
+                        || !desc.is_virtio_modern()
+                    {
                         return Err(CapError::InvalidGrantSpec);
                     }
                 }
@@ -608,11 +716,24 @@ impl ResolvedGrantTable {
                 iommu_domain,
                 rights,
             } => {
-                if rights.is_empty() || self.virtio_bdf != Some(bdf) {
+                if rights.is_empty() {
+                    return Err(CapError::InvalidGrantSpec);
+                }
+                if cfg!(feature = "require-iommu")
+                    && rights.contains(IoClass::DMA)
+                    && !iommu::is_active()
+                {
+                    return Err(CapError::DomainCeilingExceeded);
+                }
+                let desc = pci::find_by_bdf(bdf).ok_or(CapError::InvalidGrantSpec)?;
+                if desc.is_bridge()
+                    || desc.in_rmrr
+                    || iommu::is_bdf_reserved_by_iommu(bdf)
+                {
                     return Err(CapError::InvalidGrantSpec);
                 }
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(bdf, iommu_domain),
+                    grant: OwnedDeviceGrant::mint(bdf, iommu_domain, alloc_io_grant_epoch()),
                     rights,
                 }
             }
@@ -621,11 +742,24 @@ impl ResolvedGrantTable {
                 queue_index,
                 max_descriptors,
             } => {
-                if max_descriptors == 0 || self.virtio_bdf != Some(bdf) {
+                if max_descriptors == 0 || max_descriptors > halos_abi::MAX_IO_QUEUE_SIZE {
+                    return Err(CapError::InvalidGrantSpec);
+                }
+                let desc = pci::find_by_bdf(bdf).ok_or(CapError::InvalidGrantSpec)?;
+                if desc.is_bridge()
+                    || desc.in_rmrr
+                    || iommu::is_bdf_reserved_by_iommu(bdf)
+                    || !desc.is_virtio_modern()
+                {
                     return Err(CapError::InvalidGrantSpec);
                 }
                 KernelCap::IoQueue {
-                    grant: OwnedIoQueueGrant::new(bdf, queue_index, max_descriptors),
+                    grant: OwnedIoQueueGrant::mint(
+                        bdf,
+                        queue_index,
+                        max_descriptors,
+                        alloc_io_grant_epoch(),
+                    ),
                 }
             }
             CapGrantSpec::MintTraceSession {
@@ -820,6 +954,52 @@ impl KernelCoordinator {
     /// Revoke a failure domain and its entire descendant subtree, unconditionally
     /// reclaiming all endpoints, processes, `CSpace` grants, hardware I/O, and
     /// `ProcessMemory<X86PublishedRoot>` (`QA-013`, `QA-014`).
+    /// Pre-halt every active `DeviceIo` and `IoQueue` owned by any live process inside
+    /// `root`'s domain subtree (`MF-5`), strictly out-of-line so `revoke_domain_subtree`'s
+    /// stack frame stays compact even in unoptimized debug builds.
+    #[inline(never)]
+    fn pre_halt_domain_subtree_io(
+        &mut self,
+        root: DomainHandle,
+        frame_alloc: &FrameAllocator,
+        reset_log: &ResetOutcomeLog<'_>,
+    ) {
+        let mut cursor = 0usize;
+        loop {
+            let mut batch: [Option<(ProcessId, Epoch)>; 8] = [None; 8];
+            let mut batch_len = 0usize;
+            {
+                let domains = self.runtime.domains();
+                let slots = self.runtime.processes().slots();
+                while cursor < slots.len() && batch_len < batch.len() {
+                    if let ProcessSlotState::Live { body, .. } = &slots[cursor] {
+                        let mut cur = Some(body.mem.domain);
+                        let mut in_subtree = false;
+                        for _ in 0..MAX_DOMAINS {
+                            let Some(h) = cur else { break };
+                            if h == root {
+                                in_subtree = true;
+                                break;
+                            }
+                            cur = domains.get(h).and_then(|d| d.parent);
+                        }
+                        if in_subtree {
+                            batch[batch_len] = Some((body.mem.pid, body.mem.epoch));
+                            batch_len += 1;
+                        }
+                    }
+                    cursor += 1;
+                }
+            }
+            if batch_len == 0 {
+                break;
+            }
+            for &(pid, epoch) in batch[..batch_len].iter().flatten() {
+                self.pre_halt_process_io(pid, epoch, frame_alloc, reset_log);
+            }
+        }
+    }
+
     pub fn revoke_domain_subtree(
         &mut self,
         root: DomainHandle,
@@ -827,19 +1007,29 @@ impl KernelCoordinator {
         frame_alloc: &FrameAllocator,
     ) -> Result<usize, KernelError> {
         let mut revoked: [Option<DomainHandle>; MAX_DOMAINS] = [None; MAX_DOMAINS];
-        let reset_log = ResetOutcomeLog::new();
-        let (count, _woken) = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
-            let mut reclaimers = KernelReclaimers {
-                cap: &mut cap,
-                mem: &mut mem,
-                frames: Some(frame_alloc),
+        let mut deferred_io = DeferredIoReclaim::EMPTY;
+        let res = {
+            let reset_log = ResetOutcomeLog::new(&mut deferred_io);
+            // MF-5: Pre-halt every `DeviceIo` AND `IoQueue` owned by any live process inside
+            // `root`'s domain subtree BEFORE `revoke_domain_subtree_with` tears down their
+            // `ProcessMemory` (even if the `IoQueue` cap was `Move`d to a mailbox outside `root`!).
+            self.pre_halt_domain_subtree_io(root, frame_alloc, &reset_log);
+            let r = {
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
+                let mut reclaimers = KernelReclaimers {
+                    cap: &mut cap,
+                    mem: &mut mem,
+                    frames: Some(frame_alloc),
+                };
+                self.runtime
+                    .revoke_domain_subtree_with(root, &mut revoked, &mut reclaimers)
             };
-            self.runtime
-                .revoke_domain_subtree_with(root, &mut revoked, &mut reclaimers)?
+            reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+            r
         };
-        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        deferred_io.reclaim_sync(self.runtime.domains_mut(), frame_alloc);
+        let (count, _woken) = res?;
         Ok(count)
     }
 
@@ -912,18 +1102,14 @@ impl KernelCoordinator {
         deferred_io: &mut DeferredIoReclaim,
     ) -> Result<WokenWaiters, IpcError> {
         let (mapper, frame_alloc) = hw;
-        let reset_log = ResetOutcomeLog::new();
-        let (_evicted, woken) = {
+        let reset_log = ResetOutcomeLog::new(deferred_io);
+        let res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             self.runtime
-                .close_endpoint_with(id, &mut cap, Some(frame_alloc))?
+                .close_endpoint_with(id, &mut cap, Some(frame_alloc))
         };
-        reset_log.flush_live_unpins_deferred(
-            &mut self.runtime,
-            mapper,
-            frame_alloc,
-            deferred_io,
-        );
+        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        let (_evicted, woken) = res?;
         Ok(woken)
     }
 
@@ -960,6 +1146,35 @@ impl KernelCoordinator {
         Ok(self.runtime.push_kernel_event(event)?)
     }
 
+    #[inline(never)]
+    fn pre_halt_process_io(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        frame_alloc: &FrameAllocator,
+        reset_log: &ResetOutcomeLog<'_>,
+    ) {
+        self.io_tracker
+            .halt_and_detach_for_process(pid, epoch, |rec, detached| {
+                reset_log.push(rec);
+                if let Some((dom, d)) = detached {
+                    reset_log.push_detached_domain(dom, d);
+                }
+            });
+        // MF-5: Also halt and detach every active `IO_QUEUE_TABLE` device whose setup
+        // owner `(owner_pid, owner_epoch)` is terminating (even if `KernelCap::IoQueue`
+        // was `Move`d into a mailbox or peer process!).
+        io_queue::halt_and_detach_for_process(pid, epoch, frame_alloc, |outcome| {
+            reset_log.push(outcome.reset);
+            if let Some((dom, chain)) = outcome.vring_chain {
+                reset_log.push_deferred_chain(dom, chain, frame_alloc);
+            }
+            if let Some((dom, d)) = outcome.detached_iommu {
+                reset_log.push_detached_domain(dom, d);
+            }
+        });
+    }
+
     /// Report a hardware or capability fault for `(pid, epoch)`, synchronously
     /// reclaiming hardware I/O, `CSpace`, `ProcessMemory<X86PublishedRoot>`,
     /// and any staged IPC bulk frames, queuing `KernelEvent::Fault` for workers
@@ -974,35 +1189,34 @@ impl KernelCoordinator {
         hw: (&mut X86PageMapper, &FrameAllocator),
     ) -> Result<(FaultNotification, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
-        let reset_log = ResetOutcomeLog::new();
-        let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
-        let n = self
-            .io_tracker
-            .halt_and_detach_for_process(pid, epoch, &mut pre_resets);
-        for rec in pre_resets[..n].iter().flatten() {
-            reset_log.push(*rec);
-        }
-        let (notif, woken) = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
-            let mut reclaimers = KernelReclaimers {
-                cap: &mut cap,
-                mem: &mut mem,
-                frames: Some(frame_alloc),
+        let mut deferred_io = DeferredIoReclaim::EMPTY;
+        let res = {
+            let reset_log = ResetOutcomeLog::new(&mut deferred_io);
+            self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
+            let r = {
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
+                let mut reclaimers = KernelReclaimers {
+                    cap: &mut cap,
+                    mem: &mut mem,
+                    frames: Some(frame_alloc),
+                };
+                self.runtime.report_fault_with(
+                    FaultReport {
+                        pid,
+                        epoch,
+                        fault_kind,
+                        ip,
+                        timestamp,
+                    },
+                    &mut reclaimers,
+                )
             };
-            self.runtime.report_fault_with(
-                FaultReport {
-                    pid,
-                    epoch,
-                    fault_kind,
-                    ip,
-                    timestamp,
-                },
-                &mut reclaimers,
-            )?
+            reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+            r
         };
-        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
-        Ok((notif, woken))
+        deferred_io.reclaim_sync(self.runtime.domains_mut(), frame_alloc);
+        Ok(res?)
     }
 
     /// Lock-safe SMP fault reporting (`QA-017` rule 2, `QA-022 §3`): synchronously halts
@@ -1016,31 +1230,20 @@ impl KernelCoordinator {
         deferred: &mut DeferredMemSlot,
     ) -> Result<(FaultNotification, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
-        let reset_log = ResetOutcomeLog::new();
-        let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
-        let n = self
-            .io_tracker
-            .halt_and_detach_for_process(report.pid, report.epoch, &mut pre_resets);
-        for rec in pre_resets[..n].iter().flatten() {
-            reset_log.push(*rec);
-        }
-        let (notif, woken) = {
+        let reset_log = ResetOutcomeLog::new(&mut deferred.io);
+        self.pre_halt_process_io(report.pid, report.epoch, frame_alloc, &reset_log);
+        let res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = DeferredMemReclaimer::new(deferred, frame_alloc, &reset_log);
+            let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
                 mem: &mut mem,
                 frames: Some(frame_alloc),
             };
-            self.runtime.report_fault_with(report, &mut reclaimers)?
+            self.runtime.report_fault_with(report, &mut reclaimers)
         };
-        reset_log.flush_live_unpins_deferred(
-            &mut self.runtime,
-            mapper,
-            frame_alloc,
-            &mut deferred.io,
-        );
-        Ok((notif, woken))
+        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        Ok(res?)
     }
 
     /// Lock-safe SMP process exit (`QA-017` rule 2, `QA-022 §3`): extracts
@@ -1056,32 +1259,21 @@ impl KernelCoordinator {
         deferred: &mut DeferredMemSlot,
     ) -> Result<(halos_abi::ProcessExit, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
-        let reset_log = ResetOutcomeLog::new();
-        let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
-        let n = self
-            .io_tracker
-            .halt_and_detach_for_process(pid, epoch, &mut pre_resets);
-        for rec in pre_resets[..n].iter().flatten() {
-            reset_log.push(*rec);
-        }
-        let (exit_ev, woken) = {
+        let reset_log = ResetOutcomeLog::new(&mut deferred.io);
+        self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
+        let res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = DeferredMemReclaimer::new(deferred, frame_alloc, &reset_log);
+            let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
                 mem: &mut mem,
                 frames: Some(frame_alloc),
             };
             self.runtime
-                .exit_process_with(pid, epoch, exit_code, &mut reclaimers)?
+                .exit_process_with(pid, epoch, exit_code, &mut reclaimers)
         };
-        reset_log.flush_live_unpins_deferred(
-            &mut self.runtime,
-            mapper,
-            frame_alloc,
-            &mut deferred.io,
-        );
-        Ok((exit_ev, woken))
+        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        Ok(res?)
     }
 
     /// Lock-safe SMP process destruction (`QA-017` rule 2): extracts `ProcessMemory<X86PublishedRoot>`
@@ -1094,44 +1286,79 @@ impl KernelCoordinator {
         deferred: &mut DeferredMemSlot,
     ) -> Result<Epoch, KernelError> {
         let (mapper, frame_alloc) = hw;
-        let reset_log = ResetOutcomeLog::new();
-        let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
-        let n = self
-            .io_tracker
-            .halt_and_detach_for_process(pid, epoch, &mut pre_resets);
-        for rec in pre_resets[..n].iter().flatten() {
-            reset_log.push(*rec);
-        }
-        let next_epoch = {
+        let reset_log = ResetOutcomeLog::new(&mut deferred.io);
+        self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
+        let res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = DeferredMemReclaimer::new(deferred, frame_alloc, &reset_log);
+            let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
                 mem: &mut mem,
                 frames: Some(frame_alloc),
             };
             self.runtime
-                .destroy_process_with(pid, epoch, &mut reclaimers)?
+                .destroy_process_with(pid, epoch, &mut reclaimers)
         };
-        reset_log.flush_live_unpins_deferred(
-            &mut self.runtime,
-            mapper,
-            frame_alloc,
-            &mut deferred.io,
-        );
-        Ok(next_epoch)
+        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        Ok(res?)
+    }
+
+    /// Lock-safe SMP `CreateProcess` (`SlotRole::Worker`) deferring all IOTLB flushes,
+    /// CPU TLB shootdowns, and DMA/SLPT frame frees into `deferred_io` on BOTH `Ok` and `Err`
+    /// (`NEW-MF-1`, `NEW-MF-2`).
+    pub fn create_process_shell_deferred(
+        &mut self,
+        spec: CreateProcessShellSpec<'_>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        deferred_io: &mut DeferredIoReclaim,
+    ) -> Result<(), KernelError> {
+        self.create_process_shell_with_role_deferred(
+            spec,
+            SlotRole::Worker,
+            resolve_grant,
+            hw,
+            deferred_io,
+        )
+    }
+
+    /// Lock-safe SMP `CreateProcess` with explicit [`SlotRole`], unconditionally draining
+    /// `reset_log` into `deferred_io` on BOTH `Ok` and `Err` (`NEW-MF-1`, `NEW-MF-2`).
+    pub fn create_process_shell_with_role_deferred(
+        &mut self,
+        spec: CreateProcessShellSpec<'_>,
+        role: SlotRole,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        deferred_io: &mut DeferredIoReclaim,
+    ) -> Result<(), KernelError> {
+        let (mapper, frame_alloc) = hw;
+        let reset_log = ResetOutcomeLog::new(deferred_io);
+        let res = {
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            self.runtime
+                .create_process_shell_with_role(spec, role, resolve_grant, &mut cap)
+        };
+        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+        res.map(|_| ()).map_err(KernelError::from)
     }
 
     /// Reserve `(pid, epoch)` as a `SlotRole::Worker` in `ShellReserved` and atomically apply
-    /// `initial_mutations` into its single authoritative [`halos_cap::CSpace`].
+    /// `initial_mutations` into its single authoritative [`halos_cap::CSpace`] (single-core/test sync helper).
     pub fn create_process_shell(
         &mut self,
         spec: CreateProcessShellSpec<'_>,
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
         mapper: &mut X86PageMapper,
         frame_alloc: &FrameAllocator,
     ) -> Result<(), KernelError> {
-        self.create_process_shell_with_role(spec, SlotRole::Worker, resolve_grant, mapper, frame_alloc)
+        self.create_process_shell_with_role(
+            spec,
+            SlotRole::Worker,
+            resolve_grant,
+            mapper,
+            frame_alloc,
+        )
     }
 
     /// Reserve `(pid, epoch)` with an explicit [`SlotRole`] (`SupervisorCore` vs `Worker`)
@@ -1140,33 +1367,34 @@ impl KernelCoordinator {
         &mut self,
         spec: CreateProcessShellSpec<'_>,
         role: SlotRole,
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
         mapper: &mut X86PageMapper,
         frame_alloc: &FrameAllocator,
     ) -> Result<(), KernelError> {
-        let reset_log = ResetOutcomeLog::new();
-        {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let _ = self
-                .runtime
-                .create_process_shell_with_role(spec, role, resolve_grant, &mut cap)?;
-        }
-        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
-        Ok(())
+        let mut deferred_io = DeferredIoReclaim::EMPTY;
+        let res = self.create_process_shell_with_role_deferred(
+            spec,
+            role,
+            resolve_grant,
+            (mapper, frame_alloc),
+            &mut deferred_io,
+        );
+        deferred_io.reclaim_sync(self.runtime.domains_mut(), frame_alloc);
+        res
     }
 
     /// Atomically construct a process address space (`X86StagingRoot` → `X86PublishedRoot`,
     /// 0 IPIs!) and commit both [`ProcessMemory<X86PublishedRoot>`] and
-    /// [`SavedProcessCtx`] directly into single-root [`Ring0Runtime`].
+    /// [`SavedProcessCtx`] directly into single-root [`Ring0Runtime`] (single-core/test sync helper).
     #[inline]
     pub fn construct_process(
         &mut self,
         req: &ConstructRequest<'_>,
         caller: Option<(ProcessId, Epoch)>,
         hw: (&mut X86PageMapper, &FrameAllocator),
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
-        self.construct_process_with_options(
+        self.construct_process_with_options_sync(
             req,
             ConstructOptions {
                 initial_frame: None,
@@ -1180,16 +1408,16 @@ impl KernelCoordinator {
 
     /// Atomically construct a `SlotRole::SupervisorCore` address space with the
     /// 33-frame `KernelStatic` `TopologyStateRegion` mapped at `TOPOLOGY_REGION_VA`
-    /// during staging (**0 IPIs!**; `SENTINEL-SPEC §4.3.2`, `QA-024 §3`).
+    /// during staging (**0 IPIs!**; `SENTINEL-SPEC §4.3.2`, `QA-024 §3`) (boot/test sync helper).
     #[inline]
     pub fn construct_supervisor_process(
         &mut self,
         req: &ConstructRequest<'_>,
         topology_frames: Option<&TopologyStateFrames>,
         hw: (&mut X86PageMapper, &FrameAllocator),
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
-        self.construct_process_with_options(
+        self.construct_process_with_options_sync(
             req,
             ConstructOptions {
                 initial_frame: None,
@@ -1198,6 +1426,30 @@ impl KernelCoordinator {
             },
             hw,
             resolve_grant,
+        )
+    }
+
+    /// Lock-safe SMP `SupervisorCore` construction deferring any displaced I/O grants
+    /// and rollback `ProcessMemory` into `deferred` (`NEW-MF-2`).
+    #[inline]
+    pub fn construct_supervisor_process_deferred(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        topology_frames: Option<&TopologyStateFrames>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+        deferred: &mut DeferredMemSlot,
+    ) -> Result<ExecState, KernelError> {
+        self.construct_process_with_options_deferred(
+            req,
+            ConstructOptions {
+                initial_frame: None,
+                caller: None,
+                topology_frames,
+            },
+            hw,
+            resolve_grant,
+            deferred,
         )
     }
 
@@ -1237,7 +1489,7 @@ impl KernelCoordinator {
     }
 
     #[inline(never)]
-    fn commit_published_into_runtime(
+    fn commit_published_into_runtime_deferred(
         &mut self,
         req: &ConstructRequest<'_>,
         meta: (
@@ -1247,32 +1499,35 @@ impl KernelCoordinator {
             bool,
             Option<(ProcessId, Epoch)>,
         ),
-        published_slot: &mut Option<ProcessMemory<X86PublishedRoot>>,
         hw: (&mut X86PageMapper, &FrameAllocator),
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        deferred: &mut DeferredMemSlot,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
         let (heap_region_id, exec, arena_capacity, is_rehydrated, caller) = meta;
         let (mapper, frame_alloc) = hw;
-        let published = published_slot
+        let published = deferred
+            .mem
             .take()
-            .expect("stage_and_publish_into populated published_slot");
+            .expect("stage_and_publish_into populated deferred.mem");
 
-        // Build initial SavedProcessCtx inline (reclaiming `published` cleanly on error).
+        // Build initial SavedProcessCtx inline (deferring `published` reclamation on error).
         let ctx = match build_initial_ctx(&published) {
             Ok(c) => c,
             Err(err) => {
-                reclaim_published_memory(published, mapper, frame_alloc, self.runtime.domains_mut());
+                deferred.mem = Some(published);
                 return Err(KernelError::Mem(err));
             }
         };
 
         // Phase 3: Atomically commit CSpace mutations, self-HEAP CapSlot(0), CSpaceLayout,
         // `ProcessMemory<X86PublishedRoot>`, and `SavedProcessCtx` into single-root slot!
+        // Uses `DeferredMemReclaimer` + `ResetOutcomeLog(&mut deferred.io)` so ZERO hardware
+        // IOTLB flushes or CPU TLB shootdowns ever execute under `KERNEL_STATE` (`NEW-MF-2`).
         let cspace_layout = req.manifest.validated_cspace_layout();
-        let reset_log = ResetOutcomeLog::new();
+        let reset_log = ResetOutcomeLog::new(&mut deferred.io);
         let commit_res = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem_rec = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
+            let mut mem_rec = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
                 mem: &mut mem_rec,
@@ -1306,18 +1561,43 @@ impl KernelCoordinator {
         Ok(exec)
     }
 
+    /// Lock-safe SMP `ConstructAddressSpace` with optional stackless continuation
+    /// rehydration, deferring ALL hardware IOTLB flushes, CPU shootdowns, and rollback
+    /// `ProcessMemory` frees into `deferred` strictly outside `KERNEL_STATE` (`NEW-MF-2`).
+    #[inline]
+    pub fn construct_process_with_rehydration_deferred(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        context: (Option<&[u8]>, Option<(ProcessId, Epoch)>),
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+        deferred: &mut DeferredMemSlot,
+    ) -> Result<ExecState, KernelError> {
+        self.construct_process_with_options_deferred(
+            req,
+            ConstructOptions {
+                initial_frame: context.0,
+                caller: context.1,
+                topology_frames: None,
+            },
+            hw,
+            resolve_grant,
+            deferred,
+        )
+    }
+
     /// Atomically construct a process address space with optional stackless
     /// continuation `initial_frame` rehydration across arbitrary ASLR
-    /// `synth_va_base` / `manifest.load_bias`.
+    /// `synth_va_base` / `manifest.load_bias` (single-core/test sync helper).
     #[inline]
     pub fn construct_process_with_rehydration(
         &mut self,
         req: &ConstructRequest<'_>,
         context: (Option<&[u8]>, Option<(ProcessId, Epoch)>),
         hw: (&mut X86PageMapper, &FrameAllocator),
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
-        self.construct_process_with_options(
+        self.construct_process_with_options_sync(
             req,
             ConstructOptions {
                 initial_frame: context.0,
@@ -1330,12 +1610,34 @@ impl KernelCoordinator {
     }
 
     #[inline(never)]
-    fn construct_process_with_options(
+    fn construct_process_with_options_sync(
         &mut self,
         req: &ConstructRequest<'_>,
         options: ConstructOptions<'_>,
         hw: (&mut X86PageMapper, &FrameAllocator),
-        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+    ) -> Result<ExecState, KernelError> {
+        let (mapper, frame_alloc) = hw;
+        let mut deferred = DeferredMemSlot::EMPTY;
+        let res = self.construct_process_with_options_deferred(
+            req,
+            options,
+            (mapper, frame_alloc),
+            resolve_grant,
+            &mut deferred,
+        );
+        deferred.reclaim_sync(mapper, self.runtime.domains_mut(), frame_alloc);
+        res
+    }
+
+    #[inline(never)]
+    fn construct_process_with_options_deferred(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        options: ConstructOptions<'_>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_, '_>) -> Result<CSpaceSlotEntry, CapError>,
+        deferred: &mut DeferredMemSlot,
     ) -> Result<ExecState, KernelError> {
         let ConstructOptions {
             initial_frame,
@@ -1348,19 +1650,22 @@ impl KernelCoordinator {
         if !matches!(slot, ProcessSlotState::ShellReserved { .. }) {
             return Err(KernelError::Ipc(IpcError::InvalidStateTransition));
         }
+        assert!(
+            deferred.mem.is_none(),
+            "construct_process_with_options_deferred requires empty deferred.mem"
+        );
 
         // Phase 1 & 2: Stage into X86StagingRoot (0 INVLPG, 0 IPIs), optionally map
-        // TopologyStateRegion (0 IPIs), and publish to X86PublishedRoot BEFORE mutating CSpace.
-        let mut published_slot: Option<ProcessMemory<X86PublishedRoot>> = None;
+        // TopologyStateRegion (0 IPIs), and publish directly into `deferred.mem` BEFORE mutating CSpace.
         let (heap_region_id, exec, arena_capacity) = self.stage_and_publish_into(
             req,
             initial_frame,
             caller,
             topology_frames,
             (mapper, frame_alloc),
-            &mut published_slot,
+            &mut deferred.mem,
         )?;
-        self.commit_published_into_runtime(
+        self.commit_published_into_runtime_deferred(
             req,
             (
                 heap_region_id,
@@ -1369,8 +1674,8 @@ impl KernelCoordinator {
                 initial_frame.is_some(),
                 caller,
             ),
-            &mut published_slot,
             (mapper, frame_alloc),
+            deferred,
             resolve_grant,
         )
     }
@@ -1525,27 +1830,26 @@ impl KernelCoordinator {
         mapper: &mut X86PageMapper,
         frame_alloc: &FrameAllocator,
     ) -> Result<Epoch, KernelError> {
-        let reset_log = ResetOutcomeLog::new();
-        let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
-        let n = self
-            .io_tracker
-            .halt_and_detach_for_process(pid, epoch, &mut pre_resets);
-        for rec in pre_resets[..n].iter().flatten() {
-            reset_log.push(*rec);
-        }
-        let next_epoch = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
-            let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
-            let mut reclaimers = KernelReclaimers {
-                cap: &mut cap,
-                mem: &mut mem,
-                frames: Some(frame_alloc),
+        let mut deferred_io = DeferredIoReclaim::EMPTY;
+        let res = {
+            let reset_log = ResetOutcomeLog::new(&mut deferred_io);
+            self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
+            let r = {
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
+                let mut reclaimers = KernelReclaimers {
+                    cap: &mut cap,
+                    mem: &mut mem,
+                    frames: Some(frame_alloc),
+                };
+                self.runtime
+                    .destroy_process_with(pid, epoch, &mut reclaimers)
             };
-            self.runtime
-                .destroy_process_with(pid, epoch, &mut reclaimers)?
+            reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
+            r
         };
-        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
-        Ok(next_epoch)
+        deferred_io.reclaim_sync(self.runtime.domains_mut(), frame_alloc);
+        Ok(res?)
     }
 
     /// Audit cross-table invariants across single-root [`Ring0Runtime`].

@@ -36,6 +36,7 @@ use halos_trace::PROBE_EVENT_WIRE_SIZE;
 use crate::arch::acpi::MAX_CPUS;
 use crate::arch::context::SavedRegs;
 use crate::arch::paging::CorePollStack;
+use crate::kernel::pcb::DeferredMemSlot;
 use crate::serial::IrqSpinLock;
 
 /// Size of the per-CPU privileged syscall wire command staging buffer (16 KiB).
@@ -67,6 +68,9 @@ pub struct SyscallScratchArena {
     pub snap_wire: [u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE],
     pub frame: [u8; FRAME_SCRATCH_BYTES],
     pub drain_wire: [u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE],
+    /// Per-CPU deferred memory + I/O reclaim scratch (`NEW-MF-2`: keeps `MAX_DEFERRED_IO_BATCH = 24`
+    /// reclamation batches off Ring-0 debug kernel stacks!).
+    pub deferred: DeferredMemSlot,
 }
 
 impl SyscallScratchArena {
@@ -83,6 +87,7 @@ impl SyscallScratchArena {
             snap_wire: [0u8; MAX_PROCESSES * PROCESS_SNAPSHOT_WIRE_SIZE],
             frame: [0u8; FRAME_SCRATCH_BYTES],
             drain_wire: [0u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE],
+            deferred: DeferredMemSlot::new(),
         }
     }
 }
@@ -112,6 +117,7 @@ pub struct PerCpu {
     pub current_epoch: AtomicU64,
     pub current_domain: AtomicU64,
     pub resched_pending: AtomicBool,
+    pub async_fault_pending: AtomicBool,
     pub in_scheduler: AtomicBool,
     pub in_stackless_poll: AtomicBool,
     pub poll_stack_kernel_dirty: AtomicU8,
@@ -155,6 +161,7 @@ impl PerCpu {
             current_epoch: AtomicU64::new(0),
             current_domain: AtomicU64::new(0),
             resched_pending: AtomicBool::new(false),
+            async_fault_pending: AtomicBool::new(false),
             in_scheduler: AtomicBool::new(false),
             in_stackless_poll: AtomicBool::new(false),
             poll_stack_kernel_dirty: AtomicU8::new(0),

@@ -30,10 +30,22 @@ struct CountingReclaimer {
 }
 
 impl CapReclaimer for CountingReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
         self.reclaimed_devices += 1;
     }
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
         self.reclaimed_io_queues += 1;
     }
     fn reclaim_trace_session(
@@ -523,7 +535,7 @@ fn byzantine_berth_ceiling_enforced_both_rendezvous_and_queued_with_zero_leaks()
             } => Ok(CSpaceSlotEntry::new(
                 core_dom,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                    grant: OwnedDeviceGrant::mint(*bdf, *iommu_domain, Epoch::INITIAL),
                     rights: *rights,
                 },
             )),
@@ -718,7 +730,7 @@ fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() 
                 Ok(CSpaceSlotEntry::new(
                     grant_dom,
                     KernelCap::DeviceIo {
-                        grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                        grant: OwnedDeviceGrant::mint(*bdf, *iommu_domain, Epoch::INITIAL),
                         rights: *rights,
                     },
                 ))
@@ -940,7 +952,7 @@ fn close_endpoint_reclaims_queued_linear_grants_without_drop_panic() {
             } => Ok(CSpaceSlotEntry::new(
                 dom,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                    grant: OwnedDeviceGrant::mint(*bdf, *iommu_domain, Epoch::INITIAL),
                     rights: *rights,
                 },
             )),

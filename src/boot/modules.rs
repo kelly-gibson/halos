@@ -341,10 +341,12 @@ impl BootModuleRegistry {
 
     #[inline(never)]
     fn verify_bootable_profile(&self) -> Result<(), BootModuleError> {
-        // BOOT-SUPPLY-CHAIN-SPEC §2.2 Step 5 (`QA-024 §3`):
-        // Hardware IOMMU translation lands in `v0.6-M5`; fail closed whenever
-        // a bundle demands active hardware IOMMU on a non-IOMMU kernel.
-        if (self.target_arch_flags & ARCH_FLAG_REQ_HARDWARE_IOMMU) != 0 {
+        // BOOT-SUPPLY-CHAIN-SPEC §2.2 Step 5 (`QA-024 §3`, `QA-028 §1`):
+        // Fail closed whenever a bundle demands active hardware IOMMU and no
+        // hardware IOMMU (VT-d / AMD-Vi / virtio-iommu) initialized at boot.
+        if (self.target_arch_flags & ARCH_FLAG_REQ_HARDWARE_IOMMU) != 0
+            && !crate::arch::iommu::is_active()
+        {
             return Err(BootModuleError::HardwareIommuRequired);
         }
 

@@ -29,9 +29,18 @@ name = "halos-rt-macros"
 version = "0.6.0"
 
 [[package]]
-name = "halos-virtio-blk-svc"
-version = "0.5.0"
+name = "halos-virtio"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-rt",
+]
+
+[[package]]
+name = "halos-virtio-blk-svc"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-rt",
+ "halos-virtio",
 ]

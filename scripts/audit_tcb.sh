@@ -193,6 +193,39 @@ for tool_toml in "$REPO_ROOT"/tools/*/Cargo.toml; do
 done
 echo "  [OK] #![forbid(unsafe_code)] verified in ${PURE_COUNT} pure crates + ${TOOL_ROOTS} tool roots; #![deny(unsafe_op_in_unsafe_fn)] verified in halos-kmem & halos-rt"
 
+# 4b. Verify `#![forbid(unsafe_code)]` in every `services/virtio-*/src/driver.rs` and
+#     zero `unsafe` / `asm!` / `ptr::` in minimal `<=30`-line `services/virtio-*/src/main.rs` (`QA-029 §1`)
+VIRTIO_SVC_COUNT=0
+for vdir in "$REPO_ROOT"/services/virtio-*; do
+  [ -d "$vdir" ] || continue
+  vname="$(basename "$vdir")"
+  V_DRIVER="${vdir}/src/driver.rs"
+  V_MAIN="${vdir}/src/main.rs"
+  if [ ! -f "$V_DRIVER" ] || [ ! -f "$V_MAIN" ]; then
+    echo "FAIL: services/${vname} must contain both src/main.rs and src/driver.rs" >&2
+    exit 1
+  fi
+  if ! grep -q '^#!\[forbid(unsafe_code)\]' "$V_DRIVER"; then
+    echo "FAIL: missing #![forbid(unsafe_code)] in services/${vname}/src/driver.rs" >&2
+    exit 1
+  fi
+  V_MAIN_LOC="$(wc -l < "$V_MAIN")"
+  if [ "$V_MAIN_LOC" -gt 30 ]; then
+    echo "FAIL: services/${vname}/src/main.rs exceeds 30-line safe entry shim cap (${V_MAIN_LOC} lines)" >&2
+    exit 1
+  fi
+  if grep -Eq '\bunsafe\b|\basm!|\bptr::' "$V_MAIN"; then
+    echo "FAIL: forbidden unsafe/asm!/ptr:: in services/${vname}/src/main.rs" >&2
+    exit 1
+  fi
+  VIRTIO_SVC_COUNT=$((VIRTIO_SVC_COUNT + 1))
+done
+if [ "$VIRTIO_SVC_COUNT" -lt 4 ]; then
+  echo "FAIL: expected >=4 Ring-3 VirtIO drivers under services/virtio-*, found ${VIRTIO_SVC_COUNT}" >&2
+  exit 1
+fi
+echo "  [OK] ${VIRTIO_SVC_COUNT} Ring-3 VirtIO drivers verified: #![forbid(unsafe_code)] in driver.rs + safe <=30-line main.rs shim"
+
 # 5. Verify live non-test DomainTable usage in Ring-0 src/kernel/
 DOMAIN_HITS="$(grep -rn 'DomainTable' src/kernel/ || true)"
 if [ -z "$DOMAIN_HITS" ]; then
@@ -290,6 +323,8 @@ legacy_symbols = [
     r"\bUSER_IO_MMIO_BASE\b",
     r"\bUSER_IO_DMA_BASE\b",
     r"\bVIRTIO_BLK_DEVICE_ID\b",
+    r"\bDmaAllocInfo\b",
+    r"\bVirtioPciInfo\b",
     r"\bStagedFrame\b",
     r"\bCapPair\b",
     r"\bTraceStatus\b",
@@ -381,13 +416,31 @@ for base in transmute_roots:
             if transmute_pat.search(code):
                 failures.append(f"{f.relative_to(root)}:{lineno}: forbidden transmute: {code.strip()}")
 
-# 6d-bis. Zero `syscall_yield` busy-spin loops in Reactor / SupervisorCore services
+# 6d-bis. Zero `syscall_yield` busy-spin loops in Reactor / SupervisorCore / VirtIO services
 yield_pat = re.compile(r"\bsyscall_yield\b")
-for svc_dir in ("services/sentinel-core/src", "services/sentinel-logic/src", "services/trace-svc/src"):
+for svc_dir in (
+    "services/sentinel-core/src",
+    "services/sentinel-logic/src",
+    "services/trace-svc/src",
+    "services/virtio-blk/src",
+    "services/virtio-console/src",
+    "services/virtio-rng/src",
+    "services/virtio-net/src",
+):
     for f in iter_rs((svc_dir,)):
         for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
             if yield_pat.search(code):
                 failures.append(f"{f.relative_to(root)}:{lineno}: forbidden syscall_yield in reactive service: {code.strip()}")
+
+# 6d-quater. Zero `spin_loop` busy-spin polling in Ring-3 VirtIO 1.2 drivers (`IOMMU-IO-SPEC §7`)
+spin_pat = re.compile(r"\bspin_loop\b")
+for vdir in sorted((root / "services").glob("virtio-*")):
+    if not (vdir / "src").is_dir():
+        continue
+    for f in iter_rs((str((vdir / "src").relative_to(root)),)):
+        for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+            if spin_pat.search(code):
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden spin_loop busy-wait in VirtIO driver: {code.strip()}")
 
 # 6d-ter. Enforce live `CoreController` usage and ZERO filename sniffing in `services/sentinel-core/src/`
 core_src_lines = [
@@ -429,6 +482,10 @@ required_kernel_live = [
     ("SlotRole::SupervisorCore", re.compile(r"\bSlotRole::SupervisorCore\b")),
     ("latch_sentinel_fault", re.compile(r"\blatch_sentinel_fault\b")),
     ("SystemBootManifest", re.compile(r"\bSystemBootManifest\b")),
+    ("IommuBackendKind", re.compile(r"\bIommuBackendKind\b")),
+    ("DetachedIommuDomain", re.compile(r"\bDetachedIommuDomain\b")),
+    ("SlptTree", re.compile(r"\bSlptTree\b")),
+    ("attach_device_domain", re.compile(r"\battach_device_domain\b")),
 ]
 for label, pat in required_kernel_live:
     if not pat.search(nontest_src_code):
@@ -538,6 +595,9 @@ PY
     berth.elf
     sentinel-logic.elf
     virtio-blk.elf
+    virtio-console.elf
+    virtio-rng.elf
+    virtio-net.elf
     vfs-svc.elf
     trace-svc.elf
     echo-stackless.elf

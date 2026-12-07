@@ -1,0 +1,25 @@
+[package]
+name = "halos-virtio-rng-svc"
+version = "0.6.0"
+edition = "2024"
+description = "Unprivileged Ring-3 HALOS VirtIO 1.2 CSPRNG entropy driver service"
+
+[[bin]]
+name = "virtio-rng"
+path = "src/main.rs"
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi", default-features = false }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
+halos-virtio = { path = "../../crates/halos-virtio", features = ["rt"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

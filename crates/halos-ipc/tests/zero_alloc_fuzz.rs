@@ -58,8 +58,22 @@ where
 struct NoopReclaimer;
 
 impl CapReclaimer for NoopReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
+    }
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
+    }
     fn reclaim_trace_session(
         &mut self,
         _handle: TraceSessionHandle,
@@ -93,7 +107,9 @@ impl CapReclaimer for NoopReclaimer {
 #[test]
 fn hot_path_operations_zero_allocations() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = NoopReclaimer;
 
     let (_, allocs) = with_zero_alloc_guard(|| {
@@ -290,7 +306,9 @@ fn hot_path_operations_zero_allocations() {
 #[test]
 fn zero_alloc_6000_op_deterministic_lcg_fuzz_and_invariants() {
     let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = NoopReclaimer;
 
     const NUM_PIDS: usize = 32;

@@ -3045,7 +3045,10 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             return Err(IpcError::InvalidArgument);
         }
 
-        let (idx, priority, ready_mask, deferred_suspend) = {
+        // Pass 1 (Pure Validation — Zero Side Effects, `QA-027 §2`):
+        // Validate every watched endpoint slot upfront so any validation error
+        // returns without draining any `irq_pending_bits`.
+        let (idx, priority, deferred_suspend) = {
             let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
             let ProcessSlotState::Live {
                 body,
@@ -3065,11 +3068,9 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 return Err(IpcError::InvalidArgument);
             }
 
-            let mut ready = 0u64;
             if req.wait_ep_mask == halos_abi::POLL_PARK_SELF_WAKE_MASK {
                 // Cooperative immediate self-wake (`Opcode::YieldCoop`, `QA-019 §2`):
                 // bit 0 never aliases any IPC endpoint slot (`CapSlot(0)` is `SLOT_SELF_HEAP`).
-                ready = halos_abi::POLL_PARK_SELF_WAKE_MASK;
             } else if (req.wait_ep_mask & halos_abi::POLL_PARK_SELF_WAKE_MASK) != 0 {
                 // Mixed self-wake + endpoint mask is invalid (bit 0 is `SLOT_SELF_HEAP`).
                 return Err(IpcError::Cap(CapError::KindMismatch));
@@ -3094,18 +3095,11 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                         return Err(IpcError::StaleEpoch);
                     }
 
-                    match self.endpoints.get_by_handle(*ep_handle) {
-                        Some(ep) if ep.open => {
-                            if !ep.is_domain_permitted(body.domain_handle) {
-                                return Err(IpcError::CrossDomainDenied);
-                            }
-                            if !ep.is_mailbox_empty() {
-                                ready |= 1u64 << s;
-                            }
-                        }
-                        _ => {
-                            ready |= 1u64 << s;
-                        }
+                    if let Some(ep) = self.endpoints.get_by_handle(*ep_handle)
+                        && ep.open
+                        && !ep.is_domain_permitted(body.domain_handle)
+                    {
+                        return Err(IpcError::CrossDomainDenied);
                     }
                 }
             }
@@ -3113,7 +3107,6 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             (
                 idx,
                 body.priority,
-                ready,
                 body.pending_teardown || body.pending_suspend,
             )
         };
@@ -3128,6 +3121,8 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             }
         }
 
+        // `deferred_suspend` barrier BEFORE Pass 2 drains `irq_pending_bits`,
+        // preserving latched IRQs across `SuspendProcess -> Resume` (`QA-027 §2`).
         if deferred_suspend {
             let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
                 unreachable!("Running slot holds LiveProcBody");
@@ -3144,6 +3139,40 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             );
             return Ok(PollParkOutcome::Suspended);
         }
+
+        // Pass 2 (Atomic Readiness & Drain, `QA-027 §2`):
+        let ready_mask = if req.wait_ep_mask == halos_abi::POLL_PARK_SELF_WAKE_MASK {
+            halos_abi::POLL_PARK_SELF_WAKE_MASK
+        } else {
+            let ProcessSlotState::Live { body, .. } = &self.processes.slots[idx] else {
+                unreachable!("Running slot holds LiveProcBody");
+            };
+            let mut ready = 0u64;
+            let mut rem = req.wait_ep_mask;
+            while rem != 0 {
+                let s = rem.trailing_zeros();
+                rem &= rem - 1;
+                let entry = body
+                    .cspace
+                    .get_raw(CapSlot(s))
+                    .expect("validated slot in Pass 1");
+                let KernelCap::Endpoint { ep: ep_handle, .. } = &entry.cap else {
+                    unreachable!("validated Endpoint cap in Pass 1");
+                };
+                match self.endpoints.get_by_handle(*ep_handle) {
+                    Some(ep) if ep.open => {
+                        let irq_ready = ep.drain_irq_bits() != 0;
+                        if !ep.is_mailbox_empty() || irq_ready {
+                            ready |= 1u64 << s;
+                        }
+                    }
+                    _ => {
+                        ready |= 1u64 << s;
+                    }
+                }
+            }
+            ready
+        };
 
         if ready_mask != 0 {
             self.enqueue_internal_if_local(idx, epoch, priority)?;
@@ -3333,7 +3362,9 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             return Err(IpcError::InvalidArgument);
         }
 
-        let (idx, ready_mask) = {
+        // Pass 1 (Pure Validation — Zero Side Effects, `QA-027 §2`):
+        // Validate every watched bit upfront before draining any `irq_pending_bits`.
+        let (idx, pending_teardown) = {
             let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
             let ProcessSlotState::Live {
                 body,
@@ -3349,7 +3380,6 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 return Err(IpcError::InvalidStateTransition);
             }
 
-            let mut ready = 0u64;
             let mut rem = ep_slot_mask;
             while rem != 0 {
                 let s = rem.trailing_zeros();
@@ -3368,20 +3398,11 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                             return Err(IpcError::StaleEpoch);
                         }
 
-                        // Look up underlying endpoint: closed or stale handle counts as
-                        // immediate `PeerClosed` readiness (`QA-014` rule 1)!
-                        match self.endpoints.get_by_handle(*ep_handle) {
-                            Some(ep) if ep.open => {
-                                if !ep.is_domain_permitted(body.domain_handle) {
-                                    return Err(IpcError::CrossDomainDenied);
-                                }
-                                if !ep.is_mailbox_empty() {
-                                    ready |= 1u64 << s;
-                                }
-                            }
-                            _ => {
-                                ready |= 1u64 << s;
-                            }
+                        if let Some(ep) = self.endpoints.get_by_handle(*ep_handle)
+                            && ep.open
+                            && !ep.is_domain_permitted(body.domain_handle)
+                        {
+                            return Err(IpcError::CrossDomainDenied);
                         }
                     }
                     KernelCap::Authority { scope, rights } => {
@@ -3398,16 +3419,73 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                         {
                             return Err(IpcError::StaleEpoch);
                         }
-                        if self.has_pending_kernel_event() {
-                            ready |= 1u64 << s;
-                        }
                     }
                     _ => {
                         return Err(IpcError::Cap(CapError::KindMismatch));
                     }
                 }
             }
-            (idx, ready)
+            (idx, body.pending_teardown)
+        };
+
+        // Deferred teardown barrier strictly BEFORE Pass 2 (`ep.drain_irq_bits()`):
+        // never consume latched hardware IRQ bits when suspending/rejecting a
+        // process pending teardown.
+        if pending_teardown {
+            return match timeout {
+                WaitTimeout::NonBlockingProbe => Ok(EndpointWaitOutcome::WouldBlock),
+                WaitTimeout::Finite { .. } | WaitTimeout::Infinite => {
+                    let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx]
+                    else {
+                        unreachable!("Running slot holds LiveProcBody");
+                    };
+                    body.enqueued_core = None;
+                    *phase = LivePhase::Suspended {
+                        was_quiescent: false,
+                    };
+                    Ok(EndpointWaitOutcome::Parked)
+                }
+            };
+        }
+
+        // Pass 2 (Atomic Readiness & Drain, `QA-027 §2`):
+        let ready_mask = {
+            let ProcessSlotState::Live { body, .. } = &self.processes.slots[idx] else {
+                unreachable!("Running slot holds LiveProcBody");
+            };
+            let mut ready = 0u64;
+            let mut rem = ep_slot_mask;
+            while rem != 0 {
+                let s = rem.trailing_zeros();
+                rem &= rem - 1;
+                let entry = body
+                    .cspace
+                    .get_raw(CapSlot(s))
+                    .expect("validated slot in Pass 1");
+                match &entry.cap {
+                    KernelCap::Endpoint { ep: ep_handle, .. } => {
+                        // Closed or stale handle counts as immediate `PeerClosed` readiness (`QA-014`).
+                        match self.endpoints.get_by_handle(*ep_handle) {
+                            Some(ep) if ep.open => {
+                                let irq_ready = ep.drain_irq_bits() != 0;
+                                if !ep.is_mailbox_empty() || irq_ready {
+                                    ready |= 1u64 << s;
+                                }
+                            }
+                            _ => {
+                                ready |= 1u64 << s;
+                            }
+                        }
+                    }
+                    KernelCap::Authority { .. } => {
+                        if self.has_pending_kernel_event() {
+                            ready |= 1u64 << s;
+                        }
+                    }
+                    _ => unreachable!("validated cap kind in Pass 1"),
+                }
+            }
+            ready
         };
 
         if ready_mask != 0 {
@@ -3420,16 +3498,9 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             WaitTimeout::Infinite => None,
         };
 
-        let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+        let ProcessSlotState::Live { phase, .. } = &mut self.processes.slots[idx] else {
             unreachable!("Running slot holds LiveProcBody");
         };
-        if body.pending_teardown {
-            body.enqueued_core = None;
-            *phase = LivePhase::Suspended {
-                was_quiescent: false,
-            };
-            return Ok(EndpointWaitOutcome::Parked);
-        }
         *phase = LivePhase::ParkedWaitSet {
             wait_ep_mask: ep_slot_mask,
             deadline_tsc,
@@ -3440,6 +3511,98 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             &[pid.get(), epoch.get(), ep_slot_mask, deadline_tsc.unwrap_or(u64::MAX)],
         );
         Ok(EndpointWaitOutcome::Parked)
+    }
+
+    /// Validate that `ep_handle` refers to a live, open endpoint in a live domain.
+    fn validate_open_endpoint_handle(
+        &self,
+        ep_handle: EndpointHandle,
+    ) -> Result<&crate::endpoint::Endpoint, IpcError> {
+        let ep_idx = ep_handle.slot_index();
+        if ep_idx >= MAX_ENDPOINTS {
+            return Err(IpcError::EndpointNotFound);
+        }
+        let ep = self.endpoints.endpoints_raw()[ep_idx]
+            .endpoint
+            .as_ref()
+            .ok_or(IpcError::EndpointNotFound)?;
+        if ep.handle != ep_handle {
+            return Err(IpcError::StaleEpoch);
+        }
+        if !ep.open {
+            return Err(IpcError::EndpointClosed);
+        }
+        if !self.domains.is_live(ep.domain_handle) {
+            return Err(IpcError::Cap(CapError::DomainRevoked));
+        }
+        Ok(ep)
+    }
+
+    /// Latch hardware `CAP_IRQ` notification bit `signal_bit` (`0..64`) on an
+    /// open endpoint and wake any matching `ParkedWaitSet` / `QuiescentAwait`
+    /// waiters (`IOMMU-IO-SPEC §5.1`, `QA-027 §2`).
+    ///
+    /// - **Never** wakes `ParkedRecv` waiters (`ParkedRecv` requires an `IpcMessage` payload).
+    /// - If at least one `ParkedWaitSet` / `QuiescentAwait` waiter is woken,
+    ///   atomically drains `irq_pending_bits` into that wakeup delivery (zero double-wake).
+    /// - If no waiter is currently parked (driver is `Running`/`Runnable`), leaves
+    ///   `irq_pending_bits` latched so the next `EndpointWait` / `PollPark` returns
+    ///   `Ready` immediately with zero lost wakeups.
+    pub fn signal_endpoint_irq(
+        &mut self,
+        ep_handle: EndpointHandle,
+        signal_bit: u8,
+    ) -> Result<WokenWaiters, IpcError> {
+        if signal_bit >= 64 {
+            return Err(IpcError::InvalidArgument);
+        }
+        let ep = self.validate_open_endpoint_handle(ep_handle)?;
+        let _ = ep.signal_irq_bit(signal_bit)?;
+
+        let mut woken = WokenWaiters::new();
+        self.wake_waitset_for_endpoint(ep_handle, &mut woken);
+        if !woken.is_empty()
+            && let Some(ep) = self.endpoints.get_by_handle(ep_handle)
+        {
+            let _ = ep.drain_irq_bits();
+        }
+        Ok(woken)
+    }
+
+    /// Atomically drain (`swap(0, AcqRel)`) and return all pending IRQ bits on
+    /// an open endpoint identified by its generational [`EndpointHandle`] (`QA-027 §2`).
+    pub fn drain_endpoint_irq_bits_by_handle(
+        &self,
+        ep_handle: EndpointHandle,
+    ) -> Result<u64, IpcError> {
+        let ep = self.validate_open_endpoint_handle(ep_handle)?;
+        Ok(ep.drain_irq_bits())
+    }
+
+    /// Atomically drain (`swap(0, AcqRel)`) and return all pending IRQ bits on
+    /// the open `Endpoint(Recv)` capability in `(pid, epoch)`'s `slot` (`QA-027 §2`).
+    pub fn drain_endpoint_irq_bits(
+        &self,
+        pid: ProcessId,
+        epoch: Epoch,
+        slot: CapSlot,
+    ) -> Result<u64, IpcError> {
+        let (_idx, proc_slot) = self.processes.find_live_checked(pid, epoch)?;
+        let ProcessSlotState::Live { body, .. } = proc_slot else {
+            return Err(IpcError::InvalidStateTransition);
+        };
+        let (_ep_idx, ep_handle, _ep_id, _expected_dst) = self.endpoints.validate_endpoint_cap(
+            &self.domains,
+            &body.cspace,
+            body.domain_handle,
+            slot,
+            EpRights::Recv,
+        )?;
+        let ep = self
+            .endpoints
+            .get_by_handle(ep_handle)
+            .ok_or(IpcError::EndpointNotFound)?;
+        Ok(ep.drain_irq_bits())
     }
 
     /// Wake every `ParkedWaitSet` process whose finite `deadline_tsc <= now_tsc`,
@@ -4207,6 +4370,7 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             } else if !ep_i.is_mailbox_empty()
                 || ep_i.waiter_count() != 0
                 || ep_i.bulk_frames_held() != 0
+                || ep_i.has_pending_irq()
             {
                 return Err(InvariantError::ClosedEndpointHasMessages(ep_i.id));
             }

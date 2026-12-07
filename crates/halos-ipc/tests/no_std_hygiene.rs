@@ -25,8 +25,22 @@ use halos_ipc::{
 struct NoopReclaimer;
 
 impl CapReclaimer for NoopReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
+    }
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
+    }
     fn reclaim_trace_session(
         &mut self,
         _handle: TraceSessionHandle,
@@ -65,7 +79,7 @@ static CONST_RUNTIME: KernelRuntime = KernelRuntime::new();
 
 #[test]
 fn no_std_constants_and_const_constructors_match_spec() {
-    assert_eq!(MAX_ENDPOINTS, 32);
+    assert_eq!(MAX_ENDPOINTS, 64);
     assert_eq!(MAX_MSG_BYTES, 512);
     assert_eq!(ENDPOINT_QUEUE_CAP, 8);
     assert_eq!(MAX_WAITERS, 64);

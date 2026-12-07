@@ -61,10 +61,22 @@ struct CountingReclaimer {
 }
 
 impl CapReclaimer for CountingReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
         self.reclaimed_devices += 1;
     }
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
         self.reclaimed_io_queues += 1;
     }
     fn reclaim_trace_session(
@@ -251,7 +263,9 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
 
     let alloc = make_frame_pool(&BM, &META, &HINTS, TOTAL_FRAMES);
     let mut mapper: Box<SoftwarePageMapper<TOTAL_FRAMES, 16>> = Box::new(SoftwarePageMapper::new());
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = CountingReclaimer::default();
 
     let initial_free = alloc.free_frame_count();
@@ -508,7 +522,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
             Ok(CSpaceSlotEntry::new(
                 sub_dom,
                 KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::new(bdf, dom_id(2)),
+                    grant: OwnedDeviceGrant::mint(bdf, dom_id(2), Epoch::INITIAL),
                     rights: IoClass::MMIO,
                 },
             ))
@@ -709,7 +723,7 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
                 } => Ok(CSpaceSlotEntry::new(
                     root_dom,
                     KernelCap::DeviceIo {
-                        grant: OwnedDeviceGrant::new(*bdf, *iommu_domain),
+                        grant: OwnedDeviceGrant::mint(*bdf, *iommu_domain, Epoch::INITIAL),
                         rights: *rights,
                     },
                 )),
@@ -1077,7 +1091,9 @@ fn direct_rendezvous_64kib_zero_frame_alloc_and_undersized_parked_recv_retry() {
 
 #[test]
 fn endpoint_wait_full_qa014_contract() {
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = CountingReclaimer::default();
 
     let root_dom = rt
@@ -1814,7 +1830,9 @@ fn bitmap_run_queue_steal_highest_priority_tail() {
 
 #[test]
 fn endpoint_table_cross_id_closed_slot_recycle_prevents_aba_forgery() {
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = CountingReclaimer::default();
     let root_dom = rt
         .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
@@ -2445,7 +2463,9 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
 
 #[test]
 fn revoke_domain_subtree_evicts_and_wakes_surviving_cross_domain_waiters() {
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = CountingReclaimer::default();
 
     let root_dom = rt
@@ -2588,7 +2608,9 @@ fn revoke_domain_subtree_evicts_and_wakes_surviving_cross_domain_waiters() {
 
 #[test]
 fn activate_process_resumes_suspended_preserving_proactive_state0() {
-    let mut rt = Box::new(KernelRuntime::new());
+    static RT: std::sync::Mutex<KernelRuntime<(), ()>> =
+        std::sync::Mutex::new(KernelRuntime::new());
+    let mut rt = RT.lock().unwrap();
     let mut reclaimer = CountingReclaimer::default();
     let root_dom = rt
         .create_root_domain(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)

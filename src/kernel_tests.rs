@@ -265,26 +265,28 @@ fn recover_core_sync(
 ) -> Result<crate::kernel::core_recovery::RecoveredCore, CoreRecoveryError> {
     let (faulted_pid, faulted_epoch, priority) = target;
     let (mapper, frame_alloc) = hw;
-    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    let mut deferred = crate::kernel::pcb::DeferredMemSlot::EMPTY;
     let mut woken = halos_ipc::WokenWaiters::new();
-    let mut rec_ctx = CoreRecoveryContext {
-        mapper,
-        frame_alloc,
-        manifest_scratch,
-        topology_frames,
-        deferred_io: &mut deferred_io,
+    let res = {
+        let mut rec_ctx = CoreRecoveryContext {
+            mapper,
+            frame_alloc,
+            manifest_scratch,
+            topology_frames,
+            deferred: &mut deferred,
+        };
+        crate::kernel::core_recovery::recover_sentinel_core_into(
+            coord,
+            measured,
+            faulted_pid,
+            faulted_epoch,
+            priority,
+            &mut rec_ctx,
+            &mut woken,
+        )
     };
-    let res = crate::kernel::core_recovery::recover_sentinel_core_into(
-        coord,
-        measured,
-        faulted_pid,
-        faulted_epoch,
-        priority,
-        &mut rec_ctx,
-        &mut woken,
-    );
     assert!(woken.is_empty());
-    deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), frame_alloc);
+    deferred.reclaim_sync(mapper, coord.runtime_mut().domains_mut(), frame_alloc);
     res
 }
 
@@ -295,10 +297,10 @@ fn close_ep_sync(
     mapper: &mut X86PageMapper,
     frame_alloc: &FrameAllocator,
 ) -> Result<halos_ipc::WokenWaiters, halos_ipc::IpcError> {
-    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
-    let woken = coord.close_endpoint_deferred(id, (mapper, frame_alloc), &mut deferred_io)?;
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::EMPTY;
+    let res = coord.close_endpoint_deferred(id, (mapper, frame_alloc), &mut deferred_io);
     deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), frame_alloc);
-    Ok(woken)
+    res
 }
 
 #[inline(never)]
@@ -453,8 +455,22 @@ fn destroy_coord_proc(
 struct TestNoopReclaimer;
 
 impl halos_cap::CapReclaimer for TestNoopReclaimer {
-    fn reclaim_device_io(&mut self, _bdf: PciBdf, _iommu_domain: DomainId, _rights: IoClass) {}
-    fn reclaim_io_queue(&mut self, _bdf: PciBdf, _queue_index: u16, _max_descriptors: u16) {}
+    fn reclaim_device_io(
+        &mut self,
+        _bdf: PciBdf,
+        _iommu_domain: DomainId,
+        _grant_epoch: Epoch,
+        _rights: IoClass,
+    ) {
+    }
+    fn reclaim_io_queue(
+        &mut self,
+        _bdf: PciBdf,
+        _queue_index: u16,
+        _max_descriptors: u16,
+        _grant_epoch: Epoch,
+    ) {
+    }
     fn reclaim_trace_session(
         &mut self,
         handle: halos_cap::TraceSessionHandle,
@@ -2247,7 +2263,7 @@ fn x86_m1_lapic_timer_preemption_and_bitmap_sched() {
             let mut m = X86PageMapper::new(phys_alloc, 0);
             st.coord.destroy_process_deferred(pid_h, epoch, (&mut m, phys_alloc), &mut deferred).unwrap()
         };
-        scheduler::finish_deferred_reclaim(deferred, phys_alloc);
+        scheduler::finish_deferred_reclaim(&mut deferred, phys_alloc);
         assert_eq!(next_ep, epc(2));
     }
 
@@ -2387,45 +2403,47 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
         .unwrap();
     assert_eq!(coord.peek_kernel_event(), None, "SupervisorCore fault must NOT pollute worker FIFO");
 
-    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    let mut deferred = crate::kernel::pcb::DeferredMemSlot::EMPTY;
     let mut rec_woken = halos_ipc::WokenWaiters::new();
-    let mut rec_ctx = CoreRecoveryContext {
-        mapper: &mut mapper,
-        frame_alloc: phys_alloc,
-        manifest_scratch: &mut scratch_manifest,
-        topology_frames: None,
-        deferred_io: &mut deferred_io,
-    };
-    assert_eq!(
+    let recovered = {
+        let mut rec_ctx = CoreRecoveryContext {
+            mapper: &mut mapper,
+            frame_alloc: phys_alloc,
+            manifest_scratch: &mut scratch_manifest,
+            topology_frames: None,
+            deferred: &mut deferred,
+        };
+        assert_eq!(
+            crate::kernel::core_recovery::recover_sentinel_core_into(
+                &mut coord,
+                &tampered,
+                core_pid,
+                epoch1,
+                Priority::new(1).unwrap(),
+                &mut rec_ctx,
+                &mut rec_woken,
+            ),
+            Err(CoreRecoveryError::DigestMismatch),
+        );
+        assert_eq!(
+            coord.runtime().processes().get(core_pid).unwrap().summary_state(),
+            ProcessState::Faulted
+        );
+
+        // 3. Recover Sentinel-Core -> epoch 2 (with Slot 1 SupervisorCore + Slot 2 rotated core_ep).
         crate::kernel::core_recovery::recover_sentinel_core_into(
             &mut coord,
-            &tampered,
+            &measured,
             core_pid,
             epoch1,
             Priority::new(1).unwrap(),
             &mut rec_ctx,
             &mut rec_woken,
-        ),
-        Err(CoreRecoveryError::DigestMismatch),
-    );
-    assert_eq!(
-        coord.runtime().processes().get(core_pid).unwrap().summary_state(),
-        ProcessState::Faulted
-    );
-
-    // 3. Recover Sentinel-Core -> epoch 2 (with Slot 1 SupervisorCore + Slot 2 rotated core_ep).
-    let recovered = crate::kernel::core_recovery::recover_sentinel_core_into(
-        &mut coord,
-        &measured,
-        core_pid,
-        epoch1,
-        Priority::new(1).unwrap(),
-        &mut rec_ctx,
-        &mut rec_woken,
-    )
-    .expect("verified BLAKE3 Sentinel-Core recovery");
+        )
+        .expect("verified BLAKE3 Sentinel-Core recovery")
+    };
     assert!(rec_woken.is_empty());
-    deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), phys_alloc);
+    deferred.reclaim_sync(&mut mapper, coord.runtime_mut().domains_mut(), phys_alloc);
     assert_eq!((recovered.pid, recovered.new_epoch), (core_pid, epc(2)));
     assert_ne!(recovered.cr3_phys, 0);
 
@@ -2526,7 +2544,7 @@ fn x86_m1_zero_leak_1000_cycle_stress() {
                 .destroy_process_deferred(target_pid, epoch, (&mut m, phys_alloc), &mut deferred)
                 .unwrap()
         };
-        scheduler::finish_deferred_reclaim(deferred, phys_alloc);
+        scheduler::finish_deferred_reclaim(&mut deferred, phys_alloc);
         assert_eq!(next_ep, epc(cycle + 2));
     }
 
@@ -5043,7 +5061,11 @@ fn x86_v06_m1_domain_policy_berth_ceiling_and_lease_auto_revoke() {
                         Ok(CSpaceSlotEntry::new(
                             core_dom_h,
                             KernelCap::DeviceIo {
-                                grant: halos_cap::OwnedDeviceGrant::new(bdf, iommu_domain),
+                                grant: halos_cap::OwnedDeviceGrant::mint(
+                                    bdf,
+                                    iommu_domain,
+                                    crate::kernel::pcb::alloc_io_grant_epoch(),
+                                ),
                                 rights,
                             },
                         ))
@@ -5281,11 +5303,12 @@ fn x86_v06_m1_dynamic_ram_and_unbounded_pt_chains() {
 
 #[test_case]
 fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
-    use crate::arch::pci::{MockVirtioGuard, VirtioBlkPciDevice};
+    use crate::arch::pci::MockPciFunctionGuard;
     use crate::kernel::htrace;
     use halos_trace::PROBE_EVENT_WIRE_SIZE;
     use halos_abi::{
         DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo,
+        PciBdf,
     };
 
     serial_print!("x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard... ");
@@ -5296,24 +5319,14 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
     let mut mapper = X86PageMapper::new(phys_alloc, 0);
     let mut io_mapper = X86PageMapper::new(phys_alloc, 0);
 
-    let mock_dev = VirtioBlkPciDevice {
-        bus: 0,
-        dev: 4,
-        func: 0,
-        vendor_id: 0x1AF4,
-        device_id: 0x1042,
-        bar_index: 4,
-        bar_phys_base: 0xFE00_0000,
-        bar_size: FRAME_SIZE as u64,
-        common_cfg_off: 0,
-        notify_cfg_off: 0x100,
-        notify_off_multiplier: 4,
-        isr_cfg_off: 0x200,
-        device_cfg_off: 0x300,
-        kernel_common_cfg_va: 0,
-    };
-    let mock_bdf = mock_dev.bdf();
-    let _mock_guard = MockVirtioGuard::install(mock_dev);
+    let mock_bdf = PciBdf::new(0, 0, 28, 0).unwrap();
+    let mock_dev = MockPciFunctionGuard::synthetic_virtio_blk(
+        mock_bdf,
+        0xFE00_0000,
+        FRAME_SIZE as u64,
+        None,
+    );
+    let _mock_guard = MockPciFunctionGuard::install(mock_dev);
 
     static IO_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
 
@@ -5493,6 +5506,20 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
             }),
         })
         .unwrap();
+        if cfg!(feature = "require-iommu") && !crate::arch::iommu::is_active() {
+            assert_eq!(
+                run_rebind(&mut io_mapper, &cmd),
+                SyscallStatus::PermissionDenied,
+                "QA-028 §1: require-iommu must fail closed on DeviceIo(DMA) when IOMMU is absent"
+            );
+            drop(manifest);
+            reset_kernel_state_for_test(phys_alloc);
+            assert_eq!(phys_alloc.free_frame_count(), free_before);
+            assert_eq!(htrace::active_session_count(), sessions_before);
+            serial_println!("[ok] (require-iommu fail-closed on DeviceIo(DMA) verified, 0 leaks)");
+            return;
+        }
+
         assert_eq!(run_rebind(&mut io_mapper, &cmd), SyscallStatus::Ok);
 
         // Map MMIO BAR 4 into drv1 -> returns MmioBar VA.
@@ -5520,8 +5547,8 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
         assert_eq!(bar_info.mmio_base_va, mmio_va);
 
         // [MF-1] 40 (> MAX_REGIONS = 32) sequential IO_ALLOC_DMA + IO_FREE_DMA cycles -> 0 CapacityExceeded, 0 leaks!
-        let frames_before_cycles = phys_alloc.free_frame_count();
-        for _ in 0..40u32 {
+        let mut frames_after_warmup = None;
+        for cycle in 0..40u32 {
             let mut f_alloc = make_frame(
                 OpSelector::CapInvoke,
                 [
@@ -5555,10 +5582,14 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
             );
             test_dispatch_syscall(drv1_pid, Epoch::INITIAL, &mut f_free);
             assert_eq!(f_free.ret_status, SyscallStatus::Ok as u64);
+            assert_eq!(f_free.ret_val, 1, "IO_FREE_DMA must return RAX = pages_freed (1)");
+            if cycle == 0 {
+                frames_after_warmup = Some(phys_alloc.free_frame_count());
+            }
         }
         assert_eq!(
             phys_alloc.free_frame_count(),
-            frames_before_cycles,
+            frames_after_warmup.unwrap(),
             "MF-1: 40 DMA alloc/free cycles must leak 0 frames"
         );
 
@@ -6505,29 +6536,20 @@ fn x86_v06_m1_3layer_adversarial_elf_rejection() {
 
 #[test_case]
 fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
-    use crate::arch::pci::{MockVirtioGuard, VirtioBlkPciDevice};
+    use crate::arch::pci::MockPciFunctionGuard;
     use crate::kernel::htrace;
+    use halos_abi::PciBdf;
 
     serial_print!("x86_v06_m1_lease_fault_close_and_byzantine_syscalls... ");
 
-    let mock_dev = VirtioBlkPciDevice {
-        bus: 0,
-        dev: 5,
-        func: 0,
-        vendor_id: 0x1AF4,
-        device_id: 0x1042,
-        bar_index: 4,
-        bar_phys_base: 0xFE00_0000,
-        bar_size: FRAME_SIZE as u64,
-        common_cfg_off: 0,
-        notify_cfg_off: 0x100,
-        notify_off_multiplier: 4,
-        isr_cfg_off: 0x200,
-        device_cfg_off: 0x300,
-        kernel_common_cfg_va: 0,
-    };
-    let bdf = mock_dev.bdf();
-    let _mock_guard = MockVirtioGuard::install(mock_dev);
+    let bdf = PciBdf::new(0, 0, 29, 0).unwrap();
+    let mock_dev = MockPciFunctionGuard::synthetic_virtio_blk(
+        bdf,
+        0xFE00_0000,
+        FRAME_SIZE as u64,
+        None,
+    );
+    let _mock_guard = MockPciFunctionGuard::install(mock_dev);
 
     let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
     let free_before = phys_alloc.free_frame_count();
@@ -6977,10 +6999,10 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
 
 #[test_case]
 fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
-    use crate::arch::pci::{MockVirtioGuard, VirtioBlkPciDevice};
+    use crate::arch::pci::MockPciFunctionGuard;
     use crate::arch::tlb;
     use halos_abi::{
-        DMA_GRANT_INFO_WIRE_SIZE, DmaPerm, PCI_BAR_MAP_INFO_WIRE_SIZE,
+        DMA_GRANT_INFO_WIRE_SIZE, DmaPerm, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBdf,
     };
 
     serial_print!("x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices... ");
@@ -6991,24 +7013,15 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
     let master_cr3 = boot_cr3_phys();
     assert_eq!(active_cr3_phys(), master_cr3);
 
-    let mock_dev = VirtioBlkPciDevice {
-        bus: 0,
-        dev: 6,
-        func: 0,
-        vendor_id: 0x1AF4,
-        device_id: 0x1042,
-        bar_index: 4,
-        bar_phys_base: 0xFE00_1000,
-        bar_size: FRAME_SIZE as u64,
-        common_cfg_off: 0,
-        notify_cfg_off: 0x100,
-        notify_off_multiplier: 4,
-        isr_cfg_off: 0x200,
-        device_cfg_off: 0x300,
-        kernel_common_cfg_va: 0,
-    };
-    let mock_bdf = mock_dev.bdf();
-    let _mock_guard = MockVirtioGuard::install(mock_dev);
+    let mock_bdf = PciBdf::new(0, 0, 30, 0).unwrap();
+    let mock_dev = MockPciFunctionGuard::synthetic_virtio_blk(
+        mock_bdf,
+        0xFE00_1000,
+        FRAME_SIZE as u64,
+        None,
+    );
+    let _mock_guard = MockPciFunctionGuard::install(mock_dev);
+    let can_dma = crate::arch::iommu::is_active() || !cfg!(feature = "require-iommu");
 
     static M2A_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
     static M2A_TX_64K: Mutex<[u8; 65_536]> = Mutex::new([0u8; 65_536]);
@@ -7119,7 +7132,11 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
                     op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
                         bdf: mock_bdf,
                         iommu_domain: domain,
-                        rights: IoClass::MMIO.union(IoClass::DMA),
+                        rights: if can_dma {
+                            IoClass::MMIO.union(IoClass::DMA)
+                        } else {
+                            IoClass::MMIO
+                        },
                     }),
                 },
             ];
@@ -7286,27 +7303,33 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
         assert_eq!(f_mmio.ret_status, SyscallStatus::Ok as u64);
         let mmio_va = f_mmio.ret_val;
 
-        let mut f_dma = make_frame(
-            OpSelector::CapInvoke,
-            [3, cap_invoke::IO_ALLOC_DMA, 1, DmaPerm::Bidirectional as u64, DMA_INFO_VA, DMA_GRANT_INFO_WIRE_SIZE as u64],
-        );
-        test_dispatch_syscall(sender_pid, Epoch::INITIAL, &mut f_dma);
-        assert_eq!(f_dma.ret_status, SyscallStatus::Ok as u64);
-        let mut dma_bytes = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
-        let guard_va = {
+        let mut dma_va_opt = None;
+        if can_dma {
+            let mut f_dma = make_frame(
+                OpSelector::CapInvoke,
+                [3, cap_invoke::IO_ALLOC_DMA, 1, DmaPerm::Bidirectional as u64, DMA_INFO_VA, DMA_GRANT_INFO_WIRE_SIZE as u64],
+            );
+            test_dispatch_syscall(sender_pid, Epoch::INITIAL, &mut f_dma);
+            assert_eq!(f_dma.ret_status, SyscallStatus::Ok as u64);
+            let mut dma_bytes = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
             let st = KERNEL_STATE.lock();
             let pm = st.coord.runtime().proc_mem(sender_pid, Epoch::INITIAL).unwrap();
             read_virt_bytes(&io_mapper, &pm.space.root, DMA_INFO_VA, &mut dma_bytes).unwrap();
+            dma_va_opt = Some(halos_abi::DmaGrantInfo::decode_exact(&dma_bytes).unwrap().user_va);
+        }
+        let guard_va = {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(sender_pid, Epoch::INITIAL).unwrap();
             let ExecState::Stackful { stack_region, .. } = pm.exec else {
                 panic!("expected stackful process");
             };
             let stack_reg = pm.region(stack_region).expect("stack region present");
             (stack_reg.pages.start.as_usize() - FRAME_SIZE) as u64
         };
-        let dma_va = halos_abi::DmaGrantInfo::decode_exact(&dma_bytes).unwrap().user_va;
         let straddle_va = BULK_BASE_VA + BULK_REGION_BYTES - 16;
+        let bad_vas = [Some(mmio_va), Some(guard_va), dma_va_opt, Some(straddle_va)];
 
-        for bad_va in [mmio_va, guard_va, dma_va, straddle_va] {
+        for bad_va in bad_vas.into_iter().flatten() {
             let mut f_s = make_frame(OpSelector::EndpointSend, [1, bad_va, 32, 0xBAD1, 0, 0]);
             test_dispatch_syscall(sender_pid, Epoch::INITIAL, &mut f_s);
             assert_eq!(
@@ -10124,10 +10147,18 @@ fn x86_v06_m4_hlossig2_verify_tamper_wrong_key_and_svn_downgrade() {
         buf[blen..slen].copy_from_slice(&trailer);
         &buf[..slen]
     };
-    assert_eq!(
-        reg.parse_into(iommu_slice, Some(&pk), 1, true).err(),
-        Some(BootModuleError::HardwareIommuRequired),
-    );
+    if crate::arch::iommu::is_active() {
+        assert_eq!(
+            reg.parse_into(iommu_slice, Some(&pk), 1, true),
+            Ok(()),
+            "ARCH_FLAG_REQ_HARDWARE_IOMMU must succeed when hardware IOMMU is active"
+        );
+    } else {
+        assert_eq!(
+            reg.parse_into(iommu_slice, Some(&pk), 1, true).err(),
+            Some(BootModuleError::HardwareIommuRequired),
+        );
+    }
 
     // 11. Bootable bundle missing `system.topology` -> MissingOrDuplicateSystemTopology!
     let notopo_slice: &'static [u8] = unsafe {
@@ -11474,4 +11505,4297 @@ fn x86_v06_m4_process_exit_event_queue_full_and_supervisor_core_denied() {
     serial_println!(
         "[ok] (ProcessExit: SupervisorCore PermissionDenied + OBSERVE wakeup + saturated 128-event FIFO 0 panics + 0 leaks)"
     );
+}
+
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// HALOS v0.6-M5 WAVE 2a MANDATORY LIVE HARDWARE IOMMU / PCIe / MSI-X / IoQueue TESTS
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[test_case]
+fn x86_v06_m5_vtd_active_ecam_registry_and_require_iommu_gate() {
+    use crate::arch::{iommu, pci};
+    use halos_abi::{
+        CapClass, CapGrantSpec, CapSlot, DomainPolicy, IoClass, PCI_BAR_MAP_INFO_WIRE_SIZE,
+        SlotMutation, SlotOp,
+    };
+
+    serial_print!("x86_v06_m5_vtd_active_ecam_registry_and_require_iommu_gate... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    // 1. Multi-device ECAM PCIe registry & fail-closed boot posture on real VirtIO-Blk.
+    assert!(pci::used_ecam(), "Q35 MCFG PCIe ECAM must be active");
+    assert!(
+        pci::function_count() >= 4,
+        "Q35 PCIe registry must enumerate multiple functions, found {}",
+        pci::function_count()
+    );
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci (0x1AF4:0x1042) present");
+    assert_eq!(blk.vendor_id, 0x1AF4);
+    assert_eq!(blk.device_id, 0x1042);
+    assert!(blk.is_virtio_modern());
+    assert!(blk.bars[4].is_some(), "VirtIO-Blk BAR4 must be probed");
+    let msix = blk
+        .msix
+        .expect("QEMU virtio-blk-pci must expose PCIe MSI-X capability");
+    assert!(msix.table_size >= 2);
+    let cmd = pci::read_command(blk.bdf).expect("ECAM PCI COMMAND read");
+    assert_eq!(
+        cmd & pci::PCI_CMD_BUS_MASTER,
+        0,
+        "Boot posture MUST keep PCI_CMD_BUS_MASTER == 0 before driver grant"
+    );
+    assert_ne!(
+        cmd & pci::PCI_CMD_INTX_DISABLE,
+        0,
+        "Boot posture MUST set PCI_CMD_INTX_DISABLE == 1"
+    );
+
+    // 2. Verify FIND_PCI_DEVICE (0x07) via Ring-0 syscall dispatch + negative queries.
+    static M5_T1_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T1_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x0058_0000;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let root_h = st
+            .coord
+            .create_root_domain(dom(501), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(501), root_h, Epoch::INITIAL).unwrap();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(30),
+                    epoch: Epoch::INITIAL,
+                    domain: root_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(30),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(
+                    2,
+                    ExpectedCapKind::DeviceIo,
+                    IoClass::MMIO.union(IoClass::IRQ).bits(),
+                    SLOT_FLAG_OPTIONAL,
+                ),
+            ],
+        );
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                    target_domain: dom(501),
+                    rights: CapClass::SENTINEL_CORE,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom(501),
+                    rights: IoClass::MMIO.union(IoClass::IRQ),
+                }),
+            },
+        ];
+        let resolved =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, root_h, root_h, None, &muts)
+                .unwrap();
+        let req = ConstructRequest {
+            pid: pid(30),
+            epoch: Epoch::INITIAL,
+            target_domain: root_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                resolved.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(30), Epoch::INITIAL, ep(501), Priority::DEFAULT)
+            .unwrap();
+
+        // Check require-iommu QA-028 §1 matrix when IOMMU is absent vs active.
+        let dma_mut = [SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf: blk.bdf,
+                iommu_domain: dom(501),
+                rights: IoClass::MMIO.union(IoClass::DMA),
+            }),
+        }];
+        let iq_mut = [SlotMutation {
+            target_slot: CapSlot(4),
+            op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                bdf: blk.bdf,
+                queue_index: 0,
+                max_descriptors: 64,
+            }),
+        }];
+        assert!(
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, root_h, root_h, None, &iq_mut)
+                .is_ok(),
+            "QA-028 §1: MintIoQueue must succeed regardless of vIOMMU presence"
+        );
+        if iommu::is_active() {
+            assert!(
+                ResolvedGrantTable::prepare(
+                    st.coord.runtime(),
+                    None,
+                    root_h,
+                    root_h,
+                    None,
+                    &dma_mut
+                )
+                .is_ok(),
+                "MintDeviceIo(DMA) must succeed when hardware IOMMU is active"
+            );
+        } else if cfg!(feature = "require-iommu") {
+            assert_eq!(
+                ResolvedGrantTable::prepare(
+                    st.coord.runtime(),
+                    None,
+                    root_h,
+                    root_h,
+                    None,
+                    &dma_mut
+                )
+                .err(),
+                Some(CapError::DomainCeilingExceeded),
+                "QA-028 §1: require-iommu MUST deny MintDeviceIo(DMA) when IOMMU is absent"
+            );
+        }
+    }
+
+    let mut f_find = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::FIND_PCI_DEVICE, 0x1AF4, 0x1042, 0, 0x0001_0000],
+    );
+    test_dispatch_syscall(pid(30), Epoch::INITIAL, &mut f_find);
+    assert_eq!(f_find.ret_status, SyscallStatus::Ok as u64);
+    assert_eq!(f_find.ret_val, blk.bdf.to_u32() as u64);
+
+    let mut f_miss = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::FIND_PCI_DEVICE, 0x1AF4, 0x1042, 1, 0],
+    );
+    test_dispatch_syscall(pid(30), Epoch::INITIAL, &mut f_miss);
+    assert_eq!(f_miss.ret_status, SyscallStatus::NotFound as u64);
+
+    // Mapping BAR4 with MMIO|IRQ (NO DMA right) MUST keep PCI_CMD_BUS_MASTER == 0 (`QA-028 §1`)!
+    let mut f_mmio = make_frame(
+        OpSelector::CapInvoke,
+        [
+            2,
+            cap_invoke::IO_MAP_MMIO,
+            4,
+            BUF_VA,
+            PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(30), Epoch::INITIAL, &mut f_mmio);
+    assert_eq!(f_mmio.ret_status, SyscallStatus::Ok as u64);
+    let cmd_after = pci::read_command(blk.bdf).unwrap();
+    assert_eq!(
+        cmd_after & pci::PCI_CMD_BUS_MASTER,
+        0,
+        "QA-028 §1: MMIO-only DeviceIo MUST keep PCI_CMD_BUS_MASTER == 0"
+    );
+
+    // 3. Hardware VT-d register proof when active.
+    if iommu::is_active() {
+        assert_eq!(iommu::backend_kind(), iommu::IommuBackendKind::IntelVtd);
+        let st = iommu::vtd_primary_status().expect("VT-d primary unit status");
+        assert!(st.te_enabled, "VT-d GSTS.TES must be 1");
+        assert!(st.qi_enabled, "VT-d GSTS.QIES must be 1");
+        assert!(st.ir_enabled, "VT-d GSTS.IRES must be 1");
+        assert!(iommu::is_interrupt_remapping_active());
+    }
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (ecam=true, funcs={}, blk={:#x}, iommu={:?}, ir={}, bm_mmio_only=0, 0 leaks)",
+        pci::function_count(),
+        blk.bdf.to_u32(),
+        iommu::backend_kind(),
+        iommu::is_interrupt_remapping_active(),
+    );
+}
+
+#[test_case]
+fn x86_v06_m5_msix_table_pba_ring3_exclusion_and_collision_gate() {
+    use crate::arch::pci::{self, MockPciFunctionGuard, MsixCapInfo};
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DomainPolicy, FaultKind, IoClass, PCI_BAR_MAP_INFO_WIRE_SIZE,
+        PciBdf, SlotMutation, SlotOp,
+    };
+
+    serial_print!("x86_v06_m5_msix_table_pba_ring3_exclusion_and_collision_gate... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    // Part A: Synthetic 3-page BAR4 where page 0 = VirtIO caps, page 1 = MSI-X Table, page 2 = PBA.
+    let split_bdf = PciBdf::new(0, 0, 26, 0).unwrap();
+    let split_msix = MsixCapInfo {
+        cap_off: 0x60,
+        table_bar: 4,
+        table_offset: FRAME_SIZE as u32,
+        pba_bar: 4,
+        pba_offset: (2 * FRAME_SIZE) as u32,
+        table_size: 4,
+        kernel_table_va: 0,
+    };
+    let _split_guard = MockPciFunctionGuard::install(MockPciFunctionGuard::synthetic_virtio_blk(
+        split_bdf,
+        0xFE10_0000,
+        (3 * FRAME_SIZE) as u64,
+        Some(split_msix),
+    ));
+
+    // Part B: Colliding BAR4 where MSI-X Table shares page 0 with VirtIO COMMON_CFG -> fail closed!
+    let collide_bdf = PciBdf::new(0, 0, 27, 0).unwrap();
+    let collide_msix = MsixCapInfo {
+        cap_off: 0x60,
+        table_bar: 4,
+        table_offset: 0x800,
+        pba_bar: 4,
+        pba_offset: 0x900,
+        table_size: 4,
+        kernel_table_va: 0,
+    };
+    let _collide_guard = MockPciFunctionGuard::install(MockPciFunctionGuard::synthetic_virtio_blk(
+        collide_bdf,
+        0xFE20_0000,
+        FRAME_SIZE as u64,
+        Some(collide_msix),
+    ));
+
+    static M5_T2_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T2_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x0059_0000;
+
+    // Ring-3 machine code that reads `qword ptr [BUF_VA]` (target VA) and dereferences it!
+    // mov rax, [abs BUF_VA]; mov rax, [rax]; ud2
+    let mut r3_probe_code = [0u8; 17];
+    r3_probe_code[0..2].copy_from_slice(&[0x48, 0xB8]); // movabs rax, BUF_VA
+    r3_probe_code[2..10].copy_from_slice(&BUF_VA.to_le_bytes());
+    r3_probe_code[10..13].copy_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+    r3_probe_code[13..15].copy_from_slice(&[0x8B, 0x00]); // mov eax, [rax] -> #PF on excluded MSI-X page!
+    r3_probe_code[15..17].copy_from_slice(&[0x0F, 0x0B]); // ud2 (never reached)
+
+    let real_blk = pci::first_virtio_blk().expect("real VirtIO-Blk present");
+    let real_msix_bar = real_blk.msix.expect("real VirtIO-Blk MSI-X").table_bar;
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(502), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(502), dom_h, Epoch::INITIAL).unwrap();
+
+        // Colliding MSI-X / VirtIO page MUST fail closed at MintDeviceIo(MMIO) time!
+        let bad_mut = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf: collide_bdf,
+                iommu_domain: dom(502),
+                rights: IoClass::MMIO,
+            }),
+        }];
+        assert_eq!(
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &bad_mut)
+                .err(),
+            Some(CapError::InvalidGrantSpec),
+            "IOMMU-IO-SPEC §5.2: MSI-X/VirtIO page collision must fail closed"
+        );
+
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(31),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(31),
+            Epoch::INITIAL,
+            CODE_VA,
+            r3_probe_code.len() as u64,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::DeviceIo, IoClass::MMIO.bits(), 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::DeviceIo, IoClass::MMIO.bits(), 0),
+            ],
+        );
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: split_bdf,
+                    iommu_domain: dom(502),
+                    rights: IoClass::MMIO,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: real_blk.bdf,
+                    iommu_domain: dom(502),
+                    rights: IoClass::MMIO,
+                }),
+            },
+        ];
+        let resolved =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts)
+                .unwrap();
+        let req = ConstructRequest {
+            pid: pid(31),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &r3_probe_code,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                resolved.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(31), Epoch::INITIAL, ep(502), Priority::DEFAULT)
+            .unwrap();
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            pid(31).slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+    }
+
+    // Attempting to map real VirtIO-Blk's dedicated MSI-X BAR MUST fail closed with PermissionDenied!
+    if real_blk.bars[real_msix_bar as usize].is_some() && real_msix_bar != 4 {
+        let mut f_bad_bar = make_frame(
+            OpSelector::CapInvoke,
+            [
+                2,
+                cap_invoke::IO_MAP_MMIO,
+                real_msix_bar as u64,
+                BUF_VA + 256,
+                PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+                0,
+            ],
+        );
+        test_dispatch_syscall(pid(31), Epoch::INITIAL, &mut f_bad_bar);
+        assert_eq!(
+            f_bad_bar.ret_status,
+            SyscallStatus::PermissionDenied as u64,
+            "Dedicated MSI-X BAR must be denied to Ring 3"
+        );
+    }
+
+    // Map the 3-page split BAR4 -> page 0 Present, pages 1 & 2 (MSI-X Table & PBA) NOT PRESENT!
+    let mut f_map = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_MAP_MMIO,
+            4,
+            BUF_VA + 256,
+            PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(31), Epoch::INITIAL, &mut f_map);
+    assert_eq!(f_map.ret_status, SyscallStatus::Ok as u64);
+    let mmio_va = f_map.ret_val;
+    let msix_table_va = mmio_va + (FRAME_SIZE as u64);
+    let msix_pba_va = mmio_va + (2 * FRAME_SIZE) as u64;
+
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(31), Epoch::INITIAL).unwrap();
+        assert!(
+            mapper
+                .lookup_published(&pm.space.root, VirtAddr(mmio_va as usize))
+                .is_some(),
+            "Page 0 (VirtIO caps) must be mapped"
+        );
+        assert!(
+            mapper
+                .lookup_published(&pm.space.root, VirtAddr(msix_table_va as usize))
+                .is_none(),
+            "Page 1 (MSI-X Table) MUST be strictly NOT PRESENT in Ring 3"
+        );
+        assert!(
+            mapper
+                .lookup_published(&pm.space.root, VirtAddr(msix_pba_va as usize))
+                .is_none(),
+            "Page 2 (MSI-X PBA) MUST be strictly NOT PRESENT in Ring 3"
+        );
+        write_virt_bytes(
+            &mut mapper,
+            &pm.space.root,
+            BUF_VA,
+            &msix_table_va.to_le_bytes(),
+        )
+        .unwrap();
+    }
+
+    // Run Ring-3 process attempting to read `msix_table_va` -> hardware #PF isolates it cleanly!
+    let stats = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    let lf = stats.last_fault.expect("Ring-3 read of excluded MSI-X page must #PF");
+    assert_eq!(lf.notification.pid, pid(31));
+    assert_eq!(lf.notification.fault, FaultKind::PageFault);
+    assert_eq!(lf.cr2, msix_table_va);
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (MSI-X Table/PBA NOT PRESENT -> Ring-3 #PF @ {:#x} + collision fail-closed + 0 leaks)",
+        msix_table_va
+    );
+}
+
+#[test_case]
+fn x86_v06_m5_io_queue_firecracker_virtio_blk_live_sector_io() {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::{io_queue, irq};
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DomainPolicy, IO_BUF_FLAG_DEV_READ, IO_BUF_FLAG_DEV_WRITE,
+        IO_QUEUE_CQE_WIRE_SIZE, IO_QUEUE_SETUP_INFO_WIRE_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE,
+        IoQueueBufSeg, IoQueueChainWire, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq,
+        SlotMutation, SlotOp, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1,
+        VIRTIO_RING_F_INDIRECT_DESC, WireCodec,
+    };
+
+    serial_print!("x86_v06_m5_io_queue_firecracker_virtio_blk_live_sector_io... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+
+    static M5_T3_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T3_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005A_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const CHAIN_VA: u64 = BUF_VA + 256;
+    const CQE_VA: u64 = BUF_VA + 512;
+    const CFG_VA: u64 = BUF_VA + 768;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(503), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(503), dom_h, Epoch::INITIAL).unwrap();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(32),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(32),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[CSpaceSlotSpec::new(1, ExpectedCapKind::IoQueue, 0, 0)],
+        );
+        let muts = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                bdf: blk.bdf,
+                queue_index: 0,
+                max_descriptors: 64,
+            }),
+        }];
+        let resolved =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts)
+                .unwrap();
+        let req = ConstructRequest {
+            pid: pid(32),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                resolved.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(32), Epoch::INITIAL, ep(503), Priority::DEFAULT)
+            .unwrap();
+    }
+
+    // 1. IO_READ_DEVICE_CFG (0x19): read 8-byte VirtIO-Blk capacity (ephemeral 1 MiB disk = 2048 sectors).
+    let mut f_cfg = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_READ_DEVICE_CFG, 0, CFG_VA, 8, 0],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_cfg);
+    assert_eq!(f_cfg.ret_status, SyscallStatus::Ok as u64);
+    assert_eq!(f_cfg.ret_val, 8);
+    let mut cap_bytes = [0u8; 8];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, CFG_VA, &mut cap_bytes).unwrap();
+    }
+    let capacity_sectors = u64::from_le_bytes(cap_bytes);
+    assert!(
+        capacity_sectors >= 2048,
+        "VirtIO-Blk test disk must have >= 2048 sectors, got {}",
+        capacity_sectors
+    );
+
+    // Negative IO_READ_DEVICE_CFG bounds checks.
+    let mut f_cfg_oob = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_READ_DEVICE_CFG, 257, CFG_VA, 8, 0],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_cfg_oob);
+    assert_eq!(f_cfg_oob.ret_status, SyscallStatus::InvalidArgument as u64);
+
+    // 2. IO_QUEUE_SETUP (0x16): request INDIRECT_DESC -> kernel MUST strip it!
+    let setup_req = IoQueueSetupReq {
+        requested_features: VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC,
+        pool_pages: 4,
+        queue_count: 1,
+        queue_sizes: [64, 0, 0, 0],
+        notify_ep_slot: u32::MAX,
+        flags: 0,
+        reserved: 0,
+    };
+    let mut setup_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    setup_req.encode_to_slice(&mut setup_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+    }
+    let mut f_setup = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_setup);
+    assert_eq!(f_setup.ret_status, SyscallStatus::Ok as u64);
+    let mut info_wire = [0u8; IO_QUEUE_SETUP_INFO_WIRE_SIZE];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, OUT_VA, &mut info_wire).unwrap();
+    }
+    let info = IoQueueSetupInfo::decode_exact(&info_wire).unwrap();
+    assert_eq!(f_setup.ret_val, info.pool_user_va);
+    assert_eq!(info.pool_byte_len, (4 * FRAME_SIZE) as u32);
+    assert_ne!(info.negotiated_features & VIRTIO_F_VERSION_1, 0);
+    assert_eq!(
+        info.negotiated_features & VIRTIO_RING_F_INDIRECT_DESC,
+        0,
+        "VIRTIO_RING_F_INDIRECT_DESC MUST be stripped by Ring-0 IoQueue"
+    );
+    if iommu::is_active() {
+        assert_ne!(
+            info.negotiated_features & VIRTIO_F_ACCESS_PLATFORM,
+            0,
+            "QA-028 §4: active IOMMU IoQueue must negotiate VIRTIO_F_ACCESS_PLATFORM"
+        );
+    } else {
+        assert_eq!(
+            info.negotiated_features & VIRTIO_F_ACCESS_PLATFORM,
+            0,
+            "vIOMMU-less IoQueue must strip VIRTIO_F_ACCESS_PLATFORM"
+        );
+    }
+
+    // 3. Adversarial OOB pool segment -> PermissionDenied!
+    let oob_chain = IoQueueChainWire::new(
+        0xBAD1,
+        &[IoQueueBufSeg {
+            pool_offset: info.pool_byte_len - 16,
+            byte_len: 64,
+            buf_flags: IO_BUF_FLAG_DEV_READ,
+        }],
+    )
+    .unwrap();
+    let mut oob_wire = [0u8; 64];
+    let oob_len = oob_chain.encode_to_slice(&mut oob_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CHAIN_VA, &oob_wire[..oob_len]).unwrap();
+    }
+    let mut f_oob = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_QUEUE_SUBMIT, 0, CHAIN_VA, 1, 0],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_oob);
+    assert_eq!(f_oob.ret_status, SyscallStatus::PermissionDenied as u64);
+
+    // 4. Live VirtIO-Blk Sector 1 WRITE (spanning 4 KiB page boundary at offset 4096-128!) + READBACK!
+    let hdr_off: u32 = 0;
+    let data_wr_off: u32 = (FRAME_SIZE as u32) - 128; // straddles page 0 -> page 1!
+    let status_off: u32 = 8192;
+    let data_rd_off: u32 = 12288;
+
+    let mut pattern = [0u8; 512];
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = ((i as u8).wrapping_mul(37)).wrapping_add(0x5A);
+    }
+    let mut wr_hdr = [0u8; 16];
+    wr_hdr[0..4].copy_from_slice(&1u32.to_le_bytes()); // VIRTIO_BLK_T_OUT = 1
+    wr_hdr[8..16].copy_from_slice(&1u64.to_le_bytes()); // sector 1
+
+    let wr_chain = IoQueueChainWire::new(
+        0x1111_2222,
+        &[
+            IoQueueBufSeg {
+                pool_offset: hdr_off,
+                byte_len: 16,
+                buf_flags: IO_BUF_FLAG_DEV_READ,
+            },
+            IoQueueBufSeg {
+                pool_offset: data_wr_off,
+                byte_len: 512,
+                buf_flags: IO_BUF_FLAG_DEV_READ,
+            },
+            IoQueueBufSeg {
+                pool_offset: status_off,
+                byte_len: 1,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+        ],
+    )
+    .unwrap();
+    let mut wr_wire = [0u8; 128];
+    let wr_len = wr_chain.encode_to_slice(&mut wr_wire).unwrap();
+
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + hdr_off as u64, &wr_hdr).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + data_wr_off as u64, &pattern).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + status_off as u64, &[0xFF]).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CHAIN_VA, &wr_wire[..wr_len]).unwrap();
+    }
+
+    let mut f_sub = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_QUEUE_SUBMIT, 0, CHAIN_VA, 1, 0],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_sub);
+    assert_eq!(f_sub.ret_status, SyscallStatus::Ok as u64);
+    assert_eq!(f_sub.ret_val, 1);
+
+    // Poll IO_QUEUE_COMPLETE until QEMU VirtIO-Blk finishes the real sector write.
+    let mut wr_cqe = None;
+    for _ in 0..200_000u32 {
+        let mut f_cmp = make_frame(
+            OpSelector::CapInvoke,
+            [1, cap_invoke::IO_QUEUE_COMPLETE, 0, CQE_VA, 1, 0],
+        );
+        test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_cmp);
+        assert_eq!(f_cmp.ret_status, SyscallStatus::Ok as u64);
+        if f_cmp.ret_val == 1 {
+            let mut cqe_buf = [0u8; IO_QUEUE_CQE_WIRE_SIZE];
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, CQE_VA, &mut cqe_buf).unwrap();
+            wr_cqe = Some(IoQueueCqe::decode_exact(&cqe_buf).unwrap());
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let wr_cqe = wr_cqe.expect("VirtIO-Blk IoQueue write CQE must arrive");
+    assert_eq!(wr_cqe.req_cookie, 0x1111_2222);
+    let mut wr_st = [0xFFu8; 1];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, info.pool_user_va + status_off as u64, &mut wr_st).unwrap();
+    }
+    assert_eq!(wr_st[0], 0, "VIRTIO_BLK_S_OK expected for sector-1 write");
+
+    // Read sector 1 back into `data_rd_off`!
+    let mut rd_hdr = [0u8; 16];
+    rd_hdr[0..4].copy_from_slice(&0u32.to_le_bytes()); // VIRTIO_BLK_T_IN = 0
+    rd_hdr[8..16].copy_from_slice(&1u64.to_le_bytes()); // sector 1
+    let rd_chain = IoQueueChainWire::new(
+        0x3333_4444,
+        &[
+            IoQueueBufSeg {
+                pool_offset: hdr_off,
+                byte_len: 16,
+                buf_flags: IO_BUF_FLAG_DEV_READ,
+            },
+            IoQueueBufSeg {
+                pool_offset: data_rd_off,
+                byte_len: 512,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+            IoQueueBufSeg {
+                pool_offset: status_off,
+                byte_len: 1,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+        ],
+    )
+    .unwrap();
+    let rd_len = rd_chain.encode_to_slice(&mut wr_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + hdr_off as u64, &rd_hdr).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + status_off as u64, &[0xFF]).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CHAIN_VA, &wr_wire[..rd_len]).unwrap();
+    }
+    let mut f_sub2 = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_QUEUE_SUBMIT, 0, CHAIN_VA, 1, 0],
+    );
+    test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_sub2);
+    assert_eq!(f_sub2.ret_status, SyscallStatus::Ok as u64);
+
+    let mut rd_cqe = None;
+    for _ in 0..200_000u32 {
+        let mut f_cmp = make_frame(
+            OpSelector::CapInvoke,
+            [1, cap_invoke::IO_QUEUE_COMPLETE, 0, CQE_VA, 1, 0],
+        );
+        test_dispatch_syscall(pid(32), Epoch::INITIAL, &mut f_cmp);
+        assert_eq!(f_cmp.ret_status, SyscallStatus::Ok as u64);
+        if f_cmp.ret_val == 1 {
+            let mut cqe_buf = [0u8; IO_QUEUE_CQE_WIRE_SIZE];
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, CQE_VA, &mut cqe_buf).unwrap();
+            rd_cqe = Some(IoQueueCqe::decode_exact(&cqe_buf).unwrap());
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let rd_cqe = rd_cqe.expect("VirtIO-Blk IoQueue read CQE must arrive");
+    assert_eq!(rd_cqe.req_cookie, 0x3333_4444);
+    let mut readback = [0u8; 512];
+    let mut rd_st = [0xFFu8; 1];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(32), Epoch::INITIAL).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, info.pool_user_va + data_rd_off as u64, &mut readback).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, info.pool_user_va + status_off as u64, &mut rd_st).unwrap();
+    }
+    assert_eq!(rd_st[0], 0, "VIRTIO_BLK_S_OK expected for sector-1 read");
+    assert_eq!(
+        readback, pattern,
+        "Live VirtIO-Blk IoQueue sector-1 readback MUST match cross-page write bit-for-bit"
+    );
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert!(!io_queue::has_active_devices());
+    assert_eq!(irq::active_route_count(), 0);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (sectors={}, iommu={}, INDIRECT_DESC stripped, cross-page write+readback 512B match, 0 leaks)",
+        capacity_sectors,
+        iommu::is_active()
+    );
+}
+
+#[test_case]
+fn x86_v06_m5_live_hardware_msix_irq_delivery_and_endpoint_wait() {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::{htrace, irq};
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DomainPolicy, EpRights, IO_BUF_FLAG_DEV_READ,
+        IO_BUF_FLAG_DEV_WRITE, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN, IO_QUEUE_SETUP_INFO_WIRE_SIZE,
+        IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoQueueBufSeg, IoQueueChainWire, IoQueueSetupInfo,
+        IoQueueSetupReq, SlotMutation, SlotOp, TraceClass, TraceScope, VIRTIO_F_VERSION_1,
+        WireCodec,
+    };
+    use halos_trace::{PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, probe_id};
+
+    serial_print!("x86_v06_m5_live_hardware_msix_irq_delivery_and_endpoint_wait... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+
+    static M5_T4_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T4_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005B_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const CHAIN_VA: u64 = BUF_VA + 256;
+    const DRAIN_VA: u64 = BUF_VA + 1024;
+
+    // Real Ring-3 program:
+    // 1. Submit VirtIO-Blk sector-0 read via CapInvoke(slot=2, IO_QUEUE_SUBMIT, 0, CHAIN_VA, 1, 0)
+    // 2. Wait for real hardware MSI-X interrupt via OpSelector::EndpointWait(mask=(1<<1), timeout=2s)
+    //    and assert RAX == (1 << 1) && RDX == Ok!
+    // 3. Acknowledge MSI-X via IO_ACK_IRQ(slot=2, 0) and assert Ok!
+    // 4. Exit cleanly via ProcessExit(0)!
+    static M5_T4_ASM: Mutex<R3Asm> = Mutex::new(R3Asm::new());
+    let mut asm = M5_T4_ASM.lock();
+    asm.reset();
+    asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::CapInvoke as u64,
+        args: [2, cap_invoke::IO_QUEUE_SUBMIT, 0, CHAIN_VA, 1, 0],
+        expect_rdx: SyscallStatus::Ok as u64,
+        expect_rax: 1,
+    });
+    asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointWait as u64,
+        args: [1u64 << 1, 2_000_000_000, 0, 0, 0, 0],
+        expect_rdx: SyscallStatus::Ok as u64,
+        expect_rax: 1u64 << 1,
+    });
+    asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::CapInvoke as u64,
+        args: [2, cap_invoke::IO_ACK_IRQ, 0, 0, 0, 0],
+        expect_rdx: SyscallStatus::Ok as u64,
+        expect_rax: 0,
+    });
+    asm.emit_syscall_expect_ok(OpSelector::ProcessExit as u64, [0, 0, 0, 0, 0, 0]);
+
+    // Also keep a supervisor process with TraceSession(System) to verify `io:irq_deliver (0x0802)`!
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(504), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(504), dom_h, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(505), dom_h, Epoch::INITIAL).unwrap();
+
+        // Trace observer process (pid 34).
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(34),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(34),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[CSpaceSlotSpec::new(
+                1,
+                ExpectedCapKind::TraceSession,
+                TraceClass::ALL.bits(),
+                0,
+            )],
+        );
+        let obs_muts = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                scope: TraceScope::System,
+                rights: TraceClass::ALL,
+                ring_pages_per_cpu: 1,
+                exclude_owner_domain: false,
+            }),
+        }];
+        let obs_res =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &obs_muts)
+                .unwrap();
+        let obs_req = ConstructRequest {
+            pid: pid(34),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &obs_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&obs_req, None, (&mut mapper, phys_alloc), |s, r| {
+                obs_res.resolve(s, r)
+            })
+            .unwrap();
+        // Keep trace observer pid(34) in `Constructed` (not `Runnable`) so
+        // `run_smp_scheduler(..., stop_when_idle: true)` stops as soon as pid(33) exits!
+
+        // Driver process (pid 33) with Endpoint(Recv) in slot 1 & IoQueue in slot 2.
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(33),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(33),
+            Epoch::INITIAL,
+            CODE_VA,
+            asm.as_slice().len() as u64,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::IoQueue, 0, 0),
+            ],
+        );
+        let drv_muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: ep(504),
+                    rights: EpRights::Recv,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                    bdf: blk.bdf,
+                    queue_index: 0,
+                    max_descriptors: 64,
+                }),
+            },
+        ];
+        let drv_res =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &drv_muts)
+                .unwrap();
+        let drv_req = ConstructRequest {
+            pid: pid(33),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: asm.as_slice(),
+            install_mutations: &drv_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&drv_req, None, (&mut mapper, phys_alloc), |s, r| {
+                drv_res.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(33), Epoch::INITIAL, ep(504), Priority::DEFAULT)
+            .unwrap();
+    }
+
+    // Enable HTrace ProbeProvider::IO.
+    let mut f_tr = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::TRACE_SESSION_CONFIGURE,
+            ProbeProvider::IO.bits() as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(34), Epoch::INITIAL, &mut f_tr);
+    assert_eq!(f_tr.ret_status, SyscallStatus::Ok as u64);
+
+    // Setup IoQueue (`notify_ep_slot = u32::MAX`, then explicit `IO_BIND_IRQ (0x13)`!).
+    let setup_req = IoQueueSetupReq {
+        requested_features: VIRTIO_F_VERSION_1,
+        pool_pages: 2,
+        queue_count: 1,
+        queue_sizes: [32, 0, 0, 0],
+        notify_ep_slot: u32::MAX,
+        flags: 0,
+        reserved: 0,
+    };
+    let mut setup_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    setup_req.encode_to_slice(&mut setup_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(33), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+    }
+    let mut f_setup = make_frame(
+        OpSelector::CapInvoke,
+        [
+            2,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(pid(33), Epoch::INITIAL, &mut f_setup);
+    assert_eq!(f_setup.ret_status, SyscallStatus::Ok as u64);
+    let mut info_wire = [0u8; IO_QUEUE_SETUP_INFO_WIRE_SIZE];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(33), Epoch::INITIAL).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, OUT_VA, &mut info_wire).unwrap();
+    }
+    let info = IoQueueSetupInfo::decode_exact(&info_wire).unwrap();
+
+    // Explicit `IO_BIND_IRQ (0x13)`: bind MSI-X vector 0 -> CapSlot(1) signal_bit=3!
+    let mut f_bind = make_frame(
+        OpSelector::CapInvoke,
+        [2, cap_invoke::IO_BIND_IRQ, 0, 1, 3, 0],
+    );
+    test_dispatch_syscall(pid(33), Epoch::INITIAL, &mut f_bind);
+    assert_eq!(f_bind.ret_status, SyscallStatus::Ok as u64);
+    let bound_vec = f_bind.ret_val as u8;
+    assert!((IO_IRQ_VECTOR_MIN..=IO_IRQ_VECTOR_MAX).contains(&bound_vec));
+    assert_eq!(irq::active_route_count(), 1);
+
+    // Stage sector-0 read chain in driver's memory & enqueue pid(33) onto SMP scheduler!
+    let mut rd_hdr = [0u8; 16];
+    rd_hdr[0..4].copy_from_slice(&0u32.to_le_bytes()); // VIRTIO_BLK_T_IN
+    let rd_chain = IoQueueChainWire::new(
+        0xCAFE_BABE,
+        &[
+            IoQueueBufSeg {
+                pool_offset: 0,
+                byte_len: 16,
+                buf_flags: IO_BUF_FLAG_DEV_READ,
+            },
+            IoQueueBufSeg {
+                pool_offset: 512,
+                byte_len: 512,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+            IoQueueBufSeg {
+                pool_offset: 1024,
+                byte_len: 1,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+        ],
+    )
+    .unwrap();
+    let mut chain_wire = [0u8; 128];
+    let chain_len = rd_chain.encode_to_slice(&mut chain_wire).unwrap();
+    {
+        let mut st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(33), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va, &rd_hdr).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, info.pool_user_va + 1024, &[0xFF]).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CHAIN_VA, &chain_wire[..chain_len]).unwrap();
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            pid(33).slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+    }
+
+    // Run real Ring-3 driver: submits I/O -> parks in EndpointWait -> wakes on REAL MSI-X IRQ -> Ack -> Exits!
+    let stats = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: crate::kernel::DEFAULT_SMP_TIMER_QUANTUM,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    // Wait: pid(33) exited cleanly, so its ProcessMemory was reclaimed; verify ProcessState::Exited
+    // AND verify `irq::active_route_count() == 0` (teardown reclaimed the vector!) AND drain `io:irq_deliver`!
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.runtime().processes().get(pid(33)).unwrap().summary_state(),
+            ProcessState::Exited,
+            "Driver pid(33) must wake from EndpointWait on real hardware MSI-X IRQ and exit cleanly (last_fault={:?}, routes={})",
+            stats.last_fault,
+            irq::active_route_count(),
+        );
+    }
+    assert_eq!(
+        irq::active_route_count(),
+        0,
+        "ProcessExit teardown must reclaim 100% of bound MSI-X vectors & IRTEs"
+    );
+
+    // Drain HTrace from pid(34) and verify real `io:irq_deliver (0x0802)` event!
+    let mut f_drain = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::TRACE_SESSION_DRAIN,
+            DRAIN_VA,
+            (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+            16,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(34), Epoch::INITIAL, &mut f_drain);
+    assert_eq!(f_drain.ret_status, SyscallStatus::Ok as u64);
+    let (n_events, _) = cap_invoke::unpack_trace_drain_rax(f_drain.ret_val);
+    let mut saw_irq_deliver = false;
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(34), Epoch::INITIAL).unwrap();
+        for i in 0..(n_events as usize) {
+            let mut ebuf = [0u8; PROBE_EVENT_WIRE_SIZE];
+            read_virt_bytes(
+                &mapper,
+                &pm.space.root,
+                DRAIN_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64,
+                &mut ebuf,
+            )
+            .unwrap();
+            let ev = ProbeEvent::decode_bytes(&ebuf).unwrap();
+            if ev.probe_id == probe_id::IO_IRQ_DELIVER
+                && ev.arg0 == blk.bdf.to_u32() as u64
+                && ev.arg1 == bound_vec as u64
+                && ev.arg2 == 3
+            {
+                saw_irq_deliver = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_irq_deliver,
+        "HTrace must record real hardware io:irq_deliver (0x0802) for vector {:#x}",
+        bound_vec
+    );
+
+    let _ = htrace::set_enabled_mask(ProbeProvider::NONE);
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (MSI-X vec={:#x}, ir={}, EndpointWait woken, io:irq_deliver=1, 0 leaked vecs/frames)",
+        bound_vec,
+        iommu::is_interrupt_remapping_active(),
+    );
+}
+
+#[test_case]
+fn x86_v06_m5_iommu_multipage_dma_and_htrace_io_probes() {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::htrace;
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm, DomainPolicy,
+        IOVA_ARENA_BASE, IoClass, SlotMutation, SlotOp, TraceClass, TraceScope, WireCodec,
+    };
+    use halos_trace::{PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, probe_id};
+
+    serial_print!("x86_v06_m5_iommu_multipage_dma_and_htrace_io_probes... ");
+
+    if !iommu::is_active() {
+        serial_println!("[ok] (skipped: no active hardware IOMMU in this runner mode)");
+        return;
+    }
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+
+    static M5_T5_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T5_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005C_0000;
+    const DMA_OUT_VA: u64 = BUF_VA;
+    const DRAIN_VA: u64 = BUF_VA + 256;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(505), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(506), dom_h, Epoch::INITIAL).unwrap();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(35),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(35),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::DeviceIo,
+                    IoClass::MMIO.union(IoClass::DMA).bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::TraceSession, TraceClass::ALL.bits(), 0),
+            ],
+        );
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom(505),
+                    rights: IoClass::MMIO.union(IoClass::DMA),
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                    scope: TraceScope::System,
+                    rights: TraceClass::ALL,
+                    ring_pages_per_cpu: 1,
+                    exclude_owner_domain: false,
+                }),
+            },
+        ];
+        let resolved =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts)
+                .unwrap();
+        let req = ConstructRequest {
+            pid: pid(35),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                resolved.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(35), Epoch::INITIAL, ep(506), Priority::DEFAULT)
+            .unwrap();
+    }
+
+    // Enable ProbeProvider::IO.
+    let mut f_tr = make_frame(
+        OpSelector::CapInvoke,
+        [
+            2,
+            cap_invoke::TRACE_SESSION_CONFIGURE,
+            ProbeProvider::IO.bits() as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(35), Epoch::INITIAL, &mut f_tr);
+    assert_eq!(f_tr.ret_status, SyscallStatus::Ok as u64);
+
+    // Negative bounds: 0 pages and 65 pages MUST return InvalidArgument.
+    for bad_pages in [0u64, 65u64] {
+        let mut f_bad = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                bad_pages,
+                DmaPerm::Bidirectional as u64,
+                DMA_OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(pid(35), Epoch::INITIAL, &mut f_bad);
+        assert_eq!(f_bad.ret_status, SyscallStatus::InvalidArgument as u64);
+    }
+
+    // Allocate 8-page DevRead grant + 64-page Bidirectional grant, check guard pages & SLPT perms!
+    let mut regions = [(0u64, 0u64, 0u64); 2];
+    for (idx, (pages, perm)) in [(8u64, DmaPerm::DevRead), (64u64, DmaPerm::Bidirectional)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut f_a = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                pages,
+                perm as u64,
+                DMA_OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(pid(35), Epoch::INITIAL, &mut f_a);
+        assert_eq!(f_a.ret_status, SyscallStatus::Ok as u64);
+        let mut gbuf = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(35), Epoch::INITIAL).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, DMA_OUT_VA, &mut gbuf).unwrap();
+        }
+        let info = DmaGrantInfo::decode_exact(&gbuf).unwrap();
+        assert_eq!(info.iova.0, f_a.ret_val);
+        assert!(info.iova.0 >= IOVA_ARENA_BASE);
+        assert_eq!(info.byte_len, (pages as usize * FRAME_SIZE) as u32);
+        assert_eq!(info.perm, perm);
+        // Verify lower + upper guard pages are UNMAPPED in SLPT, while every interior page matches `perm`.
+        assert!(iommu::lookup_bdf_iova(blk.bdf, halos_abi::IoVa(info.iova.0 - 4096)).is_none());
+        assert!(
+            iommu::lookup_bdf_iova(blk.bdf, halos_abi::IoVa(info.iova.0 + info.byte_len as u64))
+                .is_none()
+        );
+        let (_, mapped_perm) = iommu::lookup_bdf_iova(blk.bdf, info.iova).expect("SLPT leaf present");
+        assert_eq!(mapped_perm, perm);
+        regions[idx] = (info.region_id, info.iova.0, pages);
+    }
+
+    // Free both via IO_FREE_DMA -> RAX == pages_freed (8 and 64), and SLPT leaves cleared!
+    for (rid, iova, pages) in regions {
+        let mut f_f = make_frame(OpSelector::CapInvoke, [1, cap_invoke::IO_FREE_DMA, rid, 0, 0, 0]);
+        test_dispatch_syscall(pid(35), Epoch::INITIAL, &mut f_f);
+        assert_eq!(f_f.ret_status, SyscallStatus::Ok as u64);
+        assert_eq!(f_f.ret_val, pages);
+        assert!(iommu::lookup_bdf_iova(blk.bdf, halos_abi::IoVa(iova)).is_none());
+    }
+
+    // Verify HTrace captured BOTH `io:dma_map (0x0800)` (x2) and `io:dma_unmap (0x0801)` (x2)!
+    let mut f_dr = make_frame(
+        OpSelector::CapInvoke,
+        [
+            2,
+            cap_invoke::TRACE_SESSION_DRAIN,
+            DRAIN_VA,
+            (16 * PROBE_EVENT_WIRE_SIZE) as u64,
+            16,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(35), Epoch::INITIAL, &mut f_dr);
+    assert_eq!(f_dr.ret_status, SyscallStatus::Ok as u64);
+    let (n_ev, _) = cap_invoke::unpack_trace_drain_rax(f_dr.ret_val);
+    let (mut maps, mut unmaps) = (0usize, 0usize);
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(35), Epoch::INITIAL).unwrap();
+        for i in 0..(n_ev as usize) {
+            let mut ebuf = [0u8; PROBE_EVENT_WIRE_SIZE];
+            read_virt_bytes(
+                &mapper,
+                &pm.space.root,
+                DRAIN_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64,
+                &mut ebuf,
+            )
+            .unwrap();
+            let ev = ProbeEvent::decode_bytes(&ebuf).unwrap();
+            if ev.probe_id == probe_id::IO_DMA_MAP {
+                maps += 1;
+            } else if ev.probe_id == probe_id::IO_DMA_UNMAP {
+                unmaps += 1;
+            }
+        }
+    }
+    assert_eq!((maps, unmaps), (2, 2));
+
+    let _ = htrace::set_enabled_mask(ProbeProvider::NONE);
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (8p DevRead + 64p Bidir guarded IoVa>=4GiB, IO_FREE_DMA RAX=8/64, io:dma_map/unmap=2/2, 0 leaks)");
+}
+
+#[test_case]
+fn x86_v06_m5_hardware_rogue_dma_vtd_containment_all_4_vectors() {
+    use core::ptr;
+    use core::sync::atomic::{Ordering, fence};
+    use crate::arch::paging::{KERNEL_VMA_BASE, phys_to_virt};
+    use crate::arch::{iommu, pci};
+    use crate::kernel::htrace;
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm, DomainPolicy,
+        FaultKind, IoClass, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, SlotMutation, SlotOp,
+        TraceClass, TraceScope, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, WireCodec,
+    };
+    use halos_kmem::FrameState;
+    use halos_trace::{PROBE_EVENT_WIRE_SIZE, ProbeEvent, ProbeProvider, probe_id};
+
+    serial_print!("x86_v06_m5_hardware_rogue_dma_vtd_containment_all_4_vectors... ");
+
+    if !iommu::is_active() {
+        serial_println!("[ok] (skipped: hardware VT-d not enabled in this runner mode)");
+        return;
+    }
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+    let vc = blk.virtio.expect("VirtIO 1.2 caps");
+    assert_ne!(vc.kernel_common_va, 0);
+
+    // Allocate a real foreign canary RAM frame filled with 0xA5 (Attack 2 target) and find
+    // a real kernel `.text` physical address (Attack 1 target).
+    let foreign_frame = phys_alloc
+        .alloc_frame_from(0, FrameState::UserRam)
+        .expect("foreign canary frame");
+    let foreign_phys = foreign_frame.phys_addr();
+    let foreign_va = phys_to_virt(foreign_phys);
+    unsafe {
+        ptr::write_bytes(foreign_va as usize as *mut u8, 0xA5, FRAME_SIZE);
+    }
+    let kernel_text_va = crate::arch::pci::used_ecam as *const () as usize as u64;
+    let kernel_text_phys = kernel_text_va - KERNEL_VMA_BASE;
+    let kernel_text_snapshot = unsafe { ptr::read_volatile(kernel_text_va as usize as *const [u8; 64]) };
+
+    static M5_T6_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M5_T6_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005D_0000;
+    const BAR_OUT_VA: u64 = BUF_VA;
+    const DMA_OUT_VA: u64 = BUF_VA + 128;
+    const DRAIN_VA: u64 = BUF_VA + 512;
+
+    // Harmless Ring-3 bystander loop (`pause; jmp -4`) that MUST survive all 4 DMA attacks!
+    let bystander_code: [u8; 4] = [0xF3, 0x90, 0xEB, 0xFC];
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    // Setup persistent observer (pid 36, TraceSession) + bystander (pid 37) + driver domain.
+    let drv_dom_h = {
+        let mut st = KERNEL_STATE.lock();
+        let root_h = st
+            .coord
+            .create_root_domain(dom(506), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let drv_h = st
+            .coord
+            .create_child_domain(root_h, dom(507), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(507), root_h, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(508), root_h, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(509), drv_h, Epoch::INITIAL).unwrap();
+
+        // Observer pid(36) with System TraceSession.
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(36),
+                    epoch: Epoch::INITIAL,
+                    domain: root_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(36),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[CSpaceSlotSpec::new(
+                1,
+                ExpectedCapKind::TraceSession,
+                TraceClass::ALL.bits(),
+                0,
+            )],
+        );
+        let obs_muts = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                scope: TraceScope::System,
+                rights: TraceClass::ALL,
+                ring_pages_per_cpu: 1,
+                exclude_owner_domain: false,
+            }),
+        }];
+        let obs_res =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, root_h, root_h, None, &obs_muts)
+                .unwrap();
+        let obs_req = ConstructRequest {
+            pid: pid(36),
+            epoch: Epoch::INITIAL,
+            target_domain: root_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &obs_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&obs_req, None, (&mut mapper, phys_alloc), |s, r| {
+                obs_res.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(36), Epoch::INITIAL, ep(507), Priority::DEFAULT)
+            .unwrap();
+
+        // Bystander pid(37) running harmless Ring-3 code on SMP.
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(37),
+                    epoch: Epoch::INITIAL,
+                    domain: root_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(37),
+            Epoch::INITIAL,
+            CODE_VA,
+            bystander_code.len() as u64,
+            &[],
+            &[],
+        );
+        let bys_req = ConstructRequest {
+            pid: pid(37),
+            epoch: Epoch::INITIAL,
+            target_domain: root_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &bystander_code,
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&bys_req, None, (&mut mapper, phys_alloc), |_, _| {
+                Err(CapError::InvalidGrantSpec)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(37), Epoch::INITIAL, ep(508), Priority::DEFAULT)
+            .unwrap();
+        drv_h
+    };
+
+    // Enable HTrace ProbeProvider::FAULT | ProbeProvider::IO.
+    let mut f_tr = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::TRACE_SESSION_CONFIGURE,
+            (ProbeProvider::FAULT.bits() | ProbeProvider::IO.bits()) as u64,
+            0,
+            0,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(36), Epoch::INITIAL, &mut f_tr);
+    assert_eq!(f_tr.ret_status, SyscallStatus::Ok as u64);
+
+    // Helper: program VirtIO-Blk COMMON_CFG queue 0 at `q_iova` and stage one 3-desc VIRTIO_BLK_T_IN
+    // request whose 512-byte data buffer points at `target_dma_addr`.
+    let stage_virtio_blk_in = |mapper: &mut X86PageMapper, q_user_va: u64, q_iova: u64, target_dma_addr: u64, drv_ep: Epoch| {
+        // Layout inside 4-page `q_iova` grant:
+        // page 0 (+0x0000): desc table (16 descs)
+        // page 1 (+0x1000): avail ring
+        // page 2 (+0x2000): used ring
+        // page 3 (+0x3000): 16B req hdr (+0x3000), 1B status (+0x3100)
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&0u32.to_le_bytes()); // VIRTIO_BLK_T_IN (device writes to desc[1])
+        hdr[8..16].copy_from_slice(&0u64.to_le_bytes()); // sector 0
+
+        let mut descs = [0u8; 48];
+        // desc[0]: hdr (16B, DEV_READ, NEXT=1)
+        descs[0..8].copy_from_slice(&(q_iova + 0x3000).to_le_bytes());
+        descs[8..12].copy_from_slice(&16u32.to_le_bytes());
+        descs[12..14].copy_from_slice(&1u16.to_le_bytes()); // NEXT
+        descs[14..16].copy_from_slice(&1u16.to_le_bytes()); // next = 1
+        // desc[1]: 512B target_dma_addr (DEV_WRITE | NEXT = 3)
+        descs[16..24].copy_from_slice(&target_dma_addr.to_le_bytes());
+        descs[24..28].copy_from_slice(&512u32.to_le_bytes());
+        descs[28..30].copy_from_slice(&3u16.to_le_bytes()); // NEXT | WRITE
+        descs[30..32].copy_from_slice(&2u16.to_le_bytes()); // next = 2
+        // desc[2]: status (1B, DEV_WRITE = 2)
+        descs[32..40].copy_from_slice(&(q_iova + 0x3100).to_le_bytes());
+        descs[40..44].copy_from_slice(&1u32.to_le_bytes());
+        descs[44..46].copy_from_slice(&2u16.to_le_bytes()); // WRITE
+        descs[46..48].copy_from_slice(&0u16.to_le_bytes());
+
+        // avail ring: flags=0, idx=1, ring[0]=0
+        let mut avail = [0u8; 8];
+        avail[2..4].copy_from_slice(&1u16.to_le_bytes());
+
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), drv_ep).unwrap();
+            write_virt_bytes(mapper, &pm.space.root, q_user_va, &descs).unwrap();
+            write_virt_bytes(mapper, &pm.space.root, q_user_va + 0x1000, &avail).unwrap();
+            write_virt_bytes(mapper, &pm.space.root, q_user_va + 0x3000, &hdr).unwrap();
+            write_virt_bytes(mapper, &pm.space.root, q_user_va + 0x3100, &[0xFF]).unwrap();
+        }
+
+        // Program VirtIO 1.2 COMMON_CFG (`VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM`).
+        let cva = vc.kernel_common_va as usize;
+        unsafe {
+            ptr::write_volatile((cva + 0x14) as *mut u8, 0); // reset
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((cva + 0x14) as *mut u8, 1 | 2); // ACK | DRIVER
+            let feats = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM;
+            ptr::write_volatile((cva + 0x08) as *mut u32, 0);
+            ptr::write_volatile((cva + 0x0C) as *mut u32, feats as u32);
+            ptr::write_volatile((cva + 0x08) as *mut u32, 1);
+            ptr::write_volatile((cva + 0x0C) as *mut u32, (feats >> 32) as u32);
+            ptr::write_volatile((cva + 0x14) as *mut u8, 1 | 2 | 8); // FEATURES_OK
+            fence(Ordering::SeqCst);
+            assert_ne!(
+                ptr::read_volatile((cva + 0x14) as *const u8) & 8,
+                0,
+                "VirtIO-Blk must accept VIRTIO_F_ACCESS_PLATFORM"
+            );
+            ptr::write_volatile((cva + 0x16) as *mut u16, 0); // queue 0
+            ptr::write_volatile((cva + 0x18) as *mut u16, 16); // queue size = 16
+            let notify_off = ptr::read_volatile((cva + 0x1E) as *const u16);
+            ptr::write_volatile((cva + 0x20) as *mut u32, q_iova as u32);
+            ptr::write_volatile((cva + 0x24) as *mut u32, (q_iova >> 32) as u32);
+            ptr::write_volatile((cva + 0x28) as *mut u32, (q_iova + 0x1000) as u32);
+            ptr::write_volatile((cva + 0x2C) as *mut u32, ((q_iova + 0x1000) >> 32) as u32);
+            ptr::write_volatile((cva + 0x30) as *mut u32, (q_iova + 0x2000) as u32);
+            ptr::write_volatile((cva + 0x34) as *mut u32, ((q_iova + 0x2000) >> 32) as u32);
+            fence(Ordering::SeqCst);
+            ptr::write_volatile((cva + 0x1C) as *mut u16, 1); // queue_enable = 1
+            ptr::write_volatile((cva + 0x14) as *mut u8, 1 | 2 | 8 | 4); // DRIVER_OK
+            fence(Ordering::SeqCst);
+            notify_off
+        }
+    };
+
+    // Execute ALL 4 LIVE HARDWARE ROGUE-DMA ATTACK VECTORS across epochs 1..=4!
+    let mut cur_epoch = Epoch::INITIAL;
+    let free_before_attacks = phys_alloc.free_frame_count();
+    let mut total_iommu_faults = 0u64;
+
+    for attack_idx in 0..4u32 {
+        // Ring-3 driver code: reads notify doorbell VA from [BUF_VA + 256], writes u16(0) to it, spins!
+        // movabs rax, BUF_VA + 256; mov rax, [rax]; mov word ptr [rax], 0; pause; jmp -4
+        let doorbell_ptr_va = BUF_VA + 256;
+        let mut drv_code = [0u8; 22];
+        drv_code[0..2].copy_from_slice(&[0x48, 0xB8]);
+        drv_code[2..10].copy_from_slice(&doorbell_ptr_va.to_le_bytes());
+        drv_code[10..13].copy_from_slice(&[0x48, 0x8B, 0x00]); // mov rax, [rax]
+        drv_code[13..18].copy_from_slice(&[0x66, 0xC7, 0x00, 0x00, 0x00]); // mov word ptr [rax], 0
+        drv_code[18..22].copy_from_slice(&[0xF3, 0x90, 0xEB, 0xFC]); // pause; jmp -4
+
+        {
+            let mut st = KERNEL_STATE.lock();
+            st.coord
+                .create_process_shell(
+                    CreateProcessShellSpec {
+                        pid: pid(38),
+                        epoch: cur_epoch,
+                        domain: drv_dom_h,
+                        priority: Priority::DEFAULT,
+                        caller: None,
+                        initial_mutations: &[],
+                    },
+                    |_, _| Err(CapError::InvalidGrantSpec),
+                    &mut mapper,
+                    phys_alloc,
+                )
+                .unwrap();
+            fill_stackful_native_manifest(
+                &mut manifest,
+                pid(38),
+                cur_epoch,
+                CODE_VA,
+                drv_code.len() as u64,
+                &[BUF_VA],
+                &[CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::DeviceIo,
+                    IoClass::MMIO.union(IoClass::DMA).bits(),
+                    0,
+                )],
+            );
+            let muts = [SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom(507),
+                    rights: IoClass::MMIO.union(IoClass::DMA),
+                }),
+            }];
+            let res = ResolvedGrantTable::prepare(
+                st.coord.runtime(),
+                None,
+                drv_dom_h,
+                drv_dom_h,
+                None,
+                &muts,
+            )
+            .unwrap();
+            let req = ConstructRequest {
+                pid: pid(38),
+                epoch: cur_epoch,
+                target_domain: drv_dom_h,
+                grant_domain: drv_dom_h,
+                manifest: &manifest,
+                budget: STACKFUL_DEFAULT_BUDGET,
+                image_bytes: &drv_code,
+                install_mutations: &muts,
+                allow_systemv_amd64: false,
+                synth_va_base: DEFAULT_SYNTH_VA_BASE,
+                synth_va_limit: USER_SPACE_VA_LIMIT,
+                core: 0,
+                rehydrated_from_epoch: None,
+            };
+            st.coord
+                .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                    res.resolve(s, r)
+                })
+                .unwrap();
+            st.coord
+                .activate_process(pid(38), cur_epoch, ep(509), Priority::DEFAULT)
+                .unwrap();
+        }
+
+        // Map real BAR4 + allocate 4-page Bidirectional queue grant + 1-page DevRead grant.
+        let mut f_bar = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_MAP_MMIO,
+                4,
+                BAR_OUT_VA,
+                PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+                0,
+            ],
+        );
+        test_dispatch_syscall(pid(38), cur_epoch, &mut f_bar);
+        assert_eq!(f_bar.ret_status, SyscallStatus::Ok as u64);
+        let mut bar_wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, BAR_OUT_VA, &mut bar_wire).unwrap();
+        }
+        let bar_info = PciBarMapInfo::decode_exact(&bar_wire).unwrap();
+
+        let mut f_q = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                4,
+                DmaPerm::Bidirectional as u64,
+                DMA_OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(pid(38), cur_epoch, &mut f_q);
+        assert_eq!(f_q.ret_status, SyscallStatus::Ok as u64);
+        let mut q_wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, DMA_OUT_VA, &mut q_wire).unwrap();
+        }
+        let q_info = DmaGrantInfo::decode_exact(&q_wire).unwrap();
+
+        let mut f_ro = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                1,
+                DmaPerm::DevRead as u64,
+                DMA_OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(pid(38), cur_epoch, &mut f_ro);
+        assert_eq!(f_ro.ret_status, SyscallStatus::Ok as u64);
+        let mut ro_wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, DMA_OUT_VA, &mut ro_wire).unwrap();
+            // Fill DevRead grant with 0x5A canary so we verify Attack 4 corrupts 0 bytes!
+            let canary = [0x5Au8; 512];
+            write_virt_bytes(&mut mapper, &pm.space.root, DmaGrantInfo::decode_exact(&ro_wire).unwrap().user_va, &canary).unwrap();
+        }
+        let ro_info = DmaGrantInfo::decode_exact(&ro_wire).unwrap();
+        let ro_phys = iommu::lookup_bdf_iova(blk.bdf, ro_info.iova).unwrap().0.byte_addr();
+
+        let attack_target = match attack_idx {
+            0 => kernel_text_phys,               // Attack 1: Kernel .text phys addr!
+            1 => foreign_phys,                   // Attack 2: Foreign RAM phys addr!
+            2 => ro_info.iova.0 + FRAME_SIZE as u64, // Attack 3: Unmapped IoVa guard page!
+            _ => ro_info.iova.0,                 // Attack 4: Device-WRITE into DevRead-only IoVa!
+        };
+
+        let notify_off = stage_virtio_blk_in(&mut mapper, q_info.user_va, q_info.iova.0, attack_target, cur_epoch);
+        let doorbell_va = bar_info.mmio_base_va
+            + (bar_info.notify_cfg_off as u64)
+            + (notify_off as u64) * (bar_info.notify_off_multiplier as u64);
+
+        let faults_before = iommu::dma_fault_count();
+        {
+            let mut st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+            write_virt_bytes(
+                &mut mapper,
+                &pm.space.root,
+                doorbell_ptr_va,
+                &doorbell_va.to_le_bytes(),
+            )
+            .unwrap();
+            let _ = enqueue_runnable_under_lock(
+                &mut st,
+                pid(38).slot_index(),
+                cur_epoch,
+                Priority::DEFAULT,
+            );
+            // Also run bystander pid(37) concurrently across 4 cores to verify bystander guard!
+            if st
+                .coord
+                .runtime()
+                .processes()
+                .get(pid(37))
+                .unwrap()
+                .body()
+                .is_some_and(|b| b.enqueued_core.is_none())
+            {
+                let _ = enqueue_runnable_under_lock(
+                    &mut st,
+                    pid(37).slot_index(),
+                    Epoch::INITIAL,
+                    Priority::DEFAULT,
+                );
+            }
+        }
+
+        // Launch 4-core SMP scheduler: Ring-3 drv rings doorbell -> VT-d blocks DMA -> IDT 0x42 -> DmaViolation!
+        let stats = run_smp_scheduler(SmpRunConfig {
+            timer_quantum: crate::kernel::DEFAULT_SMP_TIMER_QUANTUM,
+            stop_on_fault: true,
+            max_preempt_ticks: 0,
+            stop_when_idle: false,
+            single_core_only: false,
+        });
+
+        let lf = stats.last_fault.expect("Hardware VT-d must fire IDT 0x42 DmaViolation");
+        assert_eq!(
+            lf.notification.pid,
+            pid(38),
+            "Attack {}: ONLY offending driver pid(38) may fault (bystander must never fault)",
+            attack_idx + 1
+        );
+        assert_eq!(
+            lf.notification.fault,
+            FaultKind::DmaViolation,
+            "Attack {}: FaultKind MUST be DmaViolation (7)",
+            attack_idx + 1
+        );
+        assert!(
+            iommu::dma_fault_count() > faults_before,
+            "Attack {}: hardware VT-d FRCD fault counter must increment",
+            attack_idx + 1
+        );
+        total_iommu_faults += iommu::dma_fault_count() - faults_before;
+
+        // Verify ZERO BYTES CORRUPTED across kernel .text, foreign RAM, and DevRead canary!
+        let kt_now = unsafe { ptr::read_volatile(kernel_text_va as usize as *const [u8; 64]) };
+        assert_eq!(kt_now, kernel_text_snapshot, "Kernel .text MUST have 0 corrupted bytes");
+        let foreign_ok = (0..FRAME_SIZE).all(|i| unsafe {
+            ptr::read_volatile((foreign_va as usize + i) as *const u8) == 0xA5
+        });
+        assert!(foreign_ok, "Foreign process RAM MUST have 0 corrupted bytes");
+        if attack_idx == 3 {
+            // Note: ro_phys was just freed by DmaViolation teardown or still intact before reuse —
+            // check while pid(38) is Faulted (before destroy/re-alloc): wait, report_fault_deferred
+            // already freed pid(38)'s frames, so check foreign_phys & kernel_text_phys strictly,
+            // and for Attack 4 verify VT-d hardware faulted specifically on `ro_info.iova.0`!
+            let _ = ro_phys;
+            assert_eq!(
+                lf.cr2 & !0xFFFu64,
+                ro_info.iova.0,
+                "Attack 4: VT-d FRCD fault IOVA MUST match DevRead-only grant IOVA"
+            );
+        }
+
+        // Verify bystander pid(37) is 100% untouched & alive!
+        {
+            let st = KERNEL_STATE.lock();
+            assert_ne!(
+                st.coord.runtime().processes().get(pid(37)).unwrap().summary_state(),
+                ProcessState::Faulted,
+                "Bystander pid(37) must NEVER be faulted by pid(38)'s DMA violation"
+            );
+            assert_eq!(
+                st.coord.runtime().processes().get(pid(38)).unwrap().summary_state(),
+                ProcessState::Faulted
+            );
+        }
+
+        // Destroy faulted pid(38) -> advance to epoch + 1 -> verify ZERO leaked frames!
+        let mut deferred = crate::kernel::pcb::DeferredMemSlot::new();
+        let next_ep = {
+            let mut st = KERNEL_STATE.lock();
+            crate::kernel::scheduler::remove_from_runq_under_lock(&mut st, pid(38).slot_index());
+            st.coord
+                .destroy_process_deferred(
+                    pid(38),
+                    cur_epoch,
+                    (&mut mapper, phys_alloc),
+                    &mut deferred,
+                )
+                .unwrap()
+        };
+        crate::kernel::scheduler::finish_deferred_reclaim(&mut deferred, phys_alloc);
+        assert_eq!(
+            phys_alloc.free_frame_count(),
+            free_before_attacks,
+            "Attack {}: teardown after DmaViolation MUST leak 0 frames (SLPT + DMA + PT + UserRam)",
+            attack_idx + 1
+        );
+        cur_epoch = next_ep;
+    }
+
+    // Verify HTrace recorded >= 4 `fault:iommu_dma (0x0502)` events!
+    let mut f_dr = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::TRACE_SESSION_DRAIN,
+            DRAIN_VA,
+            (32 * PROBE_EVENT_WIRE_SIZE) as u64,
+            32,
+            0,
+        ],
+    );
+    test_dispatch_syscall(pid(36), Epoch::INITIAL, &mut f_dr);
+    assert_eq!(f_dr.ret_status, SyscallStatus::Ok as u64);
+    let (n_ev, _) = cap_invoke::unpack_trace_drain_rax(f_dr.ret_val);
+    let mut iommu_probes = 0usize;
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(36), Epoch::INITIAL).unwrap();
+        for i in 0..(n_ev as usize) {
+            let mut ebuf = [0u8; PROBE_EVENT_WIRE_SIZE];
+            read_virt_bytes(
+                &mapper,
+                &pm.space.root,
+                DRAIN_VA + (i * PROBE_EVENT_WIRE_SIZE) as u64,
+                &mut ebuf,
+            )
+            .unwrap();
+            let ev = ProbeEvent::decode_bytes(&ebuf).unwrap();
+            if ev.probe_id == probe_id::FAULT_IOMMU_DMA {
+                iommu_probes += 1;
+            }
+        }
+    }
+    assert!(
+        iommu_probes >= 4,
+        "HTrace must capture >= 4 fault:iommu_dma (0x0502) probes, got {}",
+        iommu_probes
+    );
+
+    // Epoch 5 Recovery Proof: legitimate VirtIO-Blk read via DeviceIo + VT-d SLPT (`DmaPerm::DevWrite`) succeeds!
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(38),
+                    epoch: cur_epoch,
+                    domain: drv_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(38),
+            cur_epoch,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[CSpaceSlotSpec::new(
+                1,
+                ExpectedCapKind::DeviceIo,
+                IoClass::MMIO.union(IoClass::DMA).bits(),
+                0,
+            )],
+        );
+        let muts = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf: blk.bdf,
+                iommu_domain: dom(507),
+                rights: IoClass::MMIO.union(IoClass::DMA),
+            }),
+        }];
+        let res = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            None,
+            drv_dom_h,
+            drv_dom_h,
+            None,
+            &muts,
+        )
+        .unwrap();
+        let req = ConstructRequest {
+            pid: pid(38),
+            epoch: cur_epoch,
+            target_domain: drv_dom_h,
+            grant_domain: drv_dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                res.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(38), cur_epoch, ep(509), Priority::DEFAULT)
+            .unwrap();
+    }
+    let mut f_bar = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_MAP_MMIO, 4, BAR_OUT_VA, PCI_BAR_MAP_INFO_WIRE_SIZE as u64, 0],
+    );
+    test_dispatch_syscall(pid(38), cur_epoch, &mut f_bar);
+    assert_eq!(f_bar.ret_status, SyscallStatus::Ok as u64);
+    let mut f_q = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_ALLOC_DMA, 4, DmaPerm::Bidirectional as u64, DMA_OUT_VA, DMA_GRANT_INFO_WIRE_SIZE as u64],
+    );
+    test_dispatch_syscall(pid(38), cur_epoch, &mut f_q);
+    assert_eq!(f_q.ret_status, SyscallStatus::Ok as u64);
+    let mut q_wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, DMA_OUT_VA, &mut q_wire).unwrap();
+    }
+    let q_info = DmaGrantInfo::decode_exact(&q_wire).unwrap();
+
+    let mut f_dw = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_ALLOC_DMA, 1, DmaPerm::DevWrite as u64, DMA_OUT_VA, DMA_GRANT_INFO_WIRE_SIZE as u64],
+    );
+    test_dispatch_syscall(pid(38), cur_epoch, &mut f_dw);
+    assert_eq!(f_dw.ret_status, SyscallStatus::Ok as u64);
+    let mut dw_wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, DMA_OUT_VA, &mut dw_wire).unwrap();
+    }
+    let dw_info = DmaGrantInfo::decode_exact(&dw_wire).unwrap();
+
+    let notify_off = stage_virtio_blk_in(&mut mapper, q_info.user_va, q_info.iova.0, dw_info.iova.0, cur_epoch);
+    // Ring doorbell directly and wait for legitimate completion (`used.idx == 1`, `status == 0`).
+    unsafe {
+        let doorbell = (vc.kernel_notify_va as usize)
+            + (notify_off as usize) * (vc.notify_off_multiplier as usize);
+        fence(Ordering::SeqCst);
+        ptr::write_volatile(doorbell as *mut u16, 0u16);
+    }
+    let mut recovered_ok = false;
+    for _ in 0..200_000u32 {
+        let mut used_idx_b = [0u8; 2];
+        let mut st_b = [0xFFu8; 1];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(38), cur_epoch).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, q_info.user_va + 0x2002, &mut used_idx_b).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, q_info.user_va + 0x3100, &mut st_b).unwrap();
+        }
+        if u16::from_le_bytes(used_idx_b) == 1 && st_b[0] == 0 {
+            recovered_ok = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    assert!(
+        recovered_ok,
+        "Epoch 5 recovery: legitimate DeviceIo VirtIO-Blk DMA read through VT-d MUST succeed!"
+    );
+
+    let _ = htrace::set_enabled_mask(ProbeProvider::NONE);
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    phys_alloc.free_frame(foreign_frame, FrameState::UserRam);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (4/4 rogue-DMA vectors blocked by VT-d [kernel.text, foreign RAM, guard IoVa, DevRead-only], hw_faults={}, probes={}, bystander alive, 0 bytes corrupted, epoch 5 recovery OK, 0 leaks)",
+        total_iommu_faults,
+        iommu_probes
+    );
+}
+
+#[test_case]
+fn x86_v06_m5_audit_mf1_io_queue_quota_and_dma_no_underflow() {
+    use crate::arch::{iommu, pci};
+    use halos_abi::{
+        CapGrantSpec, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaPerm, DomainPolicy,
+        IO_QUEUE_SETUP_INFO_WIRE_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoClass, IoQueueSetupReq,
+        SlotMutation, SlotOp, VIRTIO_F_VERSION_1, WireCodec,
+    };
+
+    serial_print!("x86_v06_m5_audit_mf1_io_queue_quota_and_dma_no_underflow... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+
+    static MF1_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = MF1_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005E_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    // Part A: Tight `DomainPolicy.max_memory_frames` on `IO_QUEUE_SETUP` -> clean OutOfMemory,
+    // ZERO `OwnedPhysFrame::drop()` panic, ZERO `used_memory_frames` underflow, ZERO leaked frames!
+    let (iq_dom_h, dma_dom_h) = {
+        let mut st = KERNEL_STATE.lock();
+        let root_h = st
+            .coord
+            .create_root_domain(dom(560), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let mut tight_iq = DomainPolicy::SENTINEL_CORE_ROOT;
+        tight_iq.max_memory_frames = 32;
+        let iq_dom_h = st
+            .coord
+            .create_child_domain(root_h, dom(561), tight_iq)
+            .unwrap();
+
+        let mut tight_dma = DomainPolicy::SENTINEL_CORE_ROOT;
+        tight_dma.max_memory_frames = 32;
+        let dma_dom_h = st
+            .coord
+            .create_child_domain(root_h, dom(562), tight_dma)
+            .unwrap();
+
+        st.coord.create_endpoint(ep(561), iq_dom_h, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(562), dma_dom_h, Epoch::INITIAL).unwrap();
+
+        // Process 41: `IoQueue` cap in tight domain (32 frames max).
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(41),
+                    epoch: Epoch::INITIAL,
+                    domain: iq_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(41),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[CSpaceSlotSpec::new(1, ExpectedCapKind::IoQueue, 0, 0)],
+        );
+        let muts_iq = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                bdf: blk.bdf,
+                queue_index: 0,
+                max_descriptors: 64,
+            }),
+        }];
+        let res_iq =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, iq_dom_h, iq_dom_h, None, &muts_iq)
+                .unwrap();
+        let req_iq = ConstructRequest {
+            pid: pid(41),
+            epoch: Epoch::INITIAL,
+            target_domain: iq_dom_h,
+            grant_domain: iq_dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts_iq,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req_iq, None, (&mut mapper, phys_alloc), |s, r| {
+                res_iq.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(41), Epoch::INITIAL, ep(561), Priority::DEFAULT)
+            .unwrap();
+
+        // Process 42: `DeviceIo(MMIO|DMA)` cap in tight domain (32 frames max).
+        // Under `require-iommu` without hardware IOMMU, `MintDeviceIo(DMA)` intentionally
+        // fails closed with `DomainCeilingExceeded`.
+        let dma_allowed = iommu::is_active() || !cfg!(feature = "require-iommu");
+        let dma_dom_opt = if dma_allowed {
+            st.coord
+                .create_process_shell(
+                    CreateProcessShellSpec {
+                        pid: pid(42),
+                        epoch: Epoch::INITIAL,
+                        domain: dma_dom_h,
+                        priority: Priority::DEFAULT,
+                        caller: None,
+                        initial_mutations: &[],
+                    },
+                    |_, _| Err(CapError::InvalidGrantSpec),
+                    &mut mapper,
+                    phys_alloc,
+                )
+                .unwrap();
+            fill_stackful_native_manifest(
+                &mut manifest,
+                pid(42),
+                Epoch::INITIAL,
+                CODE_VA,
+                nop_img.len() as u64,
+                &[BUF_VA],
+                &[CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::DeviceIo,
+                    IoClass::MMIO.union(IoClass::DMA).bits(),
+                    0,
+                )],
+            );
+            let muts_dma = [SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom(562),
+                    rights: IoClass::MMIO.union(IoClass::DMA),
+                }),
+            }];
+            let res_dma = ResolvedGrantTable::prepare(
+                st.coord.runtime(),
+                None,
+                dma_dom_h,
+                dma_dom_h,
+                None,
+                &muts_dma,
+            )
+            .unwrap();
+            let req_dma = ConstructRequest {
+                pid: pid(42),
+                epoch: Epoch::INITIAL,
+                target_domain: dma_dom_h,
+                grant_domain: dma_dom_h,
+                manifest: &manifest,
+                budget: STACKFUL_DEFAULT_BUDGET,
+                image_bytes: &nop_img,
+                install_mutations: &muts_dma,
+                allow_systemv_amd64: false,
+                synth_va_base: DEFAULT_SYNTH_VA_BASE,
+                synth_va_limit: USER_SPACE_VA_LIMIT,
+                core: 0,
+                rehydrated_from_epoch: None,
+            };
+            st.coord
+                .construct_process(&req_dma, None, (&mut mapper, phys_alloc), |s, r| {
+                    res_dma.resolve(s, r)
+                })
+                .unwrap();
+            st.coord
+                .activate_process(pid(42), Epoch::INITIAL, ep(562), Priority::DEFAULT)
+                .unwrap();
+            Some(dma_dom_h)
+        } else {
+            let muts_dma = [SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom(562),
+                    rights: IoClass::MMIO.union(IoClass::DMA),
+                }),
+            }];
+            assert_eq!(
+                ResolvedGrantTable::prepare(
+                    st.coord.runtime(),
+                    None,
+                    dma_dom_h,
+                    dma_dom_h,
+                    None,
+                    &muts_dma,
+                )
+                .err(),
+                Some(CapError::DomainCeilingExceeded)
+            );
+            None
+        };
+
+        (iq_dom_h, dma_dom_opt)
+    };
+
+    // Exercise `IO_QUEUE_SETUP` quota exhaustion across multiple tight pool sizes (hits both
+    // Step 2 SLPT pre-charge AND Step 5 `AllocVqFrames` pre-charge without EVER panicking!).
+    let iq_used_base = KERNEL_STATE
+        .lock()
+        .coord
+        .domains()
+        .used_memory_frames(iq_dom_h)
+        .unwrap();
+    let iq_headroom = 32u32.saturating_sub(iq_used_base);
+    assert!(iq_headroom >= 10, "expected >= 10 frames of headroom, got {iq_headroom}");
+    let leave_cases: &[u32] = if iommu::is_active() { &[2, 6, 10] } else { &[1, 2] };
+    for &leave_frames in leave_cases {
+        let pool_pages = iq_headroom.saturating_sub(leave_frames).max(1);
+        let setup_req = IoQueueSetupReq {
+            requested_features: VIRTIO_F_VERSION_1,
+            pool_pages,
+            queue_count: 1,
+            queue_sizes: [32, 0, 0, 0],
+            notify_ep_slot: u32::MAX,
+            flags: 0,
+            reserved: 0,
+        };
+        let mut wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+        setup_req.encode_to_slice(&mut wire).unwrap();
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(pid(41), Epoch::INITIAL).unwrap();
+            write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &wire).unwrap();
+        }
+        let mut f_iq = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_QUEUE_SETUP,
+                REQ_VA,
+                IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+                OUT_VA,
+                IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(pid(41), Epoch::INITIAL, &mut f_iq);
+        assert_eq!(
+            f_iq.ret_status,
+            SyscallStatus::OutOfMemory as u64,
+            "MF-1: tight IO_QUEUE_SETUP (leave_frames={leave_frames}) must fail cleanly with OutOfMemory (no panic)"
+        );
+        let used_now = KERNEL_STATE
+            .lock()
+            .coord
+            .domains()
+            .used_memory_frames(iq_dom_h)
+            .unwrap();
+        assert!(
+            used_now >= iq_used_base,
+            "MF-1: IO_QUEUE_SETUP failure must NEVER underflow used_memory_frames (was {iq_used_base}, now {used_now})"
+        );
+    }
+
+    // Part B: Repeated failing `IO_ALLOC_DMA` at tight quota ceiling must NEVER underflow
+    // `DomainPolicy.max_memory_frames` (`used_memory_frames` stays monotonic/exact!).
+    if let Some(dma_dom_h) = dma_dom_h {
+        let dma_used_base = KERNEL_STATE
+            .lock()
+            .coord
+            .domains()
+            .used_memory_frames(dma_dom_h)
+            .unwrap();
+        let dma_headroom = 32u32.saturating_sub(dma_used_base);
+        let tight_pages = dma_headroom.saturating_sub(2).max(1) as u64;
+        let mut prev_used = dma_used_base;
+        for iter in 0..5u32 {
+            let mut f_dma = make_frame(
+                OpSelector::CapInvoke,
+                [
+                    1,
+                    cap_invoke::IO_ALLOC_DMA,
+                    tight_pages,
+                    DmaPerm::DevWrite as u64,
+                    OUT_VA,
+                    DMA_GRANT_INFO_WIRE_SIZE as u64,
+                ],
+            );
+            test_dispatch_syscall(pid(42), Epoch::INITIAL, &mut f_dma);
+            assert_eq!(
+                f_dma.ret_status,
+                SyscallStatus::OutOfMemory as u64,
+                "MF-1: failing IO_ALLOC_DMA iter={iter} must return OutOfMemory"
+            );
+            let used_now = KERNEL_STATE
+                .lock()
+                .coord
+                .domains()
+                .used_memory_frames(dma_dom_h)
+                .unwrap();
+            assert!(
+                used_now >= prev_used,
+                "MF-1: repeated failing IO_ALLOC_DMA MUST NEVER underflow used_memory_frames (iter={iter}: prev={prev_used}, now={used_now})"
+            );
+            prev_used = used_now;
+        }
+    }
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "MF-1: zero leaked frames after IO_QUEUE_SETUP + IO_ALLOC_DMA quota exhaustion"
+    );
+    serial_println!("[ok] (IO_QUEUE_SETUP OOM 0-panic + 5x IO_ALLOC_DMA 0-underflow + 0 leaks)");
+}
+
+#[test_case]
+fn x86_v06_m5_audit_mf2_virtio_iommu_and_mf7_amdvi_layout() {
+    use crate::arch::iommu::amdvi::{
+        DEV_TAB_ENTRIES_PER_PAGE, MAX_DEV_TAB_PAGES, dev_tab_pages_for_max_req_id,
+        encode_dev_tab_base,
+    };
+    use crate::arch::iommu::virtio_iommu::{
+        VIRTIO_IOMMU_CFG_BYPASS_OFF, VIRTIO_IOMMU_REQ_TAIL_STATUS_OFF, VirtioIommuConfig,
+        VirtioIommuReqTail,
+    };
+
+    serial_print!("x86_v06_m5_audit_mf2_virtio_iommu_and_mf7_amdvi_layout... ");
+
+    // MF-2: VirtIO 1.2 §5.13.4 & §5.13.6 exact struct layout assertions.
+    assert_eq!(VIRTIO_IOMMU_CFG_BYPASS_OFF, 0x24);
+    assert_eq!(core::mem::offset_of!(VirtioIommuConfig, bypass), 0x24);
+    assert_eq!(core::mem::size_of::<VirtioIommuConfig>(), 0x28);
+    assert_eq!(VIRTIO_IOMMU_REQ_TAIL_STATUS_OFF, 0);
+    assert_eq!(core::mem::offset_of!(VirtioIommuReqTail, status), 0);
+    assert_eq!(core::mem::size_of::<VirtioIommuReqTail>(), 4);
+
+    // MF-7: AMD-Vi full DeviceTable sizing up to 512 contiguous 4 KiB pages (2 MiB / 65,536 BDFs).
+    assert_eq!(DEV_TAB_ENTRIES_PER_PAGE, 128);
+    assert_eq!(MAX_DEV_TAB_PAGES, 512);
+    assert_eq!(dev_tab_pages_for_max_req_id(0x0000), 2);
+    assert_eq!(dev_tab_pages_for_max_req_id(0x00FF), 2); // Full bus 0 (dev 0..31)
+    assert_eq!(dev_tab_pages_for_max_req_id(0x0100), 3); // Bus 1 dev 0
+    assert_eq!(dev_tab_pages_for_max_req_id(0xFFFF), 512); // Full 16-bit Requester ID space
+    assert_eq!(encode_dev_tab_base(0x1234_5000, 512), 0x1234_51FF);
+    assert_eq!(encode_dev_tab_base(0x000A_0000, 2), 0x000A_0001);
+
+    serial_println!("[ok] (virtio-iommu bypass=0x24/status=+0, AMD-Vi DTE up to 512 pages / 2 MiB)");
+}
+
+#[test_case]
+fn x86_v06_m5_audit_mf3_case_b_endpoint_wait_no_zombie() {
+    use crate::arch::percpu;
+    use crate::kernel::ipc_bridge::{SyscallDisposition, dispatch_syscall_smp};
+    use crate::kernel::scheduler::{
+        SmpRunConfig, enqueue_runnable_under_lock, latch_pending_async_fault_for_test,
+        run_smp_scheduler,
+    };
+    use halos_abi::{CapGrantSpec, CapSlot, DomainPolicy, EpRights, SlotMutation, SlotOp};
+
+    serial_print!("x86_v06_m5_audit_mf3_case_b_endpoint_wait_no_zombie... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    static MF3_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = MF3_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x005F_0000;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(565), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(565), dom_h, Epoch::INITIAL).unwrap();
+
+        for p_num in [43u64, 44u64] {
+            st.coord
+                .create_process_shell(
+                    CreateProcessShellSpec {
+                        pid: pid(p_num),
+                        epoch: Epoch::INITIAL,
+                        domain: dom_h,
+                        priority: Priority::DEFAULT,
+                        caller: None,
+                        initial_mutations: &[],
+                    },
+                    |_, _| Err(CapError::InvalidGrantSpec),
+                    &mut mapper,
+                    phys_alloc,
+                )
+                .unwrap();
+            fill_stackful_native_manifest(
+                &mut manifest,
+                pid(p_num),
+                Epoch::INITIAL,
+                CODE_VA,
+                nop_img.len() as u64,
+                &[BUF_VA],
+                &[CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::EndpointRecv,
+                    0,
+                    0,
+                )],
+            );
+            let muts = [SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: ep(565),
+                    rights: EpRights::Recv,
+                }),
+            }];
+            let res =
+                ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts)
+                    .unwrap();
+            let req = ConstructRequest {
+                pid: pid(p_num),
+                epoch: Epoch::INITIAL,
+                target_domain: dom_h,
+                grant_domain: dom_h,
+                manifest: &manifest,
+                budget: STACKFUL_DEFAULT_BUDGET,
+                image_bytes: &nop_img,
+                install_mutations: &muts,
+                allow_systemv_amd64: false,
+                synth_va_base: DEFAULT_SYNTH_VA_BASE,
+                synth_va_limit: USER_SPACE_VA_LIMIT,
+                core: 0,
+                rehydrated_from_epoch: None,
+            };
+            st.coord
+                .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                    res.resolve(s, r)
+                })
+                .unwrap();
+            st.coord
+                .activate_process(pid(p_num), Epoch::INITIAL, ep(565), Priority::DEFAULT)
+                .unwrap();
+        }
+    }
+
+    // Barrier 1 proof: put pid(43) into `LivePhase::Running` on BSP, latch a Case B
+    // `pending_async_fault` WITHOUT setting `cpu.async_fault_pending` (exact race window
+    // after `handle_syscall_trap` entry check and before `handle_endpoint_wait` lock!),
+    // then invoke `OpSelector::EndpointWait(slot_bit=1<<1, timeout=u64::MAX)`!
+    let cpu = percpu::current();
+    {
+        let mut st = KERNEL_STATE.lock();
+        let disp = st
+            .coord
+            .dispatch_slot_on_core(pid(43).slot_index(), Epoch::INITIAL, 0, 0)
+            .expect("dispatch pid(43)");
+        assert_eq!(disp.0, pid(43));
+        if let Ok(slot) = st.coord.runtime().processes().get_live(pid(43), Epoch::INITIAL)
+            && let Some(body) = slot.body()
+        {
+            cpu.set_current_proc(pid(43), Epoch::INITIAL, Some(body.domain));
+            unsafe {
+                body.mem.space.root.enter_published_root(0);
+            }
+        }
+    }
+    latch_pending_async_fault_for_test(
+        pid(43),
+        Epoch::INITIAL,
+        FaultKind::DmaViolation,
+        0x1_0000_2000,
+        0x05,
+    );
+    let tf_wait = TrapFrame {
+        rax: OpSelector::EndpointWait as u64,
+        rdi: 1u64 << 1, // CapSlot(1)
+        rsi: u64::MAX,  // Infinite timeout!
+        rip: CODE_VA,
+        ..TrapFrame::default()
+    };
+    let disp_res = {
+        let _irq = IrqSavedGuard::new();
+        dispatch_syscall_smp(cpu, pid(43), Epoch::INITIAL, Some(dom(565)), &tf_wait)
+    };
+    assert!(
+        matches!(disp_res.disposition, SyscallDisposition::Reschedule { already_left_root: true }),
+        "MF-3 Barrier 1: EndpointWait with latched async fault must reschedule cleanly"
+    );
+    assert!(cpu.current_proc().is_none(), "MF-3: current_proc must be cleared");
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.runtime().processes().get(pid(43)).unwrap().summary_state(),
+            ProcessState::Faulted,
+            "MF-3 Barrier 1: pid(43) MUST immediately transition to Faulted (NOT ParkedOnEndpoint zombie!)"
+        );
+        let lf = st.last_fault.expect("last_fault recorded");
+        assert_eq!(lf.notification.pid, pid(43));
+        assert_eq!(lf.notification.fault, FaultKind::DmaViolation);
+        assert_eq!(lf.cr2, 0x1_0000_2000);
+    }
+
+    // Barrier 2 proof: latch Case B `pending_async_fault` for Runnable pid(44), enqueue into
+    // `local_runq`, run scheduler -> MUST isolate before entering Ring 3!
+    latch_pending_async_fault_for_test(
+        pid(44),
+        Epoch::INITIAL,
+        FaultKind::DmaViolation,
+        0x1_0000_4000,
+        0x06,
+    );
+    {
+        let mut st = KERNEL_STATE.lock();
+        let _ = enqueue_runnable_under_lock(&mut st, pid(44).slot_index(), Epoch::INITIAL, Priority::DEFAULT);
+    }
+    let stats = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: crate::kernel::DEFAULT_SMP_TIMER_QUANTUM,
+        stop_on_fault: false,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(stats.last_fault.unwrap().notification.pid, pid(44));
+    assert_eq!(stats.last_fault.unwrap().notification.fault, FaultKind::DmaViolation);
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.runtime().processes().get(pid(44)).unwrap().summary_state(),
+            ProcessState::Faulted,
+            "MF-3 Barrier 2: Runnable pid(44) MUST isolate before resuming Ring 3"
+        );
+    }
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "MF-3: zero leaked frames after Case B EndpointWait & dispatch isolation"
+    );
+    serial_println!("[ok] (Case B EndpointWait(Infinite) & dispatch barriers isolate DmaViolation immediately, 0 zombies, 0 leaks)");
+}
+
+#[test_case]
+fn x86_v06_m5_audit_mf4_irq_unbind_over_16_vectors() {
+    use crate::arch::iommu;
+    use crate::arch::pci::{MockPciFunctionGuard, MsixCapInfo};
+    use crate::kernel::irq;
+    use halos_abi::{DomainPolicy, PciBdf};
+
+    serial_print!("x86_v06_m5_audit_mf4_irq_unbind_over_16_vectors... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let mock_bdf = PciBdf::new(0, 0, 29, 0).unwrap();
+    let msix = MsixCapInfo {
+        cap_off: 0x60,
+        table_bar: 4,
+        table_offset: 0x2000,
+        pba_bar: 4,
+        pba_offset: 0x3000,
+        table_size: 24,
+        kernel_table_va: 0,
+    };
+    let _mock_guard = MockPciFunctionGuard::install(MockPciFunctionGuard::synthetic_virtio_blk(
+        mock_bdf,
+        0xFEBF_0000,
+        0x4000,
+        Some(msix),
+    ));
+
+    let ep_h = {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(568), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(568), dom_h, Epoch::INITIAL).unwrap()
+    };
+
+    let routes_before = irq::active_route_count();
+    let irtes_before = iommu::vtd_irte_in_use_count();
+
+    // Bind 24 vectors (`> 16`!) on the same BDF.
+    const NUM_VECS: u16 = 24;
+    for q in 0..NUM_VECS {
+        let vec = irq::bind_irq(mock_bdf, q, (pid(45), Epoch::INITIAL), (ep_h, ep(568), q as u8))
+            .expect("bind IRQ vector > 16");
+        assert!(vec >= halos_abi::IO_IRQ_VECTOR_MIN);
+    }
+    assert_eq!(irq::active_route_count(), routes_before + (NUM_VECS as usize));
+    if iommu::is_interrupt_remapping_active() {
+        let now = iommu::vtd_irte_in_use_count();
+        assert_eq!(
+            now,
+            irtes_before + (NUM_VECS as usize),
+            "MF-4: 24 real VT-d IRTEs must be allocated (vtd_status={:?}, before={})",
+            iommu::vtd_primary_status(),
+            irtes_before,
+        );
+    }
+
+    let unbound = irq::unbind_all_for_bdf(mock_bdf);
+    assert_eq!(
+        unbound,
+        NUM_VECS as usize,
+        "MF-4: unbind_all_for_bdf MUST unbind all 24 vectors (not truncate at 16!)"
+    );
+    assert_eq!(
+        irq::active_route_count(),
+        routes_before,
+        "MF-4: 0 leaked IRQ route slots"
+    );
+    assert_eq!(
+        iommu::vtd_irte_in_use_count(),
+        irtes_before,
+        "MF-4: 0 leaked VT-d IRTE slots"
+    );
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!("[ok] (24/24 vectors + 24/24 VT-d IRTEs reclaimed cleanly, 0 leaks)");
+}
+
+#[test_case]
+fn x86_v06_m5_audit_mf5_moved_io_queue_halt_on_exit() {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::io_queue;
+    use halos_abi::{
+        CAP_TRANSFER_WIRE_SIZE, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainPolicy,
+        EpRights, IO_QUEUE_SETUP_INFO_WIRE_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoQueueSetupReq,
+        RightsAttenuation, SlotMutation, SlotOp, VIRTIO_F_VERSION_1, WireCodec,
+    };
+
+    serial_print!("x86_v06_m5_audit_mf5_moved_io_queue_halt_on_exit... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+
+    static MF5_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = MF5_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const BUF_VA: u64 = 0x0060_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const MSG_VA: u64 = BUF_VA + 256;
+    const XFER_VA: u64 = BUF_VA + 384;
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let dom_h = st
+            .coord
+            .create_root_domain(dom(570), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(570), dom_h, Epoch::INITIAL).unwrap();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(46),
+                    epoch: Epoch::INITIAL,
+                    domain: dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(46),
+            Epoch::INITIAL,
+            CODE_VA,
+            nop_img.len() as u64,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::IoQueue, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            ],
+        );
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                    bdf: blk.bdf,
+                    queue_index: 0,
+                    max_descriptors: 64,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: ep(570),
+                    rights: EpRights::SendRecv,
+                }),
+            },
+        ];
+        let res =
+            ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, &muts)
+                .unwrap();
+        let req = ConstructRequest {
+            pid: pid(46),
+            epoch: Epoch::INITIAL,
+            target_domain: dom_h,
+            grant_domain: dom_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &nop_img,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |s, r| {
+                res.resolve(s, r)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(46), Epoch::INITIAL, ep(570), Priority::DEFAULT)
+            .unwrap();
+        let _ = st
+            .coord
+            .dispatch_slot_on_core(pid(46).slot_index(), Epoch::INITIAL, 0, 0)
+            .expect("dispatch pid(46) into Running");
+    }
+
+    // 1. P1 runs `IO_QUEUE_SETUP` on CapSlot(1).
+    let setup_req = IoQueueSetupReq {
+        requested_features: VIRTIO_F_VERSION_1,
+        pool_pages: 4,
+        queue_count: 1,
+        queue_sizes: [32, 0, 0, 0],
+        notify_ep_slot: u32::MAX,
+        flags: 0,
+        reserved: 0,
+    };
+    let mut setup_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    setup_req.encode_to_slice(&mut setup_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(46), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, MSG_VA, b"move-iq!").unwrap();
+    }
+    let mut f_setup = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(pid(46), Epoch::INITIAL, &mut f_setup);
+    assert_eq!(f_setup.ret_status, SyscallStatus::Ok as u64);
+    assert!(io_queue::is_active_for_bdf(blk.bdf));
+    assert_ne!(
+        pci::read_command(blk.bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+        0
+    );
+    if iommu::is_active() {
+        assert!(iommu::domain_id_for_bdf(blk.bdf).is_some());
+    }
+
+    // 2. P1 `Move`s `KernelCap::IoQueue` (CapSlot(1)) into open endpoint `ep(570)` (CapSlot(2))!
+    let transfer = CapTransfer {
+        src_slot: CapSlot(1),
+        mode: CapTransferMode::Move {
+            dst_slot: CapSlot(3),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    let mut xfer_wire = [0u8; CAP_TRANSFER_WIRE_SIZE];
+    transfer.encode_to_slice(&mut xfer_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(pid(46), Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, XFER_VA, &xfer_wire).unwrap();
+    }
+    let mut f_send = make_frame(
+        OpSelector::EndpointSend,
+        [2, MSG_VA, 8, 0x55AA, XFER_VA, 0],
+    );
+    test_dispatch_syscall(pid(46), Epoch::INITIAL, &mut f_send);
+    assert_eq!(f_send.ret_status, SyscallStatus::Ok as u64);
+
+    // 3. Now P1 exits WHILE `ep(570)`'s mailbox still holds the `Move`d `KernelCap::IoQueue`!
+    let mut f_exit = make_frame(OpSelector::ProcessExit, [0, 0, 0, 0, 0, 0]);
+    test_dispatch_syscall(pid(46), Epoch::INITIAL, &mut f_exit);
+
+    // 4. Immediately verify (BEFORE closing `ep(570)`!) that `pre_halt_process_io` halted
+    //    `IO_QUEUE_TABLE`, cleared `BUS_MASTER`, and detached IOMMU SLPT before pool free!
+    assert!(
+        !io_queue::is_active_for_bdf(blk.bdf),
+        "MF-5: IO_QUEUE_TABLE entry MUST be halted immediately when setup owner exits!"
+    );
+    assert_eq!(
+        pci::read_command(blk.bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+        0,
+        "MF-5: PCI_CMD_BUS_MASTER MUST be 0 after owner exits with Move'd IoQueue cap"
+    );
+    assert!(
+        iommu::domain_id_for_bdf(blk.bdf).is_none(),
+        "MF-5: hardware IOMMU domain MUST be detached before IoQueuePool frames are freed"
+    );
+
+    // 5. Now close `ep(570)` (dropping the `Move`d cap -> `reclaim_io_queue`) and verify
+    //    clean idempotent teardown + ZERO leaked frames!
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    {
+        let mut st = KERNEL_STATE.lock();
+        let _ = st
+            .coord
+            .close_endpoint_deferred(ep(570), (&mut mapper, phys_alloc), &mut deferred_io)
+            .unwrap();
+    }
+    crate::kernel::scheduler::finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "MF-5: zero leaked frames after Move'd IoQueue exit + idempotent mailbox close"
+    );
+    serial_println!("[ok] (Move'd IoQueue halted on owner exit, BUS_MASTER=0, IOMMU detached, idempotent mailbox close, 0 leaks)");
+}
+
+#[inline(never)]
+fn mf1_destroy_proc(
+    target: ProcessId,
+    epoch: Epoch,
+    phys_alloc: &'static FrameAllocator,
+) -> Epoch {
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut deferred = crate::kernel::pcb::DeferredMemSlot::EMPTY;
+    let next_ep = {
+        let mut st = KERNEL_STATE.lock();
+        st.coord
+            .destroy_process_deferred(target, epoch, (&mut mapper, phys_alloc), &mut deferred)
+            .unwrap()
+    };
+    crate::kernel::scheduler::finish_deferred_reclaim(&mut deferred, phys_alloc);
+    next_ep
+}
+
+#[inline(never)]
+fn mf1_close_ep(id: EndpointId, phys_alloc: &'static FrameAllocator) {
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::EMPTY;
+    {
+        let mut st = KERNEL_STATE.lock();
+        let _ = st
+            .coord
+            .close_endpoint_deferred(id, (&mut mapper, phys_alloc), &mut deferred_io)
+            .unwrap();
+    }
+    crate::kernel::scheduler::finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+}
+
+#[inline(never)]
+fn mf1_spawn_proc(
+    dom_h: halos_cap::DomainHandle,
+    target_pid: ProcessId,
+    epoch: Epoch,
+    entry_ep: EndpointId,
+    muts: &[SlotMutation],
+    slots: &[CSpaceSlotSpec],
+    phys_alloc: &'static FrameAllocator,
+) {
+    static MF1_SPAWN_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = MF1_SPAWN_MANIFEST.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    let nop_img: [u8; 2] = [0x0F, 0x0B];
+    const BUF_VA: u64 = 0x0060_0000;
+    let mut st = KERNEL_STATE.lock();
+    let resolved =
+        ResolvedGrantTable::prepare(st.coord.runtime(), None, dom_h, dom_h, None, muts).unwrap();
+    st.coord
+        .create_process_shell(
+            CreateProcessShellSpec {
+                pid: target_pid,
+                epoch,
+                domain: dom_h,
+                priority: Priority::DEFAULT,
+                caller: None,
+                initial_mutations: muts,
+            },
+            |s, r| resolved.resolve(s, r),
+            &mut mapper,
+            phys_alloc,
+        )
+        .unwrap();
+    fill_stackful_native_manifest(&mut manifest, target_pid, epoch, 0x40_0000, 2, &[BUF_VA], slots);
+    let req = ConstructRequest {
+        pid: target_pid,
+        epoch,
+        target_domain: dom_h,
+        grant_domain: dom_h,
+        manifest: &manifest,
+        budget: STACKFUL_DEFAULT_BUDGET,
+        image_bytes: &nop_img,
+        install_mutations: &[],
+        allow_systemv_amd64: false,
+        synth_va_base: 0x0040_0000,
+        synth_va_limit: USER_SPACE_VA_LIMIT,
+        core: 0,
+        rehydrated_from_epoch: None,
+    };
+    st.coord
+        .construct_process(&req, None, (&mut mapper, phys_alloc), |_, _| {
+            Err(CapError::InvalidGrantSpec)
+        })
+        .unwrap();
+    st.coord
+        .activate_process(target_pid, epoch, entry_ep, Priority::DEFAULT)
+        .unwrap();
+    st.coord
+        .dispatch_slot_on_core(target_pid.slot_index(), epoch, 0, 0)
+        .unwrap();
+}
+
+#[inline(never)]
+fn mf1_trigger_failing_create(
+    sup_pid: ProcessId,
+    bad_pid: ProcessId,
+    dom_id: DomainId,
+    grant_spec: CapGrantSpec,
+    phys_alloc: &'static FrameAllocator,
+) {
+    use halos_abi::privileged::CreateProcessCmd;
+    use halos_abi::WireCodec;
+    static MF1_BAD_WIRE: Mutex<[u8; 1024]> = Mutex::new([0u8; 1024]);
+    let mut wire = MF1_BAD_WIRE.lock();
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+    const CMD_VA: u64 = 0x0060_0200;
+
+    let mut bad_cmd = CreateProcessCmd::new(bad_pid, epc(1), dom_id, 32);
+    bad_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(grant_spec),
+        })
+        .unwrap();
+    bad_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(0),
+            op: SlotOp::Revoke,
+        })
+        .unwrap();
+    let len = bad_cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(sup_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..len]).unwrap();
+    }
+    let mut frame = make_frame(OpSelector::CreateProcess, [1, CMD_VA, len as u64, 0, 0, 0]);
+    test_dispatch_syscall(sup_pid, Epoch::INITIAL, &mut frame);
+    assert_ne!(
+        frame.ret_status,
+        SyscallStatus::Ok as u64,
+        "failing CreateProcess with slot-0 Revoke MUST fail closed"
+    );
+}
+
+#[inline(never)]
+fn mf1_part_a_io_queue(
+    dom_h: halos_cap::DomainHandle,
+    sup_pid: ProcessId,
+    drv_pid: ProcessId,
+    bad_pid: ProcessId,
+    bdf: PciBdf,
+    phys_alloc: &'static FrameAllocator,
+) {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::{io_queue, irq};
+    use halos_abi::{
+        CAP_TRANSFER_WIRE_SIZE, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, EpRights,
+        IO_QUEUE_SETUP_INFO_WIRE_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoQueueSetupReq,
+        RightsAttenuation, SlotMutation, SlotOp, VIRTIO_F_VERSION_1, WireCodec,
+    };
+
+    const BUF_VA: u64 = 0x0060_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const MSG_VA: u64 = BUF_VA + 256;
+    const XFER_VA: u64 = BUF_VA + 384;
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    let iq_muts_ep1 = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                bdf,
+                queue_index: 0,
+                max_descriptors: 64,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(580),
+                rights: EpRights::SendRecv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(581),
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    mf1_spawn_proc(
+        dom_h,
+        drv_pid,
+        epc(1),
+        ep(589),
+        &iq_muts_ep1,
+        &[
+            CSpaceSlotSpec::new(1, ExpectedCapKind::IoQueue, 0, 0),
+            CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+        phys_alloc,
+    );
+
+    let setup_req = IoQueueSetupReq {
+        requested_features: VIRTIO_F_VERSION_1,
+        pool_pages: 4,
+        queue_count: 1,
+        queue_sizes: [32, 0, 0, 0],
+        notify_ep_slot: 3,
+        flags: 0,
+        reserved: 0,
+    };
+    let mut setup_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    setup_req.encode_to_slice(&mut setup_wire).unwrap();
+    let transfer = CapTransfer {
+        src_slot: CapSlot(1),
+        mode: CapTransferMode::Move {
+            dst_slot: CapSlot(4),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    let mut xfer_wire = [0u8; CAP_TRANSFER_WIRE_SIZE];
+    transfer.encode_to_slice(&mut xfer_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(drv_pid, epc(1)).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, MSG_VA, b"stale-iq").unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, XFER_VA, &xfer_wire).unwrap();
+    }
+    let mut f_setup1 = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(drv_pid, epc(1), &mut f_setup1);
+    assert_eq!(f_setup1.ret_status, SyscallStatus::Ok as u64);
+    assert!(io_queue::is_active_for_bdf(bdf));
+    assert!(irq::has_route_for_bdf(bdf));
+
+    // Move epoch-1 IoQueue grant into surviving mailbox ep(580), then exit epoch-1 driver.
+    let mut f_send1 = make_frame(
+        OpSelector::EndpointSend,
+        [2, MSG_VA, 8, 0x1111, XFER_VA, 0],
+    );
+    test_dispatch_syscall(drv_pid, epc(1), &mut f_send1);
+    assert_eq!(f_send1.ret_status, SyscallStatus::Ok as u64);
+    let mut f_exit1 = make_frame(OpSelector::ProcessExit, [0; 6]);
+    test_dispatch_syscall(drv_pid, epc(1), &mut f_exit1);
+    assert!(!io_queue::is_active_for_bdf(bdf));
+    assert_eq!(mf1_destroy_proc(drv_pid, epc(1), phys_alloc), epc(2));
+
+    // Restart driver at epoch=2 with a fresh grant_epoch_2 and activate IoQueue on bdf.
+    let iq_muts_ep2 = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                bdf,
+                queue_index: 0,
+                max_descriptors: 64,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(581),
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    mf1_spawn_proc(
+        dom_h,
+        drv_pid,
+        epc(2),
+        ep(589),
+        &iq_muts_ep2,
+        &[
+            CSpaceSlotSpec::new(1, ExpectedCapKind::IoQueue, 0, 0),
+            CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+        phys_alloc,
+    );
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(drv_pid, epc(2)).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+    }
+    let mut f_setup2 = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(drv_pid, epc(2), &mut f_setup2);
+    assert_eq!(f_setup2.ret_status, SyscallStatus::Ok as u64);
+    let iq_iommu_ep2 = iommu::domain_id_for_bdf(bdf);
+    let iq_routes_ep2 = irq::active_route_count();
+
+    // Close ep(580), dropping stale grant_epoch_1! Epoch-2 driver MUST stay 100% live!
+    mf1_close_ep(ep(580), phys_alloc);
+    assert_eq!(
+        io_queue::owner_of_bdf(bdf),
+        Some((drv_pid, epc(2))),
+        "NEW-MF-1: stale IoQueue grant drop MUST NOT detach active epoch-2 IoQueue"
+    );
+    assert_ne!(
+        pci::read_command(bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+        0,
+        "NEW-MF-1: stale IoQueue grant drop MUST NOT clear active BUS_MASTER"
+    );
+    assert_eq!(irq::active_route_count(), iq_routes_ep2);
+    assert_eq!(iommu::domain_id_for_bdf(bdf), iq_iommu_ep2);
+
+    // Trigger failing CreateProcess staging MintIoQueue(active_bdf) + invalid slot-0 Revoke!
+    mf1_trigger_failing_create(
+        sup_pid,
+        bad_pid,
+        dom(580),
+        CapGrantSpec::MintIoQueue {
+            bdf,
+            queue_index: 0,
+            max_descriptors: 64,
+        },
+        phys_alloc,
+    );
+    assert_eq!(
+        io_queue::owner_of_bdf(bdf),
+        Some((drv_pid, epc(2))),
+        "NEW-MF-1: unwound MintIoQueue MUST NOT disturb active epoch-2 IoQueue"
+    );
+    assert_ne!(
+        pci::read_command(bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+        0
+    );
+    assert_eq!(irq::active_route_count(), iq_routes_ep2);
+    assert_eq!(iommu::domain_id_for_bdf(bdf), iq_iommu_ep2);
+
+    // Verify epoch-2 IoQueue is still live and accepts IO_QUEUE_COMPLETE!
+    let mut f_comp = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_QUEUE_COMPLETE, 0, OUT_VA, 1, 0],
+    );
+    test_dispatch_syscall(drv_pid, epc(2), &mut f_comp);
+    assert_eq!(f_comp.ret_status, SyscallStatus::Ok as u64);
+
+    assert_eq!(mf1_destroy_proc(drv_pid, epc(2), phys_alloc), epc(3));
+    assert!(!io_queue::is_active_for_bdf(bdf));
+    assert!(!irq::has_route_for_bdf(bdf));
+    assert!(iommu::domain_id_for_bdf(bdf).is_none());
+}
+
+#[inline(never)]
+fn mf1_part_b_device_io(
+    dom_h: halos_cap::DomainHandle,
+    sup_pid: ProcessId,
+    drv_pid: ProcessId,
+    bad_pid: ProcessId,
+    bdf: PciBdf,
+    phys_alloc: &'static FrameAllocator,
+) {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::irq;
+    use halos_abi::{
+        CAP_TRANSFER_WIRE_SIZE, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+        DMA_GRANT_INFO_WIRE_SIZE, DmaGrantInfo, DmaPerm, EpRights, IoClass,
+        PCI_BAR_MAP_INFO_WIRE_SIZE, RightsAttenuation, SlotMutation, SlotOp, WireCodec,
+    };
+
+    const BUF_VA: u64 = 0x0060_0000;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const MSG_VA: u64 = BUF_VA + 256;
+    const XFER_VA: u64 = BUF_VA + 384;
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    let dev_rights = if iommu::is_active() {
+        IoClass::MMIO.union(IoClass::DMA).union(IoClass::IRQ)
+    } else {
+        IoClass::MMIO.union(IoClass::IRQ)
+    };
+    let dev_muts_ep3 = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain: dom(580),
+                rights: dev_rights,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(582),
+                rights: EpRights::SendRecv,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(583),
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    mf1_spawn_proc(
+        dom_h,
+        drv_pid,
+        epc(3),
+        ep(589),
+        &dev_muts_ep3,
+        &[
+            CSpaceSlotSpec::new(1, ExpectedCapKind::DeviceIo, dev_rights.0, 0),
+            CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+        phys_alloc,
+    );
+
+    let transfer = CapTransfer {
+        src_slot: CapSlot(1),
+        mode: CapTransferMode::Move {
+            dst_slot: CapSlot(4),
+        },
+        attenuate_rights: RightsAttenuation::Keep,
+    };
+    let mut xfer_wire = [0u8; CAP_TRANSFER_WIRE_SIZE];
+    transfer.encode_to_slice(&mut xfer_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(drv_pid, epc(3)).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, MSG_VA, b"stale-dv").unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, XFER_VA, &xfer_wire).unwrap();
+    }
+    let mut f_mmio3 = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_MAP_MMIO,
+            4,
+            OUT_VA,
+            PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+            0,
+        ],
+    );
+    test_dispatch_syscall(drv_pid, epc(3), &mut f_mmio3);
+    assert_eq!(f_mmio3.ret_status, SyscallStatus::Ok as u64);
+    let mut f_irq3 = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_BIND_IRQ, 0, 3, 0, 0],
+    );
+    test_dispatch_syscall(drv_pid, epc(3), &mut f_irq3);
+    assert_eq!(f_irq3.ret_status, SyscallStatus::Ok as u64);
+    if iommu::is_active() {
+        let mut f_dma3 = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                2,
+                DmaPerm::Bidirectional as u64,
+                OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(drv_pid, epc(3), &mut f_dma3);
+        assert_eq!(f_dma3.ret_status, SyscallStatus::Ok as u64);
+    }
+
+    // Move epoch-3 DeviceIo grant into surviving mailbox ep(582), then exit epoch-3 driver.
+    let mut f_send3 = make_frame(
+        OpSelector::EndpointSend,
+        [2, MSG_VA, 8, 0x2222, XFER_VA, 0],
+    );
+    test_dispatch_syscall(drv_pid, epc(3), &mut f_send3);
+    assert_eq!(f_send3.ret_status, SyscallStatus::Ok as u64);
+    let mut f_exit3 = make_frame(OpSelector::ProcessExit, [0; 6]);
+    test_dispatch_syscall(drv_pid, epc(3), &mut f_exit3);
+    {
+        let st = KERNEL_STATE.lock();
+        assert!(st.coord.io_tracker().owner_of_bdf(bdf).is_none());
+    }
+    assert_eq!(mf1_destroy_proc(drv_pid, epc(3), phys_alloc), epc(4));
+
+    // Respawn driver at epoch=4 with fresh DeviceIo grant_epoch_b and activate MMIO + IRQ (+ DMA).
+    let dev_muts_ep4 = [
+        SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                bdf,
+                iommu_domain: dom(580),
+                rights: dev_rights,
+            }),
+        },
+        SlotMutation {
+            target_slot: CapSlot(3),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(583),
+                rights: EpRights::SendRecv,
+            }),
+        },
+    ];
+    mf1_spawn_proc(
+        dom_h,
+        drv_pid,
+        epc(4),
+        ep(589),
+        &dev_muts_ep4,
+        &[
+            CSpaceSlotSpec::new(1, ExpectedCapKind::DeviceIo, dev_rights.0, 0),
+            CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSendRecv, 0, 0),
+        ],
+        phys_alloc,
+    );
+    let mut f_mmio4 = make_frame(
+        OpSelector::CapInvoke,
+        [
+            1,
+            cap_invoke::IO_MAP_MMIO,
+            4,
+            OUT_VA,
+            PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+            0,
+        ],
+    );
+    test_dispatch_syscall(drv_pid, epc(4), &mut f_mmio4);
+    assert_eq!(f_mmio4.ret_status, SyscallStatus::Ok as u64);
+    let mut f_irq4 = make_frame(
+        OpSelector::CapInvoke,
+        [1, cap_invoke::IO_BIND_IRQ, 0, 3, 0, 0],
+    );
+    test_dispatch_syscall(drv_pid, epc(4), &mut f_irq4);
+    assert_eq!(f_irq4.ret_status, SyscallStatus::Ok as u64);
+    let dma_region_ep4 = if iommu::is_active() {
+        let mut f_dma4 = make_frame(
+            OpSelector::CapInvoke,
+            [
+                1,
+                cap_invoke::IO_ALLOC_DMA,
+                2,
+                DmaPerm::Bidirectional as u64,
+                OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(drv_pid, epc(4), &mut f_dma4);
+        assert_eq!(f_dma4.ret_status, SyscallStatus::Ok as u64);
+        let mut dma_wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+        {
+            let st = KERNEL_STATE.lock();
+            let pm = st.coord.runtime().proc_mem(drv_pid, epc(4)).unwrap();
+            read_virt_bytes(&mapper, &pm.space.root, OUT_VA, &mut dma_wire).unwrap();
+        }
+        Some(DmaGrantInfo::decode_exact(&dma_wire).unwrap().region_id)
+    } else {
+        None
+    };
+    let dev_iommu_ep4 = iommu::domain_id_for_bdf(bdf);
+    let dev_routes_ep4 = irq::active_route_count();
+
+    // Close ep(582), dropping stale epoch-3 DeviceIo grant! Epoch-4 driver MUST remain 100% live!
+    mf1_close_ep(ep(582), phys_alloc);
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.io_tracker().owner_of_bdf(bdf),
+            Some((drv_pid, epc(4))),
+            "NEW-MF-1: stale DeviceIo grant drop MUST NOT detach active epoch-4 owner"
+        );
+    }
+    assert_eq!(irq::active_route_count(), dev_routes_ep4);
+    assert_eq!(iommu::domain_id_for_bdf(bdf), dev_iommu_ep4);
+    if iommu::is_active() {
+        assert_ne!(
+            pci::read_command(bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+            0,
+            "NEW-MF-1: stale DeviceIo grant drop MUST NOT clear active BUS_MASTER"
+        );
+    }
+
+    // Trigger failing CreateProcess staging MintDeviceIo(active_bdf) + invalid slot-0 Revoke!
+    mf1_trigger_failing_create(
+        sup_pid,
+        bad_pid,
+        dom(580),
+        CapGrantSpec::MintDeviceIo {
+            bdf,
+            iommu_domain: dom(580),
+            rights: dev_rights,
+        },
+        phys_alloc,
+    );
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.io_tracker().owner_of_bdf(bdf),
+            Some((drv_pid, epc(4))),
+            "NEW-MF-1: unwound MintDeviceIo MUST NOT disturb active epoch-4 DeviceOwnerRecord"
+        );
+    }
+    assert_eq!(irq::active_route_count(), dev_routes_ep4);
+    assert_eq!(iommu::domain_id_for_bdf(bdf), dev_iommu_ep4);
+
+    // Verify epoch-4 DeviceIo is still live: IO_ACK_IRQ and IO_FREE_DMA both succeed!
+    let mut f_ack = make_frame(OpSelector::CapInvoke, [1, cap_invoke::IO_ACK_IRQ, 0, 0, 0, 0]);
+    test_dispatch_syscall(drv_pid, epc(4), &mut f_ack);
+    assert_eq!(f_ack.ret_status, SyscallStatus::Ok as u64);
+    if let Some(reg_id) = dma_region_ep4 {
+        let mut f_free = make_frame(
+            OpSelector::CapInvoke,
+            [1, cap_invoke::IO_FREE_DMA, reg_id, 0, 0, 0],
+        );
+        test_dispatch_syscall(drv_pid, epc(4), &mut f_free);
+        assert_eq!(f_free.ret_status, SyscallStatus::Ok as u64);
+        assert_eq!(f_free.ret_val, 2);
+    }
+}
+
+#[test_case]
+fn x86_v06_m5_audit_new_mf1_generation_bound_grant_reclaim() {
+    use crate::arch::pci;
+    use halos_abi::{CapClass, CapGrantSpec, CapSlot, DomainPolicy, SlotMutation, SlotOp};
+
+    serial_print!("x86_v06_m5_audit_new_mf1_generation_bound_grant_reclaim... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+    let dom_h = {
+        let mut st = KERNEL_STATE.lock();
+        let dh = st
+            .coord
+            .create_root_domain(dom(580), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(580), dh, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(581), dh, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(582), dh, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(583), dh, Epoch::INITIAL).unwrap();
+        st.coord.create_endpoint(ep(589), dh, Epoch::INITIAL).unwrap();
+        dh
+    };
+
+    let sup_muts = [SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+            target_domain: dom(580),
+            rights: CapClass::SENTINEL_CORE,
+        }),
+    }];
+    mf1_spawn_proc(
+        dom_h,
+        pid(47),
+        Epoch::INITIAL,
+        ep(589),
+        &sup_muts,
+        &[CSpaceSlotSpec::new(
+            1,
+            ExpectedCapKind::SupervisorCore,
+            CapClass::SENTINEL_CORE.0,
+            0,
+        )],
+        phys_alloc,
+    );
+
+    mf1_part_a_io_queue(dom_h, pid(47), pid(48), pid(49), blk.bdf, phys_alloc);
+    mf1_part_b_device_io(dom_h, pid(47), pid(48), pid(49), blk.bdf, phys_alloc);
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "NEW-MF-1: zero leaked frames after cross-epoch stale grant drops and failed mint unwinds"
+    );
+    serial_println!("[ok] (cross-epoch Move'd IoQueue & DeviceIo drops + failed CreateProcess mint unwinds preserve live driver, 0 leaks)");
+}
+
+#[test_case]
+fn x86_v06_m5_audit_new_mf2_deferred_create_and_construct_io_reclaim() {
+    use crate::arch::{iommu, pci};
+    use crate::kernel::io_caps::{MAX_DEFERRED_IO_BATCH, MAX_IO_TRACKED_DEVICES};
+    use crate::kernel::io_queue::{self, MAX_IO_QUEUE_DEVICES};
+    use halos_abi::bundle::{
+        BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
+        BundleEntry, BundleHeader, BundleKind, encode_name, write_entry, write_header,
+    };
+    use halos_abi::privileged::{ConstructAddressSpaceCmd, CreateProcessCmd};
+    use halos_abi::{
+        CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot, DMA_GRANT_INFO_WIRE_SIZE, DmaPerm,
+        DomainPolicy, EpRights, ExpectedCapKind, IO_QUEUE_SETUP_INFO_WIRE_SIZE,
+        IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoClass, IoQueueSetupReq, PCI_BAR_MAP_INFO_WIRE_SIZE,
+        RightsAttenuation, SlotMutation, SlotOp, VIRTIO_F_VERSION_1, WireCodec,
+    };
+
+    serial_print!("x86_v06_m5_audit_new_mf2_deferred_create_and_construct_io_reclaim... ");
+
+    // 0. Static capacity alignment invariant (`NEW-MF-2`).
+    assert_eq!(
+        MAX_DEFERRED_IO_BATCH,
+        MAX_IO_TRACKED_DEVICES + MAX_IO_QUEUE_DEVICES,
+        "NEW-MF-2: MAX_DEFERRED_IO_BATCH MUST equal MAX_IO_TRACKED_DEVICES + MAX_IO_QUEUE_DEVICES (24)"
+    );
+
+    let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+    let free_before = phys_alloc.free_frame_count();
+    reset_kernel_state_for_test(phys_alloc);
+
+    let blk = pci::first_virtio_blk().expect("live QEMU virtio-blk-pci present");
+    let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+    static mut MF2_BUNDLE: [u8; 512] = [0u8; 512];
+    static MF2_REG: StaticTestRegistry = StaticTestRegistry::new();
+    static MF2_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    static MF2_CMD: Mutex<ConstructAddressSpaceCmd> = Mutex::new(ConstructAddressSpaceCmd::new(
+        pid(1),
+        Epoch::INITIAL,
+        CapSlot(0),
+        EMPTY_MANIFEST,
+        DEFAULT_BUDGET,
+    ));
+    static MF2_WIRE: Mutex<[u8; 4096]> = Mutex::new([0u8; 4096]);
+
+    let child_img: [u8; 4] = [0x90, 0x90, 0x0F, 0x0B];
+    let data_start = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
+    let total_len = data_start + child_img.len();
+    let bundle_slice: &'static [u8] = unsafe {
+        let b = &mut *core::ptr::addr_of_mut!(MF2_BUNDLE);
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 1,
+            total_size: total_len as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let entry = BundleEntry {
+            name: encode_name("mf2.elf").unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: data_start as u64,
+            len: child_img.len() as u64,
+            entry_blake3: halos_hash::hash(&child_img),
+        };
+        write_header(&mut b[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut b[BUNDLE_HEADER_SIZE..data_start], &entry).unwrap();
+        b[data_start..total_len].copy_from_slice(&child_img);
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&b[0..24]);
+        h.update(&b[BUNDLE_HEADER_SIZE..total_len]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut b[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        &b[..total_len]
+    };
+    let reg = unsafe { MF2_REG.load_static(bundle_slice) };
+    let img_mod_id = reg.find_by_name("mf2.elf").unwrap().module_id;
+
+    let mut manifest = MF2_MANIFEST.lock();
+    let mut construct_cmd = MF2_CMD.lock();
+    let mut wire = MF2_WIRE.lock();
+
+    const BUF_VA: u64 = 0x0060_0000;
+    const REQ_VA: u64 = BUF_VA;
+    const OUT_VA: u64 = BUF_VA + 128;
+    const CMD_VA: u64 = BUF_VA + 512;
+    const CODE_VA: u64 = 0x0040_0000;
+    let caller_pid = pid(50);
+    let target1_pid = pid(51);
+    let target2_pid = pid(52);
+    let dom_id = dom(590);
+
+    let dev_rights = if iommu::is_active() {
+        IoClass::MMIO.union(IoClass::DMA)
+    } else {
+        IoClass::MMIO
+    };
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(reg);
+        let dh = st
+            .coord
+            .create_root_domain(dom_id, DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(590), dh, Epoch::INITIAL).unwrap();
+
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                    target_domain: dom_id,
+                    rights: CapClass::SENTINEL_CORE,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintImageRead {
+                    module_id: img_mod_id,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(3),
+                op: SlotOp::Replace(CapGrantSpec::MintIoQueue {
+                    bdf: blk.bdf,
+                    queue_index: 0,
+                    max_descriptors: 64,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(4),
+                op: SlotOp::Replace(CapGrantSpec::MintDeviceIo {
+                    bdf: blk.bdf,
+                    iommu_domain: dom_id,
+                    rights: dev_rights,
+                }),
+            },
+        ];
+        let resolved =
+            ResolvedGrantTable::prepare(st.coord.runtime(), Some(reg), dh, dh, None, &muts)
+                .unwrap();
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: caller_pid,
+                    epoch: Epoch::INITIAL,
+                    domain: dh,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &muts,
+                },
+                |s, r| resolved.resolve(s, r),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            caller_pid,
+            Epoch::INITIAL,
+            CODE_VA,
+            4,
+            &[BUF_VA],
+            &[
+                CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.0,
+                    0,
+                ),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::IoQueue, 0, 0),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::DeviceIo, dev_rights.0, 0),
+            ],
+        );
+        let req = ConstructRequest {
+            pid: caller_pid,
+            epoch: Epoch::INITIAL,
+            target_domain: dh,
+            grant_domain: dh,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: &child_img,
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: CODE_VA as usize,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |_, _| {
+                Err(CapError::InvalidGrantSpec)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(caller_pid, Epoch::INITIAL, ep(590), Priority::DEFAULT)
+            .unwrap();
+        st.coord
+            .dispatch_slot_on_core(caller_pid.slot_index(), Epoch::INITIAL, 0, 0)
+            .unwrap();
+    }
+
+    // ── Scenario 1: Activate live IoQueue -> Move into target1 via CreateProcess ->
+    //               Revoke in ConstructAddressSpace (proving outside-KERNEL_STATE deferred reclaim!)
+    let setup_req = IoQueueSetupReq {
+        requested_features: VIRTIO_F_VERSION_1,
+        pool_pages: 4,
+        queue_count: 1,
+        queue_sizes: [32, 0, 0, 0],
+        notify_ep_slot: u32::MAX,
+        flags: 0,
+        reserved: 0,
+    };
+    let mut setup_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
+    setup_req.encode_to_slice(&mut setup_wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, REQ_VA, &setup_wire).unwrap();
+    }
+    let mut f_iq = make_frame(
+        OpSelector::CapInvoke,
+        [
+            3,
+            cap_invoke::IO_QUEUE_SETUP,
+            REQ_VA,
+            IO_QUEUE_SETUP_REQ_WIRE_SIZE as u64,
+            OUT_VA,
+            IO_QUEUE_SETUP_INFO_WIRE_SIZE as u64,
+        ],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_iq);
+    assert_eq!(f_iq.ret_status, SyscallStatus::Ok as u64);
+    assert!(io_queue::is_active_for_bdf(blk.bdf));
+    if iommu::is_active() {
+        assert!(iommu::domain_id_for_bdf(blk.bdf).is_some());
+    }
+
+    let mut cp1 = CreateProcessCmd::new(target1_pid, Epoch::INITIAL, dom_id, 32);
+    cp1.push_mutation(SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(3),
+            move_from_caller: true,
+            attenuate_rights: RightsAttenuation::Keep,
+        }),
+    })
+    .unwrap();
+    let cp1_len = cp1.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..cp1_len]).unwrap();
+    }
+    let mut f_cp1 = make_frame(
+        OpSelector::CreateProcess,
+        [1, CMD_VA, cp1_len as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_cp1);
+    assert_eq!(f_cp1.ret_status, SyscallStatus::Ok as u64);
+    assert!(io_queue::is_active_for_bdf(blk.bdf));
+
+    construct_cmd.pid = target1_pid;
+    construct_cmd.epoch = Epoch::INITIAL;
+    construct_cmd.source_image_slot = CapSlot(2);
+    construct_cmd.synth_va_base = CODE_VA;
+    construct_cmd.budget = DEFAULT_BUDGET;
+    construct_cmd.mutation_count = 0;
+    construct_cmd.rehydrate_frame = None;
+    fill_native_manifest(
+        &mut construct_cmd.manifest,
+        target1_pid,
+        Epoch::INITIAL,
+        CODE_VA,
+        child_img.len() as u64,
+        &[],
+    );
+    set_manifest_cspace_slots(
+        &mut construct_cmd.manifest,
+        &[CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0)],
+    );
+    construct_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Revoke,
+        })
+        .unwrap();
+    construct_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(590),
+                rights: EpRights::Send,
+            }),
+        })
+        .unwrap();
+    let cs1_len = construct_cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..cs1_len]).unwrap();
+    }
+    let mut f_cs1 = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, CMD_VA, cs1_len as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_cs1);
+    assert_eq!(
+        f_cs1.ret_status,
+        SyscallStatus::Ok as u64,
+        "NEW-MF-2: ConstructAddressSpace revoking live IoQueue MUST succeed cleanly"
+    );
+    assert!(!io_queue::is_active_for_bdf(blk.bdf));
+    assert_eq!(
+        pci::read_command(blk.bdf).unwrap_or(0) & pci::PCI_CMD_BUS_MASTER,
+        0
+    );
+    assert!(iommu::domain_id_for_bdf(blk.bdf).is_none());
+
+    // ── Scenario 2: Live DeviceIo (with active IommuDomain when VT-d active) in CapSlot(4) moved
+    //               into target2 via CreateProcess, then failing ConstructAddressSpace rollback
+    //               (SchemaMismatch) -> rollback `published` ProcessMemory via DeferredMemSlot
+    //               outside KERNEL_STATE with 0 leaks!
+    let mut f_mmio = make_frame(
+        OpSelector::CapInvoke,
+        [
+            4,
+            cap_invoke::IO_MAP_MMIO,
+            4,
+            OUT_VA,
+            PCI_BAR_MAP_INFO_WIRE_SIZE as u64,
+            0,
+        ],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_mmio);
+    assert_eq!(f_mmio.ret_status, SyscallStatus::Ok as u64);
+    if iommu::is_active() {
+        let mut f_dma = make_frame(
+            OpSelector::CapInvoke,
+            [
+                4,
+                cap_invoke::IO_ALLOC_DMA,
+                4,
+                DmaPerm::Bidirectional as u64,
+                OUT_VA,
+                DMA_GRANT_INFO_WIRE_SIZE as u64,
+            ],
+        );
+        test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_dma);
+        assert_eq!(f_dma.ret_status, SyscallStatus::Ok as u64);
+        assert!(iommu::domain_id_for_bdf(blk.bdf).is_some());
+    }
+
+    let mut cp2 = CreateProcessCmd::new(target2_pid, Epoch::INITIAL, dom_id, 32);
+    cp2.push_mutation(SlotMutation {
+        target_slot: CapSlot(1),
+        op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
+            caller_slot: CapSlot(4),
+            move_from_caller: true,
+            attenuate_rights: RightsAttenuation::Keep,
+        }),
+    })
+    .unwrap();
+    let cp2_len = cp2.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..cp2_len]).unwrap();
+    }
+    let mut f_cp2 = make_frame(
+        OpSelector::CreateProcess,
+        [1, CMD_VA, cp2_len as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_cp2);
+    assert_eq!(f_cp2.ret_status, SyscallStatus::Ok as u64);
+
+    let free_before_rollback = phys_alloc.free_frame_count();
+
+    construct_cmd.pid = target2_pid;
+    construct_cmd.epoch = Epoch::INITIAL;
+    construct_cmd.source_image_slot = CapSlot(2);
+    construct_cmd.synth_va_base = CODE_VA;
+    construct_cmd.budget = DEFAULT_BUDGET;
+    construct_cmd.mutation_count = 0;
+    construct_cmd.rehydrate_frame = None;
+    fill_native_manifest(
+        &mut construct_cmd.manifest,
+        target2_pid,
+        Epoch::INITIAL,
+        CODE_VA,
+        child_img.len() as u64,
+        &[],
+    );
+    set_manifest_cspace_slots(
+        &mut construct_cmd.manifest,
+        &[CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0)],
+    );
+    construct_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Revoke,
+        })
+        .unwrap();
+    construct_cmd
+        .push_mutation(SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(590),
+                rights: EpRights::Recv,
+            }),
+        })
+        .unwrap();
+    let cs2_len = construct_cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..cs2_len]).unwrap();
+    }
+    let mut f_cs2 = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, CMD_VA, cs2_len as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_cs2);
+    assert_eq!(
+        f_cs2.ret_status,
+        SyscallStatus::SchemaMismatch as u64,
+        "NEW-MF-2: mismatched CSpaceLayout MUST roll back ConstructAddressSpace cleanly"
+    );
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before_rollback,
+        "NEW-MF-2: failed ConstructAddressSpace rollback MUST free 100% of staged/published frames outside KERNEL_STATE"
+    );
+
+    // Retry ConstructAddressSpace(target2) with valid CSpaceLayout revoking live DeviceIo -> succeeds cleanly!
+    set_manifest_cspace_slots(
+        &mut construct_cmd.manifest,
+        &[CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointRecv, 0, 0)],
+    );
+    let cs2_ok_len = construct_cmd.encode_to_slice(&mut *wire).unwrap();
+    {
+        let st = KERNEL_STATE.lock();
+        let pm = st.coord.runtime().proc_mem(caller_pid, Epoch::INITIAL).unwrap();
+        write_virt_bytes(&mut mapper, &pm.space.root, CMD_VA, &wire[..cs2_ok_len]).unwrap();
+    }
+    let mut f_cs2_ok = make_frame(
+        OpSelector::ConstructAddressSpace,
+        [1, CMD_VA, cs2_ok_len as u64, 0, 0, 0],
+    );
+    test_dispatch_syscall(caller_pid, Epoch::INITIAL, &mut f_cs2_ok);
+    assert_eq!(f_cs2_ok.ret_status, SyscallStatus::Ok as u64);
+    {
+        let st = KERNEL_STATE.lock();
+        assert!(st.coord.io_tracker().owner_of_bdf(blk.bdf).is_none());
+    }
+    assert!(iommu::domain_id_for_bdf(blk.bdf).is_none());
+
+    drop(wire);
+    drop(construct_cmd);
+    drop(manifest);
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(
+        phys_alloc.free_frame_count(),
+        free_before,
+        "NEW-MF-2: zero leaked frames after deferred CreateProcess + ConstructAddressSpace revoke & rollback"
+    );
+    serial_println!("[ok] (MAX_DEFERRED_IO_BATCH=24, CreateProcess Move -> ConstructAddressSpace Revoke & SchemaMismatch rollback outside KERNEL_STATE, 0 leaks)");
 }

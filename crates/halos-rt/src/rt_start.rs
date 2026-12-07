@@ -39,6 +39,31 @@ macro_rules! halos_entry_stackful {
     };
 }
 
+/// Emit the naked x86_64 `_start` entry shim for a stackful Ring-3 binary whose
+/// entry function takes a validated [`StackfulStartInfo`] by value (`QA-029 §1`).
+///
+/// Allows service `src/main.rs` stubs to remain free of explicit `unsafe` blocks
+/// and delegates 100% of service logic to `#![forbid(unsafe_code)]` modules.
+#[macro_export]
+macro_rules! halos_entry_stackful_safe {
+    ($main:path) => {
+        const _: fn($crate::StackfulStartInfo) -> ! = $main;
+
+        extern "C" fn __halos_safe_stackful_entry(initial_sp: *const u64) -> ! {
+            // SAFETY: Entered exclusively by `_start` with `initial_sp` pointing
+            // to the kernel-constructed System V `auxv` initial stack image.
+            let ::core::option::Option::Some(start_info) =
+                (unsafe { $crate::parse_stackful_auxv(initial_sp) })
+            else {
+                $crate::trap_invalid_poll()
+            };
+            $main(start_info)
+        }
+
+        $crate::halos_entry_stackful!(__halos_safe_stackful_entry);
+    };
+}
+
 /// Emit the `.note.halos` v2 (`HalosAbiNoteV2`) descriptor and naked x86_64
 /// `_start` poll-entry shim for a `HalosNative + Stackless` Ring-3 binary
 /// (`EXEC-MODEL-SPEC v0.6.0 §4.1–§4.2`, `ARCH-QA-LOG QA-018 §1–§2`).

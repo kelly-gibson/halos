@@ -104,7 +104,7 @@ do
 done
 
 echo ""
-echo "=== [2/9] Workspace, All 4 Tools, Root Kernel & All 10 Ring-3 Binaries Clippy (-D warnings) ==="
+echo "=== [2/9] Workspace, All 4 Tools, Root Kernel & All 13 Ring-3 Binaries Clippy (-D warnings) ==="
 cargo +nightly clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -142,6 +142,9 @@ for ring3_entry in \
   "services/berth:fi" \
   "services/sentinel-logic:fi" \
   "services/virtio-blk:fi" \
+  "services/virtio-console:no" \
+  "services/virtio-rng:no" \
+  "services/virtio-net:no" \
   "services/vfs-svc:fi" \
   "services/trace-svc:no" \
   "apps/echo-stackless:fi" \
@@ -202,6 +205,10 @@ cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-trace
+cargo +nightly check \
+  --manifest-path "$WORKSPACE_MANIFEST" \
+  --target x86_64-unknown-none \
+  -p halos-virtio
 
 # Negative compile-time proof 1: unset HALOS_BOOT_PUBKEY_HEX MUST fail under require-signed-boot
 expect_compile_error "require-signed-boot-unset-pubkey" \
@@ -233,6 +240,7 @@ MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
   -p halos-cap \
   -p halos-mem \
   -p halos-trace \
+  -p halos-virtio \
   --target "$HOST_TRIPLE" \
   -- --test-threads=1
 RUSTFLAGS="--cfg loom" cargo +nightly test \
@@ -249,6 +257,9 @@ HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
 echo ""
 echo "--- [5b/9] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
 HALOS_NO_KVM=1 HALOS_QEMU_SMP=2 HALOS_QEMU_TIMEOUT_S=90 cargo +nightly kernel-test
+echo ""
+echo "--- [5c/9] ${QEMU_SMP}-Core KVM No-IOMMU Fail-Closed & Mediated IoQueue Kernel Tests (HALOS_IOMMU_MODE=none) ---"
+HALOS_IOMMU_MODE=none HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
 
 echo ""
 echo "=== [6/9] Formal Specs Check (TLA+ & Alloy 6) ==="
@@ -344,8 +355,8 @@ if not m:
     sys.exit("FAIL (Production): missing TRACE_CORE_SYSTEM_READY (0x1000)")
 running = int(m.group(1), 16)
 total = int(m.group(2), 16)
-if running != total or total < 8:
-    sys.exit(f"FAIL (Production): expected all >=8 services running, got {running}/{total}")
+if running != total or total < 11:
+    sys.exit(f"FAIL (Production): expected all >=11 services running, got {running}/{total}")
 print(f"  [OK] Production unified OS booted {running}/{total} services concurrently on {expected_smp}-core SMP KVM, 0 faults, idling cleanly in sti; hlt.")
 PY
 

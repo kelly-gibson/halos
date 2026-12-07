@@ -91,21 +91,32 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                 hw.online_cpus,
                 hw.discovered_cpus,
             );
-            if let Some(vblk) = hw.virtio_blk_pci {
+            serial_println!(
+                "PCIe/IOMMU OK (pci_funcs={}, ecam={}, iommu={:?}, units={}, ir={}, coherent={}, cm={})",
+                hw.pci_function_count,
+                hw.pci_used_ecam,
+                hw.iommu.kind,
+                hw.iommu.unit_count,
+                hw.iommu.interrupt_remapping,
+                hw.iommu.coherent,
+                hw.iommu.caching_mode,
+            );
+            if let Some(vblk) = hw.virtio_blk_pci
+                && let Some(vc) = vblk.virtio
+                && let Some(bar) = vblk.bars[vc.common_bar as usize]
+            {
                 serial_println!(
-                    "PCIe VirtIO-Blk OK (bdf={:02x}:{:02x}.{}, vid={:#06x}, did={:#06x}, bar{}={:#x} size={} KiB, common={:#x}, notify={:#x}x{}, dev={:#x})",
-                    vblk.bus,
-                    vblk.dev,
-                    vblk.func,
+                    "PCIe VirtIO-Blk OK (bdf={:04x}:{:02x}:{:02x}.{}, vid={:#06x}, did={:#06x}, bar{}={:#x} size={} KiB, msix_vecs={})",
+                    vblk.bdf.segment,
+                    vblk.bdf.bus,
+                    vblk.bdf.dev(),
+                    vblk.bdf.func(),
                     vblk.vendor_id,
                     vblk.device_id,
-                    vblk.bar_index,
-                    vblk.bar_phys_base,
-                    vblk.bar_size / 1024,
-                    vblk.common_cfg_off,
-                    vblk.notify_cfg_off,
-                    vblk.notify_off_multiplier,
-                    vblk.device_cfg_off,
+                    vc.common_bar,
+                    bar.phys_base,
+                    bar.size / 1024,
+                    vblk.msix.map_or(0, |m| m.table_size),
                 );
             }
             match boot::modules::init_boot_modules(&boot_info) {

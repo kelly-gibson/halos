@@ -19,6 +19,7 @@ pub mod context;
 pub mod entropy;
 pub mod gdt;
 pub mod idt;
+pub mod iommu;
 pub mod paging;
 pub mod pci;
 pub mod percpu;
@@ -191,7 +192,10 @@ pub struct HardwareBringupInfo {
     pub online_cpus: usize,
     pub discovered_cpus: usize,
     pub security: security::SecurityFeatures,
-    pub virtio_blk_pci: Option<pci::VirtioBlkPciDevice>,
+    pub pci_function_count: usize,
+    pub pci_used_ecam: bool,
+    pub iommu: iommu::IommuInitSummary,
+    pub virtio_blk_pci: Option<pci::PciFunctionDesc>,
 }
 
 /// Initialize all x86_64 hardware tables, W^X enforcement, FPU/SSE context state,
@@ -225,12 +229,14 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     let (_tsc_khz, _lapic_per_ms) = calibrate_tsc_and_lapic();
     let acpi_info = acpi::discover(boot);
     let smp_info = smp::init(acpi_info.as_ref(), phys_alloc);
-    let virtio_blk_pci = pci::discover_virtio_blk(
+    let (pci_function_count, pci_used_ecam) = pci::discover_all(
         boot,
         acpi_info.as_ref(),
         lapic.phys_base,
         phys_alloc,
     );
+    let iommu = iommu::init(acpi_info.as_ref(), phys_alloc);
+    let virtio_blk_pci = pci::first_virtio_blk();
 
     let info = HardwareBringupInfo {
         boot_cr3_phys,
@@ -242,6 +248,9 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
         online_cpus: smp_info.online_cpus,
         discovered_cpus: smp_info.discovered_cpus,
         security,
+        pci_function_count,
+        pci_used_ecam,
+        iommu,
         virtio_blk_pci,
     };
     (info, phys_alloc)
