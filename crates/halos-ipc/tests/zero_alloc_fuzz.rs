@@ -225,7 +225,7 @@ fn hot_path_operations_zero_allocations() {
         rt.activate_process(p2, Epoch::INITIAL, ep).unwrap();
         rt.dispatch_next().unwrap();
 
-        rt.send_message(
+        let _ = rt.send_message(
             p2,
             Epoch::INITIAL,
             SendRequest {
@@ -237,7 +237,7 @@ fn hot_path_operations_zero_allocations() {
             &mut reclaimer,
         )
         .unwrap();
-        rt.rebind_capabilities(
+        let _ = rt.rebind_capabilities(
             p2,
             Epoch::INITIAL,
             None,
@@ -264,7 +264,7 @@ fn hot_path_operations_zero_allocations() {
         let mut recs: [Option<ProcessSnapshotRecord>; 4] = [None; 4];
         assert_eq!(rt.snapshot_abi_records(&mut recs), 2);
 
-        rt.report_fault(
+        let _ = rt.report_fault(
             FaultReport {
                 pid: p1,
                 epoch: Epoch::INITIAL,
@@ -280,7 +280,7 @@ fn hot_path_operations_zero_allocations() {
             .unwrap();
         rt.destroy_process(p2, Epoch::INITIAL, &mut reclaimer)
             .unwrap();
-        rt.close_endpoint(ep, &mut reclaimer).unwrap();
+        let _ = rt.close_endpoint(ep, &mut reclaimer).unwrap();
         rt.verify_invariants().unwrap();
     });
 

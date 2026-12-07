@@ -36,7 +36,7 @@ use crate::arch::percpu::{self, PerCpu};
 use crate::arch::{apic, gdt, security, smp, tlb};
 use crate::boot::modules::BootModuleRegistry;
 use crate::kernel::core_recovery::{
-    CoreRecoveryContext, MeasuredCoreImage, recover_sentinel_core,
+    CoreRecoveryContext, MeasuredCoreImage, recover_sentinel_core_into,
 };
 use crate::kernel::htrace;
 use crate::kernel::io_caps::DeferredIoReclaim;
@@ -89,7 +89,7 @@ pub struct SmpRunStats {
     pub preemptions: u64,
     pub faults_handled: u64,
     pub core_recoveries: u64,
-    pub completion_observed: bool,
+    pub shutdown_requested: Option<(ProcessId, u32)>,
     pub last_fault: Option<HardwareFaultRecord>,
     pub per_cpu_dispatches: [u64; MAX_CPUS],
 }
@@ -99,9 +99,7 @@ pub struct GlobalKernelState {
     pub coord: KernelCoordinator,
     pub modules: Option<&'static BootModuleRegistry>,
     pub trace_logging: bool,
-    pub completion_trace_pid: Option<ProcessId>,
-    pub completion_trace_ids: [Option<u32>; 6],
-    pub completion_observed: bool,
+    pub shutdown_requested: Option<(ProcessId, u32)>,
     pub last_fault: Option<HardwareFaultRecord>,
     pub core_recovery_image: Option<MeasuredCoreImage<'static>>,
     pub core_recoveries: u64,
@@ -128,9 +126,7 @@ impl GlobalKernelState {
             coord: KernelCoordinator::new_per_cpu(),
             modules: None,
             trace_logging: false,
-            completion_trace_pid: None,
-            completion_trace_ids: [None; 6],
-            completion_observed: false,
+            shutdown_requested: None,
             last_fault: None,
             core_recovery_image: None,
             core_recoveries: 0,
@@ -152,9 +148,7 @@ impl GlobalKernelState {
 
     pub fn reset_run_metadata(&mut self) {
         self.trace_logging = false;
-        self.completion_trace_pid = None;
-        self.completion_trace_ids = [None; 6];
-        self.completion_observed = false;
+        self.shutdown_requested = None;
         self.last_fault = None;
         self.core_recovery_image = None;
         self.core_recoveries = 0;
@@ -175,17 +169,12 @@ impl GlobalKernelState {
         self.per_proc_preempts = [0; MAX_PROCESSES];
     }
 
-    pub fn watch_completion_traces_for(&mut self, owner_pid: ProcessId, event_ids: &[u32]) {
-        self.completion_trace_pid = Some(owner_pid);
-        self.completion_trace_ids = [
-            event_ids.first().copied(),
-            event_ids.get(1).copied(),
-            event_ids.get(2).copied(),
-            event_ids.get(3).copied(),
-            event_ids.get(4).copied(),
-            event_ids.get(5).copied(),
-        ];
-        self.completion_observed = false;
+    /// Returns `true` iff the active `BootModuleRegistry` is cryptographically signed
+    /// via `HLOSSIG2` with `ARCH_FLAG_QUALIFICATION_IMAGE` (`QA-024 §2`).
+    #[inline]
+    pub fn is_qualification_image(&self) -> bool {
+        self.modules
+            .is_some_and(BootModuleRegistry::is_qualification_image)
     }
 
     /// Audit cross-table invariants across `KernelCoordinator` and the disjoint
@@ -235,6 +224,7 @@ static SMP_SCHEDULER_STOP: AtomicBool = AtomicBool::new(false);
 static SMP_SCHED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static JOINED_SCHED_APS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_SCHED_APS: AtomicUsize = AtomicUsize::new(0);
+static IN_FLIGHT_CORE_RECOVERIES: AtomicUsize = AtomicUsize::new(0);
 static ENQUEUE_RR_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static AP_LAST_SCHED_EPOCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -605,7 +595,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
         st.preemptions = 0;
         st.faults_handled = 0;
         st.core_recoveries = 0;
-        st.completion_observed = false;
+        st.shutdown_requested = None;
         st.last_fault = None;
     }
 
@@ -689,7 +679,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
         preemptions: st.preemptions,
         faults_handled: st.faults_handled,
         core_recoveries: st.core_recoveries,
-        completion_observed: st.completion_observed,
+        shutdown_requested: st.shutdown_requested,
         last_fault: st.last_fault,
         per_cpu_dispatches,
     }
@@ -698,6 +688,9 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
 /// Returns `true` iff NO live process in `ProcessTable` is `Running` or `Runnable`
 /// and no finite `EndpointWait` deadline is pending.
 fn system_is_completely_idle(st: &GlobalKernelState) -> bool {
+    if IN_FLIGHT_CORE_RECOVERIES.load(Ordering::Acquire) > 0 {
+        return false;
+    }
     if st.coord.runtime().has_pending_finite_waiter() {
         return false;
     }
@@ -759,8 +752,15 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
         }
 
         // Critical section under KERNEL_STATE (strictly outer to PerCpu.local_runq).
-        let (dispatch_opt, wake_mask, has_finite_waiter) = {
+        let (dispatch_opt, wake_mask, has_finite_waiter) = 'sched: {
             let mut st = KERNEL_STATE.lock();
+
+            // Re-check stop latch under `KERNEL_STATE` so a peer CPU that entered
+            // this critical section concurrently with `request_scheduler_stop()`
+            // (e.g., `CapInvoke::SYSTEM_SHUTDOWN`) never dispatches another slice.
+            if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
+                break 'sched (None, 0, false);
+            }
 
             // 1. Wake any expired finite `EndpointWait` deadlines.
             let expired = st.coord.tick_deadlines(idt::read_tsc());
@@ -1168,6 +1168,103 @@ pub fn handle_ring3_exception_trap(
     )
 }
 
+#[inline(never)]
+fn run_core_recovery_phase(
+    cpu: &'static PerCpu,
+    phys_alloc: &'static FrameAllocator,
+    measured_core: MeasuredCoreImage<'static>,
+    pid: ProcessId,
+    epoch: Epoch,
+    kind: FaultKind,
+) -> u64 {
+    let my_core = cpu.core_id as usize;
+    let topo_frames = crate::kernel::pcb::topology_state_frames();
+    let mut scratch = cpu.borrow_scratch();
+    let mut mapper = X86PageMapper::new(phys_alloc, my_core);
+    let mut deferred_io = DeferredIoReclaim::new();
+    let mut wake_mask = 0u64;
+    let recovery_res = {
+        let mut st = KERNEL_STATE.lock();
+        let mut rec_woken = WokenWaiters::new();
+        let mut ctx = CoreRecoveryContext {
+            mapper: &mut mapper,
+            frame_alloc: phys_alloc,
+            manifest_scratch: &mut scratch.manifest,
+            topology_frames: topo_frames,
+            deferred_io: &mut deferred_io,
+        };
+        let res = recover_sentinel_core_into(
+            &mut st.coord,
+            &measured_core,
+            pid,
+            epoch,
+            Priority::DEFAULT,
+            &mut ctx,
+            &mut rec_woken,
+        );
+        if let Ok(ref recovered) = res {
+            if let Some(topo) = topo_frames {
+                halos_mem::record_core_recovery_header(
+                    &mut mapper,
+                    topo,
+                    kind,
+                    recovered.new_epoch,
+                )
+                .expect("record_core_recovery_header on Page 0 KernelRecoveryHeader");
+            }
+            wake_mask |= enqueue_woken_under_lock(&mut st, &rec_woken);
+            let (_sf_ev, sf_woken) =
+                st.coord.latch_sentinel_fault(kind, epoch, recovered.new_epoch);
+            wake_mask |= enqueue_woken_under_lock(&mut st, &sf_woken);
+            st.core_recoveries = st.core_recoveries.saturating_add(1);
+            wake_mask |= enqueue_runnable_under_lock(
+                &mut st,
+                recovered.pid.slot_index(),
+                recovered.new_epoch,
+                Priority::DEFAULT,
+            );
+        }
+        res
+    };
+    drop(scratch);
+    finish_deferred_io_reclaim(deferred_io, phys_alloc);
+
+    match recovery_res {
+        Ok(recovered) => {
+            if htrace::is_provider_enabled(ProbeProvider::FAULT) {
+                htrace::emit_probe(ProbeEvent::new(
+                    ProbeProvider::FAULT,
+                    probe_id::FAULT_CORE_RECOVERY,
+                    pid,
+                    measured_core.core_domain,
+                    [epoch.get(), recovered.new_epoch.get(), 1, 0],
+                ));
+            }
+            serial_println!(
+                "[INIT] GATE 4 BLAKE3 Core Recovery OK: pid={} epoch {} -> {} (CR3={:#x}, sibling processes untouched)",
+                recovered.pid.get(),
+                epoch.get(),
+                recovered.new_epoch.get(),
+                recovered.cr3_phys,
+            );
+        }
+        Err(err) => {
+            if htrace::is_provider_enabled(ProbeProvider::FAULT) {
+                htrace::emit_probe(ProbeEvent::new(
+                    ProbeProvider::FAULT,
+                    probe_id::FAULT_CORE_RECOVERY,
+                    pid,
+                    measured_core.core_domain,
+                    [epoch.get(), 0, 0, 0],
+                ));
+            }
+            panic!("BLAKE3 Sentinel-Core recovery failed: {:?}", err);
+        }
+    }
+    IN_FLIGHT_CORE_RECOVERIES.fetch_sub(1, Ordering::AcqRel);
+    wake_mask
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_ring3_fault_common(
     cpu: &'static PerCpu,
@@ -1215,9 +1312,10 @@ fn handle_ring3_fault_common(
     };
 
     // Phase 1 (under KERNEL_STATE): leave published root, extract dead ProcessMemory into
-    // `DeferredMemSlot`, and transition ProcessSlot -> Faulted without holding lock across shootdown!
+    // `DeferredMemSlot`, transition ProcessSlot -> Faulted, and enqueue any woken
+    // `SupervisorCore` `Authority(OBSERVE)` waiters (`QA-022 §3`) without holding lock across shootdown!
     let mut deferred = DeferredMemSlot::new();
-    let (core_recovery_img, should_log, stop_now) = {
+    let (core_recovery_img, should_log, stop_now, fault_wake_mask) = {
         let mut st = KERNEL_STATE.lock();
         if let Ok(slot) = st.coord.runtime().processes().get_live(pid, epoch)
             && let Some(body) = slot.body()
@@ -1239,7 +1337,8 @@ fn handle_ring3_fault_common(
         remove_from_runq_under_lock(&mut st, pid.slot_index());
 
         let mut mapper = X86PageMapper::new(phys_alloc, my_core);
-        let _ = st.coord.report_fault_deferred(
+        let mut f_wake = 0u64;
+        if let Ok((_, woken)) = st.coord.report_fault_deferred(
             halos_ipc::FaultReport {
                 pid,
                 epoch,
@@ -1249,7 +1348,9 @@ fn handle_ring3_fault_common(
             },
             (&mut mapper, phys_alloc),
             &mut deferred,
-        );
+        ) {
+            f_wake = enqueue_woken_under_lock(&mut st, &woken);
+        }
         st.faults_handled = st.faults_handled.saturating_add(1);
         st.last_fault = Some(fault_record);
 
@@ -1258,8 +1359,10 @@ fn handle_ring3_fault_common(
             .filter(|img| img.core_pid == pid);
         if st.stop_on_fault {
             request_scheduler_stop();
+        } else if rec_img.is_some() {
+            IN_FLIGHT_CORE_RECOVERIES.fetch_add(1, Ordering::AcqRel);
         }
-        (rec_img, st.trace_logging, st.stop_on_fault)
+        (rec_img, st.trace_logging, st.stop_on_fault, f_wake)
     };
 
     cpu.clear_current_proc();
@@ -1280,73 +1383,13 @@ fn handle_ring3_fault_common(
     }
 
     // Phase 3: BLAKE3-verified Sentinel-Core recovery if SupervisorCore faulted!
-    let mut wake_mask = if stop_now { smp::online_cpu_mask() } else { 0u64 };
+    // NEVER calls `pop_kernel_event()` — preserves 100% of queued worker FIFO events,
+    // updates Page 0 `KernelRecoveryHeader`, and latches `KernelEvent::SentinelFault` (`QA-022 §3`, `QA-024 §3`).
+    let mut wake_mask = fault_wake_mask | if stop_now { smp::online_cpu_mask() } else { 0u64 };
     if !stop_now
         && let Some(measured_core) = core_recovery_img
     {
-        let mut scratch = cpu.borrow_scratch();
-        let mut mapper = X86PageMapper::new(phys_alloc, my_core);
-        let recovery_res = {
-            let mut st = KERNEL_STATE.lock();
-            let _ = st.coord.pop_kernel_event();
-            let mut ctx = CoreRecoveryContext {
-                mapper: &mut mapper,
-                frame_alloc: phys_alloc,
-                manifest_scratch: &mut scratch.manifest,
-            };
-            let res = recover_sentinel_core(
-                &mut st.coord,
-                &measured_core,
-                pid,
-                epoch,
-                Priority::DEFAULT,
-                &mut ctx,
-            );
-            if let Ok(ref recovered) = res {
-                st.core_recoveries = st.core_recoveries.saturating_add(1);
-                wake_mask |= enqueue_runnable_under_lock(
-                    &mut st,
-                    recovered.pid.slot_index(),
-                    recovered.new_epoch,
-                    Priority::DEFAULT,
-                );
-            }
-            res
-        };
-        drop(scratch);
-
-        match recovery_res {
-            Ok(recovered) => {
-                if htrace::is_provider_enabled(ProbeProvider::FAULT) {
-                    htrace::emit_probe(ProbeEvent::new(
-                        ProbeProvider::FAULT,
-                        probe_id::FAULT_CORE_RECOVERY,
-                        pid,
-                        measured_core.core_domain,
-                        [epoch.get(), recovered.new_epoch.get(), 1, 0],
-                    ));
-                }
-                serial_println!(
-                    "[INIT] GATE 4 BLAKE3 Core Recovery OK: pid={} epoch {} -> {} (CR3={:#x}, sibling processes untouched)",
-                    recovered.pid.get(),
-                    epoch.get(),
-                    recovered.new_epoch.get(),
-                    recovered.cr3_phys,
-                );
-            }
-            Err(err) => {
-                if htrace::is_provider_enabled(ProbeProvider::FAULT) {
-                    htrace::emit_probe(ProbeEvent::new(
-                        ProbeProvider::FAULT,
-                        probe_id::FAULT_CORE_RECOVERY,
-                        pid,
-                        measured_core.core_domain,
-                        [epoch.get(), 0, 0, 0],
-                    ));
-                }
-                panic!("BLAKE3 Sentinel-Core recovery failed: {:?}", err);
-            }
-        }
+        wake_mask |= run_core_recovery_phase(cpu, phys_alloc, measured_core, pid, epoch, kind);
     }
 
     if wake_mask != 0 {
@@ -1445,6 +1488,29 @@ pub fn teardown_all_live_state(phys_alloc: &'static FrameAllocator) -> Result<us
     Ok(live_count)
 }
 
+/// Final post-teardown drain reclaiming any remaining open endpoints, queued
+/// `TierBBulk` frames, or linear capabilities in domains with zero live
+/// processes (`QA-025 §5`; invoked strictly on authorized qualification
+/// shutdown or test reset).
+pub fn drain_remaining_for_shutdown(phys_alloc: &'static FrameAllocator) {
+    let mut st = KERNEL_STATE.lock();
+    let reset_log = crate::kernel::pcb::ResetOutcomeLog::new();
+    let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
+    {
+        let (rt, io) = st.coord.split_mut();
+        let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, &reset_log);
+        let mut mem =
+            crate::kernel::pcb::Ring0MemReclaimer::new(&mut mapper, phys_alloc, &reset_log);
+        let mut reclaimers = halos_ipc::KernelReclaimers {
+            cap: &mut cap,
+            mem: &mut mem,
+            frames: Some(phys_alloc),
+        };
+        rt.drain_all_for_teardown_with(&mut reclaimers);
+    }
+    reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
+}
+
 /// Reset `KERNEL_STATE` completely between bare-metal `#[test_case]` invocations,
 /// draining all remaining processes/endpoints with zero leaked frames and resetting
 /// `KernelCoordinator` in-place with zero stack bloat (`QA-017` rule 4).
@@ -1473,4 +1539,5 @@ pub fn reset_kernel_state_for_test(phys_alloc: &'static FrameAllocator) {
         st.modules = None;
         st.reset_run_metadata();
     }
+    let _ = crate::kernel::pcb::reset_topology_state_frames_for_test(phys_alloc, Epoch::INITIAL);
 }

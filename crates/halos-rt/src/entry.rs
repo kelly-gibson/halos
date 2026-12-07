@@ -2,7 +2,7 @@
 //! `EXEC-MODEL-SPEC v0.6.0 §4.3`).
 //!
 //! For stackless processes (`HalosNative` and `HalosRune(Stackless)`), the
-//! constructor writes a pointer-free [`StartRecord`] (v2, 160 bytes) at the
+//! constructor writes a pointer-free [`StartRecord`] (v2, 288 bytes; `QA-026`) at the
 //! base of the `HEAP` region below the arena's initial bump cursor. `halos-rt`
 //! parses and validates it once at state-0 to extract initial capability slots
 //! (`HandleKind` `0..=8`), optional `rehydrated_from_epoch`, and initialize the
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn valid_start_record_v2_parses_handles_epoch_and_inits_arena() {
         let rec = sample_record();
-        assert_eq!(core::mem::size_of::<StartRecord>(), 160);
+        assert_eq!(core::mem::size_of::<StartRecord>(), 288);
         let parsed = parse_start_record(&rec).expect("valid StartRecord v2");
         assert_eq!(parsed.heap_start(), VirtAddr(0x0000_1000_0000));
         assert_eq!(parsed.heap_len(), 1024);

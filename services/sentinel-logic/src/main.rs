@@ -280,6 +280,7 @@ extern "C" fn logic_main(initial_sp: *const u64) -> ! {
 
                 #[cfg(feature = "fault-injection")]
                 LOGIC_FAULT_TRIGGER_TAG => {
+                    halos_abi::mark_fault_injection_active();
                     let loaded_insns = engine.header().map_or(0u64, |h| (h.code_len / 8) as u64);
                     let _ = syscall_trace(&TraceRecord::new(
                         TRACE_LOGIC_FAULT_TRIGGER,

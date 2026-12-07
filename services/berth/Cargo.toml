@@ -1,12 +1,15 @@
 [package]
 name = "halos-berth-svc"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Unprivileged Ring-3 HALOS Berth ELF64-to-Manifest parser service"
 
 [[bin]]
 name = "berth"
 path = "src/main.rs"
+
+[features]
+fault-injection = ["halos-abi/fault-injection"]
 
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false, features = ["manifest"] }

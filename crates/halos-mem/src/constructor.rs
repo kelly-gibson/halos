@@ -50,14 +50,14 @@ use crate::space::{
     reclaim_staging_memory,
 };
 
-/// Byte size of `#[repr(C)] StartRecord` v2 (160 bytes).
+/// Byte size of `#[repr(C)] StartRecord` v2 (288 bytes; `ARCH-QA-LOG QA-026`).
 pub const START_RECORD_BYTES: usize = size_of::<StartRecord>();
 
 // Compile-time layout proofs ensuring safe byte serialization matches `#[repr(C)]`
 // field-for-field with zero `unsafe`.
 const _: () = {
     assert!(START_RECORD_BYTES == 32 + MAX_START_HANDLES * 8);
-    assert!(START_RECORD_BYTES == 160);
+    assert!(START_RECORD_BYTES == 288);
     assert!(align_of::<StartRecord>() == 8);
     assert!(offset_of!(StartRecord, magic) == 0);
     assert!(offset_of!(StartRecord, version) == 4);
@@ -139,6 +139,23 @@ impl<R> StagedAddressSpace<R> {
     #[inline]
     pub const fn arena_capacity(&self) -> usize {
         self.mem.arena_capacity()
+    }
+
+    /// Physical frames currently charged to `self.mem.domain`.
+    #[inline]
+    pub const fn charged_frames(&self) -> u32 {
+        self.mem.charged_frames()
+    }
+
+    /// Map the 33-frame `KernelStatic` `TopologyStateRegion` into this unpublished
+    /// `SupervisorCore` staging address space (**0 IPIs**, **0 `DomainTable` `UserRam`
+    /// quota charge**; `SENTINEL-SPEC §4.3.2`, `HALOS-MEMORY §4.4`).
+    pub fn map_topology_state_region<M: PageMapper<StagingRoot = R>>(
+        &mut self,
+        mapper: &mut M,
+        topo: &crate::topology_region::TopologyStateFrames,
+    ) -> Result<(RegionId, RegionId), MemError> {
+        crate::topology_region::map_topology_state_region_staging(&mut self.mem, mapper, topo)
     }
 
     /// Linearly publish this staged address space (`StagingRoot` → `PublishedRoot`)

@@ -1,12 +1,15 @@
 [package]
 name = "halos-echo-stackless"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 description = "Unprivileged Ring-3 HALOS-native stackless echo actor"
 
 [[bin]]
 name = "echo-stackless"
 path = "src/main.rs"
+
+[features]
+fault-injection = ["halos-abi/fault-injection"]
 
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false }

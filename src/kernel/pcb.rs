@@ -11,7 +11,8 @@ use core::cell::Cell;
 use halos_abi::{
     CORE_POLL_STACK_TOP_VA, CapClass, CapGrantSpec, DomainId, DomainPolicy, EndpointId, Epoch,
     FaultKind, FaultNotification, IoClass, KernelEvent, MAX_SLOT_MUTATIONS, ModuleId, MountRights,
-    PciBdf, ProcessId, SlotMutation, SlotOp, SyscallStatus, TraceClass, TraceScope, VolumeId,
+    PciBdf, ProcessId, SentinelFaultEvent, SlotMutation, SlotOp, SyscallStatus, TraceClass,
+    TraceScope, VolumeId,
 };
 use halos_cap::{
     AuthorityScope, BootImageHandle, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle,
@@ -19,14 +20,14 @@ use halos_cap::{
     OwnedShutdownGrant, OwnedTraceSession, OwnedVfsMount, TraceSessionHandle, VfsMountHandle,
 };
 use halos_ipc::{
-    CommitConstructedSpec, CreateProcessShellSpec, EvictedWaiters, FaultReport, InvariantError,
-    IpcError, KernelReclaimers, KernelRuntime, MemReclaimer, Priority, ProcessSlotState,
-    ProcessSnapshot, WakeReason, WokenWaiters,
+    CommitConstructedSpec, CreateProcessShellSpec, FaultReport, InvariantError, IpcError,
+    KernelReclaimers, KernelRuntime, MemReclaimer, Priority, ProcessSlotState, ProcessSnapshot,
+    SlotRole, WakeReason, WokenWaiters,
 };
-use halos_kmem::FrameAllocator;
+use halos_kmem::{FrameAllocator, OnceInit};
 use halos_mem::{
-    ConstructRequest, ExecState, MemError, ProcessMemory, reclaim_published_memory,
-    reclaim_published_root_and_frames, stage_address_space_standalone,
+    ConstructRequest, ExecState, MemError, ProcessMemory, TopologyStateFrames,
+    reclaim_published_memory, reclaim_published_root_and_frames, stage_address_space_standalone,
 };
 
 use crate::arch::context::SavedProcessCtx;
@@ -42,6 +43,61 @@ use crate::kernel::io_caps::{
 /// Single-root Ring-0 kernel runtime embedding both [`ProcessMemory<X86PublishedRoot>`]
 /// and [`SavedProcessCtx`] directly inside `ProcessSlotState` (`QA-013`, `QA-015`).
 pub type Ring0Runtime = KernelRuntime<ProcessMemory<X86PublishedRoot>, SavedProcessCtx>;
+
+/// Single boot-allocated 33-frame permanent `FrameState::KernelStatic`
+/// `TopologyStateRegion` backing `SupervisorCore` across all recovery epochs
+/// (`SENTINEL-SPEC §4.3.2`, `QA-023`, `QA-024 §4`).
+static TOPOLOGY_STATE_FRAMES: OnceInit<TopologyStateFrames> = OnceInit::new();
+
+/// Allocate and seal the single boot-lifetime 33-frame `TopologyStateFrames`
+/// once per boot (idempotent if already initialized).
+pub fn init_topology_state_frames(
+    frame_alloc: &'static FrameAllocator,
+    initial_core_epoch: Epoch,
+) -> Result<&'static TopologyStateFrames, MemError> {
+    if let Some(existing) = TOPOLOGY_STATE_FRAMES.get() {
+        return Ok(existing);
+    }
+    let mut mapper = X86PageMapper::new(frame_alloc, crate::arch::core_id());
+    let frames =
+        TopologyStateFrames::allocate_kernel_static(frame_alloc, &mut mapper, initial_core_epoch)?;
+    Ok(match TOPOLOGY_STATE_FRAMES.try_init(frames) {
+        Ok(r) => r,
+        Err(_) => TOPOLOGY_STATE_FRAMES
+            .get()
+            .expect("OnceInit already initialized"),
+    })
+}
+
+/// Access the globally allocated 33-frame `TopologyStateFrames`, if initialized.
+#[inline]
+pub fn topology_state_frames() -> Option<&'static TopologyStateFrames> {
+    TOPOLOGY_STATE_FRAMES.get()
+}
+
+/// Ensure the single boot-allocated `TopologyStateFrames` exists and reset all
+/// 33 frames (zeroing Banks A/B and writing `KernelRecoveryHeader::cold_boot`)
+/// between bare-metal `#[test_case]` runs so `leaked_frames == 0` holds
+/// deterministically across every test (`QA-024 §4`).
+#[cfg(test)]
+pub fn reset_topology_state_frames_for_test(
+    frame_alloc: &'static FrameAllocator,
+    initial_core_epoch: Epoch,
+) -> &'static TopologyStateFrames {
+    use halos_mem::PageMapper;
+    let topo = init_topology_state_frames(frame_alloc, initial_core_epoch)
+        .expect("boot TopologyStateFrames allocation");
+    let mut mapper = X86PageMapper::new(frame_alloc, crate::arch::core_id());
+    for &frame in topo.all_frames() {
+        mapper
+            .zero_frame(frame)
+            .expect("zero KernelStatic TopologyStateFrames frame");
+    }
+    let cold = halos_abi::KernelRecoveryHeader::cold_boot(initial_core_epoch);
+    halos_mem::write_topology_recovery_header(&mut mapper, topo, &cold)
+        .expect("reset Page 0 KernelRecoveryHeader::cold_boot");
+    topo
+}
 
 /// Unified error type returned by [`KernelCoordinator`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -503,6 +559,11 @@ impl ResolvedGrantTable {
                     {
                         return Err(CapError::InsufficientRights);
                     }
+                    // QA-024 §2 Layer 2: `MintShutdown` is permitted ONLY when the
+                    // loaded `HLOSSIG2` boot bundle carries `ARCH_FLAG_QUALIFICATION_IMAGE`.
+                    if !modules.is_some_and(BootModuleRegistry::is_qualification_image) {
+                        return Err(CapError::DomainCeilingExceeded);
+                    }
                 }
                 CapGrantSpec::MintVfsMount { .. } => {
                     return Err(CapError::InvalidGrantSpec);
@@ -666,6 +727,12 @@ fn build_initial_ctx(mem: &ProcessMemory<X86PublishedRoot>) -> Result<SavedProce
         return Err(MemError::InvalidEntryPoint(ctx.regs.rip));
     }
     Ok(ctx)
+}
+
+struct ConstructOptions<'a> {
+    initial_frame: Option<&'a [u8]>,
+    caller: Option<(ProcessId, Epoch)>,
+    topology_frames: Option<&'a TopologyStateFrames>,
 }
 
 /// Single-root Ring-0 kernel coordinator owning [`Ring0Runtime`]
@@ -834,34 +901,30 @@ impl KernelCoordinator {
         )?)
     }
 
-    /// Close an IPC endpoint, reclaiming any queued Tier-B bulk frames & linear
-    /// grants and waking both `ParkedRecv` and `ParkedWaitSet` waiters (`QA-013`, `QA-014`).
-    pub fn close_endpoint(
+    /// Lock-safe SMP endpoint close (`QA-017`, `QA-022 §3`): reclaims queued Tier-B
+    /// bulk frames and linear grants, defers any live-process DMA/MMIO unpin shootdowns
+    /// into `deferred_io`, and returns `#[must_use] WokenWaiters` for per-CPU run-queue
+    /// re-enqueuing (never discarded).
+    pub fn close_endpoint_deferred(
         &mut self,
         id: EndpointId,
-        mapper: &mut X86PageMapper,
-        frame_alloc: &FrameAllocator,
-    ) -> Result<EvictedWaiters, KernelError> {
-        let (evicted, _woken) = self.close_endpoint_smp(id, mapper, frame_alloc)?;
-        Ok(evicted)
-    }
-
-    /// Close an IPC endpoint and return both evicted waiters and woken waiters for
-    /// external per-CPU run-queue re-enqueuing.
-    pub fn close_endpoint_smp(
-        &mut self,
-        id: EndpointId,
-        mapper: &mut X86PageMapper,
-        frame_alloc: &FrameAllocator,
-    ) -> Result<(EvictedWaiters, WokenWaiters), KernelError> {
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        deferred_io: &mut DeferredIoReclaim,
+    ) -> Result<WokenWaiters, IpcError> {
+        let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new();
-        let (evicted, woken) = {
+        let (_evicted, woken) = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             self.runtime
                 .close_endpoint_with(id, &mut cap, Some(frame_alloc))?
         };
-        reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
-        Ok((evicted, woken))
+        reset_log.flush_live_unpins_deferred(
+            &mut self.runtime,
+            mapper,
+            frame_alloc,
+            deferred_io,
+        );
+        Ok(woken)
     }
 
     /// Non-destructively peek at the oldest pending [`KernelEvent`].
@@ -876,9 +939,31 @@ impl KernelCoordinator {
         self.runtime.pop_kernel_event()
     }
 
+    /// Latch a `CoreRecovery` [`SentinelFaultEvent`] out-of-band from the worker
+    /// FIFO queue (`SENTINEL-SPEC §4.3.1`, `QA-022 §3`) and return any woken
+    /// `SupervisorCore` waiters.
+    #[inline]
+    pub fn latch_sentinel_fault(
+        &mut self,
+        fault: FaultKind,
+        faulted_core_epoch: Epoch,
+        new_core_epoch: Epoch,
+    ) -> (SentinelFaultEvent, WokenWaiters) {
+        self.runtime
+            .latch_sentinel_fault(fault, faulted_core_epoch, new_core_epoch)
+    }
+
+    /// Enqueue a [`KernelEvent`] and return any woken `SupervisorCore` waiters
+    /// (`QA-022 §3`).
+    #[inline]
+    pub fn push_kernel_event(&mut self, event: KernelEvent) -> Result<WokenWaiters, KernelError> {
+        Ok(self.runtime.push_kernel_event(event)?)
+    }
+
     /// Report a hardware or capability fault for `(pid, epoch)`, synchronously
     /// reclaiming hardware I/O, `CSpace`, `ProcessMemory<X86PublishedRoot>`,
-    /// and any staged IPC bulk frames, and queuing exact-once `KernelEvent::Fault`.
+    /// and any staged IPC bulk frames, queuing `KernelEvent::Fault` for workers
+    /// (never for `SupervisorCore`), and returning any woken `SupervisorCore` waiters.
     pub fn report_fault(
         &mut self,
         pid: ProcessId,
@@ -887,7 +972,7 @@ impl KernelCoordinator {
         ip: u64,
         timestamp: u64,
         hw: (&mut X86PageMapper, &FrameAllocator),
-    ) -> Result<FaultNotification, KernelError> {
+    ) -> Result<(FaultNotification, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new();
         let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
@@ -897,7 +982,7 @@ impl KernelCoordinator {
         for rec in pre_resets[..n].iter().flatten() {
             reset_log.push(*rec);
         }
-        let notif = {
+        let (notif, woken) = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
@@ -917,19 +1002,19 @@ impl KernelCoordinator {
             )?
         };
         reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
-        Ok(notif)
+        Ok((notif, woken))
     }
 
-    /// Lock-safe SMP fault reporting (`QA-017` rule 2): synchronously halts hardware I/O
-    /// and drains `CSpace`, extracting `ProcessMemory<X86PublishedRoot>` into `deferred`
-    /// so the caller drops `KERNEL_STATE` BEFORE running the TLB shootdown IPI and
-    /// freeing physical frames.
+    /// Lock-safe SMP fault reporting (`QA-017` rule 2, `QA-022 §3`): synchronously halts
+    /// hardware I/O and drains `CSpace`, extracting `ProcessMemory<X86PublishedRoot>`
+    /// into `deferred` so the caller drops `KERNEL_STATE` BEFORE running the TLB
+    /// shootdown IPI and freeing physical frames. Returns any woken `SupervisorCore` waiters.
     pub fn report_fault_deferred(
         &mut self,
         report: FaultReport,
         hw: (&mut X86PageMapper, &FrameAllocator),
         deferred: &mut DeferredMemSlot,
-    ) -> Result<FaultNotification, KernelError> {
+    ) -> Result<(FaultNotification, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new();
         let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
@@ -939,7 +1024,7 @@ impl KernelCoordinator {
         for rec in pre_resets[..n].iter().flatten() {
             reset_log.push(*rec);
         }
-        let notif = {
+        let (notif, woken) = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             let mut mem = DeferredMemReclaimer::new(deferred, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
@@ -955,11 +1040,13 @@ impl KernelCoordinator {
             frame_alloc,
             &mut deferred.io,
         );
-        Ok(notif)
+        Ok((notif, woken))
     }
 
-    /// Lock-safe SMP process exit (`QA-017` rule 2): extracts `ProcessMemory<X86PublishedRoot>`
-    /// into `deferred` so shootdown IPI and frame reclamation execute outside `KERNEL_STATE`.
+    /// Lock-safe SMP process exit (`QA-017` rule 2, `QA-022 §3`): extracts
+    /// `ProcessMemory<X86PublishedRoot>` into `deferred` so shootdown IPI and
+    /// frame reclamation execute outside `KERNEL_STATE`. Returns any woken
+    /// `SupervisorCore` waiters.
     pub fn exit_process_deferred(
         &mut self,
         pid: ProcessId,
@@ -967,7 +1054,7 @@ impl KernelCoordinator {
         exit_code: i32,
         hw: (&mut X86PageMapper, &FrameAllocator),
         deferred: &mut DeferredMemSlot,
-    ) -> Result<halos_abi::ProcessExit, KernelError> {
+    ) -> Result<(halos_abi::ProcessExit, WokenWaiters), KernelError> {
         let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new();
         let mut pre_resets = [None; MAX_IO_TRACKED_DEVICES];
@@ -977,7 +1064,7 @@ impl KernelCoordinator {
         for rec in pre_resets[..n].iter().flatten() {
             reset_log.push(*rec);
         }
-        let exit_ev = {
+        let (exit_ev, woken) = {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             let mut mem = DeferredMemReclaimer::new(deferred, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
@@ -994,7 +1081,7 @@ impl KernelCoordinator {
             frame_alloc,
             &mut deferred.io,
         );
-        Ok(exit_ev)
+        Ok((exit_ev, woken))
     }
 
     /// Lock-safe SMP process destruction (`QA-017` rule 2): extracts `ProcessMemory<X86PublishedRoot>`
@@ -1035,11 +1122,24 @@ impl KernelCoordinator {
         Ok(next_epoch)
     }
 
-    /// Reserve `(pid, epoch)` in `ShellReserved` and atomically apply
+    /// Reserve `(pid, epoch)` as a `SlotRole::Worker` in `ShellReserved` and atomically apply
     /// `initial_mutations` into its single authoritative [`halos_cap::CSpace`].
     pub fn create_process_shell(
         &mut self,
         spec: CreateProcessShellSpec<'_>,
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+        mapper: &mut X86PageMapper,
+        frame_alloc: &FrameAllocator,
+    ) -> Result<(), KernelError> {
+        self.create_process_shell_with_role(spec, SlotRole::Worker, resolve_grant, mapper, frame_alloc)
+    }
+
+    /// Reserve `(pid, epoch)` with an explicit [`SlotRole`] (`SupervisorCore` vs `Worker`)
+    /// in `ShellReserved` and atomically apply `initial_mutations` (`SENTINEL-SPEC §4.3.1`).
+    pub fn create_process_shell_with_role(
+        &mut self,
+        spec: CreateProcessShellSpec<'_>,
+        role: SlotRole,
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
         mapper: &mut X86PageMapper,
         frame_alloc: &FrameAllocator,
@@ -1049,7 +1149,7 @@ impl KernelCoordinator {
             let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
             let _ = self
                 .runtime
-                .create_process_shell(spec, resolve_grant, &mut cap)?;
+                .create_process_shell_with_role(spec, role, resolve_grant, &mut cap)?;
         }
         reset_log.flush_live_unpins(&mut self.runtime, mapper, frame_alloc);
         Ok(())
@@ -1058,6 +1158,7 @@ impl KernelCoordinator {
     /// Atomically construct a process address space (`X86StagingRoot` → `X86PublishedRoot`,
     /// 0 IPIs!) and commit both [`ProcessMemory<X86PublishedRoot>`] and
     /// [`SavedProcessCtx`] directly into single-root [`Ring0Runtime`].
+    #[inline]
     pub fn construct_process(
         &mut self,
         req: &ConstructRequest<'_>,
@@ -1065,7 +1166,39 @@ impl KernelCoordinator {
         hw: (&mut X86PageMapper, &FrameAllocator),
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
-        self.construct_process_with_rehydration(req, (None, caller), hw, resolve_grant)
+        self.construct_process_with_options(
+            req,
+            ConstructOptions {
+                initial_frame: None,
+                caller,
+                topology_frames: None,
+            },
+            hw,
+            resolve_grant,
+        )
+    }
+
+    /// Atomically construct a `SlotRole::SupervisorCore` address space with the
+    /// 33-frame `KernelStatic` `TopologyStateRegion` mapped at `TOPOLOGY_REGION_VA`
+    /// during staging (**0 IPIs!**; `SENTINEL-SPEC §4.3.2`, `QA-024 §3`).
+    #[inline]
+    pub fn construct_supervisor_process(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        topology_frames: Option<&TopologyStateFrames>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+    ) -> Result<ExecState, KernelError> {
+        self.construct_process_with_options(
+            req,
+            ConstructOptions {
+                initial_frame: None,
+                caller: None,
+                topology_frames,
+            },
+            hw,
+            resolve_grant,
+        )
     }
 
     #[inline(never)]
@@ -1074,11 +1207,12 @@ impl KernelCoordinator {
         req: &ConstructRequest<'_>,
         initial_frame: Option<&[u8]>,
         caller: Option<(ProcessId, Epoch)>,
+        topology_frames: Option<&TopologyStateFrames>,
         hw: (&mut X86PageMapper, &FrameAllocator),
         out: &mut Option<ProcessMemory<X86PublishedRoot>>,
     ) -> Result<(halos_abi::RegionId, ExecState, u32), KernelError> {
         let (mapper, frame_alloc) = hw;
-        let staged = {
+        let mut staged = {
             let (domains, _target_domain, target_cspace, caller_cspace) = self
                 .runtime
                 .construct_borrow_mut((req.pid, req.epoch), caller)?;
@@ -1089,6 +1223,12 @@ impl KernelCoordinator {
                 (&*target_cspace, caller_cspace.as_deref()),
             )?
         };
+        if let Some(topo) = topology_frames
+            && let Err(err) = staged.map_topology_state_region(mapper, topo)
+        {
+            staged.rollback(mapper, frame_alloc, self.runtime.domains_mut());
+            return Err(KernelError::Mem(err));
+        }
         let heap_region_id = staged.heap_region_id();
         let exec = staged.exec();
         let arena_capacity = u32::try_from(staged.arena_capacity()).unwrap_or(u32::MAX);
@@ -1169,7 +1309,7 @@ impl KernelCoordinator {
     /// Atomically construct a process address space with optional stackless
     /// continuation `initial_frame` rehydration across arbitrary ASLR
     /// `synth_va_base` / `manifest.load_bias`.
-    #[inline(never)]
+    #[inline]
     pub fn construct_process_with_rehydration(
         &mut self,
         req: &ConstructRequest<'_>,
@@ -1177,7 +1317,31 @@ impl KernelCoordinator {
         hw: (&mut X86PageMapper, &FrameAllocator),
         resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
     ) -> Result<ExecState, KernelError> {
-        let (initial_frame, caller) = context;
+        self.construct_process_with_options(
+            req,
+            ConstructOptions {
+                initial_frame: context.0,
+                caller: context.1,
+                topology_frames: None,
+            },
+            hw,
+            resolve_grant,
+        )
+    }
+
+    #[inline(never)]
+    fn construct_process_with_options(
+        &mut self,
+        req: &ConstructRequest<'_>,
+        options: ConstructOptions<'_>,
+        hw: (&mut X86PageMapper, &FrameAllocator),
+        resolve_grant: impl FnMut(&CapGrantSpec, &mut Ring0CapReclaimer<'_>) -> Result<CSpaceSlotEntry, CapError>,
+    ) -> Result<ExecState, KernelError> {
+        let ConstructOptions {
+            initial_frame,
+            caller,
+            topology_frames,
+        } = options;
         let (mapper, frame_alloc) = hw;
         // Validate shell precondition before allocating any physical frames.
         let slot = self.runtime.processes().get_live(req.pid, req.epoch)?;
@@ -1185,14 +1349,14 @@ impl KernelCoordinator {
             return Err(KernelError::Ipc(IpcError::InvalidStateTransition));
         }
 
-        // Phase 1 & 2: Stage into X86StagingRoot (0 INVLPG, 0 IPIs) and publish to
-        // X86PublishedRoot BEFORE mutating CSpace. Keeping `commit_published_into_runtime`
-        // separate ensures staging and commit stack frames never overlap on Ring-0 stacks.
+        // Phase 1 & 2: Stage into X86StagingRoot (0 INVLPG, 0 IPIs), optionally map
+        // TopologyStateRegion (0 IPIs), and publish to X86PublishedRoot BEFORE mutating CSpace.
         let mut published_slot: Option<ProcessMemory<X86PublishedRoot>> = None;
         let (heap_region_id, exec, arena_capacity) = self.stage_and_publish_into(
             req,
             initial_frame,
             caller,
+            topology_frames,
             (mapper, frame_alloc),
             &mut published_slot,
         )?;

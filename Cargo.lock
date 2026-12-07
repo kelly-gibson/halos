@@ -22,7 +22,7 @@ checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
 
 [[package]]
 name = "halos"
-version = "0.5.0-dev"
+version = "0.6.0-dev"
 dependencies = [
  "halos-abi",
  "halos-berth",
@@ -82,6 +82,7 @@ version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-cap",
+ "halos-hash",
  "halos-kmem",
 ]
 
@@ -90,11 +91,12 @@ name = "halos-sentinel-core"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
 
 [[package]]
 name = "halos-sign"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",

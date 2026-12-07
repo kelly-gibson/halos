@@ -55,6 +55,14 @@ pub enum CoreError {
     ImmutableHeapSlot,
     /// Malformed [`halos_abi::TopologyActionBatch`] count or missing inline action entry.
     InvalidActionBatch,
+    /// `TopologyStateRegion` bank header, format, or length failed validation.
+    InvalidTopologyBank,
+    /// `TopologyStateRegion` BLAKE3 integrity check failed (`SENTINEL-SPEC §4.3.2`).
+    TopologyBankIntegrityMismatch,
+    /// Hydrated topology failed bidirectional structural invariant auditing.
+    TopologyInvariantViolation(InvariantViolation),
+    /// Recovery header contained no committed active bank or corrupted metadata.
+    InvalidRecoveryHeader,
 }
 
 impl From<TopologyError> for CoreError {
@@ -328,6 +336,23 @@ impl CoreController {
         Self::new(CorePolicyBounds::v0_6_default())
     }
 
+    /// Create a controller for live Ring-3 `SupervisorCore` (`ProcessId(1)` is
+    /// reserved by Ring 0's `SupervisorSlot`, so worker PIDs begin at `2`).
+    #[inline]
+    pub const fn new_for_supervisor(policy_bounds: CorePolicyBounds) -> Self {
+        Self {
+            topology: Topology::new(),
+            policy_bounds,
+            next_pid: 2,
+        }
+    }
+
+    /// Create a live `SupervisorCore` controller with normative v0.6.0 [`CorePolicyBounds`].
+    #[inline]
+    pub const fn with_default_supervisor_policy() -> Self {
+        Self::new_for_supervisor(CorePolicyBounds::v0_6_default())
+    }
+
     /// Immutable reference to the authoritative process topology graph.
     #[inline]
     pub const fn topology(&self) -> &Topology {
@@ -345,6 +370,22 @@ impl CoreController {
     #[inline]
     pub const fn policy_bounds(&self) -> &CorePolicyBounds {
         &self.policy_bounds
+    }
+
+    /// Next monotonic `ProcessId` that will be allocated on the next `begin_start_program`.
+    #[inline]
+    pub const fn next_pid(&self) -> u64 {
+        self.next_pid
+    }
+
+    #[inline]
+    pub(crate) fn set_policy_bounds(&mut self, bounds: CorePolicyBounds) {
+        self.policy_bounds = bounds;
+    }
+
+    #[inline]
+    pub(crate) fn set_next_pid(&mut self, next_pid: u64) {
+        self.next_pid = next_pid;
     }
 
     /// Run the bidirectional structural & isolation invariant auditor on the topology.
@@ -473,6 +514,35 @@ impl CoreController {
         Ok(node.budget)
     }
 
+    /// Step 3 of program start (zero-copy, stack-lean in-place variant): verify
+    /// `(pid, epoch)` matches the live node in `Parsing`, independently run
+    /// [`validate_manifest`] directly on `manifest: &ManifestBuf` (avoiding a
+    /// 7.4 KiB `ImageParsed` stack clone), populate `out` in place, and
+    /// transition `Parsing -> Validated`.
+    ///
+    /// On error, neither `self.topology` nor `out` is mutated.
+    pub fn on_berth_manifest_parsed_into(
+        &mut self,
+        pid: ProcessId,
+        epoch: Epoch,
+        manifest: &ManifestBuf,
+        source_image_slot: CapSlot,
+        install_mutations: &[SlotMutation],
+        out: &mut ConstructAddressSpaceCmd,
+    ) -> Result<(), CoreError> {
+        let budget = self.validate_construct_proposal(
+            pid,
+            epoch,
+            manifest,
+            install_mutations,
+            (LifecycleState::Parsing, LifecycleState::Validated),
+        )?;
+        self.topology
+            .transition_state(pid, LifecycleState::Validated)?;
+        populate_construct_cmd(manifest, budget, source_image_slot, install_mutations, out);
+        Ok(())
+    }
+
     /// Step 3 of program start (stack-lean in-place variant): verify `(pid, epoch)`
     /// matches the live node in `Parsing`, independently run [`validate_manifest`],
     /// populate `out` in place, and transition `Parsing -> Validated`.
@@ -485,23 +555,14 @@ impl CoreController {
         install_mutations: &[SlotMutation],
         out: &mut ConstructAddressSpaceCmd,
     ) -> Result<(), CoreError> {
-        let budget = self.validate_construct_proposal(
+        self.on_berth_manifest_parsed_into(
             parsed.pid,
             parsed.epoch,
             &parsed.manifest,
-            install_mutations,
-            (LifecycleState::Parsing, LifecycleState::Validated),
-        )?;
-        self.topology
-            .transition_state(parsed.pid, LifecycleState::Validated)?;
-        populate_construct_cmd(
-            &parsed.manifest,
-            budget,
             source_image_slot,
             install_mutations,
             out,
-        );
-        Ok(())
+        )
     }
 
     /// Step 3 of program start: verify `(pid, epoch)` matches the live node in

@@ -819,7 +819,7 @@ pub struct StartRecord {
 }
 
 const _: () = assert!(core::mem::size_of::<StartRecord>() == 32 + MAX_START_HANDLES * 8);
-const _: () = assert!(core::mem::size_of::<StartRecord>() == 160);
+const _: () = assert!(core::mem::size_of::<StartRecord>() == 288);
 
 impl StartRecord {
     /// Create a fresh v0.6.0 (`version = 2`) [`StartRecord`] with zero initial

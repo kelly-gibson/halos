@@ -513,7 +513,7 @@ fn round_trip_events_start_record_v2_and_topology_requests() {
     bad_ver.version = 1;
     assert_eq!(bad_ver.encode_to_slice(&mut buf), Err(WireError::InvalidDiscriminant(1)));
     let valid_len = rec.encode_to_slice(&mut buf).unwrap();
-    let mut corrupted = [0u8; 256];
+    let mut corrupted = [0u8; 512];
     corrupted[..valid_len].copy_from_slice(&buf[..valid_len]);
     corrupted[0..4].copy_from_slice(&0xBAD0_0001u32.to_le_bytes());
     assert_eq!(

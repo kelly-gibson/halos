@@ -16,6 +16,7 @@ use halos_abi::{
 };
 
 use crate::reactor::{EndpointPoller, RecvOutcome};
+use crate::typed_slot::{SystemShutdownRole, TypedSlot};
 
 /// Execute a raw HALOS `SYSCALL` instruction with up to 6 arguments (`SENTINEL §5.1`).
 ///
@@ -576,6 +577,33 @@ pub fn syscall_capture_frame(
     } else {
         Err(status)
     }
+}
+
+/// Invoke qualification-only controlled hypervisor shutdown
+/// (`cap_invoke::SYSTEM_SHUTDOWN = 0x30`, `SENTINEL-SPEC §5.2` Table 5.2b,
+/// `BOOT-SUPPLY-CHAIN-SPEC §4.1`).
+///
+/// Requires a compile-time-typed [`TypedSlot<SystemShutdownRole>`] backed by
+/// `KernelCap::SystemShutdown` in a domain with `DomainPolicy.allow_shutdown == true`
+/// inside an `ARCH_FLAG_QUALIFICATION_IMAGE`-signed bundle.
+///
+/// Never returns on `Ok` (Ring 0 halts/exits the hypervisor); returns
+/// `Err(status)` if Ring 0 rejects the capability or domain policy.
+#[inline]
+pub fn syscall_system_shutdown(
+    shutdown_slot: TypedSlot<SystemShutdownRole>,
+    shutdown_code: u32,
+) -> Result<core::convert::Infallible, SyscallStatus> {
+    let _ = syscall_cap_invoke(
+        shutdown_slot.slot(),
+        cap_invoke::SYSTEM_SHUTDOWN,
+        shutdown_code as u64,
+        0,
+        0,
+    )?;
+    // SAFETY: `cap_invoke::SYSTEM_SHUTDOWN` never returns on `Ok`; trap cleanly
+    // if a broken environment ever resumes past a successful shutdown request.
+    unsafe { asm!("ud2", options(noreturn)) }
 }
 
 /// Atomically verify and commit `TopologyStateRegion` bank `bank_id` (`0` or `1`)

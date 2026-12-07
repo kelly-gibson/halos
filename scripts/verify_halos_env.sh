@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
-# Portable 11-gate HALOS v0.6.0 local verification harness:
-#   1. Host workspace unit + RFC 8032 Ed25519 + adversarial fuzz tests & ALL 4 tools
-#      (`halos-runec`, `mkinitrd`, `halos-sign`, `halos-trace-replay`)
+# Portable 9-gate HALOS v0.6.0 Unified Verification Harness:
+#   1. Host workspace unit + RFC 8032 Ed25519 + adversarial fuzz tests, --release
+#      allocator/cap panic gate, & ALL 4 host tools (`halos-runec`, `mkinitrd`,
+#      `halos-sign`, `halos-trace-replay`)
 #   2. Workspace, ALL 4 tools, root PVH kernel (default + `require-signed-boot`),
-#      & ALL 9 Ring-3 service/app binaries Clippy (`-D warnings`)
-#   3. Bare-metal `#![no_std]` cross-check (`x86_64-unknown-none`, incl. `halos-kmem`,
-#      `halos-sign`, & `halos-trace`) + isolated feature-gate checks
+#      & ALL 10 Ring-3 service/app binaries Clippy (`-D warnings`, default +
+#      `--features fault-injection` where supported)
+#   3. Bare-metal `#![no_std]` cross-checks (`x86_64-unknown-none`) + negative
+#      compile-time `require-signed-boot` trust-anchor proofs (unset pubkey &
+#      blocklisted RFC 8032 Test-1 pubkey both rejected via `compile_error!`)
 #   4. Miri strict-provenance UB / atomic ordering audit (`halos-kmem`, `halos-rt`,
-#      `halos-cap`, `halos-mem`, & `halos-trace`)
-#   5. Bare-metal Xen PVH kernel build (default + `require-signed-boot`)
-#      + 4-core SMP QEMU KVM/TCG `kernel-test` (23/23 incl. v0.6-M1 exit gates, HTrace,
-#      Ring-0 Ed25519 & chaos soak)
-#   6. Milestone M3 bundle build (`halos-runec`, 6 Ring-3 ELF64s, `mkinitrd`, Exit Gate #1 audit)
-#   7. Live QEMU Milestone M3 initrd boot verification (`target/halos-m3-bundle.img`)
-#   8. Live 4-core SMP Milestone M4 2-boot VirtIO-blk + VFS persistence & driver crash-isolation proof
-#   9. Formal specs check + Live 4-core SMP Milestone M5 cross-ASLR rehydration & VFS checkpointing
-#  10. Milestone M6 TCB & zero-dep supply-chain audit (`audit_tcb.sh`) + bit-for-bit reproducible
-#      build, Ed25519 signing, live signed-bundle KVM boot & `halos-trace-replay` audit
-#  11. Live 4-core SMP Milestone M7 HTrace Rune-powered `trace-svc`, live hot-swap,
-#      process-scoped confinement, revocation, & `halos-trace-replay --expect-milestone M7` audit
+#      `halos-cap`, `halos-mem`, `halos-trace`) & Loom exhaustive concurrency proofs
+#   5. Bare-metal Xen PVH kernel builds (dev + release `require-signed-boot`) +
+#      4-core KVM & 2-core TCG SMP QEMU `kernel-test` (38/38)
+#   6. Formal specs presence check (4 TLA+ & 3 Alloy 6 models; optional TLC/Alloy)
+#   7. Unified PRODUCTION multi-service OS image (`production.toml`, release,
+#      non-blocklisted ephemeral key, `fault-injection` OFF, NO `--qual`):
+#      4-core SMP KVM live boot (all 8 services Running, idles cleanly in `sti; hlt`,
+#      zero faults, zero `SYSTEM_SHUTDOWN` exit) + `./scripts/audit_tcb.sh --release`
+#   8. Unified QUALIFICATION multi-service OS image (`qual.toml`, release,
+#      signed `HLOSSIG2 --qual`, `fault-injection` ON): 2-boot 4-core SMP KVM
+#      VFS persistence, `virtio-blk` crash isolation, native+Rune cross-ASLR
+#      rehydration, OTP + policy hot-swap, `CoreRecovery`, HTrace hot-swap +
+#      scope confinement + revocation, authorized `CapInvoke 0x30` shutdown with
+#      `leaked_frames=0`, & offline `halos-trace-replay --expect-milestone QUAL --expect-signed`
+#   9. Bit-for-bit reproducible unified production build (Tiers 1–3: release kernel
+#      ELF, all 5 `.unit`s, full `HALOS_BUNDLE` v2 + `HLOSSIG2`) & all 4 negative
+#      live PVH signed-boot proofs (`UnsignedBundleRejected`, `PublicKeyMismatch`,
+#      `InvalidSignature|DigestMismatch`, `RollbackSvnTooLow`)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,30 +42,43 @@ QEMU_SMP="${HALOS_QEMU_SMP:-4}"
 WORKSPACE_MANIFEST="$REPO_ROOT/crates/Cargo.toml"
 USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
 
-check_ap_dispatches() {
-  local log_path="$1"
-  local label="$2"
-  python3 - "$log_path" "$label" "$QEMU_SMP" <<'PY'
-import pathlib, re, sys
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-label = sys.argv[2]
-expected_smp = int(sys.argv[3])
-m = re.search(r"cpu_dispatches=\[(\d+),(\d+),(\d+),(\d+)\],\s*online_cpus=(\d+)", text)
-if not m:
-    sys.exit(f"FAIL ({label}): missing cpu_dispatches=[...] summary line")
-counts = [int(m.group(i)) for i in range(1, 5)]
-online = int(m.group(5))
-if expected_smp >= 2:
-    if online < 2:
-        sys.exit(f"FAIL ({label}): expected online_cpus >= 2, got {online}")
-    ap_total = sum(counts[1:])
-    if ap_total == 0:
-        sys.exit(f"FAIL ({label}): 0 AP dispatches in multi-core boot (cpu_dispatches={counts}, online={online})")
-print(f"  [OK] {label}: online_cpus={online}, cpu_dispatches={counts} (AP dispatches={sum(counts[1:])} > 0)")
-PY
+# Deterministic non-blocklisted ephemeral seed for production boot & kernel-build checks
+PROD_SIGN_SEED="${HALOS_PROD_SIGN_SEED:-b2c3d4e5f60718293a4b5c6d7e8f90a1123456789abcdef0fedcba9876543210}"
+PROD_PUB_FILE="$REPO_ROOT/target/halos-system-bundle-production.pub"
+PROD_BUNDLE="$REPO_ROOT/target/halos-system-bundle-production.signed.img"
+
+# Derive the corresponding non-blocklisted pubkey up-front for Clippy & kernel-build gates
+cargo +nightly build \
+  --manifest-path "$REPO_ROOT/tools/halos-sign/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  --release \
+  --locked >/dev/null
+HALOS_SIGN_BIN="$REPO_ROOT/tools/halos-sign/target/${HOST_TRIPLE}/release/halos-sign"
+TMP_KEYS="$(mktemp -d)"
+trap 'rm -rf "$TMP_KEYS"' EXIT
+"$HALOS_SIGN_BIN" keygen \
+  --seed-hex "$PROD_SIGN_SEED" \
+  --out-sec "${TMP_KEYS}/prod.sec" \
+  --out-pub "${TMP_KEYS}/prod.pub" >/dev/null
+EPHEMERAL_PUBKEY_HEX="$(tr -d '[:space:]' < "${TMP_KEYS}/prod.pub")"
+
+expect_compile_error() {
+  local label="$1"
+  shift
+  local err_log="${TMP_KEYS}/${label}.log"
+  set +e
+  "$@" >"$err_log" 2>&1
+  local rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL: negative compile-time gate '${label}' unexpectedly SUCCEEDED!" >&2
+    cat "$err_log" >&2
+    exit 1
+  fi
+  echo "  [OK] negative compile-time gate '${label}' rejected fail-closed (rc=${rc})."
 }
 
-echo "=== [1/11] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
+echo "=== [1/9] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -82,7 +104,7 @@ do
 done
 
 echo ""
-echo "=== [2/11] Workspace, All 4 Tools, Root Kernel & All 9 Ring-3 Binaries Clippy (-D warnings) ==="
+echo "=== [2/9] Workspace, All 4 Tools, Root Kernel & All 10 Ring-3 Binaries Clippy (-D warnings) ==="
 cargo +nightly clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -108,24 +130,27 @@ cargo +nightly clippy \
   -Z panic-abort-tests \
   --all-targets \
   -- -D warnings
-cargo +nightly clippy \
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo +nightly clippy \
   --target x86_64-halos.json \
   --features require-signed-boot \
   -Z build-std=core,compiler_builtins \
   -Z build-std-features=compiler-builtins-mem \
   --bins \
   -- -D warnings
-for ring3_crate in \
-  services/sentinel-core \
-  services/berth \
-  services/sentinel-logic \
-  services/virtio-blk \
-  services/vfs-svc \
-  services/trace-svc \
-  apps/echo-stackless \
-  apps/rune-stackless \
-  apps/rune-stackful
+for ring3_entry in \
+  "services/sentinel-core:fi" \
+  "services/berth:fi" \
+  "services/sentinel-logic:fi" \
+  "services/virtio-blk:fi" \
+  "services/vfs-svc:fi" \
+  "services/trace-svc:no" \
+  "apps/echo-stackless:fi" \
+  "apps/rune-stackless:no" \
+  "apps/rune-stackful:no" \
+  "apps/qual-runner:fi"
 do
+  ring3_crate="${ring3_entry%%:*}"
+  has_fi="${ring3_entry##*:}"
   cargo +nightly clippy \
     --manifest-path "$REPO_ROOT/${ring3_crate}/Cargo.toml" \
     --target "$USER_TARGET" \
@@ -134,10 +159,21 @@ do
     -Z build-std-features=compiler-builtins-mem \
     --bins \
     -- -D warnings
+  if [ "$has_fi" = "fi" ]; then
+    cargo +nightly clippy \
+      --manifest-path "$REPO_ROOT/${ring3_crate}/Cargo.toml" \
+      --target "$USER_TARGET" \
+      --target-dir "$REPO_ROOT/target/ring3-clippy-fi" \
+      --features fault-injection \
+      -Z build-std=core,compiler_builtins \
+      -Z build-std-features=compiler-builtins-mem \
+      --bins \
+      -- -D warnings
+  fi
 done
 
 echo ""
-echo "=== [3/11] Bare-Metal #![no_std] & Feature-Gate Checks (x86_64-unknown-none) ==="
+echo "=== [3/9] Bare-Metal #![no_std] & Negative Compile-Time require-signed-boot Proofs ==="
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
@@ -167,8 +203,29 @@ cargo +nightly check \
   --target x86_64-unknown-none \
   -p halos-trace
 
+# Negative compile-time proof 1: unset HALOS_BOOT_PUBKEY_HEX MUST fail under require-signed-boot
+expect_compile_error "require-signed-boot-unset-pubkey" \
+  env -u HALOS_BOOT_PUBKEY_HEX cargo +nightly check \
+    --target x86_64-halos.json \
+    --target-dir "${TMP_KEYS}/neg-unset" \
+    --features require-signed-boot \
+    -Z build-std=core,compiler_builtins \
+    -Z build-std-features=compiler-builtins-mem \
+    --bins
+
+# Negative compile-time proof 2: RFC 8032 Test-1 blocklisted pubkey MUST fail without opt-in feature
+expect_compile_error "require-signed-boot-blocklisted-rfc8032-test1" \
+  env HALOS_BOOT_PUBKEY_HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" \
+  cargo +nightly check \
+    --target x86_64-halos.json \
+    --target-dir "${TMP_KEYS}/neg-rfc8032" \
+    --features require-signed-boot \
+    -Z build-std=core,compiler_builtins \
+    -Z build-std-features=compiler-builtins-mem \
+    --bins
+
 echo ""
-echo "=== [4/11] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
+echo "=== [4/9] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
 MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   -p halos-kmem \
@@ -185,37 +242,16 @@ RUSTFLAGS="--cfg loom" cargo +nightly test \
   -- --test-threads=1
 
 echo ""
-echo "=== [5/11] Bare-Metal Xen PVH Kernel Build (default + require-signed-boot) & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Tests ==="
+echo "=== [5/9] Bare-Metal Xen PVH Kernel Build & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Kernel Tests ==="
 cargo +nightly kernel-build
-cargo +nightly kernel-build --features require-signed-boot
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo +nightly kernel-build --release --features require-signed-boot
 HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
 echo ""
-echo "--- [5b/11] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
+echo "--- [5b/9] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
 HALOS_NO_KVM=1 HALOS_QEMU_SMP=2 HALOS_QEMU_TIMEOUT_S=90 cargo +nightly kernel-test
 
 echo ""
-echo "=== [6/11] Milestone M3 Bundle Build & Exit Gate #1 Audit ==="
-"$REPO_ROOT/scripts/build_m3_bundle.sh"
-
-echo ""
-echo "=== [7/11] Live ${QEMU_SMP}-Core SMP QEMU Milestone M3 Initrd Verification ==="
-M3_LOG="$REPO_ROOT/target/m3-kvm.log"
-rm -f "$M3_LOG"
-HALOS_QEMU_SMP="$QEMU_SMP" \
-  HALOS_INITRD="$REPO_ROOT/target/halos-m3-bundle.img" \
-  cargo +nightly kernel-run | tee "$M3_LOG"
-grep -q "leaked_frames=0" "$M3_LOG" || {
-  echo "FAIL: non-zero leaked_frames in M3 KVM log" >&2
-  exit 1
-}
-check_ap_dispatches "$M3_LOG" "Gate 7 (M3)"
-
-echo ""
-echo "=== [8/11] Live ${QEMU_SMP}-Core SMP Milestone M4 2-Boot Persistence & Driver Crash-Isolation ==="
-HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_m4_persistence.sh"
-
-echo ""
-echo "=== [9/11] Formal Specs Check & Live 4-Core SMP Milestone M5 Cross-ASLR Rehydration ==="
+echo "=== [6/9] Formal Specs Check (TLA+ & Alloy 6) ==="
 for spec_file in \
   specs/README.md \
   specs/tla/Lifecycle.tla \
@@ -262,60 +298,68 @@ if [ -n "${ALLOY_JAR:-}" ]; then
   done
 fi
 
-"$REPO_ROOT/scripts/build_m5_bundle.sh"
-M5_DISK="$REPO_ROOT/target/m5-disk.img"
-M5_LOG="$REPO_ROOT/target/m5-kvm.log"
-rm -f "$M5_DISK" "$M5_LOG"
-truncate -s 1M "$M5_DISK"
-HALOS_QEMU_SMP="$QEMU_SMP" \
-  HALOS_DISK="$M5_DISK" \
-  HALOS_INITRD="$REPO_ROOT/target/halos-m5-bundle.img" \
-  cargo +nightly kernel-run | tee "$M5_LOG"
+echo ""
+echo "=== [7/9] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP KVM Idle Proof + audit_tcb.sh --release) ==="
+"$REPO_ROOT/scripts/build_system_bundle.sh" \
+  --profile production \
+  --release \
+  --sign-seed "$PROD_SIGN_SEED" \
+  --out-pub "$PROD_PUB_FILE" \
+  --out "$PROD_BUNDLE"
 
-grep -q "MILESTONE M5 ALL 3 EXIT GATES PASSED" "$M5_LOG" || {
-  echo "FAIL: missing MILESTONE M5 ALL 3 EXIT GATES PASSED in M5 KVM log" >&2
+PROD_DISK="$REPO_ROOT/target/prod-disk.img"
+PROD_LOG="$REPO_ROOT/target/prod-kvm.log"
+rm -f "$PROD_DISK" "$PROD_LOG"
+truncate -s 1M "$PROD_DISK"
+
+set +e
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" \
+HALOS_QEMU_SMP="$QEMU_SMP" \
+HALOS_QEMU_TIMEOUT_S=6 \
+HALOS_DISK="$PROD_DISK" \
+HALOS_INITRD="$PROD_BUNDLE" \
+  cargo +nightly kernel-run --release --features require-signed-boot >"$PROD_LOG" 2>&1
+PROD_RC=$?
+set -e
+cat "$PROD_LOG"
+
+if [ "$PROD_RC" -ne 124 ]; then
+  echo "FAIL: production OS image exited prematurely with rc=${PROD_RC} (expected rc=124 idle timeout in sti; hlt)!" >&2
   exit 1
-}
-grep -q "leaked_frames=0" "$M5_LOG" || {
-  echo "FAIL: non-zero leaked_frames in M5 KVM log" >&2
-  exit 1
-}
-check_ap_dispatches "$M5_LOG" "Gate 9 (M5)"
+fi
+python3 - "$PROD_LOG" "$QEMU_SMP" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+expected_smp = int(sys.argv[2])
+if f"SMP OK (online={expected_smp}/{expected_smp} CPUs)" not in text:
+    sys.exit(f"FAIL (Production): expected SMP online={expected_smp}/{expected_smp}")
+if "HLOSSIG2 Ed25519 pubkey=" not in text or "qual=false)" not in text:
+    sys.exit("FAIL (Production): missing HLOSSIG2 qual=false BootModuleRegistry banner")
+if "Ring-3 hardware fault isolated:" in text or "PANIC" in text:
+    sys.exit("FAIL (Production): unexpected hardware fault or kernel panic during production boot")
+if "[SHUTDOWN]" in text or "SystemShutdown" in text:
+    sys.exit("FAIL (Production): production boot MUST NEVER invoke SystemShutdown")
+m = re.search(r"pid=1 ep=1 event=0x1000 args=\[0x([0-9a-f]+), 0x([0-9a-f]+),", text)
+if not m:
+    sys.exit("FAIL (Production): missing TRACE_CORE_SYSTEM_READY (0x1000)")
+running = int(m.group(1), 16)
+total = int(m.group(2), 16)
+if running != total or total < 8:
+    sys.exit(f"FAIL (Production): expected all >=8 services running, got {running}/{total}")
+print(f"  [OK] Production unified OS booted {running}/{total} services concurrently on {expected_smp}-core SMP KVM, 0 faults, idling cleanly in sti; hlt.")
+PY
 
 echo ""
-echo "=== [10/11] Milestone M6 TCB Audit, Reproducible Build, Ed25519 Signed Boot & Trace Replay ==="
-"$REPO_ROOT/scripts/audit_tcb.sh"
+echo "--- [7b/9] Hardened Release TCB & Binary Symbol Audit (audit_tcb.sh --release) ---"
+"$REPO_ROOT/scripts/audit_tcb.sh" --release
+
+echo ""
+echo "=== [8/9] Unified QUALIFICATION Multi-Service OS Image (2-Boot ${QEMU_SMP}-Core SMP KVM Persistence, Crash-Isolation, CoreRecovery, HTrace & Replay) ==="
+HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_m4_persistence.sh"
+
+echo ""
+echo "=== [9/9] Bit-for-Bit Reproducible Unified Production Build (Tiers 1-3) & All 4 Negative Live PVH Signed-Boot Proofs ==="
 "$REPO_ROOT/scripts/verify_reproducible_build.sh"
 
 echo ""
-echo "=== [11/11] Live ${QEMU_SMP}-Core SMP Milestone M7 HTrace Observability, Hot-Swap, Scope Confinement & Replay ==="
-"$REPO_ROOT/scripts/build_m7_bundle.sh"
-M7_LOG="$REPO_ROOT/target/m7-kvm.log"
-rm -f "$M7_LOG"
-HALOS_QEMU_SMP="$QEMU_SMP" \
-  HALOS_INITRD="$REPO_ROOT/target/halos-m7-bundle.img" \
-  cargo +nightly kernel-run | tee "$M7_LOG"
-
-grep -q "MILESTONE M7 ALL 4 EXIT GATES PASSED" "$M7_LOG" || {
-  echo "FAIL: missing MILESTONE M7 ALL 4 EXIT GATES PASSED in M7 KVM log" >&2
-  exit 1
-}
-grep -q "leaked_frames=0" "$M7_LOG" || {
-  echo "FAIL: non-zero leaked_frames in M7 KVM log" >&2
-  exit 1
-}
-check_ap_dispatches "$M7_LOG" "Gate 11 (M7)"
-
-echo ""
-echo "=== Offline Deterministic M7 Trace-Replay & DTrace Quantize Audit ==="
-cargo +nightly run \
-  --manifest-path "$REPO_ROOT/tools/halos-trace-replay/Cargo.toml" \
-  --release \
-  --target "$HOST_TRIPLE" \
-  -- \
-  --log "$M7_LOG" \
-  --expect-milestone M7 \
-  --format text
-
-echo ""
-echo "ALL 11 HALOS VERIFICATION GATES PASSED."
+echo "ALL 9 UNIFIED HALOS v0.6.0 VERIFICATION GATES PASSED."

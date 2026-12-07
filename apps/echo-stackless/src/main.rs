@@ -17,6 +17,8 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
+#[cfg(feature = "fault-injection")]
+use halos_abi::ECHO_FAULT_TAG;
 use halos_abi::syscall::cap_invoke;
 use halos_abi::{
     CapSlot, HandleKind, RecvMode, SLOT_FLAG_OPTIONAL, SyscallStatus, TraceClass, TraceLevel,
@@ -61,11 +63,11 @@ const ECHO_PING_TAG: u32 = 0xE001;
 const ECHO_PONG_TAG: u32 = 0xE002;
 const ECHO_SCOPE_PROOF_TAG: u32 = 0xE007;
 const ECHO_SCOPE_PROOF_REPLY_TAG: u32 = 0xE008;
-const ECHO_FAULT_TAG: u32 = 0xE0FF;
 
 const TRACE_ECHO_STATE0_POLL: u32 = 0x3001;
 const TRACE_ECHO_PONG: u32 = 0x3002;
 const TRACE_ECHO_SCOPE_USDT: u32 = 0x3070;
+#[cfg(feature = "fault-injection")]
 const TRACE_ECHO_FAULT_TRIGGER: u32 = 0x30FF;
 
 const STATE_AWAIT_REQ: u32 = 1;
@@ -247,7 +249,9 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
             ECHO_SCOPE_PROOF_TAG => {
                 handle_scope_proof(&rx_buf, len, &mut tx_buf);
             }
+            #[cfg(feature = "fault-injection")]
             ECHO_FAULT_TAG => {
+                halos_abi::mark_fault_injection_active();
                 let _ = syscall_trace(&TraceRecord::new(
                     TRACE_ECHO_FAULT_TRIGGER,
                     TraceLevel::Warn,
@@ -256,7 +260,7 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
                 ));
                 // Gate 2: Real hardware Ring-3 `#PF` at unmapped address `0xDEAD_BEEF`.
                 let _ = unsafe { core::ptr::read_volatile(0xDEAD_BEEF as *const u64) };
-                unsafe { asm!("ud2", options(noreturn)) }
+                unsafe { core::arch::asm!("ud2", options(noreturn)) }
             }
             _ => {}
         }

@@ -664,6 +664,7 @@ extern "C" fn virtio_blk_main(initial_sp: *const u64) -> ! {
             }
             #[cfg(feature = "fault-injection")]
             BlkOp::FaultTrigger => {
+                halos_abi::mark_fault_injection_active();
                 let _ = syscall_trace(&TraceRecord::new(
                     TRACE_VBLK_FAULT_TRIGGER,
                     TraceLevel::Warn,

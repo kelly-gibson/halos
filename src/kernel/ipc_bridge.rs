@@ -29,14 +29,14 @@ use halos_abi::syscall::{PROCESS_SNAPSHOT_WIRE_SIZE, cap_invoke};
 use halos_abi::{
     CAP_TRANSFER_WIRE_SIZE, CapClass, CapSlot, CapTransfer, DmaPerm, DomainId, EndpointId, Epoch,
     FRAME_SIZE, IoClass, MAX_SLOT_MUTATIONS, OpSelector, ProcessId, RECV_META_WIRE_SIZE, RecvMode,
-    ResourceBudget, SlotMutation, SyscallStatus, TraceClass, USER_SPACE_VA_LIMIT, VirtAddr,
-    WireCodec, WireError, WireReader, WireWriter,
+    ResourceBudget, SlotMutation, SyscallStatus, TopologyBankId, TraceClass, USER_SPACE_VA_LIMIT,
+    VirtAddr, WireCodec, WireError, WireReader, WireWriter,
 };
 use halos_cap::{AuthorityScope, DomainHandle, KernelCap, MAX_DOMAINS};
 use halos_ipc::{
     CreateProcessShellSpec, EndpointWaitOutcome, LivePhase, MAX_BULK_BYTES, PollParkOutcome,
-    PollParkRequest, Priority, ProcessSlotState, ProcessSnapshot, RunningMode, UserIpcServices,
-    UserRecvOutcome, UserVaRecvRequest, UserVaSendRequest, WaitTimeout,
+    PollParkRequest, Priority, ProcessSlotState, ProcessSnapshot, RunningMode, SlotRole,
+    UserIpcServices, UserRecvOutcome, UserVaRecvRequest, UserVaSendRequest, WaitTimeout,
 };
 use halos_kmem::FrameAllocator;
 use halos_mem::{
@@ -409,7 +409,7 @@ pub fn dispatch_syscall_smp(
         OpSelector::EndpointRecv => handle_endpoint_recv(cpu, caller, &frame, tf),
         OpSelector::EndpointWait => handle_endpoint_wait(cpu, caller, &frame, tf),
         OpSelector::CapInvoke => handle_cap_invoke(cpu, caller, &frame, tf),
-        OpSelector::Trace => handle_trace(cpu, caller, &frame, tf),
+        OpSelector::Trace => handle_trace(caller, &frame),
         OpSelector::Yield => handle_yield(cpu, caller, tf),
         OpSelector::PollPark => handle_poll_park(cpu, caller, &frame),
         OpSelector::ProcessExit => handle_process_exit(cpu, caller, &frame),
@@ -422,27 +422,7 @@ pub fn dispatch_syscall_smp(
         | OpSelector::ConstructAddressSpace
         | OpSelector::RebindCapabilities
         | OpSelector::ManageDomain => handle_privileged_wire_command(cpu, selector, caller, &frame),
-        OpSelector::CommitTopologyRegion => {
-            let st = KERNEL_STATE.lock();
-            match validate_caller_authority(
-                &st,
-                caller,
-                frame.arg0,
-                CapClass::SANDBOX,
-                selector as u64,
-            ) {
-                Ok(_) => SyscallDispatchResult {
-                    ret_val: 0,
-                    status: SyscallStatus::NotFound,
-                    disposition: SyscallDisposition::ReturnToRing3,
-                },
-                Err(status) => SyscallDispatchResult {
-                    ret_val: 0,
-                    status,
-                    disposition: SyscallDisposition::ReturnToRing3,
-                },
-            }
-        }
+        OpSelector::CommitTopologyRegion => handle_commit_topology_region(caller, &frame),
     };
 
     if trace_syscall {
@@ -801,12 +781,56 @@ fn handle_endpoint_wait(
     }
 }
 
-fn handle_trace(
-    cpu: &'static PerCpu,
+fn handle_commit_topology_region(
     caller: CallerCtx,
     frame: &SyscallFrame,
-    tf: &TrapFrame,
 ) -> SyscallDispatchResult {
+    // Table 5.2a (`SENTINEL-SPEC §4.3.2, §5.2`, `QA-024 §4`):
+    // RDI = CapSlot (PROC_LIFECYCLE), RSI = bank_id (0 | 1), RDX = commit_seq,
+    // R10 | R8 | R9 == 0.
+    if (frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+        return ok_ret(0, SyscallStatus::InvalidArgument);
+    }
+    let Some(bank) = u32::try_from(frame.arg1).ok().and_then(TopologyBankId::from_u32) else {
+        return ok_ret(0, SyscallStatus::InvalidArgument);
+    };
+    let expected_commit_seq = frame.arg2;
+    let op = OpSelector::CommitTopologyRegion as u64;
+
+    let st = KERNEL_STATE.lock();
+    let caller_role = st
+        .coord
+        .runtime()
+        .processes()
+        .get_live(caller.pid, caller.epoch)
+        .ok()
+        .and_then(ProcessSlotState::role);
+    if caller_role != Some(SlotRole::SupervisorCore) {
+        emit_cap_deny(caller, frame.arg0, SyscallStatus::PermissionDenied, op);
+        return ok_ret(0, SyscallStatus::PermissionDenied);
+    }
+    if let Err(status) =
+        validate_caller_authority(&st, caller, frame.arg0, CapClass::PROC_LIFECYCLE, op)
+    {
+        return ok_ret(0, status);
+    }
+    let Some(topo) = crate::kernel::pcb::topology_state_frames() else {
+        return ok_ret(0, SyscallStatus::NotFound);
+    };
+    let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+    match halos_mem::verify_and_commit_topology_bank(
+        &mut mapper,
+        topo,
+        bank,
+        expected_commit_seq,
+        caller.epoch,
+    ) {
+        Ok(hdr) => ok_ret(hdr.committed_seq, SyscallStatus::Ok),
+        Err(err) => ok_ret(0, err.to_syscall_status()),
+    }
+}
+
+fn handle_trace(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispatchResult {
     let Ok(wire_len) = usize::try_from(frame.arg1) else {
         return ok_ret(0, SyscallStatus::InvalidArgument);
     };
@@ -814,47 +838,13 @@ fn handle_trace(
         return ok_ret(0, SyscallStatus::InvalidArgument);
     }
 
-    let mut wake_mask = 0u64;
-    let (res, reschedule, trace_logging) = {
-        let mut st = KERNEL_STATE.lock();
+    let (res, trace_logging) = {
+        let st = KERNEL_STATE.lock();
         let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
         let trace_res = validate_caller_read(&st, &mapper, caller, frame.arg0, wire_len)
             .and_then(|slice| syscall::emit_trace_from_frame(&slice));
-        let mut resched = false;
-        let logging = st.trace_logging;
-        if let Ok(rec) = trace_res {
-            let event_id = rec.event_id;
-            if st.completion_trace_pid.is_none_or(|owner| owner == caller.pid)
-                && st.completion_trace_ids.contains(&Some(event_id))
-            {
-                st.completion_observed = true;
-                request_scheduler_stop();
-                wake_mask |= crate::arch::smp::online_cpu_mask();
-                save_and_leave_running_under_lock(
-                    cpu,
-                    &mut st,
-                    caller.pid,
-                    caller.epoch,
-                    tf,
-                    event_id as u64,
-                    SyscallStatus::Ok,
-                );
-                if let Ok(Some((slot_idx, ep, prio))) = st
-                    .coord
-                    .runtime_mut()
-                    .yield_running_smp(caller.pid, caller.epoch)
-                {
-                    wake_mask |= enqueue_runnable_under_lock(&mut st, slot_idx, ep, prio);
-                }
-                resched = true;
-            }
-        }
-        (trace_res, resched, logging)
+        (trace_res, st.trace_logging)
     };
-
-    if wake_mask != 0 {
-        send_wake_ipis(wake_mask);
-    }
 
     match res {
         Ok(rec) => {
@@ -881,17 +871,7 @@ fn handle_trace(
                     rec.args[3],
                 );
             }
-            SyscallDispatchResult {
-                ret_val: rec.event_id as u64,
-                status: SyscallStatus::Ok,
-                disposition: if reschedule {
-                    SyscallDisposition::Reschedule {
-                        already_left_root: false,
-                    }
-                } else {
-                    SyscallDisposition::ReturnToRing3
-                },
-            }
+            ok_ret(rec.event_id as u64, SyscallStatus::Ok)
         }
         Err(status) => ok_ret(0, status),
     }
@@ -1026,8 +1006,27 @@ fn handle_process_exit(
 ) -> SyscallDispatchResult {
     let exit_code = frame.arg0 as i32;
     let mut deferred = DeferredMemSlot::new();
-    let res = {
+    let mut wake_mask = 0u64;
+    {
         let mut st = KERNEL_STATE.lock();
+        // Fail closed BEFORE touching CR3 / `current_proc`: `SupervisorCore` MUST
+        // never silently exit unrecovered (`SENTINEL-SPEC §4.3.1`), and invalid/stale
+        // callers must not leave their address space before erroring.
+        match st.coord.runtime().processes().get_live(caller.pid, caller.epoch) {
+            Ok(slot) => {
+                if slot.role() == Some(SlotRole::SupervisorCore) {
+                    return ok_ret(0, SyscallStatus::PermissionDenied);
+                }
+                if matches!(
+                    slot,
+                    ProcessSlotState::Faulted { .. } | ProcessSlotState::Exited { .. }
+                ) {
+                    return ok_ret(0, SyscallStatus::InvalidState);
+                }
+            }
+            Err(err) => return ok_ret(0, err.to_syscall_status()),
+        }
+
         // Ungraft + scrub `CorePollStack` (if stackless), switch CR3 back to master_pml4,
         // and clear `active_cpus` + `current_proc` BEFORE extracting ProcessMemory.
         if let Ok(mem) = st.coord.runtime().proc_mem(caller.pid, caller.epoch) {
@@ -1041,28 +1040,29 @@ fn handle_process_exit(
         cpu.clear_current_proc();
         remove_from_runq_under_lock(&mut st, caller.pid.slot_index());
         let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-        st.coord.exit_process_deferred(
+        if let Ok((_, woken)) = st.coord.exit_process_deferred(
             caller.pid,
             caller.epoch,
             exit_code,
             (&mut mapper, caller.phys_alloc),
             &mut deferred,
-        )
-    };
+        ) {
+            wake_mask = enqueue_woken_under_lock(&mut st, &woken);
+        }
+    }
 
     // Execute batched shootdown IPI + frame free STRICTLY OUTSIDE KERNEL_STATE (`QA-017` rule 2).
     finish_deferred_reclaim(deferred, caller.phys_alloc);
+    if wake_mask != 0 {
+        send_wake_ipis(wake_mask);
+    }
 
-    match res {
-        Ok(_) => SyscallDispatchResult {
-            ret_val: 0,
-            status: SyscallStatus::Ok,
-            disposition: SyscallDisposition::Reschedule {
-                already_left_root: true,
-            },
+    SyscallDispatchResult {
+        ret_val: 0,
+        status: SyscallStatus::Ok,
+        disposition: SyscallDisposition::Reschedule {
+            already_left_root: true,
         },
-        Err(KernelError::Ipc(e)) => ok_ret(0, e.to_syscall_status()),
-        Err(KernelError::Mem(e)) => ok_ret(0, e.to_syscall_status()),
     }
 }
 
@@ -1594,24 +1594,71 @@ fn handle_cap_invoke(
             }
         }
         cap_invoke::SYSTEM_SHUTDOWN => {
+            // Table 5.2b (`SENTINEL-SPEC §5.2`, `BOOT-SUPPLY-CHAIN-SPEC §4.1`, `QA-024 §2`):
+            // RDI = CapSlot (KernelCap::SystemShutdown), RSI = 0x30, RDX = shutdown_code (u32),
+            // R10 | R8 | R9 == 0.
+            if (frame.arg3 | frame.arg4 | frame.arg5) != 0 {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            }
+            let Ok(shutdown_code) = u32::try_from(frame.arg2) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
             let Ok(slot_u32) = u32::try_from(slot_raw) else {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, sub_sel);
                 return ok_ret(0, SyscallStatus::InvalidCapability);
             };
             let mut wake_mask = 0u64;
             {
                 let mut st = KERNEL_STATE.lock();
-                let ok = st
+                // 1. Verify caller holds live `KernelCap::SystemShutdown` in `CapSlot(slot_u32)`.
+                let cspace = match st.coord.runtime().cspace(caller.pid, caller.epoch) {
+                    Ok(cs) => cs,
+                    Err(err) => {
+                        let status = err.to_syscall_status();
+                        emit_cap_deny(caller, slot_raw, status, sub_sel);
+                        return ok_ret(0, status);
+                    }
+                };
+                let entry = match cspace.get_live(st.coord.domains(), CapSlot(slot_u32)) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        let status = err.to_syscall_status();
+                        emit_cap_deny(caller, slot_raw, status, sub_sel);
+                        return ok_ret(0, status);
+                    }
+                };
+                if !matches!(entry.cap, KernelCap::SystemShutdown { .. }) {
+                    emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, sub_sel);
+                    return ok_ret(0, SyscallStatus::InvalidCapability);
+                }
+
+                // 2. Verify caller's domain is live AND `DomainPolicy.allow_shutdown == true`.
+                let Some(caller_dom_h) = st
                     .coord
                     .runtime()
-                    .cspace(caller.pid, caller.epoch)
+                    .processes()
+                    .get_live(caller.pid, caller.epoch)
                     .ok()
-                    .and_then(|cs| cs.get_live(st.coord.domains(), CapSlot(slot_u32)).ok())
-                    .is_some_and(|e| matches!(e.cap, KernelCap::SystemShutdown { .. }));
-                if !ok {
+                    .and_then(ProcessSlotState::domain_handle)
+                else {
+                    emit_cap_deny(caller, slot_raw, SyscallStatus::StaleEpoch, sub_sel);
+                    return ok_ret(0, SyscallStatus::StaleEpoch);
+                };
+                let policy = match st.coord.domains().policy_of(caller_dom_h) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let status = err.to_syscall_status();
+                        emit_cap_deny(caller, slot_raw, status, sub_sel);
+                        return ok_ret(0, status);
+                    }
+                };
+                if !policy.allow_shutdown || !st.is_qualification_image() {
                     emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, sub_sel);
                     return ok_ret(0, SyscallStatus::PermissionDenied);
                 }
-                st.completion_observed = true;
+
+                // 3. Latch authorized shutdown and stop SMP scheduler so BSP exits QEMU cleanly.
+                st.shutdown_requested = Some((caller.pid, shutdown_code));
                 request_scheduler_stop();
                 wake_mask |= crate::arch::smp::online_cpu_mask();
                 save_and_leave_running_under_lock(
@@ -1623,14 +1670,23 @@ fn handle_cap_invoke(
                     0,
                     SyscallStatus::Ok,
                 );
-                if let Ok(Some((slot_idx, ep, prio))) = st
+                // Park caller cleanly in `LivePhase::Suspended { was_quiescent: false }`
+                // (`enqueued_core == None`, preserving `LivePhase::Runnable <-> PerCpu.local_runq`
+                // SMP invariant until BSP runs `teardown_all_live_state`).
+                let _ = st
                     .coord
                     .runtime_mut()
-                    .yield_running_smp(caller.pid, caller.epoch)
-                {
-                    wake_mask |= enqueue_runnable_under_lock(&mut st, slot_idx, ep, prio);
-                }
+                    .mark_pending_teardown(caller.pid, caller.epoch);
+                let _ = st
+                    .coord
+                    .runtime_mut()
+                    .yield_running_smp(caller.pid, caller.epoch);
             }
+            crate::serial_println!(
+                "[KERNEL] Authorized SystemShutdown (pid={}, exit_code={})",
+                caller.pid.get(),
+                shutdown_code,
+            );
             if wake_mask != 0 {
                 send_wake_ipis(wake_mask);
             }

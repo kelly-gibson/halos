@@ -14,6 +14,9 @@ pub mod kernel;
 mod kernel_tests;
 mod serial;
 
+#[cfg(feature = "insecure-ci-test-signing-key")]
+pub use boot::modules::__HALOS_INSECURE_CI_TEST_KEY_ACTIVE;
+
 use boot::boot_info::BootInfo;
 use boot::pvh_info::PvhBootInfo;
 
@@ -110,7 +113,7 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                     if !mods.is_empty() {
                         if let Some(pk) = mods.signer_pubkey {
                             serial_println!(
-                                "BootModuleRegistry OK ({} BLAKE3-verified entries, Ed25519-signed pubkey={:02x}{:02x}{:02x}{:02x}..{:02x}{:02x})",
+                                "BootModuleRegistry OK ({} BLAKE3-verified v2 entries, HLOSSIG2 Ed25519 pubkey={:02x}{:02x}{:02x}{:02x}..{:02x}{:02x}, svn={}, arch_flags={:#x}, qual={})",
                                 mods.len(),
                                 pk[0],
                                 pk[1],
@@ -118,10 +121,13 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
                                 pk[3],
                                 pk[30],
                                 pk[31],
+                                mods.rollback_svn,
+                                mods.boot_bundle_arch_flags(),
+                                mods.is_qualification_image(),
                             );
                         } else {
                             serial_println!(
-                                "BootModuleRegistry OK ({} BLAKE3-verified entries, unsigned)",
+                                "BootModuleRegistry OK ({} BLAKE3-verified v2 entries, unsigned)",
                                 mods.len(),
                             );
                         }
@@ -154,15 +160,19 @@ pub extern "C" fn pvh_rust_entry(start_info_phys: u64) -> ! {
     #[cfg(test)]
     test_main();
 
-    serial_println!("HALOS PVH kernel boot complete; halting.");
-    exit_qemu(QemuExitCode::Success);
+    // Production daemon lifecycle (`BOOT-SUPPLY-CHAIN-SPEC §4.1`, `QA-024 §2`):
+    // NEVER write QEMU port `0xf4` autonomously; idle cleanly in `sti; hlt`.
+    serial_println!("HALOS PVH kernel boot complete (no initrd); entering permanent idle.");
     loop {
-        x86_64::instructions::hlt();
+        x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
 
 #[cfg(test)]
 pub fn test_runner(tests: &[&dyn Fn()]) {
+    let phys_alloc = crate::arch::paging::phys_frame_allocator().expect("PVH FrameAllocator");
+    let _ = crate::kernel::pcb::init_topology_state_frames(phys_alloc, halos_abi::Epoch::INITIAL)
+        .expect("boot KernelStatic TopologyStateFrames");
     serial_println!("Running {} bare-metal PVH kernel tests", tests.len());
     for test in tests {
         test();

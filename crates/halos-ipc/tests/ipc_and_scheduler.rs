@@ -423,7 +423,7 @@ fn lease_until_reply_direct_and_queued_auto_revoke_on_reply_and_fault() {
         .is_ok());
 
     // Berth faults before replying -> LiveProcBody + CSpace dropped immediately, lease gone!
-    rt.report_fault(
+    let _ = rt.report_fault(
         FaultReport {
             pid: pid(2),
             epoch: ep(1),
@@ -766,7 +766,7 @@ fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() 
 
     // Sender queues msg 1 (Move DeviceIo from sub_dom -> dst slot 5) and msg 2 (Move DeviceIo from root_dom -> dst slot 5).
     rt.dispatch_next().unwrap(); // pid 1 running
-    rt.send_message(
+    let _ = rt.send_message(
         pid(1),
         ep(1),
         SendRequest {
@@ -784,7 +784,7 @@ fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() 
         &mut reclaimer,
     )
     .unwrap();
-    rt.send_message(
+    let _ = rt.send_message(
         pid(1),
         ep(1),
         SendRequest {
@@ -850,7 +850,7 @@ fn queued_cap_transfer_slot_occupied_retries_and_revoked_grant_avoids_hol_dos() 
     assert_eq!(reclaimer.reclaimed_devices, 1);
 
     // Receiver clears slot 5 via RebindCapabilities (leaving CapSlot(0) HEAP untouched!) and retries recv.
-    rt.rebind_capabilities(
+    let _ = rt.rebind_capabilities(
         pid(2),
         ep(1),
         None,
@@ -950,7 +950,7 @@ fn close_endpoint_reclaims_queued_linear_grants_without_drop_panic() {
     );
 
     rt.dispatch_next().unwrap();
-    rt.send_message(
+    let _ = rt.send_message(
         pid(1),
         ep(1),
         SendRequest {
@@ -970,7 +970,7 @@ fn close_endpoint_reclaims_queued_linear_grants_without_drop_panic() {
     .unwrap();
 
     // Closing the endpoint MUST disarm and reclaim the queued OwnedDeviceGrant!
-    rt.close_endpoint(e, &mut reclaimer).unwrap();
+    let _ = rt.close_endpoint(e, &mut reclaimer).unwrap();
     assert_eq!(reclaimer.reclaimed_devices, 1);
     assert_eq!(rt.verify_invariants(), Ok(()));
     rt.drain_all_for_teardown(&mut reclaimer);
@@ -995,7 +995,7 @@ fn rebind_capabilities_protects_slot0_heap_and_64bit_epoch_wraparound() {
     // Create endpoint at `boundary`, close it, recreate at `post_wrap` (`low32` == 1, same as Epoch(1)!).
     let e = ep_id(50);
     let h_old = rt.create_endpoint(e, dom, ep(1)).unwrap();
-    rt.close_endpoint(e, &mut reclaimer).unwrap();
+    let _ = rt.close_endpoint(e, &mut reclaimer).unwrap();
     let h_new = rt.create_endpoint(e, dom, post_wrap).unwrap();
     assert_ne!(h_old, h_new);
     assert_eq!(h_old.epoch().get() as u32, h_new.epoch().get() as u32);
@@ -1220,7 +1220,7 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
         rt.poll_park_mask(pid(2), ep(1), 1u64 << 1),
         Err(IpcError::InvalidStateTransition)
     );
-    rt.exit_process(pid(2), ep(1), 0, &mut reclaimer).unwrap();
+    let _ = rt.exit_process(pid(2), ep(1), 0, &mut reclaimer).unwrap();
     assert!(matches!(
         rt.pop_kernel_event(),
         Some(KernelEvent::ProcessExited(ex)) if ex.pid == pid(2) && ex.exit_code == 0
@@ -1238,7 +1238,7 @@ fn stackless_proactive_poll_poll_park_quiescent_and_priority_fifo_scheduler() {
 
     // 5. Mailbox full check without losing messages.
     let eh = rt.resolve_endpoint_handle(e).unwrap();
-    rt.rebind_capabilities(
+    let _ = rt.rebind_capabilities(
         pid(1),
         ep(1),
         None,

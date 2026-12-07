@@ -33,6 +33,7 @@ name = "halos-sentinel-core"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
 
 [[package]]

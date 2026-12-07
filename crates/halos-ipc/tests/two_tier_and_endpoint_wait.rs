@@ -492,7 +492,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
 
     // 5. HoL poisoned TierBBulk message discard (revoked grant_domain) reclaims bulk frames + cap!
     let bdf = PciBdf::new(0, 0, 1, 0).unwrap();
-    rt.rebind_capabilities(
+    let _ = rt.rebind_capabilities(
         pid(2),
         ep(1),
         None,
@@ -518,7 +518,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
     .unwrap();
     let payload_poison =
         OwnedIpcPayload::stage_bulk_from_bytes(&alloc, 0, &mut *mapper, &bulk_513).unwrap();
-    rt.send_owned_message(
+    let _ = rt.send_owned_message(
         pid(2),
         ep(1),
         OwnedSendRequest {
@@ -541,7 +541,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
 
     let mut revoked = [None; MAX_DOMAINS];
     let mut noop_mem = NoopMemReclaimer;
-    rt.revoke_domain_subtree_with(
+    let _ = rt.revoke_domain_subtree_with(
         sub_dom,
         &mut revoked,
         &mut KernelReclaimers {
@@ -578,7 +578,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
     // 6. close_endpoint_with reclaims queued TierBBulk frames cleanly!
     let payload_close =
         OwnedIpcPayload::stage_bulk_from_bytes(&alloc, 0, &mut *mapper, &bulk_64k).unwrap();
-    rt.send_owned_message(
+    let _ = rt.send_owned_message(
         pid(2),
         ep(1),
         OwnedSendRequest {
@@ -592,7 +592,7 @@ fn tier_a_full_512b_and_tier_b_64kib_raii_quota_and_reclaim() {
     )
     .unwrap();
     assert_eq!(alloc.free_frame_count(), initial_free - MAX_BULK_FRAMES);
-    rt.close_endpoint_with(e1, &mut reclaimer, Some(&alloc))
+    let _ = rt.close_endpoint_with(e1, &mut reclaimer, Some(&alloc))
         .unwrap();
     assert_eq!(
         alloc.free_frame_count(),
@@ -1348,7 +1348,7 @@ fn endpoint_wait_full_qa014_contract() {
 
     // Revoked grant_domain (slot 5 after revoking sub_dom) -> StaleEpoch!
     let mut revoked = [None; MAX_DOMAINS];
-    rt.revoke_domain_subtree(sub_dom, &mut revoked, &mut reclaimer)
+    let _ = rt.revoke_domain_subtree(sub_dom, &mut revoked, &mut reclaimer)
         .unwrap();
     let err_stale = rt
         .endpoint_wait(pid(1), ep(1), 1u64 << 5, WaitTimeout::NonBlockingProbe)
@@ -1368,7 +1368,7 @@ fn endpoint_wait_full_qa014_contract() {
 
     // 3. PeerClosed counts as READY immediately without blocking, and subsequent
     //    EndpointRecv on the closed endpoint returns EndpointClosed -> SyscallStatus::NotFound (`QA-014` Rule 1)!
-    rt.close_endpoint(e_closed, &mut reclaimer).unwrap();
+    let _ = rt.close_endpoint(e_closed, &mut reclaimer).unwrap();
     assert_eq!(
         rt.endpoint_wait(
             pid(1),
@@ -1672,7 +1672,7 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
 
     // 1. report_fault_with immediately reclaims pid 1's ProcessMemory (including 4-page poll stack!).
     rt.dispatch_next().unwrap();
-    rt.report_fault_with(
+    let _ = rt.report_fault_with(
         FaultReport {
             pid: pid(1),
             epoch: ep(1),
@@ -1691,7 +1691,7 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
 
     // 2. exit_process_with immediately reclaims pid 2's ProcessMemory!
     rt.dispatch_next().unwrap();
-    rt.exit_process_with(
+    let _ = rt.exit_process_with(
         pid(2),
         ep(1),
         0,
@@ -1719,7 +1719,7 @@ fn single_root_mem_reclaimer_automatic_reclaim_on_fault_exit_destroy_and_revoke(
 
     // 4. revoke_domain_subtree_with reclaims child_dom's pid 4 ProcessMemory!
     let mut revoked = [None; MAX_DOMAINS];
-    rt.revoke_domain_subtree_with(
+    let _ = rt.revoke_domain_subtree_with(
         child_dom,
         &mut revoked,
         &mut KernelReclaimers {
@@ -1860,7 +1860,7 @@ fn endpoint_table_cross_id_closed_slot_recycle_prevents_aba_forgery() {
     assert_eq!(p_h, pid(1));
 
     // Close EndpointId(10) at Epoch(1) -> slot's monotonic next_epoch advances to Epoch(2).
-    rt.close_endpoint(ep_id(10), &mut reclaimer).unwrap();
+    let _ = rt.close_endpoint(ep_id(10), &mut reclaimer).unwrap();
 
     // Attempting to recycle that closed slot for EndpointId(99) at stale Epoch(1) MUST fail!
     assert_eq!(
@@ -2383,7 +2383,7 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
     assert_eq!(p2, pid(2));
     let b1 = OwnedIpcPayload::stage_bulk_from_bytes(&alloc, 0, &mut *mapper, &[0x11u8; 600])
         .unwrap();
-    rt.send_owned_message(
+    let _ = rt.send_owned_message(
         pid(2),
         ep(1),
         OwnedSendRequest {
@@ -2410,7 +2410,7 @@ fn send_owned_reclaims_overwritten_bulk_and_rejects_user_slice_waiter() {
     assert_eq!(p2_b, pid(2));
     let b2 = OwnedIpcPayload::stage_bulk_from_bytes(&alloc, 0, &mut *mapper, &[0x22u8; 600])
         .unwrap();
-    rt.send_owned_message(
+    let _ = rt.send_owned_message(
         pid(2),
         ep(1),
         OwnedSendRequest {

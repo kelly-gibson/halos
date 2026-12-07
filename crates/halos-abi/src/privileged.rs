@@ -441,6 +441,18 @@ pub struct BerthParseReq {
 /// Fixed little-endian byte size of one wire-encoded [`BerthParseReq`].
 pub const BERTH_PARSE_REQ_WIRE_SIZE: usize = 28;
 
+/// Synthetic fault-injection flag bit in [`BerthParseReq::flags`] instructing
+/// `services/berth` to trigger a deliberate crash (`SENTINEL-SPEC §6`, `QA-022 §5`).
+///
+/// Gated strictly behind `#[cfg(feature = "fault-injection")]`; forbidden in
+/// default features and production release builds.
+#[cfg(feature = "fault-injection")]
+pub const BERTH_FLAG_TRIGGER_CRASH: u32 = 1;
+
+/// Spec alias for [`BERTH_FLAG_TRIGGER_CRASH`] (`SENTINEL-SPEC §6`).
+#[cfg(feature = "fault-injection")]
+pub const FLAG_TRIGGER_CRASH: u32 = BERTH_FLAG_TRIGGER_CRASH;
+
 /// Zero-stack decoded outcome returned by [`BerthEvent::decode_into`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum DecodedBerthEvent {

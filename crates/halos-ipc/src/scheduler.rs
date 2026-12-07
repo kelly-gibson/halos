@@ -9,16 +9,16 @@
 //! `HALOS-MEMORY-SPEC-v0_6_0.md §5, §7`, `ARCH-QA-LOG QA-007, QA-013, QA-014`).
 
 use halos_abi::{
-    CAP_SLOT_HEAP, CSpaceLayout, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode, DomainId,
-    DomainPolicy, EndpointId, EpRights, Epoch, FaultKind, FaultNotification, KernelEvent, PollKind,
-    ProcessExit, ProcessId, ProcessSnapshotRecord, RECV_META_WIRE_SIZE, RECV_NO_LEASED_SLOT,
-    RecvMeta, RecvMode, RegionId, SlotMutation, SlotOp, TraceLevel, TraceRecord, VirtAddr,
-    WireCodec,
+    CAP_SLOT_HEAP, CSpaceLayout, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+    DomainId, DomainPolicy, EndpointId, EpRights, Epoch, FaultKind, FaultNotification, KernelEvent,
+    PollKind, ProcessExit, ProcessId, ProcessSnapshotRecord, RECV_META_WIRE_SIZE,
+    RECV_NO_LEASED_SLOT, RecvMeta, RecvMode, RegionId, SentinelFaultEvent, SlotMutation, SlotOp,
+    TraceLevel, TraceRecord, VirtAddr, WireCodec,
 };
 use halos_cap::{
-    CSpace, CSpaceSlotEntry, CapError, CapReclaimer, ConstructCSpaceSpec, DomainHandle,
-    DomainTable, EndpointHandle, InFlightCapTransfer, KernelCap, MAX_DOMAINS, ProcessHandle,
-    ProcessTag, TableMinter, transfer_cap,
+    AuthorityScope, CSpace, CSpaceSlotEntry, CapError, CapReclaimer, ConstructCSpaceSpec,
+    DomainHandle, DomainTable, EndpointHandle, InFlightCapTransfer, KernelCap, MAX_DOMAINS,
+    ProcessHandle, ProcessTag, TableMinter, transfer_cap,
 };
 use halos_kmem::FrameAllocator;
 use halos_mem::{
@@ -222,7 +222,8 @@ pub struct WokenProcess {
 }
 
 /// Zero-allocation fixed-capacity list of processes woken by an IPC, teardown,
-/// rebind, or timer-deadline operation (`QA-014` rule 3).
+/// rebind, fault/exit, or timer-deadline operation (`QA-014` rule 3, `QA-022 §3`).
+#[must_use = "WokenWaiters MUST be enqueued onto PerCpu local_runq and signaled via wake IPIs"]
 #[derive(Copy, Clone, Debug)]
 pub struct WokenWaiters {
     entries: [Option<WokenProcess>; MAX_PROCESSES],
@@ -1386,6 +1387,11 @@ pub struct KernelRuntime<Mem = (), Ctx = ()> {
     endpoints: EndpointTable,
     audit: AuditRing<TraceRecord, KERNEL_AUDIT_CAP>,
     events: KernelEventQueue,
+    /// Latched `SupervisorCore` recovery fault delivered strictly BEFORE any
+    /// queued worker `KernelEvent`s (`SENTINEL-SPEC §4.3.1`, `QA-022 §3`).
+    pending_sentinel_fault: Option<KernelEvent>,
+    /// Monotonic `CoreRecovery` sequence counter (`1, 2, ...`).
+    supervisor_recovery_seq: u32,
     audit_tick: u64,
 }
 
@@ -1425,6 +1431,8 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             endpoints: EndpointTable::new(),
             audit: AuditRing::new(),
             events: KernelEventQueue::new(),
+            pending_sentinel_fault: None,
+            supervisor_recovery_seq: 0,
             audit_tick: 0,
         }
     }
@@ -1496,24 +1504,160 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
         &mut self.audit
     }
 
+    /// Returns `true` iff a latched `SentinelFaultEvent` or any queued worker
+    /// `KernelEvent` is awaiting consumption (`QA-022 §3`).
+    #[inline]
+    pub const fn has_pending_kernel_event(&self) -> bool {
+        self.pending_sentinel_fault.is_some() || self.events.len() > 0
+    }
+
+    /// Inspect the latched [`SentinelFaultEvent`] without consuming it.
+    #[inline]
+    pub const fn pending_sentinel_fault(&self) -> Option<SentinelFaultEvent> {
+        match self.pending_sentinel_fault {
+            Some(KernelEvent::SentinelFault(ev)) => Some(ev),
+            _ => None,
+        }
+    }
+
+    /// Monotonic count of `CoreRecovery` latch events recorded since cold boot.
+    #[inline]
+    pub const fn supervisor_recovery_seq(&self) -> u32 {
+        self.supervisor_recovery_seq
+    }
+
+    /// Peek at the next deliverable [`KernelEvent`] — returning any latched
+    /// [`KernelEvent::SentinelFault`] strictly BEFORE worker FIFO events (`QA-022 §3`).
     #[inline]
     pub fn peek_kernel_event(&self) -> Option<&KernelEvent> {
-        self.events.peek()
+        self.pending_sentinel_fault
+            .as_ref()
+            .or_else(|| self.events.peek())
     }
 
+    /// Pop the next deliverable [`KernelEvent`] — consuming any latched
+    /// [`KernelEvent::SentinelFault`] strictly BEFORE worker FIFO events (`QA-022 §3`).
     #[inline]
     pub fn pop_kernel_event(&mut self) -> Option<KernelEvent> {
-        self.events.pop()
+        self.pending_sentinel_fault
+            .take()
+            .or_else(|| self.events.pop())
     }
 
-    #[inline]
-    pub fn push_kernel_event(&mut self, event: KernelEvent) -> Result<(), IpcError> {
-        self.events.push(event)
+    /// Latch a `CoreRecovery` [`SentinelFaultEvent`] out-of-band from the worker
+    /// FIFO queue (`SENTINEL-SPEC §4.3.1`, `QA-022 §3`) and wake any parked
+    /// `SupervisorCore` watching its `Authority(OBSERVE)` slot.
+    pub fn latch_sentinel_fault(
+        &mut self,
+        fault: FaultKind,
+        faulted_core_epoch: Epoch,
+        new_core_epoch: Epoch,
+    ) -> (SentinelFaultEvent, WokenWaiters) {
+        self.supervisor_recovery_seq = self.supervisor_recovery_seq.wrapping_add(1);
+        let ev = SentinelFaultEvent {
+            fault,
+            faulted_core_epoch,
+            new_core_epoch,
+            recovery_seq: self.supervisor_recovery_seq,
+        };
+        self.pending_sentinel_fault = Some(KernelEvent::SentinelFault(ev));
+        let woken = self.wake_supervisor_for_kernel_event();
+        (ev, woken)
     }
 
+    /// Enqueue a [`KernelEvent`] (latching `SentinelFault` out-of-band so worker
+    /// FIFO order is never polluted) and wake any parked `SupervisorCore`
+    /// watching its `Authority(OBSERVE)` slot (`QA-022 §3`).
+    pub fn push_kernel_event(&mut self, event: KernelEvent) -> Result<WokenWaiters, IpcError> {
+        match event {
+            KernelEvent::SentinelFault(sf) => {
+                self.pending_sentinel_fault = Some(KernelEvent::SentinelFault(sf));
+                self.supervisor_recovery_seq = self.supervisor_recovery_seq.max(sf.recovery_seq);
+            }
+            worker_ev => {
+                self.events.push(worker_ev)?;
+            }
+        }
+        Ok(self.wake_supervisor_for_kernel_event())
+    }
+
+    /// Total deliverable kernel events (latched `SentinelFault` + worker FIFO).
     #[inline]
     pub const fn pending_event_count(&self) -> usize {
+        (self.pending_sentinel_fault.is_some() as usize) + self.events.len()
+    }
+
+    /// Number of queued worker `KernelEvent`s currently in the worker FIFO ring.
+    #[inline]
+    pub const fn worker_event_count(&self) -> usize {
         self.events.len()
+    }
+
+    /// Wake any `SlotRole::SupervisorCore` process currently parked in
+    /// `LivePhase::ParkedWaitSet` whose `wait_ep_mask` includes a live
+    /// `KernelCap::Authority` slot carrying `CapClass::OBSERVE` (`QA-022 §3`).
+    fn wake_supervisor_for_kernel_event(&mut self) -> WokenWaiters {
+        let mut woken = WokenWaiters::new();
+        for idx in 0..MAX_PROCESSES {
+            let watched_obs_bits = {
+                let ProcessSlotState::Live {
+                    body,
+                    phase: LivePhase::ParkedWaitSet { wait_ep_mask, .. },
+                } = &self.processes.slots[idx]
+                else {
+                    continue;
+                };
+                if body.role != SlotRole::SupervisorCore {
+                    continue;
+                }
+                let mut obs_bits = 0u64;
+                let mut rem = *wait_ep_mask;
+                while rem != 0 {
+                    let s = rem.trailing_zeros();
+                    rem &= rem - 1;
+                    if let Ok(entry) = body.cspace.get_raw(CapSlot(s))
+                        && let KernelCap::Authority { scope, rights } = &entry.cap
+                        && CapClass::OBSERVE.is_subset_of(*rights)
+                        && self.domains.is_live(entry.grant_domain)
+                        && authority_scope_is_live(&self.domains, &self.processes, *scope)
+                    {
+                        obs_bits |= 1u64 << s;
+                    }
+                }
+                obs_bits
+            };
+
+            if watched_obs_bits != 0 {
+                let ProcessSlotState::Live { body, phase } = &mut self.processes.slots[idx] else {
+                    unreachable!("checked Live ParkedWaitSet above");
+                };
+                let pid = body.pid;
+                let epoch = body.epoch;
+                let priority = body.priority;
+                let reason = WakeReason::EndpointWaitReady {
+                    ready_mask: watched_obs_bits,
+                };
+                body.wake_result = Some(reason);
+                *phase = LivePhase::Runnable;
+                let res = self.enqueue_internal_if_local(idx, epoch, priority);
+                assert!(
+                    res.is_ok(),
+                    "woken SupervisorCore waitset must not already be queued"
+                );
+                woken.push(WokenProcess {
+                    pid,
+                    epoch,
+                    priority,
+                    reason,
+                });
+                self.log_trace(
+                    trace_event::PROCESS_WAITSET_WOKEN,
+                    TraceLevel::Trace,
+                    &[pid.get(), epoch.get(), watched_obs_bits, 0],
+                );
+            }
+        }
+        woken
     }
 
     #[inline]
@@ -1712,6 +1856,7 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 } => {
                     let revoked_mask = compute_revoked_grant_slot_mask(
                         &self.domains,
+                        &self.processes,
                         &body.cspace,
                         *wait_ep_mask,
                     );
@@ -1733,6 +1878,7 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 } if *wait_ep_mask != 0 => {
                     let revoked_mask = compute_revoked_grant_slot_mask(
                         &self.domains,
+                        &self.processes,
                         &body.cspace,
                         *wait_ep_mask,
                     );
@@ -1847,6 +1993,7 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 } => {
                     let revoked_mask = compute_revoked_grant_slot_mask(
                         &self.domains,
+                        &self.processes,
                         &body.cspace,
                         *wait_ep_mask,
                     );
@@ -1868,6 +2015,7 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 } if *wait_ep_mask != 0 => {
                     let revoked_mask = compute_revoked_grant_slot_mask(
                         &self.domains,
+                        &self.processes,
                         &body.cspace,
                         *wait_ep_mask,
                     );
@@ -3208,29 +3356,54 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
                 rem &= rem - 1;
                 let cap_slot = CapSlot(s);
                 let entry = body.cspace.get_raw(cap_slot)?;
-                let KernelCap::Endpoint { ep: ep_handle, rights } = &entry.cap else {
-                    return Err(IpcError::Cap(CapError::KindMismatch));
-                };
-                if !EpRights::Recv.is_subset_of(*rights) {
-                    return Err(IpcError::Cap(CapError::InvalidRights));
-                }
-                if !self.domains.is_live(entry.grant_domain) {
-                    return Err(IpcError::StaleEpoch);
-                }
-
-                // Look up underlying endpoint: closed or stale handle counts as
-                // immediate `PeerClosed` readiness (`QA-014` rule 1)!
-                match self.endpoints.get_by_handle(*ep_handle) {
-                    Some(ep) if ep.open => {
-                        if !ep.is_domain_permitted(body.domain_handle) {
-                            return Err(IpcError::CrossDomainDenied);
+                match &entry.cap {
+                    KernelCap::Endpoint {
+                        ep: ep_handle,
+                        rights,
+                    } => {
+                        if !EpRights::Recv.is_subset_of(*rights) {
+                            return Err(IpcError::Cap(CapError::InvalidRights));
                         }
-                        if !ep.is_mailbox_empty() {
+                        if !self.domains.is_live(entry.grant_domain) {
+                            return Err(IpcError::StaleEpoch);
+                        }
+
+                        // Look up underlying endpoint: closed or stale handle counts as
+                        // immediate `PeerClosed` readiness (`QA-014` rule 1)!
+                        match self.endpoints.get_by_handle(*ep_handle) {
+                            Some(ep) if ep.open => {
+                                if !ep.is_domain_permitted(body.domain_handle) {
+                                    return Err(IpcError::CrossDomainDenied);
+                                }
+                                if !ep.is_mailbox_empty() {
+                                    ready |= 1u64 << s;
+                                }
+                            }
+                            _ => {
+                                ready |= 1u64 << s;
+                            }
+                        }
+                    }
+                    KernelCap::Authority { scope, rights } => {
+                        // Capability-scoped `KernelEvent` wait bit exclusively for
+                        // `SlotRole::SupervisorCore` holding `CapClass::OBSERVE` (`QA-022 §3`).
+                        if body.role != SlotRole::SupervisorCore {
+                            return Err(IpcError::Cap(CapError::KindMismatch));
+                        }
+                        if !CapClass::OBSERVE.is_subset_of(*rights) {
+                            return Err(IpcError::Cap(CapError::InvalidRights));
+                        }
+                        if !self.domains.is_live(entry.grant_domain)
+                            || !authority_scope_is_live(&self.domains, &self.processes, *scope)
+                        {
+                            return Err(IpcError::StaleEpoch);
+                        }
+                        if self.has_pending_kernel_event() {
                             ready |= 1u64 << s;
                         }
                     }
                     _ => {
-                        ready |= 1u64 << s;
+                        return Err(IpcError::Cap(CapError::KindMismatch));
                     }
                 }
             }
@@ -3730,12 +3903,19 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
 
     /// Report a hardware, watchdog, IOMMU, or capability fault, immediately
     /// dropping `LiveProcBody` (draining `CSpace`, reclaiming `Mem` and any
-    /// staged IPC frames) and enqueuing exact-once `KernelEvent::Fault`.
+    /// staged IPC frames).
+    ///
+    /// - For `SlotRole::Worker`: enqueues exact-once `KernelEvent::Fault` onto
+    ///   the worker FIFO and wakes any parked `SupervisorCore` watching its
+    ///   `Authority(OBSERVE)` slot (`QA-022 §3`).
+    /// - For `SlotRole::SupervisorCore`: does **NOT** touch the worker
+    ///   `KernelEvent` FIFO queue (`SENTINEL-SPEC §4.3.1`, `QA-022 §3`); Ring 0
+    ///   subsequently invokes [`Self::latch_sentinel_fault`] upon `CoreRecovery`.
     pub fn report_fault_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
         report: FaultReport,
         reclaimers: &mut KernelReclaimers<'_, R, MR>,
-    ) -> Result<FaultNotification, IpcError> {
+    ) -> Result<(FaultNotification, WokenWaiters), IpcError> {
         let (idx, handle, role, domain, domain_handle, priority, entry_endpoint) = {
             let (idx, slot) = self.processes.find_live_checked(report.pid, report.epoch)?;
             if matches!(slot, ProcessSlotState::Faulted { .. }) {
@@ -3794,21 +3974,39 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             ],
         ));
 
-        self.events.push(KernelEvent::Fault(notif))?;
-        Ok(notif)
+        if role == SlotRole::SupervisorCore {
+            return Ok((notif, WokenWaiters::new()));
+        }
+
+        // Process is irreversibly Faulted and reclaimed; even when the 128-entry
+        // worker event FIFO is saturated, we MUST NOT return `Err` after tearing
+        // down memory, and we MUST still wake any parked `SupervisorCore` waiter.
+        let _ = self.events.push(KernelEvent::Fault(notif));
+        let woken = self.wake_supervisor_for_kernel_event();
+        Ok((notif, woken))
     }
 
-    /// Cleanly exit `(pid, epoch)`, immediately dropping `LiveProcBody` and
-    /// enqueuing `KernelEvent::ProcessExited`.
+    /// Cleanly exit `(pid, epoch)`, immediately dropping `LiveProcBody`.
+    ///
+    /// - Rejects `SlotRole::SupervisorCore` fail-closed with
+    ///   `IpcError::Cap(CapError::InsufficientRights)` (`PermissionDenied`)
+    ///   BEFORE mutating any slot or memory state (`SENTINEL-SPEC §4.3.1`).
+    /// - For `SlotRole::Worker`: transitions irreversibly to `Exited`, enqueues
+    ///   `KernelEvent::ProcessExited` if space permits (never returning `Err`
+    ///   after memory teardown when saturated), and wakes any parked
+    ///   `SupervisorCore` watching its `Authority(OBSERVE)` slot (`QA-022 §3`).
     pub fn exit_process_with<R: CapReclaimer, MR: MemReclaimer<Mem>>(
         &mut self,
         pid: ProcessId,
         epoch: Epoch,
         exit_code: i32,
         reclaimers: &mut KernelReclaimers<'_, R, MR>,
-    ) -> Result<ProcessExit, IpcError> {
+    ) -> Result<(ProcessExit, WokenWaiters), IpcError> {
         let (idx, handle, role, domain, domain_handle, priority, entry_endpoint) = {
             let (idx, slot) = self.processes.find_live_checked(pid, epoch)?;
+            if slot.role() == Some(SlotRole::SupervisorCore) {
+                return Err(IpcError::Cap(CapError::InsufficientRights));
+            }
             if matches!(
                 slot,
                 ProcessSlotState::Faulted { .. } | ProcessSlotState::Exited { .. }
@@ -3857,8 +4055,12 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
             &[pid.get(), epoch.get(), exit_code as u64],
         );
 
-        self.events.push(KernelEvent::ProcessExited(exit_ev))?;
-        Ok(exit_ev)
+        // Process is irreversibly Exited and reclaimed; even when the 128-entry
+        // worker event FIFO is saturated, we MUST succeed and still wake any
+        // parked `SupervisorCore` waiter so it drains the queue and reconciles.
+        let _ = self.events.push(KernelEvent::ProcessExited(exit_ev));
+        let woken = self.wake_supervisor_for_kernel_event();
+        Ok((exit_ev, woken))
     }
 
     /// Tear down `(pid, epoch)`, dropping any live `LiveProcBody` / `ShellReserved`
@@ -3911,6 +4113,8 @@ impl<Mem, Ctx> KernelRuntime<Mem, Ctx> {
         self.domains.reset_in_place();
         self.audit.clear();
         while self.events.pop().is_some() {}
+        self.pending_sentinel_fault = None;
+        self.supervisor_recovery_seq = 0;
         self.audit_tick = 0;
     }
 
@@ -4369,7 +4573,7 @@ impl KernelRuntime<(), ()> {
         &mut self,
         report: FaultReport,
         reclaimer: &mut R,
-    ) -> Result<FaultNotification, IpcError> {
+    ) -> Result<(FaultNotification, WokenWaiters), IpcError> {
         let mut mem_rec = NoopMemReclaimer;
         let mut reclaimers = KernelReclaimers {
             cap: reclaimer,
@@ -4385,7 +4589,7 @@ impl KernelRuntime<(), ()> {
         epoch: Epoch,
         exit_code: i32,
         reclaimer: &mut R,
-    ) -> Result<ProcessExit, IpcError> {
+    ) -> Result<(ProcessExit, WokenWaiters), IpcError> {
         let mut mem_rec = NoopMemReclaimer;
         let mut reclaimers = KernelReclaimers {
             cap: reclaimer,
@@ -5018,8 +5222,22 @@ fn compute_matching_slot_mask(
     ready
 }
 
-fn compute_revoked_grant_slot_mask(
+#[inline]
+fn authority_scope_is_live<Mem, Ctx>(
     domains: &DomainTable,
+    processes: &ProcessTable<Mem, Ctx>,
+    scope: AuthorityScope,
+) -> bool {
+    match scope {
+        AuthorityScope::System => true,
+        AuthorityScope::Domain(dh) => domains.is_live(dh),
+        AuthorityScope::Process(ph) => processes.get_by_handle(ph).is_some(),
+    }
+}
+
+fn compute_revoked_grant_slot_mask<Mem, Ctx>(
+    domains: &DomainTable,
+    processes: &ProcessTable<Mem, Ctx>,
     cspace: &CSpace,
     wait_ep_mask: u64,
 ) -> u64 {
@@ -5028,10 +5246,16 @@ fn compute_revoked_grant_slot_mask(
     while rem != 0 {
         let s = rem.trailing_zeros();
         rem &= rem - 1;
-        if let Ok(entry) = cspace.get_raw(CapSlot(s))
-            && !domains.is_live(entry.grant_domain)
-        {
-            revoked |= 1u64 << s;
+        if let Ok(entry) = cspace.get_raw(CapSlot(s)) {
+            let grant_dead = !domains.is_live(entry.grant_domain);
+            let scope_dead = matches!(
+                entry.cap,
+                KernelCap::Authority { scope, .. }
+                    if !authority_scope_is_live(domains, processes, scope)
+            );
+            if grant_dead || scope_dead {
+                revoked |= 1u64 << s;
+            }
         }
     }
     revoked

@@ -106,8 +106,8 @@ pub use crate::syscall::{
     syscall_commit_topology_region, syscall_create_endpoint, syscall_destroy_process,
     syscall_endpoint_wait, syscall_exit, syscall_find_pci_device, syscall_poll_park,
     syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
-    syscall_recv_with_meta, syscall_send, syscall_suspend_process, syscall_trace,
-    syscall_trace_configure, syscall_trace_drain, syscall_yield, trap_invalid_poll,
+    syscall_recv_with_meta, syscall_send, syscall_suspend_process, syscall_system_shutdown,
+    syscall_trace, syscall_trace_configure, syscall_trace_drain, syscall_yield, trap_invalid_poll,
 };
 pub use crate::typed_slot::{
     CapRole, DeviceIoRole, EndpointRecvRole, EndpointSendRecvRole, EndpointSendRole, HeapGrantRole,

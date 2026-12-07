@@ -7,6 +7,23 @@ use crate::types::{CapacityError, Epoch, ModuleId, ProcessId};
 /// Maximum number of process members in a [`DefineRestartScopeBuf`].
 pub const MAX_SCOPE_MEMBERS: usize = 32;
 
+/// Synthetic fault-injection IPC tag instructing `apps/echo-stackless` to trigger
+/// a deliberate `#PF` (`SENTINEL-SPEC §6`, `QA-022 §5`).
+///
+/// Gated strictly behind `#[cfg(feature = "fault-injection")]`; forbidden in
+/// default features and production release builds.
+#[cfg(feature = "fault-injection")]
+pub const ECHO_FAULT_TAG: u32 = 0xE0FF;
+
+/// Synthetic fault-injection IPC tag instructing `services/sentinel-core` to
+/// trigger a deliberate Core `#PF` for live `CoreRecovery` qualification
+/// (`SENTINEL-SPEC §6`, `QA-022 §5`).
+///
+/// Gated strictly behind `#[cfg(feature = "fault-injection")]`; forbidden in
+/// default features and production release builds.
+#[cfg(feature = "fault-injection")]
+pub const CORE_FAULT_TRIGGER_TAG: u32 = 0xC0FF;
+
 /// Lifecycle state of a topology node owned and advanced solely by
 /// Sentinel-Core (`SENTINEL-SPEC §4.1`).
 #[repr(u32)]

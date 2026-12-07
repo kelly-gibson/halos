@@ -17,6 +17,7 @@ pub mod mapper;
 pub mod region;
 pub mod slice;
 pub mod space;
+pub mod topology_region;
 
 pub use constructor::{
     ConstructRequest, ConstructServices, START_RECORD_BYTES, StagedAddressSpace,
@@ -43,4 +44,9 @@ pub use slice::{
 pub use space::{
     AddressSpace, DEFAULT_SYNTH_VA_BASE, ProcessMemory, USER_SPACE_VA_LIMIT, USER_VA_LIMIT,
     USER_VA_MIN, reclaim_published_memory, reclaim_published_root_and_frames,
+};
+pub use topology_region::{
+    TopologyStateFrames, map_topology_state_region_published, map_topology_state_region_staging,
+    read_topology_recovery_header, record_core_recovery_header, verify_and_commit_topology_bank,
+    write_topology_bank_payload, write_topology_recovery_header,
 };

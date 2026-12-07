@@ -1,0 +1,26 @@
+[package]
+name = "halos-qual-runner"
+version = "0.6.0"
+edition = "2024"
+description = "Unprivileged Ring-3 HALOS v0.6.0 unified multi-service qualification runner (zero external crates)"
+
+[[bin]]
+name = "qual-runner"
+path = "src/main.rs"
+
+[features]
+fault-injection = ["halos-abi/fault-injection"]
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi", default-features = false }
+halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"

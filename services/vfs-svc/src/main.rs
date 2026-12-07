@@ -993,14 +993,17 @@ extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
             }
             VfsClientCmd::Checkpoint => handle_checkpoint(&mut blk, &mut bufs, &mut state),
             #[cfg(feature = "fault-injection")]
-            VfsClientCmd::TriggerBlkFault => match blk.send_fault_trigger() {
-                Ok(()) => VfsReply {
-                    status: 0,
-                    merkle_root: bufs.volume.merkle_root(),
-                    ..Default::default()
-                },
-                Err(e) => VfsReply { status: e, ..Default::default() },
-            },
+            VfsClientCmd::TriggerBlkFault => {
+                halos_abi::mark_fault_injection_active();
+                match blk.send_fault_trigger() {
+                    Ok(()) => VfsReply {
+                        status: 0,
+                        merkle_root: bufs.volume.merkle_root(),
+                        ..Default::default()
+                    },
+                    Err(e) => VfsReply { status: e, ..Default::default() },
+                }
+            }
             VfsClientCmd::RebindBlockDriver {
                 blk_req_slot,
                 blk_reply_slot,

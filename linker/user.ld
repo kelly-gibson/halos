@@ -1,4 +1,4 @@
-/* HALOS v0.5.0 x86_64 Ring-3 User-Space Linker Script.
+/* HALOS v0.6.0 x86_64 Ring-3 User-Space Linker Script.
  *
  * Links standalone Ring-3 executables (`sentinel-core`, `berth`, stackless
  * services) at canonical low-half base `0x0040_0000` with strict W^X,

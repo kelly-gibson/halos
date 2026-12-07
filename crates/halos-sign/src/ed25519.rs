@@ -25,18 +25,38 @@ pub enum SignError {
     SmallOrderKey,
     /// Ed25519 verification equation failed.
     InvalidSignature,
-    /// Signed bundle was shorter than the minimum header + 104-byte `HLOSSIG1` trailer.
+    /// Signed bundle was shorter than the minimum header + 136-byte `HLOSSIG2` trailer.
     TruncatedTrailer,
-    /// Signed bundle trailer did not begin with `SIG_TRAILER_MAGIC` (`b"HLOSSIG1"`).
+    /// Signed bundle trailer did not begin with `SIG_TRAILER_MAGIC_V2` (`b"HLOSSIG2"`).
     BadTrailerMagic,
+    /// Trailer `key_id` did not match `BLAKE3_derive("HALOS-v0.6.0-SIGN-KEYID-v2", pubkey)[0..8]`.
+    KeyIdMismatch,
+    /// Trailer `rollback_svn` was `0` or lower than `min_rollback_svn`.
+    RollbackSvnTooLow,
+    /// Trailer `target_arch_flags` had undefined bits (`bits 4..32`) or omitted `ARCH_FLAG_X86_64`.
+    InvalidArchFlags,
+    /// Trailer `reserved` field was non-zero.
+    NonZeroReserved,
     /// Signer public key in trailer did not match the expected pinned public key.
     PublicKeyMismatch,
-    /// Underlying `HALOS_BUNDLE` failed structural validation.
+    /// Public key matched the hardcoded RFC 8032 / repository test-seed blocklist.
+    BlocklistedPublicKey,
+    /// Underlying `HALOS_BUNDLE` v2 failed structural validation.
     InvalidBundle,
     /// Whole-bundle BLAKE3 digest did not match the bundle header before signature check.
     DigestMismatch,
     /// Per-entry BLAKE3 digest did not match at entry `index`.
     EntryDigestMismatch(usize),
+}
+
+/// Constant-time 8-byte equality comparison (no secret-dependent early exit).
+#[inline]
+pub fn ct_eq_8(a: &[u8; 8], b: &[u8; 8]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..8 {
+        diff |= black_box(a[i]) ^ black_box(b[i]);
+    }
+    black_box(diff) == 0
 }
 
 /// Constant-time 32-byte equality comparison (no secret-dependent early exit).
@@ -867,9 +887,9 @@ impl SigningKey {
 /// - Non-canonical `S >= L` (`SignError::NonCanonicalScalar`)
 /// - Non-canonical or off-curve `pubkey` encodings (`SignError::InvalidPoint`)
 /// - Low-order torsion public keys `8 * A == O` (`SignError::SmallOrderKey`)
-/// - Equation mismatch `[S]B - [k]A != R` or non-canonical/off-curve `R`
-///   (`SignError::InvalidSignature`, since `r_check = ([S]B - [k]A).to_bytes()`
-///   is always a canonical on-curve encoding)
+/// - Equation mismatch `[S]B - [k]A != R`, small-order `R` (`8 * R == O`), or
+///   non-canonical/off-curve `R` (`SignError::InvalidSignature`, since
+///   `r_point.to_bytes()` is always a canonical on-curve encoding)
 pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), SignError> {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];
@@ -894,16 +914,51 @@ pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), SignE
     h_k.update(msg);
     let k = scalar_reduce_64(&h_k.finalize());
 
-    // 4. Strict group equation check: ([S]B - [k]A).to_bytes() == R in constant time.
-    // Because `to_bytes()` always emits a canonical on-curve encoding, any non-canonical
-    // or off-curve `r_bytes` automatically fails this equality without an extra inversion.
+    // 4. Strict group equation check: `r_point = [S]B - [k]A`, requiring both
+    // non-small-order `R` (`BOOT-SUPPLY-CHAIN-SPEC §2.2`) and constant-time
+    // canonical encoding equality `r_point.to_bytes() == R`.
     let sb = ExtendedPoint::BASE.scalar_mul_ct(&s_bytes);
     let ka = a_point.scalar_mul_ct(&k);
-    let r_check = sb.add(ka.neg()).to_bytes();
+    let r_point = sb.add(ka.neg());
 
-    if ct_eq_32(&r_check, &r_bytes) {
+    if !r_point.is_small_order() && ct_eq_32(&r_point.to_bytes(), &r_bytes) {
         Ok(())
     } else {
         Err(SignError::InvalidSignature)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_forged_signature_with_small_order_r() {
+        let sk = SigningKey::from_bytes([0x5D; 32]);
+        let (a, _prefix) = sk.expand();
+        let pk = sk.verifying_key().to_bytes();
+        let msg = b"HALOS v0.6.0 small-order R forgery test";
+
+        // Forge (R = O, S = k * a mod L) so [S]B - [k]A == O == R holds
+        // algebraically, proving rejection is specifically due to `!r_point.is_small_order()`.
+        let r_identity = ExtendedPoint::IDENTITY.to_bytes();
+        let mut h_k = Sha512::new();
+        h_k.update(&r_identity);
+        h_k.update(&pk);
+        h_k.update(msg);
+        let k = scalar_reduce_64(&h_k.finalize());
+        let s_forged = scalar_muladd(&k, &a, &[0u8; 32]);
+
+        let a_point = ExtendedPoint::from_bytes_strict(&pk).unwrap();
+        let r_check = ExtendedPoint::BASE
+            .scalar_mul_ct(&s_forged)
+            .add(a_point.scalar_mul_ct(&k).neg());
+        assert!(r_check.is_small_order());
+        assert!(ct_eq_32(&r_check.to_bytes(), &r_identity));
+
+        let mut forged_sig = [0u8; 64];
+        forged_sig[0..32].copy_from_slice(&r_identity);
+        forged_sig[32..64].copy_from_slice(&s_forged);
+        assert_eq!(verify(&pk, msg, &forged_sig), Err(SignError::InvalidSignature));
     }
 }

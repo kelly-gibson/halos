@@ -421,9 +421,9 @@ pub struct CapTransfer {
 ### 4.1 Event-Driven `sentinel-core` Daemon Invariant
 
 1. `services/sentinel-core` MUST instantiate `halos_sentinel_core::CoreController` backed directly by `TopologyStateRegion` (§4.3).
-2. Zero boot-module filename sniffing (`"trace-svc.elf"`, `"virtio-blk.elf"`, etc.) and zero milestone test scripts may exist in `services/sentinel-core` or `src/kernel/init.rs`.
-3. At startup (`core_epoch == Epoch::INITIAL`), `sentinel-core` reads the single `BundleKind::SystemTopology` (`SystemBootManifest`) module via `IMAGE_READ`, initializes all declared domains, endpoints, groups, and edges in `CoreController`, spawns `services/berth`, and drives all declared services concurrently through the explicit `LifecycleState` machine (`Loading -> Parsing -> Validated -> Constructed -> Active -> Running`).
-4. Thereafter, `sentinel-core` runs an infinite blocking `EndpointWait` + `POP_KERNEL_EVENT` reactor loop servicing:
+2. Zero boot-module filename sniffing (`"trace-svc.elf"`, `"virtio-blk.elf"`, `"berth.manifest"`, etc.), zero `FIND_BOOT_MODULE` lookups, zero `ServiceBootSpec.name` string comparisons, and zero milestone test scripts may exist in `services/sentinel-core` or `src/kernel/init.rs`. Role identification in `sentinel-core` is 100% structural from `SystemBootManifest` (`boot_wave == 0` + `bootstrap_manifest_module` for `berth`, `BootGrantKind::ImageRead == supervision_policy_unit` for `sentinel-logic`, and `DomainId(1)` bridged endpoints for optional control channels; `ARCH-QA-LOG QA-025`).
+3. At startup (`core_epoch == Epoch::INITIAL`), `sentinel-core` reads the single `BundleKind::SystemTopology` (`SystemBootManifest`) module via `IMAGE_READ`, initializes all declared domains, endpoints, groups, and edges in `CoreController`, constructs `berth` (`boot_wave == 0`) from `manifest.bootstrap_manifest_module`, and drives all declared services concurrently through the explicit `LifecycleState` machine (`Loading -> Parsing -> Validated -> Constructed -> Active -> Running`). Across any `RestartProcess` targeting a service `S` referenced by `EdgeKind::DependsOn` (`from = D, to = S`), `sentinel-core` autonomously closes and recreates `S`'s domain-owned endpoints at `new_ep_epoch` (causing `D`'s prior endpoint slots to fail closed with `SyscallStatus::StaleEpoch`) and atomically rebinds `D`'s matching `SLOT_FLAG_OPTIONAL` endpoint slots (`ManifestBuf.cspace_layout`) via `OpSelector::RebindCapabilities` (`ARCH-QA-LOG QA-025`).
+4. Thereafter, `sentinel-core` runs an infinite blocking `EndpointWait` + `POP_KERNEL_EVENT` reactor loop (including its `SupervisorCore` `CapClass::OBSERVE` slot bit in `wait_ep_mask` for race-free `KernelEvent` wakeups; `ARCH-QA-LOG QA-022`) servicing:
    - `KernelEvent`s (`Fault`, `ProcessExited`, `SentinelFault`),
    - `BerthEvent` replies (`ImageParsed`, `ParseFailed`),
    - `LogicActionReply` batches (`TopologyActionBatch`), and
@@ -572,7 +572,7 @@ pub struct LogicActionReply {
 - **Pages `1..=16` (`+0x1000`, `64 KiB`, `ReadWrite` in Core):** `TopologyBank` A (`bank_id = 0`).
 - **Pages `17..=32` (`+0x11000`, `64 KiB`, `ReadWrite` in Core):** `TopologyBank` B (`bank_id = 1`).
 
-Each 64 KiB `TopologyBank` begins with a 64-byte `TopologyBankHeader`:
+Each 64 KiB `TopologyBank` begins with a 72-byte `TopologyBankHeader` (`TOPOLOGY_BANK_HEADER_SIZE = 72`, `ARCH-QA-LOG QA-022`):
 ```rust
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -582,9 +582,9 @@ pub struct TopologyBankHeader {
     pub bank_id: u32,             // 0 or 1
     pub commit_seq: u64,          // Must equal committed_seq + 1
     pub authoring_core_epoch: u64,
-    pub payload_bytes: u32,       // Byte length of serialized Topology snapshot (<= 65_472)
-    pub _reserved: u32,
-    /// Keyed/domain-separated BLAKE3(`TOPOLOGY_HASH_DOMAIN`, header[0..32] || payload[0..payload_bytes]).
+    pub payload_bytes: u32,       // Byte length of serialized Topology snapshot (<= 65_464)
+    pub _reserved: u32,           // Must equal 0 (authenticated inside bank_blake3)
+    /// Keyed/domain-separated BLAKE3(`TOPOLOGY_HASH_DOMAIN`, header[0..40] || payload[0..payload_bytes]).
     pub bank_blake3: [u8; 32],
 }
 ```
@@ -598,7 +598,7 @@ pub struct TopologyBankHeader {
      - Node in `Validated`/`Restarting` whose `(pid, epoch)` is already `Constructed` in kernel -> advances to `Constructed` and issues `ActivateProcess`.
      - Node in `Constructed`/`Active` whose `(pid, epoch)` is `Runnable`/`Running`/`QuiescentAwait`/`ParkedOnEndpoint` -> marks `Running`.
      - Node whose `(pid, epoch)` is `Faulted` or `Exited` -> reconciled when its preserved `KernelEvent` is popped in the normal event loop.
-   - Atomically rebinds `sentinel-logic`'s Core IPC slots via `OpSelector::RebindCapabilities` (`SlotMutation::Replace(MintEndpoint { .. })`) and delivers `PolicyEvent { kind: PolicyEventKind::CoreRecovered, .. }`. Workers continue executing across all APs with **zero interruption**.
+   - Reinstalls Core `Epoch(E + 1)`'s own CSpace endpoint slots (`5..=63`) while keeping all child/bridged endpoints (`berth`, `sentinel-logic`, control, and worker endpoints) continuously open, atomically rebinds `sentinel-logic`'s Core IPC slots in-place via `OpSelector::RebindCapabilities` (`SlotMutation::Replace(MintEndpoint { .. })`, `ARCH-QA-LOG QA-025`), commits `TopologyStateRegion` (`0x109`), and delivers `PolicyEvent { kind: PolicyEventKind::CoreRecovered, .. }`. Workers and `sentinel-logic` continue executing across all APs with **zero interruption** and **zero dropped IPCs**.
 
 ---
 
@@ -628,7 +628,7 @@ Ring 0 validates user buffer pointers exclusively via `ValidatedUserSlice<'space
 | `0x003` | `Trace` | *(Ambient USDT)* | `RDI=trace_rec_ptr, RSI=trace_rec_len (48)` (`RDX..R9 = 0`) | `0` |
 | `0x004` | `Yield` | *(Stackful only, `RDI=0`)* | All `0` (stackful cooperative time-slice yield) | `0` |
 | `0x005` | `PollPark` | *(Stackless only)* | `RDI=next_state(u32), RSI=wait_ep_mask(u64), RDX=arena_bump_off(u32)` | Resumed `ready_ep_mask` |
-| `0x006` | `EndpointWait` | *(Stackful only, or `timeout_ns == 0`)* | `RDI=wait_ep_mask(u64), RSI=timeout_ns(u64)` (`u64::MAX` = infinite) | `ready_ep_mask(u64)` |
+| `0x006` | `EndpointWait` | *(Stackful only, or `timeout_ns == 0`; `SupervisorCore` may include `OBSERVE` slot bit)* | `RDI=wait_ep_mask(u64), RSI=timeout_ns(u64)` (`u64::MAX` = infinite) | `ready_ep_mask(u64)` |
 | `0x007` | `ProcessExit` | *(None)* | `RDI=exit_code(i32 as u64)` (does not return on `Ok`; alias `Exit`) | `!` |
 | `0x100` | `CreateProcess` | `PROC_LIFECYCLE` | `RSI=cmd_ptr, RDX=cmd_len` (`CreateProcessCmd`) | `pid.0` |
 | `0x101` | `ConstructAddressSpace` | `CONSTRUCT` | `RSI=cmd_ptr, RDX=cmd_len` (`ConstructAddressSpaceCmd`) | `regions_mapped` |
@@ -639,7 +639,7 @@ Ring 0 validates user buffer pointers exclusively via `ValidatedUserSlice<'space
 | `0x106` | `QueryProcessTable` | `OBSERVE` | `RSI=dst_ptr, RDX=dst_cap_bytes` (`ProcessSnapshotRecord` × `N`) | `records_written` |
 | `0x107` | `CaptureFrame` | `OBSERVE \| PROC_LIFECYCLE` | `RSI=pid.0, RDX=epoch.0, R10=out_ptr, R8=out_cap` (**`QuiescentAwait` only**) | `captured_wire_len` |
 | `0x108` | `ManageDomain` | `SANDBOX` | `RSI=cmd_ptr, RDX=cmd_len` (`ManageDomainCmd`: Register / Derive / Revoke) | `domain_epoch.0` |
-| `0x109` | `CommitTopologyRegion` | `PROC_LIFECYCLE` | `RSI=bank_id(0\|1), RDX=commit_seq(u64)` | `commit_seq` |
+| `0x109` | `CommitTopologyRegion` | `PROC_LIFECYCLE` (`SlotRole::SupervisorCore` only; `QA-024`) | `RSI=bank_id(0\|1), RDX=commit_seq(u64)` (`R10..R9 = 0`) | `commit_seq` |
 
 #### Table 5.2b — `OpSelector::CapInvoke` Sub-Selectors (`RSI` Register)
 
@@ -667,7 +667,7 @@ Ring 0 validates user buffer pointers exclusively via `ValidatedUserSlice<'space
 | `0x20` | `TRACE_SESSION_CONFIGURE` | `TraceSession` (`CONFIGURE`) | `RDX=provider_mask, R10=out_status_ptr_or_0, R8=out_cap, R9=notify_bind_packed` (`HTRACE-SPEC §4.2`) | `session_provider_mask` |
 | `0x21` | `TRACE_SESSION_DRAIN` | `TraceSession` (`READ_RING`) | `RDX=dst_ptr, R10=dst_cap, R8=max_events, R9=out_missed_ptr` (`HTRACE-SPEC §4.3`) | `(missed_u32 << 32) \| count_u32` |
 | `0x25` | `VFS_VERIFY_CLIENT_MOUNT` | `EndpointRecv` (VFS `client_ep`) | `RDX=sender_pid, R10=sender_epoch, R8=client_slot, R9=packed_vol_and_rights` (`VFS-SPEC §5.1`) | `volume_epoch.0` |
-| `0x30` | `SYSTEM_SHUTDOWN` | `SystemShutdown` | `RDX=shutdown_code` (forbidden in production daemon domains) | `!` |
+| `0x30` | `SYSTEM_SHUTDOWN` | `SystemShutdown` (`allow_shutdown && ARCH_FLAG_QUALIFICATION_IMAGE`; `QA-024`) | `RDX=shutdown_code` (`R10..R9 = 0`; forbidden in production daemon domains) | `!` |
 
 #### Table 5.2c — `SyscallStatus` (`#[repr(u64)]`, Returned in `RDX`)
 
@@ -990,10 +990,10 @@ pub enum KernelEvent {
 
 ## 6. Prohibition of Production Crash Backdoors
 
-All synthetic fault-injection message tags, flags, and RPC opcodes used during resilience qualification—specifically:
-- `FLAG_TRIGGER_CRASH` in `BerthParseReq.flags`,
+All synthetic fault-injection message tags, flags, and RPC opcodes used during resilience qualification—specifically (`ARCH-QA-LOG QA-022`):
+- `BERTH_FLAG_TRIGGER_CRASH` (`FLAG_TRIGGER_CRASH`) in `BerthParseReq.flags`,
 - `LOGIC_FAULT_TRIGGER_TAG` (`0xD0FF`) in `halos-abi::logic`,
-- `ECHO_FAULT_TAG` (`0xE0FF`) in `apps/echo-stackless`, and
+- `ECHO_FAULT_TAG` (`0xE0FF`) and `CORE_FAULT_TRIGGER_TAG` (`0xC0FF`) in `halos-abi::event`, and
 - `VfsClientCmd::TriggerBlkFault` / `BlkOp::FaultTrigger` in `vfs-svc` and `virtio-blk`—
 
 **MUST** be compiled conditionally behind `#[cfg(feature = "fault-injection")]`. Enabling `fault-injection` in default `Cargo.toml` features or release builds is forbidden and audited fail-closed by `scripts/audit_tcb.sh --release` (`BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §5`).

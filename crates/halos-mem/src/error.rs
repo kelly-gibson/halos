@@ -113,6 +113,10 @@ pub enum MemError {
     NonRamSliceAccess,
     /// Two mutable user output slices passed to a multi-output syscall overlap.
     OverlappingUserSlices,
+    /// `TopologyStateRegion` header or bank BLAKE3 digest failed verification (`SyscallStatus::IntegrityError`).
+    TopologyIntegrityError,
+    /// `CommitTopologyRegion` targeted the active bank or a non-monotonic `commit_seq`.
+    InvalidTopologyCommit,
 }
 
 impl From<CapError> for MemError {
@@ -144,6 +148,7 @@ impl MemError {
             | Self::WriteToNonWritablePage(_)
             | Self::TextRelocationForbidden { .. } => SyscallStatus::PermissionDenied,
             Self::FrameSchemaMismatch | Self::InvalidCSpaceLayout => SyscallStatus::SchemaMismatch,
+            Self::TopologyIntegrityError => SyscallStatus::IntegrityError,
             Self::Cap(cap_err) => cap_err.to_syscall_status(),
             Self::InvalidFrame(_)
             | Self::FrameOffsetOutOfBounds
@@ -170,7 +175,8 @@ impl MemError {
             | Self::InvalidAddressSpaceBounds
             | Self::SliceTooLarge
             | Self::NonRamSliceAccess
-            | Self::OverlappingUserSlices => SyscallStatus::InvalidArgument,
+            | Self::OverlappingUserSlices
+            | Self::InvalidTopologyCommit => SyscallStatus::InvalidArgument,
         }
     }
 }

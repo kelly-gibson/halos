@@ -20,7 +20,32 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "=== HALOS v0.6.0 TCB, Architecture & Zero-Dependency Supply-Chain Audit ==="
+RELEASE_MODE=0
+KERNEL_ELF="${HALOS_RELEASE_KERNEL_ELF:-$REPO_ROOT/target/x86_64-halos/release/halos}"
+PROD_ELFS_DIR="${HALOS_PROD_ELFS_DIR:-$REPO_ROOT/target/system-bundle-production}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release)
+      RELEASE_MODE=1
+      shift
+      ;;
+    --kernel-elf)
+      KERNEL_ELF="${2:?missing path after --kernel-elf}"
+      shift 2
+      ;;
+    --prod-dir)
+      PROD_ELFS_DIR="${2:?missing dir after --prod-dir}"
+      shift 2
+      ;;
+    *)
+      echo "FAIL: unknown argument '$1' (expected --release, --kernel-elf <path>, --prod-dir <dir>)" >&2
+      exit 1
+      ;;
+  esac
+done
+
+echo "=== HALOS v0.6.0 TCB, Architecture & Zero-Dependency Supply-Chain Audit (release_mode=${RELEASE_MODE}) ==="
 
 # 1. Verify ZERO external crates across crates/, tools/, services/, apps/ AND exact
 #    8-crate Ring-0 allowlist in root ./Cargo.lock
@@ -311,6 +336,15 @@ legacy_symbols = [
     r"\bResumeContext\b",
     r"\bRuneMode\b",
     r"\bHalosAbiNote\b",
+    # M4 retired default key, HLOSSIG1, Ring-0 completion trace watchers & milestone script banners:
+    r"\bDEFAULT_QUAL_BOOT_PUBKEY_HEX\b",
+    r"\bHLOSSIG1\b",
+    r"\bCORE_M2_ALL_GATES_PASSED\b",
+    r"\bCORE_M3_ALL_GATES_PASSED\b",
+    r"\bCORE_M4_ALL_GATES_PASSED\b",
+    r"\bCORE_M5_ALL_GATES_PASSED\b",
+    r"\bCORE_M7_ALL_GATES_PASSED\b",
+    r"\bwatch_completion_traces_for\b",
 ]
 legacy_pat = re.compile("|".join(legacy_symbols))
 for f in iter_rs(all_rust_roots):
@@ -318,6 +352,21 @@ for f in iter_rs(all_rust_roots):
         m = legacy_pat.search(code)
         if m:
             failures.append(f"{f.relative_to(root)}:{lineno}: banned legacy symbol '{m.group(0)}': {code.strip()}")
+
+# 6c-bis. Assert ZERO retired siloed `scripts/build_m*_bundle.sh` scripts exist (`ENGINEERING-WORKFLOW.md §3.1`)
+retired_scripts = sorted((root / "scripts").glob("build_m*_bundle.sh"))
+for rs in retired_scripts:
+    failures.append(f"{rs.relative_to(root)}: retired siloed milestone bundle script must remain deleted (use scripts/build_system_bundle.sh)")
+
+# 6c-ter. Assert `fault-injection` and `insecure-ci-test-signing-key` are NEVER enabled in default features
+for toml_path in sorted(root.rglob("Cargo.toml")):
+    if "target" in toml_path.parts:
+        continue
+    text = toml_path.read_text(encoding="utf-8", errors="ignore")
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if re.match(r"^\s*default\s*=", line):
+            if "fault-injection" in line or "insecure-ci-test-signing-key" in line:
+                failures.append(f"{toml_path.relative_to(root)}:{lineno}: forbidden feature in default features: {line.strip()}")
 
 # 6d. Zero `transmute` in non-comment code across ALL of src/ and crates/*/src/ (`SIMPLIFY-3`)
 transmute_pat = re.compile(r"\btransmute\b")
@@ -332,15 +381,34 @@ for base in transmute_roots:
             if transmute_pat.search(code):
                 failures.append(f"{f.relative_to(root)}:{lineno}: forbidden transmute: {code.strip()}")
 
-# 6d-bis. Zero `syscall_yield` busy-spin loops in Reactor services (`MUST-FIX-1` / `SIMPLIFY-3`)
+# 6d-bis. Zero `syscall_yield` busy-spin loops in Reactor / SupervisorCore services
 yield_pat = re.compile(r"\bsyscall_yield\b")
-for svc_dir in ("services/sentinel-logic/src", "services/trace-svc/src"):
+for svc_dir in ("services/sentinel-core/src", "services/sentinel-logic/src", "services/trace-svc/src"):
     for f in iter_rs((svc_dir,)):
         for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
             if yield_pat.search(code):
-                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden syscall_yield in Reactor service: {code.strip()}")
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden syscall_yield in reactive service: {code.strip()}")
 
-# 6e. Live non-test reachability of M2 SMP & M3 Option-B / Rune choke-point primitives
+# 6d-ter. Enforce live `CoreController` usage and ZERO filename sniffing in `services/sentinel-core/src/`
+core_src_lines = [
+    (f, lineno, code)
+    for f in iter_rs(("services/sentinel-core/src",))
+    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore"))
+]
+core_joined = "\n".join(code for _, _, code in core_src_lines)
+if not re.search(r"\bCoreController\b", core_joined):
+    failures.append("services/sentinel-core/src: must instantiate live halos_sentinel_core::CoreController")
+if not re.search(r"\bSystemBootManifest\b", core_joined):
+    failures.append("services/sentinel-core/src: must decode declarative SystemBootManifest")
+sniff_pat = re.compile(
+    r'"[^"]*\.elf"|"trace-svc"|"virtio-blk"|"echo-stackless"|"rune-stackless"|"rune-stackful"|"vfs-svc"|"berth\.manifest"|\bFIND_BOOT_MODULE\b'
+)
+for f, lineno, code in core_src_lines:
+    m = sniff_pat.search(code)
+    if m:
+        failures.append(f"{f.relative_to(root)}:{lineno}: forbidden filename sniffing in sentinel-core ({m.group(0)}): {code.strip()}")
+
+# 6e. Live non-test reachability of M2 SMP, M3 Option-B, & M4 Recovery/Supply-Chain primitives
 nontest_src_code = "\n".join(
     code
     for f in iter_rs(("src",))
@@ -356,10 +424,15 @@ required_kernel_live = [
     (".steal()", re.compile(r"\.steal\s*\(")),
     ("CorePollStack", re.compile(r"\bCorePollStack\b")),
     ("FaultKind::PollTimeout", re.compile(r"\bFaultKind::PollTimeout\b")),
+    ("TopologyStateFrames", re.compile(r"\bTopologyStateFrames\b")),
+    ("verify_and_commit_topology_bank", re.compile(r"\bverify_and_commit_topology_bank\b")),
+    ("SlotRole::SupervisorCore", re.compile(r"\bSlotRole::SupervisorCore\b")),
+    ("latch_sentinel_fault", re.compile(r"\blatch_sentinel_fault\b")),
+    ("SystemBootManifest", re.compile(r"\bSystemBootManifest\b")),
 ]
 for label, pat in required_kernel_live:
     if not pat.search(nontest_src_code):
-        failures.append(f"src/ (non-test): missing required live M2/M3 symbol '{label}'")
+        failures.append(f"src/ (non-test): missing required live M2/M3/M4 symbol '{label}'")
 
 # 6f. M3 `halos-rune-host` mandatory choke-point gate across all 4 Ring-3 Rune hosts
 rune_hosts = (
@@ -408,6 +481,8 @@ required_m3_live = [
     ("StacklessProcEngine", re.compile(r"\bStacklessProcEngine\b")),
     ("StackfulEngine", re.compile(r"\bStackfulEngine\b")),
     ("TraceProbeEngine", re.compile(r"\bTraceProbeEngine\b")),
+    ("SignedBundleTrailerV2", re.compile(r"\bSignedBundleTrailerV2\b")),
+    ("CoreController", re.compile(r"\bCoreController\b")),
 ]
 for label, pat in required_m3_live:
     if not pat.search(ring3_and_crates_code):
@@ -419,8 +494,88 @@ if failures:
         print(f"  {item}", file=sys.stderr)
     sys.exit(1)
 
-print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2/M3-retired symbols, 0 transmute in src/+crates/*/src/, 0 syscall_yield in Reactor services, halos-rune-host choke point enforced across all 4 Rune hosts, and all M2/M3 symbols live in non-test code")
+print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2/M3/M4-retired symbols, 0 build_m*_bundle.sh, 0 filename sniffing, 0 transmute in src/+crates/*/src/, 0 syscall_yield in reactive services, halos-rune-host choke point enforced, and all M2/M3/M4 symbols live in non-test code")
 PY
+
+# 6h. Release ELF symbol & raw-byte hygiene audit (`--release` mode; `BOOT-SUPPLY-CHAIN-SPEC §3.3`, `QA-024 §1`)
+if [ "$RELEASE_MODE" -eq 1 ]; then
+  if [ ! -f "$KERNEL_ELF" ]; then
+    echo "FAIL (--release): missing release production kernel ELF: $KERNEL_ELF" >&2
+    exit 1
+  fi
+  if command -v readelf >/dev/null 2>&1; then
+    SYM_CMD=(readelf -sW)
+  elif command -v nm >/dev/null 2>&1; then
+    SYM_CMD=(nm)
+  else
+    echo "FAIL (--release): neither readelf nor nm found for ELF symbol audit" >&2
+    exit 1
+  fi
+
+  elf_contains_bytes() {
+    python3 - "$1" "$2" <<'PY'
+import pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+needle = sys.argv[2].encode("ascii")
+sys.exit(0 if needle in data else 1)
+PY
+  }
+
+  FORBIDDEN_PROD_SYM_RE="__HALOS_FAULT_INJECTION_ACTIVE|mark_fault_injection_active|__HALOS_INSECURE_CI_TEST_KEY_ACTIVE|fault_trigger|trigger_crash|trigger_blk_fault|echo_fault|core_fault_trigger|logic_fault_trigger"
+
+  if "${SYM_CMD[@]}" "$KERNEL_ELF" | grep -Eiq "__HALOS_INSECURE_CI_TEST_KEY_ACTIVE|__HALOS_FAULT_INJECTION_ACTIVE|mark_fault_injection_active"; then
+    echo "FAIL (--release): forbidden test-key or fault-injection symbol in $KERNEL_ELF!" >&2
+    exit 1
+  fi
+  if elf_contains_bytes "$KERNEL_ELF" "__HALOS_FAULT_INJECTION_ACTIVE__"; then
+    echo "FAIL (--release): forbidden raw byte marker __HALOS_FAULT_INJECTION_ACTIVE__ in $KERNEL_ELF!" >&2
+    exit 1
+  fi
+  echo "  [OK] Release kernel ELF ($(basename "$KERNEL_ELF")): 0 __HALOS_INSECURE_CI_TEST_KEY_ACTIVE & 0 __HALOS_FAULT_INJECTION_ACTIVE__ markers"
+
+  PROD_ELFS=(
+    sentinel-core.elf
+    berth.elf
+    sentinel-logic.elf
+    virtio-blk.elf
+    vfs-svc.elf
+    trace-svc.elf
+    echo-stackless.elf
+    rune-stackless.elf
+    rune-stackful.elf
+  )
+  for elf in "${PROD_ELFS[@]}"; do
+    elf_path="${PROD_ELFS_DIR}/${elf}"
+    if [ ! -f "$elf_path" ]; then
+      echo "FAIL (--release): missing production release ELF: $elf_path" >&2
+      exit 1
+    fi
+    if "${SYM_CMD[@]}" "$elf_path" | grep -Eiq "$FORBIDDEN_PROD_SYM_RE"; then
+      echo "FAIL (--release): forbidden fault-injection or test-key symbol in $elf_path!" >&2
+      exit 1
+    fi
+    if elf_contains_bytes "$elf_path" "__HALOS_FAULT_INJECTION_ACTIVE__"; then
+      echo "FAIL (--release): forbidden raw byte marker __HALOS_FAULT_INJECTION_ACTIVE__ in $elf_path!" >&2
+      exit 1
+    fi
+  done
+  echo "  [OK] Release production ELFs (${#PROD_ELFS[@]} binaries in ${PROD_ELFS_DIR}): 0 fault-injection (.symtab + raw bytes) & 0 test-key markers"
+
+  # Positive falsifiability self-check: confirm scanner DOES catch `__HALOS_FAULT_INJECTION_ACTIVE__`
+  # in a `--features fault-injection` qualification ELF when present.
+  QUAL_SENTINEL_ELF="${HALOS_QUAL_SENTINEL_ELF:-$REPO_ROOT/target/system-bundle-qual/sentinel-core.elf}"
+  if [ -f "$QUAL_SENTINEL_ELF" ]; then
+    if ! "${SYM_CMD[@]}" "$QUAL_SENTINEL_ELF" | grep -Eq "__HALOS_FAULT_INJECTION_ACTIVE|mark_fault_injection_active"; then
+      echo "FAIL (--release self-check): scanner FAILED to detect fault-injection symbol in $QUAL_SENTINEL_ELF!" >&2
+      exit 1
+    fi
+    if ! elf_contains_bytes "$QUAL_SENTINEL_ELF" "__HALOS_FAULT_INJECTION_ACTIVE__"; then
+      echo "FAIL (--release self-check): scanner FAILED to detect raw __HALOS_FAULT_INJECTION_ACTIVE__ marker in $QUAL_SENTINEL_ELF!" >&2
+      exit 1
+    fi
+    echo "  [OK] Positive falsifiability self-check: scanner detected __HALOS_FAULT_INJECTION_ACTIVE__ (.symtab + raw bytes) in ${QUAL_SENTINEL_ELF}"
+  fi
+fi
 
 # 7. Print TCB LOC summary table
 echo ""

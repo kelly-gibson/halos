@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
-# Automated Milestone M4 2-Boot Real Disk Persistence & Ring-3 Driver Crash-Isolation Proof:
-#   Boot 1 (fresh 1 MiB zeroed disk.img):
-#     - Ring-3 virtio-blk (Epoch 1) initializes VirtIO 1.2 PCIe via CAP_MMIO + CAP_DMA
-#     - Ring-3 vfs-svc formats superblock, runs CoW Merkle transactions + torn tail,
-#       flushes WAL + Superblock via VIRTIO_BLK_T_FLUSH
-#     - Ring-3 virtio-blk (Epoch 1) crashes (#UD) -> kernel resets device, revokes MMIO/DMA ->
-#       Sentinel-Core restarts virtio-blk at Epoch 2 -> vfs-svc proves StaleEpoch on old cap,
-#       rebinds, and verifies full disk reload -> leaked_frames=0!
+# HALOS v0.6.0 Unified 2-Boot Real Disk Persistence, Driver Crash-Isolation,
+# CoreRecovery & Qualification Proof (`verify_m4_persistence.sh`):
+#
+#   Uses the ONE unified multi-service qualification bundle built by
+#   `scripts/build_system_bundle.sh --profile qual --release --fault-injection`
+#   (signed with 136-byte `HLOSSIG2 --qual` and non-blocklisted ephemeral key):
+#
+#   Boot 1 (fresh 1 MiB zeroed disk.img, `--features require-signed-boot`):
+#     - All 13 services boot concurrently on 4-core SMP via live `CoreController`
+#     - Unprivileged Ring-3 `apps/qual-runner` (`DomainId(15)`) drives Suites 0–5:
+#       native + Rune stackless/stackful + cross-ASLR rehydration, VFS format +
+#       CoW Merkle transactions + torn tail + `virtio-blk` `#UD` crash-isolation
+#       & `StaleEpoch` rebind, OTP Group 2/3 supervision + `policy_v2.unit`
+#       hot-swap + `CoreRecovery` (`Epoch 1 -> 2` with 0 lost worker faults),
+#       HTrace `v1 -> v2` hot-swap + scope confinement + revocation, and
+#       authorized `CapInvoke::SYSTEM_SHUTDOWN (0x30)` -> `leaked_frames=0`!
 #   Boot 2 (COLD QEMU REBOOT against the EXACT SAME disk.img):
-#     - Ring-3 vfs-svc reads Superblock + WAL blocks from real disk.img via virtio-blk,
-#       sweeps torn tail + discards uncommitted tx, recovers EXACT SAME 32-byte BLAKE3
-#       Merkle root as Boot 1, passes scrub() + verify_invariants(), checkpoints WAL ->
-#       leaked_frames=0!
+#     - Ring-3 `vfs-svc` replays WAL + sweeps torn tail + discards uncommitted tx,
+#       recovers the EXACT SAME 32-byte BLAKE3 Merkle root as Boot 1, passes
+#       `scrub()` + `verify_invariants()`, checkpoints WAL (`0x7150`), and runs
+#       all remaining suites + `CoreRecovery` -> `leaked_frames=0`!
+#   Audit:
+#     - Verifies Boot 1 vs Boot 2 exact 32-byte Merkle root equality, SMP AP
+#       dispatches > 0, `leaked_frames=0`, `core_recoveries=1`, and offline
+#       `halos-trace-replay --expect-milestone QUAL --expect-signed` on BOTH boots.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,17 +33,37 @@ if [ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]; then
   export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 fi
 
-BUNDLE="$REPO_ROOT/target/halos-m4-bundle.img"
+HOST_TRIPLE="${HALOS_HOST_TRIPLE:-$(rustc -vV | awk '/host:/ {print $2}')}"
+BUNDLE="${HALOS_QUAL_BUNDLE:-$REPO_ROOT/target/halos-system-bundle-qual.signed.img}"
+PUB_FILE="${HALOS_QUAL_PUB_FILE:-$REPO_ROOT/target/halos-system-bundle-qual.pub}"
+# Deterministic non-blocklisted ephemeral seed (never in `halos_sign::BLOCKLISTED_PUBKEYS`)
+SIGN_SEED="${HALOS_QUAL_SIGN_SEED:-a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0fedcba9876543210}"
 DISK_IMG="${HALOS_M4_DISK:-$REPO_ROOT/target/m4-disk.img}"
 SMP_CPUS="${HALOS_QEMU_SMP:-4}"
 NO_KVM="${HALOS_NO_KVM:-0}"
 
 if [ "${HALOS_SKIP_BUNDLE_BUILD:-0}" != "1" ]; then
-  "$REPO_ROOT/scripts/build_m4_bundle.sh"
-elif [ ! -f "$BUNDLE" ]; then
-  echo "FAIL: HALOS_SKIP_BUNDLE_BUILD=1 but missing $BUNDLE" >&2
+  "$REPO_ROOT/scripts/build_system_bundle.sh" \
+    --profile qual \
+    --release \
+    --fault-injection \
+    --sign-seed "$SIGN_SEED" \
+    --out-pub "$PUB_FILE" \
+    --out "$BUNDLE"
+elif [ ! -f "$BUNDLE" ] || [ ! -f "$PUB_FILE" ]; then
+  echo "FAIL: HALOS_SKIP_BUNDLE_BUILD=1 but missing $BUNDLE or $PUB_FILE" >&2
   exit 1
 fi
+
+BOOT_PUBKEY_HEX="$(tr -d '[:space:]' < "$PUB_FILE")"
+
+# Ensure release halos-trace-replay is built (--locked)
+cargo +nightly build \
+  --manifest-path "$REPO_ROOT/tools/halos-trace-replay/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  --release \
+  --locked >/dev/null
+TRACE_REPLAY="$REPO_ROOT/tools/halos-trace-replay/target/${HOST_TRIPLE}/release/halos-trace-replay"
 
 rm -f "$DISK_IMG"
 truncate -s 1M "$DISK_IMG"
@@ -45,23 +77,25 @@ if [ "$NO_KVM" = "1" ]; then
   MODE_LABEL="TCG"
 fi
 
-echo "=== M4 Boot 1 (${MODE_LABEL}, -smp ${SMP_CPUS}, fresh 1 MiB ${DISK_IMG}) ==="
+echo "=== Unified Qual Boot 1 (${MODE_LABEL}, -smp ${SMP_CPUS}, fresh 1 MiB ${DISK_IMG}, signed HLOSSIG2) ==="
+HALOS_BOOT_PUBKEY_HEX="$BOOT_PUBKEY_HEX" \
 HALOS_NO_KVM="$NO_KVM" \
 HALOS_QEMU_SMP="$SMP_CPUS" \
 HALOS_DISK="$DISK_IMG" \
 HALOS_INITRD="$BUNDLE" \
-  cargo +nightly kernel-run | tee "$LOG1"
+  cargo +nightly kernel-run --release --features require-signed-boot | tee "$LOG1"
 
 echo ""
-echo "=== M4 Boot 2 (${MODE_LABEL}, -smp ${SMP_CPUS}, COLD REBOOT on SAME ${DISK_IMG}) ==="
+echo "=== Unified Qual Boot 2 (${MODE_LABEL}, -smp ${SMP_CPUS}, COLD REBOOT on SAME ${DISK_IMG}) ==="
+HALOS_BOOT_PUBKEY_HEX="$BOOT_PUBKEY_HEX" \
 HALOS_NO_KVM="$NO_KVM" \
 HALOS_QEMU_SMP="$SMP_CPUS" \
 HALOS_DISK="$DISK_IMG" \
 HALOS_INITRD="$BUNDLE" \
-  cargo +nightly kernel-run | tee "$LOG2"
+  cargo +nightly kernel-run --release --features require-signed-boot | tee "$LOG2"
 
 echo ""
-echo "=== Auditing Boot 1 vs Boot 2 Persistence, Crash Isolation & Zero Frame Leaks ==="
+echo "=== Auditing Boot 1 vs Boot 2 Persistence, CoreRecovery, Crash Isolation & Zero Frame Leaks ==="
 python3 - "$LOG1" "$LOG2" "$SMP_CPUS" <<'PY'
 import pathlib, re, sys
 
@@ -82,19 +116,38 @@ def check_common(text, label):
         sys.exit(f"FAIL ({label}): expected SMP online={expected_smp}/{expected_smp}")
     if "PCIe VirtIO-Blk OK" not in text:
         sys.exit(f"FAIL ({label}): missing PCIe VirtIO-Blk discovery log")
-    if "MILESTONE M4 ALL 3 EXIT GATES PASSED" not in text:
-        sys.exit(f"FAIL ({label}): missing MILESTONE M4 ALL 3 EXIT GATES PASSED")
-    if "leaked_frames=0" not in text:
-        sys.exit(f"FAIL ({label}): leaked_frames != 0")
-    m_disp = re.search(r"cpu_dispatches=\[(\d+),(\d+),(\d+),(\d+)\],\s*online_cpus=(\d+)", text)
-    if not m_disp:
-        sys.exit(f"FAIL ({label}): missing cpu_dispatches=[...] summary")
-    counts = [int(m_disp.group(i)) for i in range(1, 5)]
-    if expected_smp >= 2 and sum(counts[1:]) == 0:
+    if "HLOSSIG2 Ed25519 pubkey=" not in text or "qual=true)" not in text:
+        sys.exit(f"FAIL ({label}): missing HLOSSIG2 qual=true BootModuleRegistry banner")
+    if "event=0x60ff " not in text:
+        sys.exit(f"FAIL ({label}): missing qual-runner ALL_PASSED trace (0x60ff)")
+    m_shut = re.search(
+        r"\[SHUTDOWN\] BSP exiting after authorized SystemShutdown "
+        r"\(pid=(\d+), exit_code=(\d+), teardown_ok=(true|false), slices=(\d+), "
+        r"preempts=(\d+), faults=(\d+), core_recoveries=(\d+), online_cpus=(\d+), "
+        r"cpu_dispatches=\[(\d+),(\d+),(\d+),(\d+)\], leaked_frames=(\d+)\)",
+        text,
+    )
+    if not m_shut:
+        sys.exit(f"FAIL ({label}): missing [SHUTDOWN] summary line")
+    exit_code = int(m_shut.group(2))
+    teardown_ok = m_shut.group(3) == "true"
+    core_recoveries = int(m_shut.group(7))
+    online_cpus = int(m_shut.group(8))
+    counts = [int(m_shut.group(i)) for i in range(9, 13)]
+    leaked_frames = int(m_shut.group(13))
+    if exit_code != 0 or not teardown_ok or leaked_frames != 0:
+        sys.exit(
+            f"FAIL ({label}): bad shutdown stats "
+            f"(exit_code={exit_code}, teardown_ok={teardown_ok}, leaked_frames={leaked_frames})"
+        )
+    if core_recoveries < 1:
+        sys.exit(f"FAIL ({label}): expected core_recoveries >= 1, got {core_recoveries}")
+    if expected_smp >= 2 and (online_cpus < 2 or sum(counts[1:]) == 0):
         sys.exit(f"FAIL ({label}): 0 AP dispatches in {expected_smp}-core boot (cpu_dispatches={counts})")
+    return counts, core_recoveries
 
-check_common(log1, "Boot 1")
-check_common(log2, "Boot 2")
+c1, r1 = check_common(log1, "Boot 1")
+c2, r2 = check_common(log2, "Boot 2")
 
 if "event=0x6011 " not in log1:
     sys.exit("FAIL (Boot 1): missing TRACE_M4_BOOT1_FORMATTED (0x6011)")
@@ -111,8 +164,15 @@ root2, _ = extract_merkle(log2, "Boot 2")
 if root1 != root2:
     sys.exit(f"FAIL: Boot 1 Merkle root ({root1}) != Boot 2 Merkle root ({root2})")
 
-print(f"  [PASS] Boot 1 + Boot 2 SMP={expected_smp}/{expected_smp}, leaked_frames=0")
+print(f"  [PASS] Boot 1 + Boot 2 SMP={expected_smp}/{expected_smp}, leaked_frames=0, core_recoveries=({r1}, {r2})")
+print(f"  [PASS] Boot 1 dispatches={c1}, Boot 2 dispatches={c2}")
 print(f"  [PASS] Boot 1 Ring-3 virtio-blk #UD crash isolated & restarted Epoch 1 -> 2 (StaleEpoch proved)")
 print(f"  [PASS] Boot 2 cold-reboot WAL replay + torn-tail sweep exact 32-byte BLAKE3 Merkle root:")
 print(f"         {root1}")
 PY
+
+echo ""
+echo "=== Offline Deterministic Trace-Replay Audit (Boot 1 & Boot 2, --expect-milestone QUAL --expect-signed) ==="
+"$TRACE_REPLAY" --log "$LOG1" --expect-milestone QUAL --expect-signed --format text
+echo ""
+"$TRACE_REPLAY" --log "$LOG2" --expect-milestone QUAL --expect-signed --format text

@@ -147,6 +147,7 @@ const _: () = {
     assert!(AT_HALOS_HEAP_LEN == 0x5801);
     assert!(AT_HALOS_HANDLE_COUNT == 0x5802);
     assert!(AT_HALOS_HANDLE_BASE == 0x5810);
+    assert!(MAX_START_HANDLES <= 64);
 };
 
 const MAX_ARGC_SCAN: usize = 1024;
@@ -247,7 +248,7 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
     let mut heap_len: Option<u64> = None;
     let mut declared_handle_count: Option<usize> = None;
     let mut handles = [StartHandle::EMPTY; MAX_START_HANDLES];
-    let mut seen_mask = 0u32;
+    let mut seen_mask = 0u64;
     let mut found_null = false;
 
     for _ in 0..MAX_AUXV_PAIRS {
@@ -279,7 +280,7 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
                 let idx = (t - AT_HALOS_HANDLE_BASE) as usize;
                 let decoded = decode_auxv_handle(val)?;
                 handles[idx] = decoded;
-                seen_mask |= 1u32 << idx;
+                seen_mask |= 1u64 << idx;
             }
             _ => {}
         }
@@ -295,7 +296,7 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
 
     let handle_count = declared_handle_count.unwrap_or(0);
     for i in 0..handle_count {
-        if (seen_mask & (1u32 << i)) == 0 {
+        if (seen_mask & (1u64 << i)) == 0 {
             return None;
         }
     }

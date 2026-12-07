@@ -66,7 +66,7 @@ fn transparent_nonzero_newtypes_and_niche_layouts() {
 fn repr_c_handoff_and_wire_struct_sizes_match_specs() {
     assert_eq!(size_of::<HandleKind>(), 4);
     assert_eq!(size_of::<StartHandle>(), 8);
-    assert_eq!(size_of::<StartRecord>(), 160);
+    assert_eq!(size_of::<StartRecord>(), 288);
     assert_eq!(size_of::<RecvFlags>(), 4);
     assert_eq!(size_of::<RecvMeta>(), RECV_META_WIRE_SIZE);
     assert_eq!(RECV_META_WIRE_SIZE, 40);
@@ -89,8 +89,9 @@ fn repr_c_handoff_and_wire_struct_sizes_match_specs() {
 fn normative_constants_and_unified_hex_selectors_match_qa000() {
     assert_eq!(FRAME_SIZE, 4096);
     assert_eq!(MAX_REGIONS, 32);
-    assert_eq!(MAX_START_HANDLES, 16);
+    assert_eq!(MAX_START_HANDLES, 32);
     assert_eq!(MAX_CSPACE_SLOTS, 64);
+    assert_eq!(halos_abi::ROOT_CORE_DOMAIN_EPOCH.get(), 2);
     assert_eq!(START_RECORD_MAGIC, 0x4841_4C53);
     assert_eq!(START_RECORD_VERSION, 2);
     assert_eq!(USER_SPACE_VA_LIMIT, 0x0000_7F80_0000_0000);

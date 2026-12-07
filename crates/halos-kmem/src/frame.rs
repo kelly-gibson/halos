@@ -805,6 +805,50 @@ impl FrameAllocator {
         );
     }
 
+    /// Linearly seal a standalone, directly-freeable [`OwnedPhysFrame`] into the
+    /// permanently absorbing [`FrameState::KernelStatic`] state (`QA-023`).
+    ///
+    /// Consumes `frame` so it can never be passed to [`Self::free_frame`]
+    /// afterward, preserving `KernelStatic` as strictly irreversible while
+    /// enabling atomic stage-then-seal multi-frame kernel allocations (e.g.,
+    /// `TopologyStateRegion`).
+    pub fn seal_kernel_static(&self, frame: OwnedPhysFrame, expected: FrameState) -> PhysFrameId {
+        let OwnedPhysFrame(raw) = frame;
+        let idx = usize::try_from(raw).expect("halos-kmem: frame id exceeds usize");
+        assert!(
+            idx < self.frame_count,
+            "halos-kmem: seal_kernel_static out of bounds ({idx} >= {})",
+            self.frame_count
+        );
+        assert!(
+            expected.is_directly_freeable(),
+            "halos-kmem: illegal seal_kernel_static source state {expected:?}"
+        );
+        let mask = 1u64 << (idx % 64);
+        assert!(
+            (self.bitmap[idx / 64].load(Ordering::Relaxed) & mask) != 0,
+            "halos-kmem: seal_kernel_static on unallocated frame {idx}"
+        );
+        let meta = &self.meta[idx];
+        assert_eq!(
+            meta.next_frame.load(Ordering::Relaxed),
+            FRAME_LIST_END,
+            "halos-kmem: seal_kernel_static requires standalone unlinked frame {idx}"
+        );
+        let res = meta.state.compare_exchange(
+            expected as u8,
+            FrameState::KernelStatic as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        assert!(
+            res.is_ok(),
+            "halos-kmem: seal_kernel_static state mismatch on frame {idx} (expected {expected:?}, found {:?})",
+            res.err()
+        );
+        PhysFrameId(raw)
+    }
+
     /// Transition every frame in an [`OwnedFrameChain`] from `from` to `to`,
     /// updating `chain.state` and returning the number of transitioned frames.
     pub fn transition_frame_chain_state(
@@ -1118,6 +1162,39 @@ mod tests {
         let f = alloc.alloc_frame_from(0, FrameState::UserRam).unwrap();
         let id = f.id();
         alloc.transition_frame_state(id, FrameState::UserRam, FrameState::KernelStatic);
+    }
+
+    #[test]
+    fn seal_kernel_static_promotes_directly_freeable_frame_irreversibly() {
+        static BACKING: StaticBacking<64, 1, 1> = StaticBacking::new();
+        let alloc = BACKING.init();
+        let f = alloc.alloc_frame_from(0, FrameState::UserRam).unwrap();
+        let expected_id = f.id();
+        let sealed = alloc.seal_kernel_static(f, FrameState::UserRam);
+        assert_eq!(sealed, expected_id);
+        assert_eq!(
+            alloc.frame_meta(sealed).unwrap().state.load(Ordering::Acquire),
+            FrameState::KernelStatic as u8
+        );
+        assert_eq!(alloc.free_frame_count(), 63);
+    }
+
+    #[test]
+    #[should_panic(expected = "illegal seal_kernel_static source state")]
+    fn seal_kernel_static_rejects_non_directly_freeable_source() {
+        static BACKING: StaticBacking<64, 1, 1> = StaticBacking::new();
+        let alloc = BACKING.init();
+        let f = alloc.alloc_frame_from(0, FrameState::DmaPinned).unwrap();
+        let _ = alloc.seal_kernel_static(f, FrameState::DmaPinned);
+    }
+
+    #[test]
+    #[should_panic(expected = "seal_kernel_static state mismatch")]
+    fn seal_kernel_static_rejects_wrong_expected_state() {
+        static BACKING: StaticBacking<64, 1, 1> = StaticBacking::new();
+        let alloc = BACKING.init();
+        let f = alloc.alloc_frame_from(0, FrameState::UserRam).unwrap();
+        let _ = alloc.seal_kernel_static(f, FrameState::PageTable);
     }
 
     #[test]

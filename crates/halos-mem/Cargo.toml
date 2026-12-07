@@ -8,3 +8,4 @@ description = "Zero-dependency #![no_std] #![forbid(unsafe_code)] kernel memory 
 halos-abi = { path = "../halos-abi", features = ["privileged"] }
 halos-kmem = { path = "../halos-kmem" }
 halos-cap = { path = "../halos-cap" }
+halos-hash = { path = "../halos-hash" }

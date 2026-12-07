@@ -1,32 +1,42 @@
-//! Minimal Ring-0 kernel `Init` launching the true multi-core SMP Ring-3 OS
-//! (`SENTINEL-SPEC-v0_6_0.md §3, §5.2, §6.3`, `ARCH-QA-LOG QA-017`).
+//! Minimal Ring-0 kernel `Init` launching the permanent multi-core SMP Ring-3 OS
+//! (`SENTINEL-SPEC-v0_6_0.md §4.3`, `BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §1.3, §4.1`,
+//! `ARCH-QA-LOG QA-022, QA-024`).
 //!
-//! Launches Ring-3 `sentinel-core` from its BLAKE3-verified PVH `HALOS_BUNDLE`
-//! image and pre-baked `sentinel-core.manifest` (**ZERO in-kernel ELF parsing**),
-//! creates root `CORE_DOMAIN` (`DomainPolicy::SENTINEL_CORE_ROOT`) in the live
-//! Ring-0 `DomainTable`, installs Core's initial `SupervisorCore` + `Endpoint`
-//! slots atomically via `SlotMutation`, pins a `'static` `MeasuredCoreImage`
-//! BLAKE3 digest for live Core recovery, and enters the symmetric multi-core
-//! SMP scheduler across BSP and ALL online APs (`0..online_cpus`) with zero
-//! leaked physical frames.
+//! Launches Ring-3 `sentinel-core` (`SlotRole::SupervisorCore`, `ProcessId(1)`)
+//! from its BLAKE3-verified PVH `HALOS_BUNDLE` v2 image and pre-baked
+//! `sentinel-core.manifest` (**ZERO in-kernel ELF parsing, ZERO filename sniffing**):
+//! - Allocates the single boot-lifetime 33-frame `KernelStatic` `TopologyStateFrames`,
+//! - Creates root `CORE_DOMAIN` (`allow_shutdown = mods.is_qualification_image()`),
+//! - Maps `TopologyStateRegion` at `TOPOLOGY_REGION_VA` (`0x0000_7000_0000_0000`)
+//!   during staging (**0 IPIs!**),
+//! - Installs `CapSlot(1) = SupervisorCore`, `CapSlot(2) = CORE_ENTRY_EP`, and
+//!   `CapSlot(3) = ImageRead("system.topology")` symmetrically across cold boot and
+//!   BLAKE3-measured `CoreRecovery`,
+//! - Enters the permanent multi-core SMP scheduler loop across BSP and all APs
+//!   (`0..online_cpus`). Never self-terminates or writes QEMU port `0xf4`
+//!   autonomously; exits solely upon an authorized `CapInvoke::SYSTEM_SHUTDOWN (0x30)`
+//!   in qualification builds (`ARCH_FLAG_QUALIFICATION_IMAGE` + `allow_shutdown`).
 
 use halos_abi::privileged::{ManifestBuf, ProgramAbi};
 use halos_abi::{
-    CapClass, CapGrantSpec, CapSlot, DomainId, DomainPolicy, EndpointId, EpRights, Epoch,
-    ProcessId, ResourceBudget, SlotMutation, SlotOp, USER_SPACE_VA_LIMIT,
+    DomainId, DomainPolicy, EndpointId, Epoch, ModuleId, ProcessId, ResourceBudget,
+    SENTINEL_CORE_ELF_ENTRY_NAME, SENTINEL_CORE_MANIFEST_ENTRY_NAME, USER_SPACE_VA_LIMIT,
 };
-use halos_ipc::{CreateProcessShellSpec, Priority};
+use halos_cap::DomainHandle;
+use halos_ipc::{CreateProcessShellSpec, Priority, SlotRole};
 use halos_kmem::{FrameAllocator, OnceInit};
-use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE};
+use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, TopologyStateFrames};
 
 use crate::arch::paging::X86PageMapper;
-use crate::arch::{self, percpu, smp, syscall};
-use crate::boot::modules::boot_modules;
+use crate::arch::{self, percpu, smp};
+use crate::boot::modules::{BootModuleRegistry, boot_modules};
 use crate::kernel::KernelCoordinator;
-use crate::kernel::core_recovery::MeasuredCoreImage;
-use crate::kernel::pcb::ResolvedGrantTable;
+use crate::kernel::core_recovery::{
+    MeasuredCoreImage, MeasuredCoreSpec, build_core_initial_mutations,
+};
+use crate::kernel::pcb::{ResolvedGrantTable, init_topology_state_frames};
 use crate::kernel::scheduler::{
-    self, KERNEL_STATE, SmpRunConfig, SmpRunStats, enqueue_runnable_under_lock,
+    self, KERNEL_STATE, SmpRunConfig, enqueue_runnable_under_lock,
 };
 use crate::serial_println;
 
@@ -43,30 +53,10 @@ const CORE_ENTRY_EP: EndpointId = match EndpointId::new(1) {
     None => unreachable!(),
 };
 
-/// Ring-3 `OpSelector::Trace` event emitted by recovered `sentinel-core` once all
-/// 4 Milestone M2 Exit Gates pass.
-pub const CORE_M2_ALL_GATES_PASSED: u32 = 0x10FF;
-
-/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
-/// 6 Milestone M3 Exit Gates pass.
-pub const CORE_M3_ALL_GATES_PASSED: u32 = 0x50FF;
-
-/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
-/// 3 Milestone M4 Exit Gates pass (VirtIO-Blk + Persistent VFS + Driver Crash Recovery).
-pub const CORE_M4_ALL_GATES_PASSED: u32 = 0x60FF;
-
-/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
-/// 3 Milestone M5 Exit Gates pass (Cross-ASLR Producer-Agnostic Rehydration + VFS Checkpoint).
-pub const CORE_M5_ALL_GATES_PASSED: u32 = 0x70FF;
-
-/// Ring-3 `OpSelector::Trace` event emitted by `sentinel-core` once all
-/// 4 Milestone M7 Exit Gates pass (HTrace Observability, Rune Hot-Swap, Scope Confinement & Revocation).
-pub const CORE_M7_ALL_GATES_PASSED: u32 = 0x80FF;
-
 const CORE_BUDGET: ResourceBudget = ResourceBudget {
     arena_bytes: 64 * 1024,
     stack_bytes: 64 * 1024,
-    max_regions: 16,
+    max_regions: 24,
     poll_quota_tsc: 0,
 };
 
@@ -78,71 +68,65 @@ const LIVE_TIMER_QUANTUM: u32 = 5_000_000;
 /// so `MeasuredCoreImage<'static>` can verify Core recovery on ANY online CPU.
 static PINNED_CORE_MANIFEST: OnceInit<ManifestBuf> = OnceInit::new();
 
+struct InitialCoreLaunch<'a> {
+    mods: &'a BootModuleRegistry,
+    core_domain_handle: DomainHandle,
+    core_manifest: &'a ManifestBuf,
+    core_elf_bytes: &'a [u8],
+    system_topology_mod: ModuleId,
+    topo_frames: &'a TopologyStateFrames,
+}
+
 #[inline(never)]
 fn launch_initial_core(
     coord: &mut KernelCoordinator,
     hw: (&mut X86PageMapper, &FrameAllocator),
-    mods: &crate::boot::modules::BootModuleRegistry,
-    core_domain_handle: halos_cap::DomainHandle,
-    core_manifest: &ManifestBuf,
-    core_elf_bytes: &[u8],
+    launch: &InitialCoreLaunch<'_>,
 ) -> Result<u64, &'static str> {
     let (mapper, phys_alloc) = hw;
     let _ = coord
-        .create_endpoint(CORE_ENTRY_EP, core_domain_handle, Epoch::INITIAL)
+        .create_endpoint(CORE_ENTRY_EP, launch.core_domain_handle, Epoch::INITIAL)
         .map_err(|_| "failed to create Core entry endpoint")?;
 
     coord
-        .create_process_shell(
+        .create_process_shell_with_role(
             CreateProcessShellSpec {
                 pid: CORE_PID,
                 epoch: Epoch::INITIAL,
-                domain: core_domain_handle,
+                domain: launch.core_domain_handle,
                 priority: Priority::DEFAULT,
                 caller: None,
                 initial_mutations: &[],
             },
+            SlotRole::SupervisorCore,
             |_, _| Err(halos_cap::CapError::InvalidGrantSpec),
             mapper,
             phys_alloc,
         )
-        .map_err(|_| "failed to reserve Core process shell")?;
+        .map_err(|_| "failed to reserve SupervisorCore process shell")?;
 
-    let core_mutations = [
-        SlotMutation {
-            target_slot: CapSlot(1),
-            op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
-                target_domain: CORE_DOMAIN,
-                rights: CapClass::SENTINEL_CORE,
-            }),
-        },
-        SlotMutation {
-            target_slot: CapSlot(2),
-            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
-                endpoint: CORE_ENTRY_EP,
-                rights: EpRights::SendRecv,
-            }),
-        },
-    ];
+    let (mutations_buf, mut_count) =
+        build_core_initial_mutations(CORE_DOMAIN, CORE_ENTRY_EP, Some(launch.system_topology_mod));
+    let core_mutations = &mutations_buf[..mut_count];
     let resolved_core = ResolvedGrantTable::prepare(
         coord.runtime(),
-        Some(mods),
-        core_domain_handle,
-        core_domain_handle,
+        Some(launch.mods),
+        launch.core_domain_handle,
+        launch.core_domain_handle,
         None,
-        &core_mutations,
+        core_mutations,
     )
     .map_err(|_| "failed to resolve Core initial grants")?;
 
     let core_req = ConstructRequest {
         pid: CORE_PID,
         epoch: Epoch::INITIAL,
-        target_domain: core_domain_handle,
-        grant_domain: core_domain_handle,
-        manifest: core_manifest,
+        target_domain: launch.core_domain_handle,
+        grant_domain: launch.core_domain_handle,
+        manifest: launch.core_manifest,
         budget: CORE_BUDGET,
-        image_bytes: core_elf_bytes,
-        install_mutations: &core_mutations,
+        image_bytes: launch.core_elf_bytes,
+        install_mutations: core_mutations,
         allow_systemv_amd64: false,
         synth_va_base: DEFAULT_SYNTH_VA_BASE,
         synth_va_limit: USER_SPACE_VA_LIMIT,
@@ -150,9 +134,9 @@ fn launch_initial_core(
         rehydrated_from_epoch: None,
     };
     coord
-        .construct_process(
+        .construct_supervisor_process(
             &core_req,
-            None,
+            Some(launch.topo_frames),
             (mapper, phys_alloc),
             |spec, rec| resolved_core.resolve(spec, rec),
         )
@@ -170,23 +154,34 @@ fn launch_initial_core(
         .pml4_phys())
 }
 
-/// Boot the full HALOS v0.6.0 Ring-3 multi-process system across ALL online CPUs
-/// from the verified `HALOS_BUNDLE` PVH initrd (**ZERO in-kernel ELF parsing**).
+/// Boot the full HALOS v0.6.0 Ring-3 permanent multi-core SMP daemon system
+/// across ALL online CPUs from the verified `HALOS_BUNDLE` v2 PVH initrd
+/// (**ZERO in-kernel ELF parsing, ZERO filename sniffing**).
+///
+/// Production images run indefinitely across all online SMP cores. Returns `Err`
+/// only on pre-launch boot failures; exits QEMU cleanly on BSP strictly when an
+/// authorized qualification actor invokes `CapInvoke::SYSTEM_SHUTDOWN (0x30)`.
+#[cfg_attr(test, allow(dead_code))]
 pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'static str> {
     let mods = boot_modules().ok_or("BootModuleRegistry not initialized")?;
     let core_elf = mods
-        .find_by_name("sentinel-core.elf")
-        .ok_or("missing sentinel-core.elf in HALOS_BUNDLE")?;
+        .find_by_name(SENTINEL_CORE_ELF_ENTRY_NAME)
+        .ok_or("missing sentinel-core.elf in HALOS_BUNDLE v2")?;
     let core_manifest_mod = mods
-        .find_by_name("sentinel-core.manifest")
-        .ok_or("missing sentinel-core.manifest in HALOS_BUNDLE")?;
+        .find_by_name(SENTINEL_CORE_MANIFEST_ENTRY_NAME)
+        .ok_or("missing sentinel-core.manifest in HALOS_BUNDLE v2")?;
+    let system_topology_mod = mods
+        .system_topology()
+        .ok_or("missing system.topology in HALOS_BUNDLE v2")?
+        .module_id;
 
     serial_println!(
-        "[INIT] Booting Ring-3 multi-core SMP system (online_cpus={}, zero in-kernel ELF parsing; core={} B, manifest={} B, total_modules={})",
+        "[INIT] Booting Ring-3 multi-core SMP system (online_cpus={}, zero in-kernel ELF parsing; core={} B, manifest={} B, total_modules={}, qual={})",
         smp::online_cpu_count(),
         core_elf.bytes.len(),
         core_manifest_mod.bytes.len(),
         mods.len(),
+        mods.is_qualification_image(),
     );
 
     let mut decoded_manifest =
@@ -199,7 +194,13 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
 
     let pinned_manifest: &'static ManifestBuf = PINNED_CORE_MANIFEST.init(|| decoded_manifest);
 
-    let free_before = phys_alloc.free_frame_count();
+    // Allocate the single permanent 33-frame KernelStatic TopologyStateRegion once at boot (`QA-023`, `QA-024 §4`).
+    let topo_frames = init_topology_state_frames(phys_alloc, Epoch::INITIAL)
+        .map_err(|_| "failed to allocate 33-frame KernelStatic TopologyStateRegion")?;
+    // Sample baseline free frames strictly AFTER boot-sealed KernelStatic TopologyStateFrames
+    // and BEFORE launching Ring-3 processes (`QA-025 §5`).
+    let free_before_launch = phys_alloc.free_frame_count();
+
     percpu::reset_counters();
     percpu::clear_all_run_queues();
 
@@ -208,40 +209,40 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         st.modules = Some(mods);
         st.reset_run_metadata();
         st.trace_logging = true;
-        st.watch_completion_traces_for(
-            CORE_PID,
-            &[
-                CORE_M2_ALL_GATES_PASSED,
-                CORE_M3_ALL_GATES_PASSED,
-                CORE_M4_ALL_GATES_PASSED,
-                CORE_M5_ALL_GATES_PASSED,
-                CORE_M7_ALL_GATES_PASSED,
-            ],
-        );
 
+        // QA-024 §2 Layer 1: Production boots (`!is_qualification_image()`) strip
+        // `allow_shutdown` at root DomainId(1) so no child domain can ever derive it.
+        let mut root_policy = DomainPolicy::SENTINEL_CORE_ROOT;
+        root_policy.allow_shutdown = mods.is_qualification_image();
         let core_domain_handle = st
             .coord
-            .create_root_domain(CORE_DOMAIN, DomainPolicy::SENTINEL_CORE_ROOT)
+            .create_root_domain(CORE_DOMAIN, root_policy)
             .map_err(|_| "failed to create root CORE_DOMAIN")?;
 
-        st.core_recovery_image = Some(MeasuredCoreImage::measure(
-            core_elf.bytes,
-            pinned_manifest,
-            CORE_BUDGET,
-            CORE_PID,
-            CORE_DOMAIN,
+        st.core_recovery_image = Some(MeasuredCoreImage::measure(MeasuredCoreSpec {
+            image_bytes: core_elf.bytes,
+            manifest: pinned_manifest,
+            budget: CORE_BUDGET,
+            core_pid: CORE_PID,
+            core_domain: CORE_DOMAIN,
             core_domain_handle,
-            CORE_ENTRY_EP,
-        ));
+            core_entry_ep: CORE_ENTRY_EP,
+            system_topology_mod: Some(system_topology_mod),
+            modules: Some(mods),
+        }));
 
         let mut mapper = X86PageMapper::new(phys_alloc, arch::core_id());
         let cr3 = launch_initial_core(
             &mut st.coord,
             (&mut mapper, phys_alloc),
-            mods,
-            core_domain_handle,
-            pinned_manifest,
-            core_elf.bytes,
+            &InitialCoreLaunch {
+                mods,
+                core_domain_handle,
+                core_manifest: pinned_manifest,
+                core_elf_bytes: core_elf.bytes,
+                system_topology_mod,
+                topo_frames,
+            },
         )?;
         let _ = enqueue_runnable_under_lock(
             &mut st,
@@ -253,11 +254,14 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
     };
 
     serial_println!(
-        "[INIT] Ring-3 sentinel-core launched (pid=1, epoch=1, CR3={:#x}, entry={:#x})",
+        "[INIT] Ring-3 sentinel-core launched (pid=1, epoch=1, role=SupervisorCore, CR3={:#x}, entry={:#x}, topo_mod={})",
         core_cr3,
         pinned_manifest.entry_point,
+        system_topology_mod.get(),
     );
 
+    // Permanent SMP daemon scheduler: runs indefinitely in production mode (`stop_on_fault=false`,
+    // `max_preempt_ticks=0`, `stop_when_idle=false`), returning ONLY on authorized `SYSTEM_SHUTDOWN`.
     let stats = scheduler::run_smp_scheduler(SmpRunConfig {
         timer_quantum: LIVE_TIMER_QUANTUM,
         stop_on_fault: false,
@@ -267,66 +271,43 @@ pub fn run_init_system(phys_alloc: &'static FrameAllocator) -> Result<(), &'stat
         single_core_only: false,
     });
 
-    if !stats.completion_observed {
-        return Err("SMP scheduler exited before completion trace");
-    }
-
-    {
-        let st = KERNEL_STATE.lock();
-        st.verify_invariants_smp()
-            .map_err(|_| "KERNEL_STATE SMP invariant check failed at completion")?;
-    }
-
-    let live_at_completion = scheduler::teardown_all_live_state(phys_alloc)?;
-    let free_after = phys_alloc.free_frame_count();
-    if free_after != free_before {
+    if let Some((shutdown_pid, exit_code)) = stats.shutdown_requested {
+        let teardown_ok = scheduler::teardown_all_live_state(phys_alloc).is_ok();
+        scheduler::drain_remaining_for_shutdown(phys_alloc);
+        let free_after_teardown = phys_alloc.free_frame_count();
+        let leaked_frames = free_before_launch.saturating_sub(free_after_teardown);
+        let online_cpus = smp::online_cpu_count();
+        let d = stats.per_cpu_dispatches;
         serial_println!(
-            "[INIT] ERROR: physical frame leak detected (before={}, after={}, delta={})",
-            free_before,
-            free_after,
-            free_before as isize - free_after as isize,
+            "[SHUTDOWN] BSP exiting after authorized SystemShutdown (pid={}, exit_code={}, teardown_ok={}, slices={}, preempts={}, faults={}, core_recoveries={}, online_cpus={}, cpu_dispatches=[{},{},{},{}], leaked_frames={})",
+            shutdown_pid.get(),
+            exit_code,
+            teardown_ok,
+            stats.slices,
+            stats.preemptions,
+            stats.faults_handled,
+            stats.core_recoveries,
+            online_cpus,
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            leaked_frames,
         );
-        return Err("physical frame leak after teardown");
+        let passed = exit_code == 0 && teardown_ok && leaked_frames == 0;
+        crate::exit_qemu(if passed {
+            crate::QemuExitCode::Success
+        } else {
+            crate::QemuExitCode::Failed
+        });
+        x86_64::instructions::interrupts::disable();
+        loop {
+            x86_64::instructions::hlt();
+        }
     }
 
-    let (milestone, gates) = if mods.find_by_name("trace-svc.elf").is_some() {
-        ("M7", 4)
-    } else if mods.find_by_name("virtio-blk.elf").is_some()
-        && mods.find_by_name("rune-stackless.elf").is_some()
-    {
-        ("M5", 3)
-    } else if mods.find_by_name("virtio-blk.elf").is_some() {
-        ("M4", 3)
-    } else if mods.find_by_name("sentinel-logic.elf").is_some() {
-        ("M3", 6)
-    } else {
-        ("M2", 4)
-    };
-    log_milestone_passed(milestone, gates, &stats, live_at_completion);
-    Ok(())
-}
-
-fn log_milestone_passed(
-    milestone: &str,
-    gates: usize,
-    stats: &SmpRunStats,
-    live_at_completion: usize,
-) {
-    let online = smp::online_cpu_count().min(4);
-    serial_println!(
-        "[INIT] === MILESTONE {} ALL {} EXIT GATES PASSED === (slices={}, preempts={}, faults={}, core_recoveries={}, live_procs_reaped={}, leaked_frames=0, syscalls={}, cpu_dispatches=[{},{},{},{}], online_cpus={})",
-        milestone,
-        gates,
-        stats.slices,
-        stats.preemptions,
-        stats.faults_handled,
-        stats.core_recoveries,
-        live_at_completion,
-        syscall::syscall_count(),
-        stats.per_cpu_dispatches[0],
-        if online > 1 { stats.per_cpu_dispatches[1] } else { 0 },
-        if online > 2 { stats.per_cpu_dispatches[2] } else { 0 },
-        if online > 3 { stats.per_cpu_dispatches[3] } else { 0 },
-        smp::online_cpu_count(),
-    );
+    // Defensive permanent idle (never autonomously signal QEMU success).
+    loop {
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
 }

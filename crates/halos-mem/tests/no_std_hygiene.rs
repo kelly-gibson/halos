@@ -89,7 +89,7 @@ fn no_std_layout_and_constants_hygiene() {
     assert_eq!(CORE_POLL_STACK_TOP_VA, 0x0000_7F80_0000_5000);
     assert_eq!(CORE_POLL_STACK_PAGES, 4);
     assert_eq!(START_RECORD_BYTES, size_of::<StartRecord>());
-    assert_eq!(START_RECORD_BYTES, 160);
+    assert_eq!(START_RECORD_BYTES, 288);
     assert_eq!(START_RECORD_VERSION, 2);
     assert_eq!(align_of::<StartRecord>(), 8);
     assert_eq!(CAPTURED_FRAME_HEADER_SIZE, 56);
@@ -161,7 +161,7 @@ fn start_record_v2_frame_header_and_auxv_handle_roundtrip() {
         assert_eq!(decode_auxv_handle(raw), Some(h));
     }
     assert_eq!(decode_auxv_handle(19u64 | (99u64 << 32)), None);
-    assert_eq!(MAX_START_HANDLES, 16);
+    assert_eq!(MAX_START_HANDLES, 32);
 }
 
 #[test]

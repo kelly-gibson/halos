@@ -136,7 +136,7 @@ mod tests {
         let src = repo_file("policy/default_policy.rn");
         let compiled = compile_source(&src).expect("default_policy.rn must compile");
         assert_eq!(compiled.kind, UnitKind::Policy);
-        assert_eq!(compiled.global_slots, 6);
+        assert_eq!(compiled.global_slots, 8);
         assert_eq!(compiled.cspace_slot_count, 0);
 
         let mut engine = PolicyEngine::<16384>::new();

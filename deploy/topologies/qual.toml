@@ -1,0 +1,593 @@
+# HALOS v0.6.0 Qualification Gate Topology Manifest
+# Normative contract: BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §1.2 & §4.1, ARCH-QA-LOG QA-021 §3a & QA-022 §4
+#
+# Extends the canonical multi-service OS topology with:
+# - OTP `GroupId(2)` (`one_for_all`) and `GroupId(3)` (`rest_for_one`) supervision worker peers.
+# - `"policy_v2.unit"` on `sentinel-logic` `CapSlot(4)` for live hot-swap qualification.
+# - Unprivileged Ring-3 `qual-runner` actor in dedicated `DomainId(15)` (`allow_shutdown = true`,
+#   holding `CapSlot(2) = SystemShutdown`, authorized ONLY when `HLOSSIG2` carries
+#   `ARCH_FLAG_QUALIFICATION_IMAGE`) bridged to service/workload IPC endpoints.
+
+[topology]
+supervision_policy_unit = "default_policy.unit"
+
+# ── Failure & Capability-Ceiling Domains (domains[0] MUST be root DomainId(1)) ──
+
+[[domains]]
+id = 1
+name = "sentinel-core"
+preset = "SENTINEL_CORE_ROOT"
+allow_shutdown = true
+
+[[domains]]
+id = 2
+name = "berth"
+parent = 1
+preset = "BERTH_ZERO_PRIVILEGE"
+
+[[domains]]
+id = 4
+name = "sentinel-logic"
+parent = 1
+preset = "LOGIC_SANDBOX"
+
+[[domains]]
+id = 10
+name = "virtio-blk"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = true
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 12
+name = "trace-svc"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = ["READ_RING", "CONFIGURE"]
+max_trace_scope = "System"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 11
+name = "vfs-svc"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = true
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 3
+name = "echo-stackless"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = ["READ_RING"]
+max_trace_scope = "OwnDomain"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 5
+name = "group2-domain"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 6
+name = "group3-domain"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 8
+name = "rune-stackless"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 9
+name = "rune-stackful"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 15
+name = "qual-runner"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = true
+max_processes = 1
+max_memory_frames = 1024
+
+# ── Capability-Scoped IPC Endpoints ──
+
+[[endpoints]]
+id = 20
+owner_domain = 2
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 21
+owner_domain = 1
+peer_domain = 2
+bulk_quota = 4
+
+[[endpoints]]
+id = 40
+owner_domain = 4
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 41
+owner_domain = 1
+peer_domain = 4
+bulk_quota = 4
+
+[[endpoints]]
+id = 72
+owner_domain = 10
+peer_domain = 11
+bulk_quota = 8
+
+[[endpoints]]
+id = 73
+owner_domain = 11
+peer_domain = 10
+bulk_quota = 8
+
+[[endpoints]]
+id = 80
+owner_domain = 12
+peer_domain = 15
+bulk_quota = 8
+
+[[endpoints]]
+id = 81
+owner_domain = 15
+peer_domain = 12
+bulk_quota = 8
+
+[[endpoints]]
+id = 70
+owner_domain = 11
+peer_domain = 15
+bulk_quota = 8
+
+[[endpoints]]
+id = 71
+owner_domain = 15
+peer_domain = 11
+bulk_quota = 8
+
+[[endpoints]]
+id = 30
+owner_domain = 3
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 31
+owner_domain = 15
+peer_domain = 3
+bulk_quota = 4
+
+[[endpoints]]
+id = 50
+owner_domain = 5
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 51
+owner_domain = 15
+peer_domain = 5
+bulk_quota = 4
+
+[[endpoints]]
+id = 52
+owner_domain = 5
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 53
+owner_domain = 15
+peer_domain = 5
+bulk_quota = 4
+
+[[endpoints]]
+id = 54
+owner_domain = 6
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 55
+owner_domain = 15
+peer_domain = 6
+bulk_quota = 4
+
+[[endpoints]]
+id = 56
+owner_domain = 6
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 57
+owner_domain = 15
+peer_domain = 6
+bulk_quota = 4
+
+[[endpoints]]
+id = 60
+owner_domain = 8
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 61
+owner_domain = 15
+peer_domain = 8
+bulk_quota = 4
+
+[[endpoints]]
+id = 62
+owner_domain = 9
+peer_domain = 15
+bulk_quota = 4
+
+[[endpoints]]
+id = 63
+owner_domain = 15
+peer_domain = 9
+bulk_quota = 4
+
+[[endpoints]]
+id = 90
+owner_domain = 15
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 91
+owner_domain = 1
+peer_domain = 15
+bulk_quota = 4
+
+# ── Hardware PCIe Device Bindings (VirtIO 1.2 Block) ──
+
+[[device_bindings]]
+name = "virtio-blk-dev"
+vendor_id = 0x1AF4
+device_id = 0x1042
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 10
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+# ── Services & Least-Privilege Initial CSpace Grants (QA-021 §3a & QA-022 §4) ──
+
+# Wave 0: Zero-privilege ELF parser
+[[services]]
+name = "berth"
+elf = "berth.elf"
+domain = 2
+entry_endpoint = 20
+boot_wave = 0
+priority = 16
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 20 },
+    { slot = 2, kind = "EndpointSend", endpoint = 21 },
+]
+
+# Wave 1: Unprivileged supervision policy engine (default_policy.unit + policy_v2.unit)
+[[services]]
+name = "sentinel-logic"
+elf = "sentinel-logic.elf"
+domain = 4
+entry_endpoint = 40
+boot_wave = 1
+priority = 16
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 40 },
+    { slot = 2, kind = "EndpointSend", endpoint = 41 },
+    { slot = 3, kind = "ImageRead", module = "default_policy.unit" },
+    { slot = 4, kind = "ImageRead", module = "policy_v2.unit" },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 block driver
+[[services]]
+name = "virtio-blk"
+elf = "virtio-blk.elf"
+domain = 10
+entry_endpoint = 72
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 72 },
+    { slot = 2, kind = "EndpointSend", endpoint = 73 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-blk-dev" },
+]
+
+# Wave 1: Capability-scoped HTrace aggregation & probe service
+[[services]]
+name = "trace-svc"
+elf = "trace-svc.elf"
+domain = 12
+entry_endpoint = 80
+boot_wave = 1
+priority = 24
+arena_bytes = 524288
+stack_bytes = 65536
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 80 },
+    { slot = 2, kind = "EndpointSend", endpoint = 81 },
+    { slot = 3, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 2, exclude_owner_domain = true },
+    { slot = 4, kind = "ImageRead", module = "trace_syscall_latency.unit" },
+    { slot = 5, kind = "ImageRead", module = "trace_ipc_audit.unit" },
+]
+
+# Wave 2: Persistent journaled VFS daemon (depends on virtio-blk)
+[[services]]
+name = "vfs-svc"
+elf = "vfs-svc.elf"
+domain = 11
+entry_endpoint = 70
+boot_wave = 2
+priority = 24
+arena_bytes = 524288
+stack_bytes = 65536
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 70 },
+    { slot = 2, kind = "EndpointSend", endpoint = 71 },
+    { slot = 3, kind = "EndpointSend", endpoint = 72 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 73 },
+]
+
+# Wave 2: Native stackless worker (OTP GroupId(1) one_for_one)
+[[services]]
+name = "echo-stackless"
+elf = "echo-stackless.elf"
+domain = 3
+group = 1
+entry_endpoint = 30
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 30 },
+    { slot = 2, kind = "EndpointSend", endpoint = 31 },
+]
+
+# Wave 2: OTP GroupId(2) (`one_for_all`) worker peers
+[[services]]
+name = "worker-g2-a"
+elf = "echo-stackless.elf"
+domain = 5
+group = 2
+entry_endpoint = 50
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 50 },
+    { slot = 2, kind = "EndpointSend", endpoint = 51 },
+]
+
+[[services]]
+name = "worker-g2-b"
+elf = "echo-stackless.elf"
+domain = 5
+group = 2
+entry_endpoint = 52
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 52 },
+    { slot = 2, kind = "EndpointSend", endpoint = 53 },
+]
+
+# Wave 2: OTP GroupId(3) (`rest_for_one`) ordered worker peers
+[[services]]
+name = "worker-g3-a"
+elf = "echo-stackless.elf"
+domain = 6
+group = 3
+entry_endpoint = 54
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 54 },
+    { slot = 2, kind = "EndpointSend", endpoint = 55 },
+]
+
+[[services]]
+name = "worker-g3-b"
+elf = "echo-stackless.elf"
+domain = 6
+group = 3
+entry_endpoint = 56
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 56 },
+    { slot = 2, kind = "EndpointSend", endpoint = 57 },
+]
+
+# Wave 2: Rune stackless worker (mandatory CapSlot(3) = counter.unit)
+[[services]]
+name = "rune-stackless"
+elf = "rune-stackless.elf"
+domain = 8
+entry_endpoint = 60
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 60 },
+    { slot = 2, kind = "EndpointSend", endpoint = 61 },
+    { slot = 3, kind = "ImageRead", module = "counter.unit" },
+]
+
+# Wave 2: Rune stackful worker (CapSlot(2) = stackful_worker.unit, CapSlot(3) = EndpointSend)
+[[services]]
+name = "rune-stackful"
+elf = "rune-stackful.elf"
+domain = 9
+entry_endpoint = 62
+boot_wave = 2
+priority = 32
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 62 },
+    { slot = 2, kind = "ImageRead", module = "stackful_worker.unit" },
+    { slot = 3, kind = "EndpointSend", endpoint = 63 },
+]
+
+# Wave 2: Unprivileged Ring-3 Qualification Gate Runner (sole holder of SystemShutdown)
+[[services]]
+name = "qual-runner"
+elf = "qual-runner.elf"
+domain = 15
+entry_endpoint = 90
+boot_wave = 2
+priority = 32
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 90 },
+    { slot = 2, kind = "SystemShutdown" },
+    { slot = 3, kind = "EndpointSend", endpoint = 30 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 31 },
+    { slot = 5, kind = "EndpointSend", endpoint = 60 },
+    { slot = 6, kind = "EndpointRecv", endpoint = 61 },
+    { slot = 7, kind = "EndpointSend", endpoint = 62 },
+    { slot = 8, kind = "EndpointRecv", endpoint = 63 },
+    { slot = 9, kind = "EndpointSend", endpoint = 70 },
+    { slot = 10, kind = "EndpointRecv", endpoint = 71 },
+    { slot = 11, kind = "EndpointSend", endpoint = 80 },
+    { slot = 12, kind = "EndpointRecv", endpoint = 81 },
+    { slot = 13, kind = "EndpointSend", endpoint = 91 },
+    { slot = 14, kind = "EndpointSend", endpoint = 50 },
+    { slot = 15, kind = "EndpointRecv", endpoint = 51 },
+    { slot = 16, kind = "EndpointSend", endpoint = 52 },
+    { slot = 17, kind = "EndpointRecv", endpoint = 53 },
+    { slot = 18, kind = "EndpointSend", endpoint = 54 },
+    { slot = 19, kind = "EndpointRecv", endpoint = 55 },
+    { slot = 20, kind = "EndpointSend", endpoint = 56 },
+    { slot = 21, kind = "EndpointRecv", endpoint = 57 },
+]
+
+# ── Supervision Groups (`policy/default_policy.rn`: 1=one_for_one, 2=one_for_all, 3=rest_for_one) ──
+
+[[groups]]
+id = 1
+domain = 3
+members = ["echo-stackless"]
+
+[[groups]]
+id = 2
+domain = 5
+members = ["worker-g2-a", "worker-g2-b"]
+
+[[groups]]
+id = 3
+domain = 6
+members = ["worker-g3-a", "worker-g3-b"]
+
+# ── Topology Dependency Edges ──
+
+[[edges]]
+from = "vfs-svc"
+to = "virtio-blk"
+kind = "DependsOn"
+
+[[edges]]
+from = "qual-runner"
+to = "vfs-svc"
+kind = "DependsOn"
+
+[[edges]]
+from = "qual-runner"
+to = "trace-svc"
+kind = "DependsOn"

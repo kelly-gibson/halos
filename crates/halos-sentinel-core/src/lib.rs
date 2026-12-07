@@ -28,11 +28,15 @@
 #![forbid(unsafe_code)]
 
 pub mod core_ctrl;
+pub mod persistence;
 pub mod topology;
 pub mod validator;
 
 pub use core_ctrl::{
     AppliedAction, AppliedActionBatch, CoreAction, CoreController, CoreError, CoreFactEvent,
+};
+pub use persistence::{
+    LogicRebindEndpoints, ReconcileReport, TOPOLOGY_SNAPSHOT_PAYLOAD_VERSION,
 };
 pub use topology::{
     Domain, Edge, Group, InvariantViolation, MAX_DOMAINS, MAX_EDGES, MAX_GROUP_MEMBERS, MAX_GROUPS,

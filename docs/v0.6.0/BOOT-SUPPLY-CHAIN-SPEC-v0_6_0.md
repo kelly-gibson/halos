@@ -189,6 +189,7 @@ pub struct SystemBootManifest {
     pub magic: [u8; 8],                // *b"HTOPOMAN"
     pub version: u32,                  // 1
     pub supervision_policy_unit: ModuleId, // `BundleKind::RuneUnit` (`UnitKind::Policy`)
+    pub bootstrap_manifest_module: ModuleId, // `BundleKind::BootManifest` for unique `boot_wave == 0` service (`QA-025`)
     pub domain_count: u32,
     pub domains: [DomainBootSpec; MAX_BOOT_DOMAINS],
     pub endpoint_count: u32,
@@ -210,7 +211,7 @@ pub struct SystemBootManifest {
 
 1. **Ring-0 Bring-Up (`src/kernel/init.rs`):**
    - Seals PVH boot-module physical frames, verifies `HLOSSIG2` + `HALOS_BUNDLE` v2 (§2), initializes ACPI (`MADT`, `MCFG`, `DMAR`/`IVRS`), IOMMU domains (`IOMMU-IO-SPEC-v0_6_0.md`), and per-CPU SMP `PerCpu` state across `0..online_cpus`.
-   - Registers root `DomainId(1)` in `DomainTable`, constructs `SupervisorSlot` (`ProcessId(1)`) from `sentinel-core.manifest` + `sentinel-core.elf`, maps `TopologyStateRegion` (`RegionBacking::TopologyState`), installs `SupervisorCore` (`CapSlot(1)`) + `ImageRead(system.topology)` (`CapSlot(2)`), activates `SupervisorSlot`, and enters the **permanent multi-core scheduler loop** across BSP and all APs (`return_to_ring3 -> !` / `ap_idle_loop -> !`).
+   - Registers root `DomainId(1)` in `DomainTable` (`allow_shutdown = is_qualification_image()`), constructs `SupervisorSlot` (`ProcessId(1)`, `SlotRole::SupervisorCore`) from `sentinel-core.manifest` + `sentinel-core.elf`, maps `TopologyStateRegion` (`RegionBacking::TopologyState`), installs `SupervisorCore` (`CapSlot(1)`) + `EndpointSendRecv(CORE_ENTRY_EP)` (`CapSlot(2)`) + `ImageRead(system.topology)` (`CapSlot(3)`, `QA-021 §3a`, `QA-024`), activates `SupervisorSlot`, and enters the **permanent multi-core scheduler loop** across BSP and all APs (`return_to_ring3 -> !` / `ap_idle_loop -> !`).
 2. **Ring-3 `sentinel-core` Topology Enactment:**
    - Decodes `system.topology`, registers child domains via `OpSelector::ManageDomain` (enforcing `DomainPolicy::BERTH_ZERO_PRIVILEGE` on Berth's domain), creates all declared IPC endpoints (`CREATE_ENDPOINT`), populates `CoreController` groups/edges, constructs `berth` (`boot_wave == 0`), and then concurrently drives all `boot_wave >= 1` services through `BerthParseReq` (`LeaseUntilReply`) → `validate_manifest` → `ConstructAddressSpace` → `CommitTopologyRegion` → `ActivateProcess`, loading `supervision_policy_unit` into `sentinel-logic` (`LOGIC_LOAD_UNIT_TAG`).
 
@@ -236,7 +237,7 @@ pub struct SystemBootManifest {
    - `fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025` (RFC 8032 §7.1 Test 3)
    - `ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf` (RFC 8032 §7.1 SHA(abc))
    - Public keys derived from repository unit-test seeds `[0x24; 32]`, `[0x42; 32]`, `[0x77; 32]`, `[0x88; 32]`, and `[0xAB; 32]`.
-3. **Mutually Audited CI Escape Hatch:** If `HALOS_BOOT_PUBKEY_HEX` matches any blocklisted key under `require-signed-boot`, `build.rs` emits `compile_error!("Refusing to embed blocklisted RFC 8032 / test public key under `require-signed-boot`.")` **unless** `--features insecure-ci-test-signing-key` is explicitly passed. Enabling `insecure-ci-test-signing-key` embeds a static symbol `__HALOS_INSECURE_CI_TEST_KEY_ACTIVE` into `.rodata`, which `scripts/audit_tcb.sh --release` inspects via `llvm-nm` / `Cargo.toml` and **rejects unconditionally (`exit 1`)** for all release artifacts.
+3. **Mutually Audited CI Escape Hatch (`ARCH-QA-LOG QA-024`):** If `HALOS_BOOT_PUBKEY_HEX` matches any blocklisted key (still requiring an explicit 64-hex torsion-free canonical Ed25519 key — never a default fallback), `build.rs` emits `compile_error!("Refusing to embed blocklisted RFC 8032 / test public key under `require-signed-boot`.")` **unless** `--features insecure-ci-test-signing-key` is explicitly passed. Enabling `insecure-ci-test-signing-key` unconditionally embeds a static symbol `__HALOS_INSECURE_CI_TEST_KEY_ACTIVE` into `.rodata`, which `scripts/audit_tcb.sh --release` inspects via `llvm-nm` / `Cargo.toml` and **rejects unconditionally (`exit 1`)** for all release artifacts. When `require-signed-boot` is disabled and `HALOS_BOOT_PUBKEY_HEX` is unset, `TRUSTED_BOOT_PUBKEY` is `None` (zero embedded default key bytes) and unsigned dev bundles carry `arch_flags = 0` (`!ARCH_FLAG_QUALIFICATION_IMAGE`).
 
 ### 2.2 Canonical `136`-Byte `HLOSSIG2` Trailer (`crates/halos-sign`)
 
@@ -336,6 +337,7 @@ Negative live-boot verification MUST prove fail-closed kernel halt (`fail_boot()
 2. **Qualification Gate Mode (`deploy/topologies/qual.toml`):**
    - Adds an unprivileged Ring-3 test-orchestrator actor `apps/qual-runner` in dedicated `DomainId(15)` (`allow_shutdown = true`, `ARCH_FLAG_QUALIFICATION_IMAGE` set in `HLOSSIG2`).
    - `apps/qual-runner` exercises IPC, VFS persistence, HTrace sessions, and supervision scenarios over normal capability-scoped endpoints alongside all live services, emits structured binary attestation records, and invokes `CapInvoke(SYSTEM_SHUTDOWN, exit_code)` only when all qualification assertions complete.
+   - Strictly upon returning from `run_smp_scheduler` via authorized `SYSTEM_SHUTDOWN (0x30)`, Ring-0 `src/kernel/init.rs` tears down all remaining live processes, open endpoints, and queued `TierBBulk`/linear capabilities, verifies `free_after == free_before_launch` (`leaked_frames == 0`, excluding the 33 boot-sealed `KernelStatic` `TopologyStateFrames`), logs `online_cpus=..., cpu_dispatches=[...], leaked_frames=0` in `[SHUTDOWN]`, and fails closed (`QemuExitCode::Failed`) if `exit_code != 0`, teardown fails, or `leaked_frames != 0` (`ARCH-QA-LOG QA-025`).
 
 ### 4.2 Authoritative v0.6.0 Frozen ABI & Binary Contract Table (Superseding `DEPLOYMENT-AND-RUNBOOKS.md §1`)
 

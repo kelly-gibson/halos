@@ -20,17 +20,21 @@ use halos_abi::syscall::{POLL_PARK_SELF_WAKE_MASK, cap_invoke};
 use halos_abi::wire::{WireCodec, WireReader, WireWriter};
 use halos_abi::{
     BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_HEADER_SIZE, BUNDLE_MAGIC, BUNDLE_VERSION,
-    BundleEntry, BundleHeader, BundleKind, CAP_TRANSFER_WIRE_SIZE, CAPTURED_FRAME_HEADER_SIZE,
-    CORE_POLL_STACK_PAGES, CORE_POLL_STACK_PML4_IDX, CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA,
-    CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
-    CapturedFrameHeader, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, ExpectedCapKind,
-    FRAME_SIZE, FaultKind, HALOS_ABI_DESC_V2_SIZE, HALOS_ELF_OSABI, HALOS_NOTE_NAME,
-    HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA, HalosAbiDescV2, IoClass, KernelEvent,
-    LifecycleState, OpSelector, PageRange, PciBdf, PollKind, ProcessId, Protection,
-    RECV_META_WIRE_SIZE, RecvFlags, RecvMeta, RecvMode, RegionId, ResourceBudget,
-    RightsAttenuation, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL, SlotMutation, SlotOp,
-    SyscallStatus, TraceClass, TraceLevel, TraceRecord, TraceScope, USER_SPACE_VA_LIMIT, VirtAddr,
-    encode_name, write_entry, write_header,
+    BundleEntry, BundleError, BundleHeader, BundleKind, CAP_TRANSFER_WIRE_SIZE,
+    CAPTURED_FRAME_HEADER_SIZE, CORE_POLL_STACK_PAGES, CORE_POLL_STACK_PML4_IDX,
+    CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot,
+    CapTransfer, CapTransferMode, CapturedFrameHeader, DomainBootSpec, DomainId, DomainPolicy,
+    EndpointId, EpRights, Epoch, ExpectedCapKind, FRAME_SIZE, FaultKind, HALOS_ABI_DESC_V2_SIZE,
+    HALOS_ELF_OSABI, HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI_V2, HALOS_NOTE_TYPE_CSPACE_SCHEMA,
+    HalosAbiDescV2, IoClass, KernelEvent, KernelRecoveryHeader, LifecycleState, ModuleId,
+    OpSelector, PageRange, PciBdf, PollKind, ProcessId, Protection, RECV_META_WIRE_SIZE, RecvFlags,
+    RecvMeta, RecvMode, RegionId, ResourceBudget, RightsAttenuation, SENTINEL_CORE_ELF_ENTRY_NAME,
+    SENTINEL_CORE_MANIFEST_ENTRY_NAME, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
+    SYSTEM_TOPOLOGY_ENTRY_NAME, SlotMutation, SlotOp, SyscallStatus,
+    SystemBootManifest, TOPOLOGY_BANK_HEADER_SIZE, TOPOLOGY_HDR_MAGIC, TOPOLOGY_REGION_VA,
+    TOPOLOGY_STATE_HASH_DOMAIN, TopologyBankHeader, TopologyBankId, TraceClass, TraceLevel,
+    TraceRecord, TraceScope, USER_SPACE_VA_LIMIT, VirtAddr, encode_boot_name, encode_name,
+    write_entry, write_header,
 };
 use halos_berth::parse_elf64;
 use halos_cap::{
@@ -40,6 +44,7 @@ use halos_cap::{
 use halos_ipc::{
     CommitConstructedSpec, CreateProcessShellSpec, FaultReport, KernelRuntime, MAX_PROCESSES,
     PollParkOutcome, PollParkRequest, Priority, ProcessSnapshot, ProcessState, RecvOutcome,
+    SlotRole,
 };
 use halos_kmem::{FrameAllocator, FrameMeta, FrameState, OwnedPhysFrame};
 use halos_mem::{
@@ -78,8 +83,8 @@ use crate::kernel::scheduler::{
     run_smp_scheduler,
 };
 use crate::kernel::{
-    CoreRecoveryContext, CoreRecoveryError, KernelCoordinator, MeasuredCoreImage,
-    ResolvedGrantTable, recover_sentinel_core,
+    CoreRecoveryContext, CoreRecoveryError, KernelCoordinator, MeasuredCoreImage, MeasuredCoreSpec,
+    ResolvedGrantTable, topology_state_frames,
 };
 use crate::{PVH_START_INFO_PHYS, pvh_boot_info, serial_print, serial_println};
 
@@ -249,6 +254,63 @@ fn write_halos_v2_notes(
     pos - offset
 }
 
+#[inline(never)]
+fn recover_core_sync(
+    coord: &mut KernelCoordinator,
+    measured: &MeasuredCoreImage<'_>,
+    target: (ProcessId, Epoch, Priority),
+    hw: (&mut X86PageMapper, &FrameAllocator),
+    manifest_scratch: &mut ManifestBuf,
+    topology_frames: Option<&halos_mem::TopologyStateFrames>,
+) -> Result<crate::kernel::core_recovery::RecoveredCore, CoreRecoveryError> {
+    let (faulted_pid, faulted_epoch, priority) = target;
+    let (mapper, frame_alloc) = hw;
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    let mut woken = halos_ipc::WokenWaiters::new();
+    let mut rec_ctx = CoreRecoveryContext {
+        mapper,
+        frame_alloc,
+        manifest_scratch,
+        topology_frames,
+        deferred_io: &mut deferred_io,
+    };
+    let res = crate::kernel::core_recovery::recover_sentinel_core_into(
+        coord,
+        measured,
+        faulted_pid,
+        faulted_epoch,
+        priority,
+        &mut rec_ctx,
+        &mut woken,
+    );
+    assert!(woken.is_empty());
+    deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), frame_alloc);
+    res
+}
+
+#[inline(never)]
+fn close_ep_sync(
+    coord: &mut KernelCoordinator,
+    id: EndpointId,
+    mapper: &mut X86PageMapper,
+    frame_alloc: &FrameAllocator,
+) -> Result<halos_ipc::WokenWaiters, halos_ipc::IpcError> {
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    let woken = coord.close_endpoint_deferred(id, (mapper, frame_alloc), &mut deferred_io)?;
+    deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), frame_alloc);
+    Ok(woken)
+}
+
+#[inline(never)]
+fn close_ep_sync_count(
+    coord: &mut KernelCoordinator,
+    id: EndpointId,
+    mapper: &mut X86PageMapper,
+    frame_alloc: &FrameAllocator,
+) -> Result<usize, halos_ipc::IpcError> {
+    Ok(close_ep_sync(coord, id, mapper, frame_alloc)?.len())
+}
+
 fn ensure_domain(
     coord: &mut KernelCoordinator,
     domain: DomainId,
@@ -278,6 +340,17 @@ fn spawn_coord_worker(
     manifest: &mut ManifestBuf,
     spec: &WorkerSpec<'_>,
 ) -> u64 {
+    spawn_coord_worker_with_role(coord, mapper, phys_alloc, manifest, spec, SlotRole::Worker)
+}
+
+fn spawn_coord_worker_with_role(
+    coord: &mut KernelCoordinator,
+    mapper: &mut X86PageMapper,
+    phys_alloc: &'static FrameAllocator,
+    manifest: &mut ManifestBuf,
+    spec: &WorkerSpec<'_>,
+    role: SlotRole,
+) -> u64 {
     let dom_handle = ensure_domain(coord, spec.domain, DomainPolicy::SENTINEL_CORE_ROOT);
     if spec.create_ep {
         coord
@@ -285,7 +358,7 @@ fn spawn_coord_worker(
             .unwrap();
     }
     coord
-        .create_process_shell(
+        .create_process_shell_with_role(
             CreateProcessShellSpec {
                 pid: spec.pid,
                 epoch: spec.epoch,
@@ -294,6 +367,7 @@ fn spawn_coord_worker(
                 caller: None,
                 initial_mutations: &[],
             },
+            role,
             |_, _| Err(CapError::InvalidGrantSpec),
             mapper,
             phys_alloc,
@@ -413,12 +487,12 @@ impl halos_cap::CapReclaimer for TestNoopReclaimer {
 }
 
 /// Sequential-test static holder for `&'static BootModuleRegistry` installed into `KERNEL_STATE.modules`.
-struct StaticTestRegistry(core::cell::UnsafeCell<Option<BootModuleRegistry>>);
+struct StaticTestRegistry(core::cell::UnsafeCell<BootModuleRegistry>);
 unsafe impl Sync for StaticTestRegistry {}
 
 impl StaticTestRegistry {
     const fn new() -> Self {
-        Self(core::cell::UnsafeCell::new(None))
+        Self(core::cell::UnsafeCell::new(BootModuleRegistry::empty()))
     }
 
     /// SAFETY: Kernel tests execute strictly sequentially on BSP and clear `KERNEL_STATE.modules`
@@ -426,7 +500,7 @@ impl StaticTestRegistry {
     unsafe fn load_static(&'static self, slice: &'static [u8]) -> &'static BootModuleRegistry {
         let slot = unsafe { &mut *self.0.get() };
         load_bundle_into(slot, slice);
-        slot.as_ref().expect("test bundle loaded")
+        slot
     }
 }
 
@@ -804,11 +878,9 @@ impl R3Asm {
 }
 
 #[inline(never)]
-fn load_bundle_into(slot: &mut Option<BootModuleRegistry>, bytes: &'static [u8]) {
-    *slot = Some(
-        BootModuleRegistry::load_from_bundle_slice(bytes)
-            .expect("verified HALOS_BUNDLE must load cleanly in Ring 0"),
-    );
+fn load_bundle_into(slot: &mut BootModuleRegistry, bytes: &'static [u8]) {
+    slot.parse_into(bytes, None, crate::boot::modules::TRUSTED_MIN_ROLLBACK_SVN, false)
+        .expect("verified HALOS_BUNDLE must load cleanly in Ring 0");
 }
 
 #[inline(never)]
@@ -825,7 +897,7 @@ fn rebind_slots_checked(
     let resolved =
         ResolvedGrantTable::prepare(coord.runtime(), registry, target_dom, grant_dom, None, muts)
             .unwrap();
-    coord
+    let (_, _) = coord
         .runtime_mut()
         .rebind_capabilities(
             target_pid,
@@ -1030,14 +1102,14 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
     let validated_manifest = manifest_slot.as_ref().unwrap();
 
     #[inline(never)]
-    fn construct_and_run_lifecycle(
-        ctrl: &mut CoreController,
+    fn construct_step(
         ids: (ProcessId, Epoch, DomainId, EndpointId),
         validated_manifest: &ManifestBuf,
         img: &[u8],
         frame_alloc: &FrameAllocator,
         initial_free: usize,
-    ) {
+        pm_out: &mut Option<halos_mem::ProcessMemory<halos_mem::mapper::SoftwarePublishedRoot<32>>>,
+    ) -> (ExecState, u32) {
         let (target_pid, epoch, domain, entry_ep) = ids;
         let mut mapper = MAPPER.lock();
         let mut rt = IPC_RT.lock();
@@ -1120,6 +1192,25 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
             .expect("RX code page mapped");
         assert_eq!(prot, Protection::ReadExecute);
         assert!(frame_alloc.free_frame_count() < initial_free);
+        *pm_out = Some(pm);
+        (exec, arena_capacity)
+    }
+
+    #[inline(never)]
+    fn commit_fault_and_reclaim_step(
+        ctrl: &mut CoreController,
+        ids: (ProcessId, Epoch, EndpointId),
+        validated_manifest: &ManifestBuf,
+        exec_info: (ExecState, u32),
+        frame_alloc: &FrameAllocator,
+        initial_free: usize,
+        pm_slot: &mut Option<halos_mem::ProcessMemory<halos_mem::mapper::SoftwarePublishedRoot<32>>>,
+    ) {
+        let (target_pid, epoch, entry_ep) = ids;
+        let (exec, arena_capacity) = exec_info;
+        let mut mapper = MAPPER.lock();
+        let mut rt = IPC_RT.lock();
+        let mut reclaimer = TestNoopReclaimer;
 
         rt.commit_constructed(
             CommitConstructedSpec {
@@ -1145,17 +1236,18 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
         assert_eq!((d_pid, d_epoch, is_state0), (target_pid, epoch, true));
         ctrl.on_process_running(target_pid, epoch).unwrap();
 
-        rt.report_fault(
-            FaultReport {
-                pid: target_pid,
-                epoch,
-                fault_kind: FaultKind::PageFault,
-                ip: CODE_VA,
-                timestamp: 42,
-            },
-            &mut reclaimer,
-        )
-        .unwrap();
+        let (_, _) = rt
+            .report_fault(
+                FaultReport {
+                    pid: target_pid,
+                    epoch,
+                    fault_kind: FaultKind::PageFault,
+                    ip: CODE_VA,
+                    timestamp: 42,
+                },
+                &mut reclaimer,
+            )
+            .unwrap();
         assert_eq!(
             rt.processes().get(target_pid).unwrap().summary_state(),
             ProcessState::Faulted
@@ -1174,17 +1266,30 @@ fn halos_v060_end_to_end_pvh_lifecycle() {
         assert!(rt.verify_invariants().is_ok());
         assert!(ctrl.verify_invariants().is_ok());
 
+        let pm = pm_slot.take().expect("pm populated");
         reclaim_published_memory(pm, &mut *mapper, frame_alloc, rt.domains_mut());
         assert_eq!(frame_alloc.free_frame_count(), initial_free);
     }
 
-    construct_and_run_lifecycle(
-        &mut ctrl,
+    static PM_SLOT: Mutex<Option<halos_mem::ProcessMemory<halos_mem::mapper::SoftwarePublishedRoot<32>>>> =
+        Mutex::new(None);
+    let mut pm_slot = PM_SLOT.lock();
+    let exec_info = construct_step(
         (target_pid, epoch, domain, entry_ep),
         validated_manifest,
         &*img,
         &frame_alloc,
         initial_free,
+        &mut pm_slot,
+    );
+    commit_fault_and_reclaim_step(
+        &mut ctrl,
+        (target_pid, epoch, entry_ep),
+        validated_manifest,
+        exec_info,
+        &frame_alloc,
+        initial_free,
+        &mut pm_slot,
     );
     serial_println!("[ok] (Berth->Core->Constructor->IPC->Fault->Teardown)");
 }
@@ -1713,8 +1818,14 @@ fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
         a.mov_imm64(0x48, 0xBF, DATA_VA + 0x100);
         a.mov_imm64(0x48, 0xBE, wire_len as u64);
         a.emit(&[0x0F, 0x05]); // syscall Trace
-        // Yield cleanly (stay alive so we can read back DATA_VA after both run!)
-        a.mov_imm64(0x48, 0xB8, OpSelector::Yield as u64);
+        // Park cleanly on empty CapSlot(1) endpoint (stay alive so we can read back DATA_VA!).
+        a.mov_imm64(0x48, 0xB8, OpSelector::EndpointWait as u64);
+        a.mov_imm64(0x48, 0xBF, 1u64 << 1); // ep_slot_mask = CapSlot(1)
+        a.mov_imm64(0x48, 0xBE, u64::MAX); // WaitTimeout::Infinite
+        a.mov_imm64(0x48, 0xBA, 0);
+        a.mov_imm64(0x49, 0xBA, 0);
+        a.mov_imm64(0x49, 0xB8, 0);
+        a.mov_imm64(0x49, 0xB9, 0);
         a.emit(&[0x0F, 0x05, 0x0F, 0x0B]);
         a
     };
@@ -1735,6 +1846,26 @@ fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
             create_ep: true,
         },
     );
+    {
+        let st = KERNEL_STATE.lock();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        let pm_a = st.coord.runtime().proc_mem(pid(61), epc(1)).unwrap();
+        write_virt_bytes(&mut mapper, &pm_a.space.root, DATA_VA, &SECRET_A.to_le_bytes()).unwrap();
+        write_virt_bytes(&mut mapper, &pm_a.space.root, DATA_VA + 0x100, &wire_a[..len_a]).unwrap();
+    }
+
+    // Run A -> emits 0xA001 and parks cleanly; stop_when_idle exits with A still live!
+    let st_a = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert!(st_a.last_fault.is_none());
+    let rec_a = latest_trace_record().expect("TraceRecord A");
+    assert_eq!((rec_a.event_id, rec_a.args()[0]), (0xA001, SECRET_A));
+
     let cr3_b = spawn_global_worker(
         phys_alloc,
         &mut manifest,
@@ -1753,34 +1884,12 @@ fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
     {
         let st = KERNEL_STATE.lock();
         let mut mapper = X86PageMapper::new(phys_alloc, 0);
-        let pm_a = st.coord.runtime().proc_mem(pid(61), epc(1)).unwrap();
         let pm_b = st.coord.runtime().proc_mem(pid(62), epc(1)).unwrap();
-        write_virt_bytes(&mut mapper, &pm_a.space.root, DATA_VA, &SECRET_A.to_le_bytes()).unwrap();
         write_virt_bytes(&mut mapper, &pm_b.space.root, DATA_VA, &SECRET_B.to_le_bytes()).unwrap();
-        write_virt_bytes(&mut mapper, &pm_a.space.root, DATA_VA + 0x100, &wire_a[..len_a]).unwrap();
         write_virt_bytes(&mut mapper, &pm_b.space.root, DATA_VA + 0x100, &wire_b[..len_b]).unwrap();
     }
 
-    // Watch 0xA001 -> run A; watch 0xB002 -> run B!
-    {
-        let mut st = KERNEL_STATE.lock();
-        st.watch_completion_traces_for(pid(61), &[0xA001]);
-    }
-    let st_a = run_smp_scheduler(SmpRunConfig {
-        timer_quantum: 0,
-        stop_on_fault: true,
-        max_preempt_ticks: 0,
-        stop_when_idle: true,
-        single_core_only: true,
-    });
-    assert!(st_a.completion_observed && st_a.last_fault.is_none());
-    let rec_a = latest_trace_record().expect("TraceRecord A");
-    assert_eq!((rec_a.event_id, rec_a.args()[0]), (0xA001, SECRET_A));
-
-    {
-        let mut st = KERNEL_STATE.lock();
-        st.watch_completion_traces_for(pid(62), &[0xB002]);
-    }
+    // Run B -> emits 0xB002 and parks cleanly; both A and B remain live!
     let st_b = run_smp_scheduler(SmpRunConfig {
         timer_quantum: 0,
         stop_on_fault: true,
@@ -1788,7 +1897,7 @@ fn x86_ring3_guard_page_wx_and_kernel_isolation_page_faults() {
         stop_when_idle: true,
         single_core_only: true,
     });
-    assert!(st_b.completion_observed && st_b.last_fault.is_none());
+    assert!(st_b.last_fault.is_none());
     let rec_b = latest_trace_record().expect("TraceRecord B");
     assert_eq!((rec_b.event_id, rec_b.args()[0]), (0xB002, SECRET_B));
 
@@ -2211,15 +2320,17 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
     );
 
     // 1. Pin MeasuredCoreImage via BLAKE3 and prove tamper detection fails closed.
-    let measured = MeasuredCoreImage::measure(
-        &core_img,
-        &core_manifest,
-        DEFAULT_BUDGET,
+    let measured = MeasuredCoreImage::measure(MeasuredCoreSpec {
+        image_bytes: &core_img,
+        manifest: &core_manifest,
+        budget: DEFAULT_BUDGET,
         core_pid,
         core_domain,
-        core_dom_h,
-        core_ep,
-    );
+        core_domain_handle: core_dom_h,
+        core_entry_ep: core_ep,
+        system_topology_mod: None,
+        modules: None,
+    });
     assert_eq!(measured.verify_integrity(), Ok(()));
     let mut tampered_img = core_img;
     tampered_img[0] ^= 0x01;
@@ -2227,8 +2338,8 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
     tampered.image_bytes = &tampered_img;
     assert_eq!(tampered.verify_integrity(), Err(CoreRecoveryError::DigestMismatch));
 
-    // 2. Construct & activate Sentinel-Core (epoch 1) + untouched live Ring-3 worker (epoch 1).
-    let _ = spawn_coord_worker(
+    // 2. Construct & activate Sentinel-Core (SupervisorCore, epoch 1) + untouched live Ring-3 worker (epoch 1).
+    let _ = spawn_coord_worker_with_role(
         &mut coord,
         &mut mapper,
         phys_alloc,
@@ -2243,6 +2354,7 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
             rw_pages: &[],
             create_ep: true,
         },
+        SlotRole::SupervisorCore,
     );
     let _ = spawn_coord_worker(
         &mut coord,
@@ -2263,7 +2375,7 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
 
     let (d_pid, d_ep, _, _) = coord.dispatch_next().unwrap();
     assert_eq!((d_pid, d_ep), (core_pid, epoch1));
-    coord
+    let (_, _) = coord
         .report_fault(
             core_pid,
             epoch1,
@@ -2273,21 +2385,26 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
             (&mut mapper, phys_alloc),
         )
         .unwrap();
-    let _ = coord.pop_kernel_event();
+    assert_eq!(coord.peek_kernel_event(), None, "SupervisorCore fault must NOT pollute worker FIFO");
 
+    let mut deferred_io = crate::kernel::io_caps::DeferredIoReclaim::new();
+    let mut rec_woken = halos_ipc::WokenWaiters::new();
     let mut rec_ctx = CoreRecoveryContext {
         mapper: &mut mapper,
         frame_alloc: phys_alloc,
         manifest_scratch: &mut scratch_manifest,
+        topology_frames: None,
+        deferred_io: &mut deferred_io,
     };
     assert_eq!(
-        recover_sentinel_core(
+        crate::kernel::core_recovery::recover_sentinel_core_into(
             &mut coord,
             &tampered,
             core_pid,
             epoch1,
             Priority::new(1).unwrap(),
             &mut rec_ctx,
+            &mut rec_woken,
         ),
         Err(CoreRecoveryError::DigestMismatch),
     );
@@ -2297,15 +2414,18 @@ fn x86_m1_blake3_core_recovery_and_reconciliation() {
     );
 
     // 3. Recover Sentinel-Core -> epoch 2 (with Slot 1 SupervisorCore + Slot 2 rotated core_ep).
-    let recovered = recover_sentinel_core(
+    let recovered = crate::kernel::core_recovery::recover_sentinel_core_into(
         &mut coord,
         &measured,
         core_pid,
         epoch1,
         Priority::new(1).unwrap(),
         &mut rec_ctx,
+        &mut rec_woken,
     )
     .expect("verified BLAKE3 Sentinel-Core recovery");
+    assert!(rec_woken.is_empty());
+    deferred_io.reclaim_sync(coord.runtime_mut().domains_mut(), phys_alloc);
     assert_eq!((recovered.pid, recovered.new_epoch), (core_pid, epc(2)));
     assert_ne!(recovered.cr3_phys, 0);
 
@@ -2763,7 +2883,7 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
     assert_eq!(phys_alloc.free_frame_count(), free_before_sends - 2);
     {
         let mut st = KERNEL_STATE.lock();
-        assert_eq!(st.coord.close_endpoint(ep2, &mut mapper, phys_alloc).unwrap().len(), 0);
+        assert_eq!(close_ep_sync_count(&mut st.coord, ep2, &mut mapper, phys_alloc).unwrap(), 0);
     }
     assert_eq!(phys_alloc.free_frame_count(), free_before_sends);
 
@@ -2827,7 +2947,7 @@ fn x86_m2_tier_b_bulk_ipc_and_bundle_verify() {
             Ok(RecvOutcome::WouldBlock)
         );
         assert_eq!(destroy_coord_proc(&mut st.coord, receiver_pid, epc(2), &mut mapper, phys_alloc), epc(3));
-        let _ = st.coord.close_endpoint(ep1, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, ep1, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -3314,7 +3434,10 @@ fn x86_m5_hardening_smap_umip_and_aslr_rehydration() {
 
 #[test_case]
 fn x86_m6_ed25519_signed_bundle_and_tamper_rejection() {
-    use halos_sign::{SIG_TRAILER_SIZE, SignError, SigningKey, sign_bundle_trailer};
+    use halos_sign::{
+        ARCH_FLAG_X86_64, SIG_TRAILER_SIZE, SignBundleParams, SignError, SigningKey,
+        sign_bundle_trailer_v2,
+    };
 
     serial_print!("x86_m6_ed25519_signed_bundle_and_tamper_rejection... ");
 
@@ -3326,14 +3449,14 @@ fn x86_m6_ed25519_signed_bundle_and_tamper_rejection() {
     let bundle_len = data_start + payload.len();
     let signed_len = bundle_len + SIG_TRAILER_SIZE;
 
-    let sk = SigningKey::from_bytes([
-        0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c,
-        0xc4, 0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae,
-        0x7f, 0x60,
-    ]);
+    let sk = SigningKey::from_bytes([0x5D; 32]);
     let pk = sk.verifying_key().to_bytes();
-    assert_eq!(pk, crate::boot::modules::TRUSTED_BOOT_PUBKEY);
     let wrong_pk = SigningKey::from_bytes([0x5A; 32]).verifying_key().to_bytes();
+    let params = SignBundleParams {
+        rollback_svn: 1,
+        target_arch_flags: ARCH_FLAG_X86_64,
+        build_epoch: 1_700_000_000,
+    };
 
     let signed_slice: &'static [u8] = unsafe {
         let buf = &mut *core::ptr::addr_of_mut!(M6_SIGNED_BUF);
@@ -3361,13 +3484,15 @@ fn x86_m6_ed25519_signed_bundle_and_tamper_rejection() {
         hdr.bundle_blake3 = h.finalize();
         write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
 
-        let trailer = sign_bundle_trailer(&sk, &hdr.bundle_blake3);
+        let trailer = sign_bundle_trailer_v2(&sk, &hdr.bundle_blake3, params).unwrap();
         buf[bundle_len..signed_len].copy_from_slice(&trailer);
         &buf[..signed_len]
     };
 
     let reg = BootModuleRegistry::parse_from_slice(signed_slice, Some(&pk)).unwrap();
     assert!(reg.signed && reg.signer_pubkey == Some(pk) && reg.len() == 1);
+    assert_eq!(reg.boot_bundle_arch_flags(), ARCH_FLAG_X86_64);
+    assert!(!reg.is_qualification_image());
     assert_eq!(reg.find_by_name("sentinel-core.elf").unwrap().bytes, payload);
 
     let reg_unpinned = BootModuleRegistry::parse_from_slice(signed_slice, None).unwrap();
@@ -3875,7 +4000,7 @@ fn x86_m6_chaos_fault_injection_soak() {
     let elapsed_tsc = idt::read_tsc().wrapping_sub(tsc_start);
     {
         let mut st = KERNEL_STATE.lock();
-        let _ = st.coord.close_endpoint(target_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, target_ep, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -4403,9 +4528,9 @@ fn x86_m7_htrace_cap_revocation_and_wx_intact() {
         assert_eq!(destroy_global_proc(&mut st, pid_worker, e1, &mut mapper, phys_alloc), e2);
         assert_eq!(destroy_global_proc(&mut st, pid_tracer, e1, &mut mapper, phys_alloc), e2);
         assert_eq!(destroy_global_proc(&mut st, pid_core, e1, &mut mapper, phys_alloc), e2);
-        let _ = st.coord.close_endpoint(ep_core, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(ep_worker, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(ep_tracer, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, ep_core, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, ep_worker, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, ep_tracer, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
 
@@ -5058,8 +5183,8 @@ fn x86_v06_m1_domain_policy_berth_ceiling_and_lease_auto_revoke() {
         assert!(!st.coord.domains().is_live(sub_parent_h));
         assert!(!st.coord.domains().is_live(sub_child_h));
 
-        let _ = st.coord.close_endpoint(cmd_ep, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(reply_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, cmd_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, reply_ep, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -5507,7 +5632,8 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
     }
     {
         let mut st = KERNEL_STATE.lock();
-        st.coord
+        let (_, _) = st
+            .coord
             .report_fault(
                 drv1_pid,
                 Epoch::INITIAL,
@@ -5568,9 +5694,9 @@ fn x86_v06_m1_io_dma_reuse_fault_revoke_and_mmio_trace_guard() {
             destroy_global_proc(&mut st, core_pid, Epoch::INITIAL, &mut mapper, phys_alloc),
             epc(2)
         );
-        let _ = st.coord.close_endpoint(core_ep, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(drv1_ep, &mut mapper, phys_alloc).unwrap();
-        assert!(st.coord.close_endpoint(drv2_ep, &mut mapper, phys_alloc).is_err());
+        let _ = close_ep_sync_count(&mut st.coord, core_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, drv1_ep, &mut mapper, phys_alloc).unwrap();
+        assert!(close_ep_sync_count(&mut st.coord, drv2_ep, &mut mapper, phys_alloc).is_err());
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -5880,8 +6006,8 @@ fn x86_v06_m1_domain_frame_budget_and_rollback_atomic_construct() {
             st.coord.destroy_process(core_pid, Epoch::INITIAL, &mut mapper, phys_alloc).unwrap(),
             epc(2)
         );
-        let _ = st.coord.close_endpoint(core_ep, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(delegate_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, core_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, delegate_ep, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -5986,16 +6112,18 @@ fn x86_v06_m1_epoch_64bit_wraparound() {
             CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
         ],
     );
-    let measured = MeasuredCoreImage::measure(
-        &w_img,
-        &wmanifest,
-        DEFAULT_BUDGET,
-        w_pid,
-        w_dom,
-        w_dom_h,
-        w_ep,
-    );
-    let _ = spawn_coord_worker(
+    let measured = MeasuredCoreImage::measure(MeasuredCoreSpec {
+        image_bytes: &w_img,
+        manifest: &wmanifest,
+        budget: DEFAULT_BUDGET,
+        core_pid: w_pid,
+        core_domain: w_dom,
+        core_domain_handle: w_dom_h,
+        core_entry_ep: w_ep,
+        system_topology_mod: None,
+        modules: None,
+    });
+    let _ = spawn_coord_worker_with_role(
         &mut wcoord,
         &mut mapper,
         phys_alloc,
@@ -6010,56 +6138,41 @@ fn x86_v06_m1_epoch_64bit_wraparound() {
             rw_pages: &[],
             create_ep: true,
         },
+        SlotRole::SupervisorCore,
     );
     let _ = wcoord.dispatch_next().unwrap();
-    wcoord
+    let (_, _) = wcoord
         .report_fault(w_pid, boundary_m1, FaultKind::PageFault, CODE_VA, 1, (&mut mapper, phys_alloc))
         .unwrap();
-    let _ = wcoord.pop_kernel_event();
-    let r1 = {
-        let mut rec_ctx = CoreRecoveryContext {
-            mapper: &mut mapper,
-            frame_alloc: phys_alloc,
-            manifest_scratch: &mut wscratch,
-        };
-        recover_sentinel_core(
-            &mut wcoord,
-            &measured,
-            w_pid,
-            boundary_m1,
-            Priority::new(1).unwrap(),
-            &mut rec_ctx,
-        )
-        .unwrap()
-    };
+    let r1 = recover_core_sync(
+        &mut wcoord,
+        &measured,
+        (w_pid, boundary_m1, Priority::new(1).unwrap()),
+        (&mut mapper, phys_alloc),
+        &mut wscratch,
+        None,
+    )
+    .unwrap();
     assert_eq!(r1.new_epoch, boundary_0);
     let _ = wcoord.dispatch_next().unwrap();
-    wcoord
+    let (_, _) = wcoord
         .report_fault(w_pid, boundary_0, FaultKind::PageFault, CODE_VA, 2, (&mut mapper, phys_alloc))
         .unwrap();
-    let _ = wcoord.pop_kernel_event();
-    let r2 = {
-        let mut rec_ctx = CoreRecoveryContext {
-            mapper: &mut mapper,
-            frame_alloc: phys_alloc,
-            manifest_scratch: &mut wscratch,
-        };
-        recover_sentinel_core(
-            &mut wcoord,
-            &measured,
-            w_pid,
-            boundary_0,
-            Priority::new(1).unwrap(),
-            &mut rec_ctx,
-        )
-        .unwrap()
-    };
+    let r2 = recover_core_sync(
+        &mut wcoord,
+        &measured,
+        (w_pid, boundary_0, Priority::new(1).unwrap()),
+        (&mut mapper, phys_alloc),
+        &mut wscratch,
+        None,
+    )
+    .unwrap();
     assert_eq!(r2.new_epoch, boundary_p1);
     assert_eq!(
         wcoord.destroy_process(w_pid, boundary_p1, &mut mapper, phys_alloc).unwrap(),
         epc((1u64 << 32) + 2)
     );
-    let _ = wcoord.close_endpoint(w_ep, &mut mapper, phys_alloc).unwrap();
+    let _ = close_ep_sync_count(&mut wcoord, w_ep, &mut mapper, phys_alloc).unwrap();
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!("[ok] (A-1.6: DomainTable + CSpace + recover_sentinel_core across 2^32-1 -> 2^32 -> 2^32+1 + 0 leaks)");
 }
@@ -6382,7 +6495,7 @@ fn x86_v06_m1_3layer_adversarial_elf_rejection() {
         let mut st = KERNEL_STATE.lock();
         assert_eq!(st.coord.destroy_process(tgt_p, Epoch::INITIAL, &mut mapper, phys_alloc).unwrap(), epc(2));
         assert_eq!(st.coord.destroy_process(core_p, Epoch::INITIAL, &mut mapper, phys_alloc).unwrap(), epc(2));
-        let _ = st.coord.close_endpoint(core_e, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, core_e, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -6461,17 +6574,20 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
     reset_kernel_state_for_test(phys_alloc);
     let mut manifest = CD_MANIFEST.lock();
 
-    let (c_dom, b1_dom, b2_dom) = (dom(970), dom(971), dom(972));
-    let (c_pid, b1_pid, b2_pid) = (pid(23), pid(24), pid(25));
-    let (cmd1_ep, rep1_ep, cmd2_ep, rep2_ep) = (ep(970), ep(971), ep(972), ep(973));
-
-    const BUF_VA: u64 = 0x0058_0000;
-    const XFER_VA: u64 = BUF_VA + 256;
-    const META_VA: u64 = BUF_VA + 512;
-    const WIRE_VA: u64 = BUF_VA + 1024;
-    let nop_img: [u8; 2] = [0x0F, 0x0B];
-
-    {
+    #[inline(never)]
+    fn setup_lease_byzantine_procs(
+        phys_alloc: &'static FrameAllocator,
+        reg: &'static BootModuleRegistry,
+        mod_id: ModuleId,
+        bdf: PciBdf,
+        manifest: &mut ManifestBuf,
+    ) {
+        let (c_dom, b1_dom, b2_dom) = (dom(970), dom(971), dom(972));
+        let (c_pid, b1_pid, b2_pid) = (pid(23), pid(24), pid(25));
+        let (cmd1_ep, rep1_ep, cmd2_ep, rep2_ep) = (ep(970), ep(971), ep(972), ep(973));
+        const BUF_VA: u64 = 0x0058_0000;
+        let nop_img: [u8; 2] = [0x0F, 0x0B];
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
         let mut st = KERNEL_STATE.lock();
         st.modules = Some(reg);
         st.single_core_only = true;
@@ -6508,9 +6624,9 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
                 phys_alloc,
             )
             .unwrap();
-        fill_native_manifest(&mut manifest, c_pid, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
+        fill_native_manifest(manifest, c_pid, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
         set_manifest_cspace_slots(
-            &mut manifest,
+            manifest,
             &[
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSend, 0, 0),
                 CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
@@ -6544,7 +6660,7 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
             SlotMutation {
                 target_slot: CapSlot(3),
                 op: SlotOp::Replace(CapGrantSpec::MintImageRead {
-                    module_id: mod_rec.module_id,
+                    module_id: mod_id,
                 }),
             },
             SlotMutation {
@@ -6583,7 +6699,7 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
             epoch: Epoch::INITIAL,
             target_domain: c_dom_h,
             grant_domain: c_dom_h,
-            manifest: &manifest,
+            manifest,
             budget: DEFAULT_BUDGET,
             image_bytes: &nop_img,
             install_mutations: &core_muts,
@@ -6618,9 +6734,9 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
                     phys_alloc,
                 )
                 .unwrap();
-            fill_native_manifest(&mut manifest, bp, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
+            fill_native_manifest(manifest, bp, Epoch::INITIAL, CODE_VA, 2, &[BUF_VA]);
             set_manifest_cspace_slots(
-                &mut manifest,
+                manifest,
                 &[
                     CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
                     CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
@@ -6654,7 +6770,7 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
                 epoch: Epoch::INITIAL,
                 target_domain: bdh,
                 grant_domain: c_dom_h,
-                manifest: &manifest,
+                manifest,
                 budget: DEFAULT_BUDGET,
                 image_bytes: &nop_img,
                 install_mutations: &bmuts,
@@ -6671,6 +6787,17 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
             let _ = enqueue_runnable_under_lock(&mut st, bp.slot_index(), Epoch::INITIAL, Priority::DEFAULT);
         }
     }
+
+    let (_, b1_dom, _) = (dom(970), dom(971), dom(972));
+    let (c_pid, b1_pid, b2_pid) = (pid(23), pid(24), pid(25));
+    let (cmd1_ep, rep1_ep, cmd2_ep, rep2_ep) = (ep(970), ep(971), ep(972), ep(973));
+
+    const BUF_VA: u64 = 0x0058_0000;
+    const XFER_VA: u64 = BUF_VA + 256;
+    const META_VA: u64 = BUF_VA + 512;
+    const WIRE_VA: u64 = BUF_VA + 1024;
+
+    setup_lease_byzantine_procs(phys_alloc, reg, mod_rec.module_id, bdf, &mut manifest);
 
     assert_eq!(global_dispatch_next().unwrap().0, c_pid);
     {
@@ -6791,7 +6918,8 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
     }
     {
         let mut st = KERNEL_STATE.lock();
-        st.coord
+        let (_, _) = st
+            .coord
             .report_fault(b1_pid, Epoch::INITIAL, FaultKind::IllegalInstruction, CODE_VA, 55, (&mut mapper, phys_alloc))
             .unwrap();
         let _ = st.coord.pop_kernel_event();
@@ -6815,7 +6943,7 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
     }
     {
         let mut st = KERNEL_STATE.lock();
-        let _ = st.coord.close_endpoint(rep2_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, rep2_ep, &mut mapper, phys_alloc).unwrap();
     }
     {
         let mut f_post = make_frame(OpSelector::CapInvoke, [3, cap_invoke::IMAGE_READ_LEN, 0, 0, 0, 0]);
@@ -6830,9 +6958,9 @@ fn x86_v06_m1_lease_fault_close_and_byzantine_syscalls() {
         let mut st = KERNEL_STATE.lock();
         assert_eq!(destroy_global_proc(&mut st, b2_pid, Epoch::INITIAL, &mut mapper, phys_alloc), epc(2));
         assert_eq!(destroy_global_proc(&mut st, c_pid, Epoch::INITIAL, &mut mapper, phys_alloc), epc(2));
-        let _ = st.coord.close_endpoint(cmd1_ep, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(rep1_ep, &mut mapper, phys_alloc).unwrap();
-        let _ = st.coord.close_endpoint(cmd2_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, cmd1_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, rep1_ep, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, cmd2_ep, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -7286,7 +7414,7 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
     }
     {
         let mut st = KERNEL_STATE.lock();
-        let (_, woken) = st.coord.close_endpoint_smp(ep_b, &mut mapper, phys_alloc).unwrap();
+        let woken = close_ep_sync(&mut st.coord, ep_b, &mut mapper, phys_alloc).unwrap();
         let _ = crate::kernel::scheduler::enqueue_woken_under_lock(&mut st, &woken);
     }
     assert_eq!(global_dispatch_next().unwrap().0, sender_pid);
@@ -7334,7 +7462,7 @@ fn x86_v06_m2_typestate_zero_ipi_build_and_phys_map_slices() {
             destroy_global_proc(&mut st, sender_pid, Epoch::INITIAL, &mut mapper, phys_alloc),
             epc(2)
         );
-        let _ = st.coord.close_endpoint(ep_a, &mut mapper, phys_alloc).unwrap();
+        let _ = close_ep_sync_count(&mut st.coord, ep_a, &mut mapper, phys_alloc).unwrap();
         assert!(st.verify_invariants_smp().is_ok());
     }
     reset_kernel_state_for_test(phys_alloc);
@@ -8680,7 +8808,8 @@ fn x86_v06_m3_core_poll_stack_cross_domain_zero_scrub_4core() {
                 .dispatch_slot_on_core(pid_c.slot_index(), Epoch::INITIAL, 0, 0)
                 .is_some()
         );
-        st.coord
+        let (_, _) = st
+            .coord
             .runtime_mut()
             .send_message(
                 pid_c,
@@ -9641,5 +9770,1708 @@ fn x86_v06_m3_quiescent_capture_rehydrate_and_schema_mismatch() {
     assert_eq!(phys_alloc.free_frame_count(), free_before);
     serial_println!(
         "[ok] (CSpaceLayout SchemaMismatch + QuiescentAwait-only CaptureFrame 56B+64B + corrupt schema_hash rejected + cross-ASLR PollKind::Rehydrated(42->99) + 0 leaks)"
+    );
+}
+
+/// Build a canonical bootable `HALOS_BUNDLE` v2 (`sentinel-core.elf`,
+/// `sentinel-core.manifest`, and `system.topology`) inside `buf`, returning
+/// `(bundle_len, bundle_blake3)`.
+fn build_bootable_v2_bundle_into(
+    buf: &mut [u8],
+    core_elf: &[u8],
+    core_manifest: &[u8],
+    topology_bytes: &[u8],
+) -> (usize, [u8; 32]) {
+    let data_start = BUNDLE_HEADER_SIZE + 3 * BUNDLE_ENTRY_SIZE;
+    let off0 = data_start;
+    let off1 = off0 + core_elf.len();
+    let off2 = off1 + core_manifest.len();
+    let total = off2 + topology_bytes.len();
+    assert!(total + halos_sign::SIG_TRAILER_SIZE <= buf.len());
+
+    let mut hdr = BundleHeader {
+        magic: BUNDLE_MAGIC,
+        version: BUNDLE_VERSION,
+        entry_count: 3,
+        total_size: total as u64,
+        bundle_blake3: [0u8; 32],
+    };
+    let e0 = BundleEntry {
+        name: encode_name(SENTINEL_CORE_ELF_ENTRY_NAME).unwrap(),
+        kind: BundleKind::ElfImage,
+        offset: off0 as u64,
+        len: core_elf.len() as u64,
+        entry_blake3: halos_hash::hash(core_elf),
+    };
+    let e1 = BundleEntry {
+        name: encode_name(SENTINEL_CORE_MANIFEST_ENTRY_NAME).unwrap(),
+        kind: BundleKind::BootManifest,
+        offset: off1 as u64,
+        len: core_manifest.len() as u64,
+        entry_blake3: halos_hash::hash(core_manifest),
+    };
+    let e2 = BundleEntry {
+        name: encode_name(SYSTEM_TOPOLOGY_ENTRY_NAME).unwrap(),
+        kind: BundleKind::SystemTopology,
+        offset: off2 as u64,
+        len: topology_bytes.len() as u64,
+        entry_blake3: halos_hash::hash(topology_bytes),
+    };
+
+    write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+    write_entry(
+        &mut buf[BUNDLE_HEADER_SIZE..BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE],
+        &e0,
+    )
+    .unwrap();
+    write_entry(
+        &mut buf[BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE..BUNDLE_HEADER_SIZE + 2 * BUNDLE_ENTRY_SIZE],
+        &e1,
+    )
+    .unwrap();
+    write_entry(
+        &mut buf[BUNDLE_HEADER_SIZE + 2 * BUNDLE_ENTRY_SIZE..data_start],
+        &e2,
+    )
+    .unwrap();
+    buf[off0..off1].copy_from_slice(core_elf);
+    buf[off1..off2].copy_from_slice(core_manifest);
+    buf[off2..total].copy_from_slice(topology_bytes);
+
+    let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+    h.update(&buf[0..24]);
+    h.update(&buf[BUNDLE_HEADER_SIZE..total]);
+    hdr.bundle_blake3 = h.finalize();
+    write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+    (total, hdr.bundle_blake3)
+}
+
+/// Encode a minimal valid `SystemBootManifest` into `out`, with optional
+/// `allow_shutdown` root policy and optional `BootGrantKind::SystemShutdown`.
+fn encode_test_system_topology(out: &mut [u8], allow_shutdown: bool) -> usize {
+    static TEST_TOPO_SCRATCH: Mutex<SystemBootManifest> = Mutex::new(
+        SystemBootManifest::empty(
+            match ModuleId::new(1) {
+                Some(m) => m,
+                None => unreachable!(),
+            },
+            match ModuleId::new(1) {
+                Some(m) => m,
+                None => unreachable!(),
+            },
+        ),
+    );
+    let mut topo = TEST_TOPO_SCRATCH.lock();
+    *topo = SystemBootManifest::empty(ModuleId::new(1).unwrap(), ModuleId::new(2).unwrap());
+    let mut root_pol = DomainPolicy::SENTINEL_CORE_ROOT;
+    root_pol.allow_shutdown = allow_shutdown;
+    topo.push_domain(DomainBootSpec {
+        id: dom(1),
+        parent: None,
+        name: encode_boot_name("sentinel-core").unwrap(),
+        policy: root_pol,
+    })
+    .unwrap();
+    topo.push_domain(DomainBootSpec {
+        id: dom(2),
+        parent: Some(dom(1)),
+        name: encode_boot_name("berth").unwrap(),
+        policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
+    })
+    .unwrap();
+    topo.push_endpoint(halos_abi::EndpointBootSpec {
+        id: ep(20),
+        owner_domain: dom(2),
+        peer_domain: Some(dom(1)),
+        tier_b_bulk_quota: 4,
+    })
+    .unwrap();
+    topo.push_service(halos_abi::ServiceBootSpec {
+        name: encode_boot_name("berth").unwrap(),
+        elf_module: ModuleId::new(1).unwrap(),
+        domain: dom(2),
+        group: None,
+        budget: ResourceBudget {
+            arena_bytes: 64 * 1024,
+            stack_bytes: 64 * 1024,
+            max_regions: 12,
+            poll_quota_tsc: 1_000_000,
+        },
+        priority: 16,
+        placement: halos_abi::PlacementHint {
+            preferred_core: None,
+        },
+        entry_endpoint: ep(20),
+        boot_wave: 0,
+    })
+    .unwrap();
+    assert!(topo.validate().is_ok());
+    let mut w = WireWriter::new(out);
+    topo.encode(&mut w).unwrap();
+    w.written().len()
+}
+
+#[test_case]
+fn x86_v06_m4_hlossig2_verify_tamper_wrong_key_and_svn_downgrade() {
+    use halos_sign::{
+        ARCH_FLAG_QUALIFICATION_IMAGE, ARCH_FLAG_REQ_HARDWARE_IOMMU, ARCH_FLAG_X86_64,
+        SIG_TRAILER_SIZE, SignBundleParams, SignError, SigningKey, derive_key_id,
+        sign_bundle_trailer_v2,
+    };
+
+    serial_print!("x86_v06_m4_hlossig2_verify_tamper_wrong_key_and_svn_downgrade... ");
+
+    static mut M4_QUAL_BUF: [u8; 2048] = [0u8; 2048];
+    static mut M4_TAMPER_BUF: [u8; 2048] = [0u8; 2048];
+    static mut M4_PROD_BAD_BUF: [u8; 2048] = [0u8; 2048];
+    static mut M4_IOMMU_BUF: [u8; 2048] = [0u8; 2048];
+    static mut M4_NOTOPO_BUF: [u8; 512] = [0u8; 512];
+
+    let core_elf = b"\x7fELF-halos-v06-m4-hlossig2-core";
+    let core_manifest = b"HMAN-v06-m4-test-manifest";
+    let mut topo_qual_bytes = [0u8; 512];
+    let topo_qual_len = encode_test_system_topology(&mut topo_qual_bytes, true);
+
+    let sk = SigningKey::from_bytes([0x5D; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let wrong_pk = SigningKey::from_bytes([0x5E; 32]).verifying_key().to_bytes();
+
+    // 1. Valid 136-byte HLOSSIG2 + bootable HALOS_BUNDLE v2 (qual image, SVN = 3).
+    let (bundle_len, signed_len, signed_slice): (usize, usize, &'static [u8]) = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_QUAL_BUF);
+        let (blen, blake3) = build_bootable_v2_bundle_into(
+            buf,
+            core_elf,
+            core_manifest,
+            &topo_qual_bytes[..topo_qual_len],
+        );
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 3,
+                target_arch_flags: ARCH_FLAG_X86_64 | ARCH_FLAG_QUALIFICATION_IMAGE,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(trailer.len(), 136);
+        assert_eq!(&trailer[0..8], b"HLOSSIG2");
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        (blen, slen, &buf[..slen])
+    };
+
+    static M4_H_REG: Mutex<BootModuleRegistry> = Mutex::new(BootModuleRegistry::empty());
+    let mut reg = M4_H_REG.lock();
+    reg.parse_into(signed_slice, Some(&pk), 3, true).unwrap();
+    assert!(reg.signed);
+    assert_eq!(reg.signer_pubkey, Some(pk));
+    assert_eq!(reg.key_id, Some(derive_key_id(&pk)));
+    assert_eq!(reg.rollback_svn, 3);
+    assert_eq!(
+        reg.boot_bundle_arch_flags(),
+        ARCH_FLAG_X86_64 | ARCH_FLAG_QUALIFICATION_IMAGE
+    );
+    assert!(reg.is_qualification_image());
+    assert!(reg.system_topology().is_some());
+
+    // 2. 1-bit bundle payload flip -> DigestMismatch.
+    let flipped_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[BUNDLE_HEADER_SIZE + 3 * BUNDLE_ENTRY_SIZE] ^= 0x01;
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        reg.parse_into(flipped_slice, Some(&pk), 3, true).err(),
+        Some(BootModuleError::InvalidSignature(SignError::DigestMismatch)),
+    );
+
+    // 3. Wrong pinned pubkey -> PublicKeyMismatch.
+    assert_eq!(
+        reg.parse_into(signed_slice, Some(&wrong_pk), 3, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::PublicKeyMismatch
+        )),
+    );
+
+    // 4. Unknown `target_arch_flags` bit (`1 << 4`) -> InvalidArchFlags.
+    let bad_flags_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[bundle_len + 24] |= 0x10;
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        reg.parse_into(bad_flags_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::InvalidArchFlags
+        )),
+    );
+
+    // 5. Anti-rollback `rollback_svn` downgrade (`3 < min_svn = 4`) -> RollbackSvnTooLow.
+    assert_eq!(
+        reg.parse_into(signed_slice, Some(&pk), 4, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::RollbackSvnTooLow
+        )),
+    );
+
+    // 6. Non-zero reserved word -> NonZeroReserved.
+    let bad_rsv_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[bundle_len + 28] = 1;
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        reg.parse_into(bad_rsv_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::NonZeroReserved
+        )),
+    );
+
+    // 7. Small-order `R` point (Ed25519 identity point in signature[0..32]) -> rejected fail-closed!
+    let small_r_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[bundle_len + 72..bundle_len + 104].fill(0);
+        buf[bundle_len + 72] = 1; // identity point (0, 1)
+        &buf[..signed_len]
+    };
+    assert!(matches!(
+        reg.parse_into(small_r_slice, Some(&pk), 1, true),
+        Err(BootModuleError::InvalidSignature(
+            SignError::SmallOrderKey | SignError::InvalidSignature
+        ))
+    ));
+
+    // 8. Legacy v1 magic (both 136-byte and 104-byte trailer) -> BadTrailerMagic!
+    let legacy_136_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        buf[..signed_len].copy_from_slice(signed_slice);
+        buf[bundle_len + 7] = b'1';
+        &buf[..signed_len]
+    };
+    assert_eq!(
+        reg.parse_into(legacy_136_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::BadTrailerMagic
+        )),
+    );
+    let legacy_104_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_TAMPER_BUF);
+        &buf[..bundle_len + 104]
+    };
+    assert_eq!(
+        reg.parse_into(legacy_104_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::InvalidSignature(
+            SignError::BadTrailerMagic
+        )),
+    );
+
+    // 9. Step-5 production purity: production flags + `allow_shutdown` topology -> rejected!
+    let prod_bad_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_PROD_BAD_BUF);
+        let (blen, blake3) = build_bootable_v2_bundle_into(
+            buf,
+            core_elf,
+            core_manifest,
+            &topo_qual_bytes[..topo_qual_len],
+        );
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        &buf[..slen]
+    };
+    assert_eq!(
+        reg.parse_into(prod_bad_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::QualificationGrantInProductionBundle),
+    );
+
+    // 10. Step-5 hardware IOMMU flag without active IOMMU -> HardwareIommuRequired!
+    let mut topo_prod_bytes = [0u8; 512];
+    let topo_prod_len = encode_test_system_topology(&mut topo_prod_bytes, false);
+    let iommu_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_IOMMU_BUF);
+        let (blen, blake3) = build_bootable_v2_bundle_into(
+            buf,
+            core_elf,
+            core_manifest,
+            &topo_prod_bytes[..topo_prod_len],
+        );
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64 | ARCH_FLAG_REQ_HARDWARE_IOMMU,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        &buf[..slen]
+    };
+    assert_eq!(
+        reg.parse_into(iommu_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::HardwareIommuRequired),
+    );
+
+    // 11. Bootable bundle missing `system.topology` -> MissingOrDuplicateSystemTopology!
+    let notopo_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_NOTOPO_BUF);
+        let dstart = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
+        let total = dstart + core_elf.len();
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 1,
+            total_size: total as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let e0 = BundleEntry {
+            name: encode_name(SENTINEL_CORE_ELF_ENTRY_NAME).unwrap(),
+            kind: BundleKind::ElfImage,
+            offset: dstart as u64,
+            len: core_elf.len() as u64,
+            entry_blake3: halos_hash::hash(core_elf),
+        };
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        write_entry(&mut buf[BUNDLE_HEADER_SIZE..dstart], &e0).unwrap();
+        buf[dstart..total].copy_from_slice(core_elf);
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..total]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &hdr.bundle_blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        buf[total..total + SIG_TRAILER_SIZE].copy_from_slice(&trailer);
+        &buf[..total + SIG_TRAILER_SIZE]
+    };
+    assert_eq!(
+        reg.parse_into(notopo_slice, Some(&pk), 1, true).err(),
+        Some(BootModuleError::Parse(
+            BundleError::MissingOrDuplicateSystemTopology
+        )),
+    );
+
+    serial_println!(
+        "[ok] (136B HLOSSIG2 + HALOS_BUNDLE v2 + tamper/key/flags/SVN/reserved/small-R/v1/Step-5 fail-closed)"
+    );
+}
+
+#[test_case]
+fn x86_v06_m4_core_recovery_preserves_worker_fifo_and_topology_region_4core() {
+    use halos_sign::{
+        ARCH_FLAG_X86_64, SIG_TRAILER_SIZE, SignBundleParams, SigningKey, sign_bundle_trailer_v2,
+    };
+
+    serial_print!("x86_v06_m4_core_recovery_preserves_worker_fifo_and_topology_region_4core... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    assert!(
+        crate::arch::smp::online_cpu_count() >= 2,
+        "M4 SMP CoreRecovery test requires online_cpus >= 2"
+    );
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+    let topo_frames = topology_state_frames().expect("boot KernelStatic TopologyStateFrames");
+
+    // Mount a real bootable signed HALOS_BUNDLE v2 so `CapSlot(3) = ImageRead("system.topology")`
+    // is verified symmetrically across cold launch and CoreRecovery!
+    static mut M4_CORE_BUNDLE_BUF: [u8; 2048] = [0u8; 2048];
+    static M4_CORE_REG: Mutex<BootModuleRegistry> = Mutex::new(BootModuleRegistry::empty());
+    let mut topo_wire = [0u8; 512];
+    let topo_len = encode_test_system_topology(&mut topo_wire, false);
+    let sk = SigningKey::from_bytes([0x5D; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let signed_bundle: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_CORE_BUNDLE_BUF);
+        let (blen, blake3) = build_bootable_v2_bundle_into(
+            buf,
+            b"\x7fELF-core",
+            b"HMAN-core",
+            &topo_wire[..topo_len],
+        );
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        &buf[..slen]
+    };
+    let (sys_topo_mod, reg_ref): (ModuleId, &'static BootModuleRegistry) = {
+        let mut slot = M4_CORE_REG.lock();
+        slot.parse_into(signed_bundle, Some(&pk), 1, true)
+            .expect("bootable v2 bundle");
+        let mid = slot.system_topology().unwrap().module_id;
+        // SAFETY: `M4_CORE_REG` is a `'static` item and never overwritten while `KERNEL_STATE`
+        // references it (cleared by `reset_kernel_state_for_test` before test returns).
+        let r = unsafe { &*(&*slot as *const BootModuleRegistry) };
+        (mid, r)
+    };
+
+    #[inline(never)]
+    fn setup_m4_core_recovery_smp(
+        phys_alloc: &'static FrameAllocator,
+        reg_ref: &'static BootModuleRegistry,
+        sys_topo_mod: ModuleId,
+        topo_len: usize,
+        topo_frames: &halos_mem::TopologyStateFrames,
+        core_budget: ResourceBudget,
+        bank_a_payload: &[u8; 32],
+    ) {
+        // Prepare canonical 104-byte Bank A snapshot (72-byte TopologyBankHeader + 32-byte payload).
+        let mut bank_a_hdr =
+            TopologyBankHeader::new(TopologyBankId::BankA, 1, Epoch::INITIAL, 32, [0u8; 32]);
+        let mut bh = halos_hash::Hasher::new_derive_key(TOPOLOGY_STATE_HASH_DOMAIN);
+        bh.update(&bank_a_hdr.authenticated_prefix_bytes());
+        bh.update(bank_a_payload);
+        bank_a_hdr.bank_blake3 = bh.finalize();
+        let mut bank_a_bytes = [0u8; TOPOLOGY_BANK_HEADER_SIZE + 32];
+        bank_a_bytes[..TOPOLOGY_BANK_HEADER_SIZE].copy_from_slice(&bank_a_hdr.to_bytes());
+        bank_a_bytes[TOPOLOGY_BANK_HEADER_SIZE..].copy_from_slice(bank_a_payload);
+
+        let mut core_asm = R3Asm::new();
+        core_asm.mov_imm64(0x48, 0xB8, TOPOLOGY_REGION_VA as u64);
+        core_asm.emit(&[0x8B, 0x40, 0x0C]);
+        core_asm.emit(&[0x85, 0xC0]);
+        core_asm.emit(&[0x0F, 0x85]);
+        let jnz_patch_pos = core_asm.len;
+        core_asm.emit(&[0, 0, 0, 0]);
+
+        // ── Epoch 1 branch ──
+        core_asm.mov_imm64(0x48, 0xBB, (TOPOLOGY_REGION_VA + FRAME_SIZE) as u64);
+        for (idx, chunk) in bank_a_bytes.as_chunks::<8>().0.iter().enumerate() {
+            let word = u64::from_le_bytes(*chunk);
+            core_asm.mov_imm64(0x48, 0xB8, word);
+            let off = (idx * 8) as u8;
+            core_asm.emit(&[0x48, 0x89, 0x43, off]);
+        }
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::CommitTopologyRegion as u64,
+            args: [1, TopologyBankId::BankA as u64, 1, 0, 0, 0],
+            expect_rax: 1,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::EndpointSend as u64,
+            args: [2, DATA_VA, 8, 0x4401, 0, 0],
+            expect_rax: 8,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::EndpointWait as u64,
+            args: [1u64 << 1, u64::MAX, 0, 0, 0, 0],
+            expect_rax: 1u64 << 1,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+        core_asm.emit_ud2();
+
+        // ── Epoch 2 branch ──
+        let epoch2_pos = core_asm.len;
+        let rel32 = (epoch2_pos as i32) - ((jnz_patch_pos + 4) as i32);
+        core_asm.buf[jnz_patch_pos..jnz_patch_pos + 4].copy_from_slice(&rel32.to_le_bytes());
+
+        core_asm.mov_imm64(0x48, 0xBB, TOPOLOGY_REGION_VA as u64);
+        core_asm.mov_imm64(0x48, 0xB9, DATA_VA + 0x400);
+        for i in 0..5u8 {
+            let off = i * 8;
+            core_asm.emit(&[0x48, 0x8B, 0x43, off]);
+            core_asm.emit(&[0x48, 0x89, 0x41, off]);
+        }
+        core_asm.mov_imm64(
+            0x48,
+            0xBB,
+            (TOPOLOGY_REGION_VA + FRAME_SIZE + TOPOLOGY_BANK_HEADER_SIZE) as u64,
+        );
+        core_asm.mov_imm64(0x48, 0xB9, DATA_VA + 0x440);
+        for i in 0..4u8 {
+            let off = i * 8;
+            core_asm.emit(&[0x48, 0x8B, 0x43, off]);
+            core_asm.emit(&[0x48, 0x89, 0x41, off]);
+        }
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::CapInvoke as u64,
+            args: [3, cap_invoke::IMAGE_READ_LEN, 0, 0, 0, 0],
+            expect_rax: topo_len as u64,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+        core_asm.mov_imm64(0x48, 0xBB, DATA_VA + 0x18);
+        core_asm.emit(&[0x48, 0x89, 0x03]);
+
+        core_asm.emit_syscall_expect_ok(
+            OpSelector::CapInvoke as u64,
+            [1, cap_invoke::POP_KERNEL_EVENT, DATA_VA + 0x100, 64, 0, 0],
+        );
+        core_asm.mov_imm64(0x48, 0xBB, DATA_VA);
+        core_asm.emit(&[0x48, 0x89, 0x03]);
+
+        core_asm.emit_syscall_expect_ok(
+            OpSelector::CapInvoke as u64,
+            [1, cap_invoke::POP_KERNEL_EVENT, DATA_VA + 0x200, 64, 0, 0],
+        );
+        core_asm.mov_imm64(0x48, 0xBB, DATA_VA + 0x08);
+        core_asm.emit(&[0x48, 0x89, 0x03]);
+
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::ActivateProcess as u64,
+            args: [1, 3, 1, 103, 0, 0],
+            expect_rax: 3,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+
+        core_asm.emit_syscall_expect(SyscallExpect {
+            sel: OpSelector::EndpointWait as u64,
+            args: [1u64 << 1, u64::MAX, 0, 0, 0, 0],
+            expect_rax: 1u64 << 1,
+            expect_rdx: SyscallStatus::Ok as u64,
+        });
+
+        core_asm.emit_syscall_expect_ok(
+            OpSelector::CapInvoke as u64,
+            [1, cap_invoke::POP_KERNEL_EVENT, DATA_VA + 0x300, 64, 0, 0],
+        );
+        core_asm.mov_imm64(0x48, 0xBB, DATA_VA + 0x10);
+        core_asm.emit(&[0x48, 0x89, 0x03]);
+
+        core_asm.emit_syscall_expect_ok(
+            OpSelector::EndpointWait as u64,
+            [1u64 << 2, u64::MAX, 0, 0, 0, 0],
+        );
+        core_asm.emit_ud2();
+
+        let mut w1_asm = R3Asm::new();
+        w1_asm.emit_syscall_expect_ok(
+            OpSelector::EndpointRecv as u64,
+            [1, DATA_VA, 64, RecvMode::Blocking as u64, DATA_VA + 0x100, 0],
+        );
+        w1_asm.emit_ud2();
+
+        let mut w2_asm = R3Asm::new();
+        w2_asm.emit_ud2();
+
+        static M4_CORE_CODE: Mutex<[u8; 2048]> = Mutex::new([0u8; 2048]);
+        static M4_CORE_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+        static M4_WORKER_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+        let mut core_code_guard = M4_CORE_CODE.lock();
+        let core_len = core_asm.len;
+        core_code_guard[..core_len].copy_from_slice(core_asm.as_slice());
+        let core_code_static: &'static [u8] =
+            unsafe { core::slice::from_raw_parts(core_code_guard.as_ptr(), core_len) };
+
+        let mut core_manifest_guard = M4_CORE_MANIFEST.lock();
+        fill_stackful_native_manifest(
+            &mut core_manifest_guard,
+            pid(1),
+            Epoch::INITIAL,
+            CODE_VA,
+            core_len as u64,
+            &[DATA_VA],
+            &[
+                CSpaceSlotSpec::new(
+                    1,
+                    ExpectedCapKind::SupervisorCore,
+                    CapClass::SENTINEL_CORE.bits(),
+                    0,
+                ),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, 0),
+            ],
+        );
+        let core_manifest_static: &'static ManifestBuf =
+            unsafe { &*(&*core_manifest_guard as *const ManifestBuf) };
+
+        let mut worker_manifest = M4_WORKER_MANIFEST.lock();
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(reg_ref);
+        let core_dom_h = st
+            .coord
+            .create_root_domain(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let worker_dom_h = st
+            .coord
+            .create_child_domain(core_dom_h, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let _ = st
+            .coord
+            .create_bridged_endpoint(ep(1), core_dom_h, worker_dom_h, Epoch::INITIAL)
+            .unwrap();
+        let _ = st
+            .coord
+            .create_endpoint(ep(103), worker_dom_h, Epoch::INITIAL)
+            .unwrap();
+
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+
+        st.coord
+            .create_process_shell_with_role(
+                CreateProcessShellSpec {
+                    pid: pid(1),
+                    epoch: Epoch::INITIAL,
+                    domain: core_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                SlotRole::SupervisorCore,
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        let (core_muts_buf, core_mut_n) = crate::kernel::core_recovery::build_core_initial_mutations(
+            dom(1),
+            ep(1),
+            Some(sys_topo_mod),
+        );
+        let core_muts = &core_muts_buf[..core_mut_n];
+        let resolved_core = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            Some(reg_ref),
+            core_dom_h,
+            core_dom_h,
+            None,
+            core_muts,
+        )
+        .unwrap();
+        let core_req = ConstructRequest {
+            pid: pid(1),
+            epoch: Epoch::INITIAL,
+            target_domain: core_dom_h,
+            grant_domain: core_dom_h,
+            manifest: core_manifest_static,
+            budget: core_budget,
+            image_bytes: core_code_static,
+            install_mutations: core_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_supervisor_process(
+                &core_req,
+                Some(topo_frames),
+                (&mut mapper, phys_alloc),
+                |spec, rec| resolved_core.resolve(spec, rec),
+            )
+            .unwrap();
+        st.coord
+            .activate_process(pid(1), Epoch::INITIAL, ep(1), Priority::DEFAULT)
+            .unwrap();
+
+        st.core_recovery_image = Some(MeasuredCoreImage::measure(MeasuredCoreSpec {
+            image_bytes: core_code_static,
+            manifest: core_manifest_static,
+            budget: core_budget,
+            core_pid: pid(1),
+            core_domain: dom(1),
+            core_domain_handle: core_dom_h,
+            core_entry_ep: ep(1),
+            system_topology_mod: Some(sys_topo_mod),
+            modules: Some(reg_ref),
+        }));
+
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(2),
+                    epoch: Epoch::INITIAL,
+                    domain: worker_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut worker_manifest,
+            pid(2),
+            Epoch::INITIAL,
+            CODE_VA,
+            w1_asm.len as u64,
+            &[DATA_VA],
+            &[CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0)],
+        );
+        let w1_muts = [SlotMutation {
+            target_slot: CapSlot(1),
+            op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                endpoint: ep(1),
+                rights: EpRights::Recv,
+            }),
+        }];
+        let resolved_w1 = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            None,
+            core_dom_h,
+            worker_dom_h,
+            None,
+            &w1_muts,
+        )
+        .unwrap();
+        let w1_req = ConstructRequest {
+            pid: pid(2),
+            epoch: Epoch::INITIAL,
+            target_domain: worker_dom_h,
+            grant_domain: core_dom_h,
+            manifest: &worker_manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: w1_asm.as_slice(),
+            install_mutations: &w1_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&w1_req, None, (&mut mapper, phys_alloc), |spec, rec| {
+                resolved_w1.resolve(spec, rec)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(pid(2), Epoch::INITIAL, ep(1), Priority::DEFAULT)
+            .unwrap();
+
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(3),
+                    epoch: Epoch::INITIAL,
+                    domain: worker_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut worker_manifest,
+            pid(3),
+            Epoch::INITIAL,
+            CODE_VA,
+            w2_asm.len as u64,
+            &[],
+            &[],
+        );
+        let w2_req = ConstructRequest {
+            pid: pid(3),
+            epoch: Epoch::INITIAL,
+            target_domain: worker_dom_h,
+            grant_domain: core_dom_h,
+            manifest: &worker_manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: w2_asm.as_slice(),
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&w2_req, None, (&mut mapper, phys_alloc), |_, _| {
+                Err(CapError::InvalidGrantSpec)
+            })
+            .unwrap();
+
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            pid(2).slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            pid(1).slot_index(),
+            Epoch::INITIAL,
+            Priority::DEFAULT,
+        );
+    }
+
+    const BANK_A_PAYLOAD: [u8; 32] = *b"HALOS-M4-LIVE-TOPOLOGY-BANK-A!!!";
+    let core_budget = ResourceBudget {
+        arena_bytes: 32 * 1024,
+        stack_bytes: 16 * 1024,
+        max_regions: 24,
+        poll_quota_tsc: 0,
+    };
+    setup_m4_core_recovery_smp(
+        phys_alloc,
+        reg_ref,
+        sys_topo_mod,
+        topo_len,
+        topo_frames,
+        core_budget,
+        &BANK_A_PAYLOAD,
+    );
+
+    // Run real multi-core SMP scheduler across all online CPUs!
+    let stats = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 500_000,
+        stop_on_fault: false,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(stats.core_recoveries, 1, "expected exactly 1 live CoreRecovery");
+    assert_eq!(
+        stats.faults_handled, 3,
+        "expected exactly 3 faults (Worker 1 #UD + Core Epoch 1 #UD + Worker 2 #UD)"
+    );
+
+    // Inspect reborn Core Epoch(2)'s DATA_VA results!
+    {
+        let st = KERNEL_STATE.lock();
+        let mapper = X86PageMapper::new(phys_alloc, 0);
+        let pm = st
+            .coord
+            .runtime()
+            .proc_mem(pid(1), epc(2))
+            .expect("reborn Core Epoch(2) must be live");
+
+        let mut hdr_raw = [0u8; 40];
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA + 0x400, &mut hdr_raw).unwrap();
+        let rec_hdr = KernelRecoveryHeader::from_le_bytes(&hdr_raw).expect("valid KernelRecoveryHeader");
+        assert_eq!(rec_hdr.magic, TOPOLOGY_HDR_MAGIC);
+        assert_eq!(rec_hdr.active_bank(), Some(TopologyBankId::BankA));
+        assert_eq!(rec_hdr.recovery_count, 1);
+        assert_eq!(rec_hdr.committed_seq, 1);
+        assert_eq!(rec_hdr.current_core_epoch, 2);
+        assert_eq!(rec_hdr.last_fault(), Some(FaultKind::IllegalInstruction));
+
+        let mut payload_rb = [0u8; 32];
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA + 0x440, &mut payload_rb).unwrap();
+        assert_eq!(payload_rb, BANK_A_PAYLOAD, "Bank A payload must survive CoreRecovery intact");
+
+        let mut lens = [0u8; 32];
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA, &mut lens).unwrap();
+        let len1 = u64::from_le_bytes(lens[0..8].try_into().unwrap()) as usize;
+        let len2 = u64::from_le_bytes(lens[8..16].try_into().unwrap()) as usize;
+        let len3 = u64::from_le_bytes(lens[16..24].try_into().unwrap()) as usize;
+        let img_len = u64::from_le_bytes(lens[24..32].try_into().unwrap()) as usize;
+        assert_eq!(img_len, topo_len, "CapSlot(3) system.topology ImageRead must survive recovery");
+
+        let (mut e1_buf, mut e2_buf, mut e3_buf) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA + 0x100, &mut e1_buf[..len1]).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA + 0x200, &mut e2_buf[..len2]).unwrap();
+        read_virt_bytes(&mapper, &pm.space.root, DATA_VA + 0x300, &mut e3_buf[..len3]).unwrap();
+
+        // (a) Event #1 MUST be KernelEvent::SentinelFault!
+        match KernelEvent::decode_exact(&e1_buf[..len1]).expect("decode Event #1") {
+            KernelEvent::SentinelFault(sf) => {
+                assert_eq!(sf.fault, FaultKind::IllegalInstruction);
+                assert_eq!(sf.faulted_core_epoch, epc(1));
+                assert_eq!(sf.new_core_epoch, epc(2));
+                assert_eq!(sf.recovery_seq, 1);
+            }
+            other => panic!("Event #1 must be SentinelFault, got {other:?}"),
+        }
+        // (b) Event #2 MUST be Worker 1's intact FaultNotification (0 lost worker faults)!
+        match KernelEvent::decode_exact(&e2_buf[..len2]).expect("decode Event #2") {
+            KernelEvent::Fault(f) => {
+                assert_eq!(f.pid, pid(2));
+                assert_eq!(f.epoch, epc(1));
+                assert_eq!(f.fault, FaultKind::IllegalInstruction);
+            }
+            other => panic!("Event #2 must be Worker 1 Fault, got {other:?}"),
+        }
+        // (c) Event #3 MUST be Worker 2's FaultNotification delivered via OBSERVE-slot EndpointWait wakeup!
+        match KernelEvent::decode_exact(&e3_buf[..len3]).expect("decode Event #3") {
+            KernelEvent::Fault(f) => {
+                assert_eq!(f.pid, pid(3));
+                assert_eq!(f.epoch, epc(1));
+                assert_eq!(f.fault, FaultKind::IllegalInstruction);
+            }
+            other => panic!("Event #3 must be Worker 2 Fault, got {other:?}"),
+        }
+    }
+
+    // 64-bit `u32::MAX -> 2^32` CoreRecovery boundary + TopologyStateRegion header check!
+    #[inline(never)]
+    fn verify_core_recovery_u32_max_boundary(
+        phys_alloc: &'static FrameAllocator,
+        core_budget: ResourceBudget,
+        topo_frames: &halos_mem::TopologyStateFrames,
+    ) {
+        static BOUND_COORD: Mutex<KernelCoordinator> = Mutex::new(KernelCoordinator::new());
+        static BOUND_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+        static BOUND_SCRATCH: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+        let mut bcoord = BOUND_COORD.lock();
+        let mut bman = BOUND_MANIFEST.lock();
+        let mut bscr = BOUND_SCRATCH.lock();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        let e_max32 = epc(u32::MAX as u64);
+        let e_2p32 = epc((u32::MAX as u64) + 1);
+        let b_dom_h = ensure_domain(&mut bcoord, dom(1), DomainPolicy::SENTINEL_CORE_ROOT);
+        let b_img: [u8; 4] = [0x90, 0x90, 0x0F, 0x0B];
+        fill_stackful_native_manifest(
+            &mut bman,
+            pid(1),
+            e_max32,
+            CODE_VA,
+            b_img.len() as u64,
+            &[],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::SupervisorCore, CapClass::SENTINEL_CORE.bits(), 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            ],
+        );
+        let measured = MeasuredCoreImage::measure(MeasuredCoreSpec {
+            image_bytes: &b_img,
+            manifest: &bman,
+            budget: core_budget,
+            core_pid: pid(1),
+            core_domain: dom(1),
+            core_domain_handle: b_dom_h,
+            core_entry_ep: ep(1),
+            system_topology_mod: None,
+            modules: None,
+        });
+        let _ = spawn_coord_worker_with_role(
+            &mut bcoord,
+            &mut mapper,
+            phys_alloc,
+            &mut bscr,
+            &WorkerSpec {
+                pid: pid(1),
+                epoch: e_max32,
+                domain: dom(1),
+                ep: ep(1),
+                priority: Priority::DEFAULT,
+                image: &b_img,
+                rw_pages: &[],
+                create_ep: true,
+            },
+            SlotRole::SupervisorCore,
+        );
+        let _ = bcoord.dispatch_next().unwrap();
+        let (_, _) = bcoord
+            .report_fault(pid(1), e_max32, FaultKind::IllegalInstruction, CODE_VA, 9, (&mut mapper, phys_alloc))
+            .unwrap();
+        let rec = recover_core_sync(
+            &mut bcoord,
+            &measured,
+            (pid(1), e_max32, Priority::DEFAULT),
+            (&mut mapper, phys_alloc),
+            &mut bscr,
+            Some(topo_frames),
+        )
+        .expect("64-bit u32::MAX -> 2^32 CoreRecovery");
+        assert_eq!(rec.new_epoch, e_2p32);
+        let hdr_after = halos_mem::record_core_recovery_header(
+            &mut mapper,
+            topo_frames,
+            FaultKind::IllegalInstruction,
+            e_2p32,
+        )
+        .unwrap();
+        assert_eq!(hdr_after.current_core_epoch, 1u64 << 32);
+        assert_eq!(hdr_after.active_bank(), Some(TopologyBankId::BankA));
+        let _ = destroy_coord_proc(&mut bcoord, pid(1), e_2p32, &mut mapper, phys_alloc);
+        let _ = close_ep_sync_count(&mut bcoord, ep(1), &mut mapper, phys_alloc).unwrap();
+    }
+    verify_core_recovery_u32_max_boundary(phys_alloc, core_budget, topo_frames);
+
+    reset_kernel_state_for_test(phys_alloc);
+    *M4_CORE_REG.lock() = BootModuleRegistry::empty();
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (4-core SMP CommitTopologyRegion 0x109 + #UD CoreRecovery + SentinelFault-first + 0 lost worker faults + OBSERVE EndpointWait wakeup + 2^32 boundary + 0 leaks)"
+    );
+}
+
+#[test_case]
+fn x86_v06_m4_system_shutdown_cap_and_arch_flag_gate() {
+    use halos_sign::{
+        ARCH_FLAG_QUALIFICATION_IMAGE, ARCH_FLAG_X86_64, SIG_TRAILER_SIZE, SignBundleParams,
+        SigningKey, sign_bundle_trailer_v2,
+    };
+
+    serial_print!("x86_v06_m4_system_shutdown_cap_and_arch_flag_gate... ");
+
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+
+    static mut M4_SD_PROD_BUF: [u8; 2048] = [0u8; 2048];
+    static mut M4_SD_QUAL_BUF: [u8; 2048] = [0u8; 2048];
+    static M4_SD_PROD_REG: Mutex<BootModuleRegistry> = Mutex::new(BootModuleRegistry::empty());
+    static M4_SD_QUAL_REG: Mutex<BootModuleRegistry> = Mutex::new(BootModuleRegistry::empty());
+    static M4_SD_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+
+    let mut topo_prod = [0u8; 512];
+    let topo_prod_len = encode_test_system_topology(&mut topo_prod, false);
+    let mut topo_qual = [0u8; 512];
+    let topo_qual_len = encode_test_system_topology(&mut topo_qual, true);
+
+    let sk = SigningKey::from_bytes([0x5D; 32]);
+    let pk = sk.verifying_key().to_bytes();
+
+    let prod_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_SD_PROD_BUF);
+        let (blen, blake3) =
+            build_bootable_v2_bundle_into(buf, b"\x7fELF-core", b"HMAN-core", &topo_prod[..topo_prod_len]);
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        &buf[..slen]
+    };
+    let qual_slice: &'static [u8] = unsafe {
+        let buf = &mut *core::ptr::addr_of_mut!(M4_SD_QUAL_BUF);
+        let (blen, blake3) =
+            build_bootable_v2_bundle_into(buf, b"\x7fELF-core", b"HMAN-core", &topo_qual[..topo_qual_len]);
+        let trailer = sign_bundle_trailer_v2(
+            &sk,
+            &blake3,
+            SignBundleParams {
+                rollback_svn: 1,
+                target_arch_flags: ARCH_FLAG_X86_64 | ARCH_FLAG_QUALIFICATION_IMAGE,
+                build_epoch: 1_700_000_000,
+            },
+        )
+        .unwrap();
+        let slen = blen + SIG_TRAILER_SIZE;
+        buf[blen..slen].copy_from_slice(&trailer);
+        &buf[..slen]
+    };
+
+    let prod_reg: &'static BootModuleRegistry = {
+        let mut slot = M4_SD_PROD_REG.lock();
+        slot.parse_into(prod_slice, Some(&pk), 1, true).unwrap();
+        assert!(!slot.is_qualification_image());
+        unsafe { &*(&*slot as *const BootModuleRegistry) }
+    };
+    let qual_reg: &'static BootModuleRegistry = {
+        let mut slot = M4_SD_QUAL_REG.lock();
+        slot.parse_into(qual_slice, Some(&pk), 1, true).unwrap();
+        assert!(slot.is_qualification_image());
+        unsafe { &*(&*slot as *const BootModuleRegistry) }
+    };
+
+    let mut manifest = M4_SD_MANIFEST.lock();
+
+    // 1. Caller lacking `KernelCap::SystemShutdown` (wrong cap in slot 1 & empty slot 2) -> InvalidCapability!
+    let mut no_cap_asm = R3Asm::new();
+    no_cap_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::CapInvoke as u64,
+        args: [1, cap_invoke::SYSTEM_SHUTDOWN, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: SyscallStatus::InvalidCapability as u64,
+    });
+    no_cap_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::CapInvoke as u64,
+        args: [2, cap_invoke::SYSTEM_SHUTDOWN, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: SyscallStatus::InvalidCapability as u64,
+    });
+    no_cap_asm.emit_syscall_expect_ok(OpSelector::ProcessExit as u64, [0; 6]);
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(qual_reg);
+        let root_h = st
+            .coord
+            .create_root_domain(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        // Also prove mint-time gate rejects `MintShutdown` under non-qual bundle (`PROD_REG`)!
+        let mint_mut = [SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintShutdown),
+        }];
+        assert_eq!(
+            ResolvedGrantTable::prepare(
+                st.coord.runtime(),
+                Some(prod_reg),
+                root_h,
+                root_h,
+                Some(CapClass::SANDBOX),
+                &mint_mut,
+            )
+            .err(),
+            Some(CapError::DomainCeilingExceeded),
+            "MintShutdown MUST fail closed when is_qualification_image() == false"
+        );
+    }
+    let _ = spawn_global_worker(
+        phys_alloc,
+        &mut manifest,
+        &WorkerSpec {
+            pid: pid(11),
+            epoch: epc(1),
+            domain: dom(1),
+            ep: ep(110),
+            priority: Priority::DEFAULT,
+            image: no_cap_asm.as_slice(),
+            rw_pages: &[],
+            create_ep: true,
+        },
+    );
+    let st_nocap = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(st_nocap.faults_handled, 0);
+    assert_eq!(st_nocap.shutdown_requested, None);
+
+    // 2. Caller WITH `KernelCap::SystemShutdown` in allow_shutdown=true domain,
+    //    when `is_qualification_image() == false` (PROD_REG) -> PermissionDenied!
+    let mut prod_deny_asm = R3Asm::new();
+    prod_deny_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::CapInvoke as u64,
+        args: [2, cap_invoke::SYSTEM_SHUTDOWN, 0, 0, 0, 0],
+        expect_rax: 0,
+        expect_rdx: SyscallStatus::PermissionDenied as u64,
+    });
+    prod_deny_asm.emit_syscall_expect_ok(OpSelector::ProcessExit as u64, [0; 6]);
+
+    #[inline(never)]
+    fn spawn_shutdown_actor(
+        phys_alloc: &'static FrameAllocator,
+        manifest: &mut ManifestBuf,
+        mint_reg: &'static BootModuleRegistry,
+        active_reg: &'static BootModuleRegistry,
+        actor: (ProcessId, DomainId, EndpointId),
+        code: &[u8],
+    ) {
+        let (actor_pid, actor_dom, actor_ep) = actor;
+        let mut st = KERNEL_STATE.lock();
+        let root_h = st
+            .coord
+            .create_root_domain(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let target_dom_h = if actor_dom == dom(1) {
+            root_h
+        } else {
+            st.coord
+                .create_child_domain(root_h, actor_dom, DomainPolicy::SENTINEL_CORE_ROOT)
+                .unwrap()
+        };
+        let _ = st.coord.create_endpoint(actor_ep, target_dom_h, epc(1)).unwrap();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: actor_pid,
+                    epoch: epc(1),
+                    domain: target_dom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            manifest,
+            actor_pid,
+            epc(1),
+            CODE_VA,
+            code.len() as u64,
+            &[],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointSendRecv, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::SystemShutdown, 0, 0),
+            ],
+        );
+        let muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: actor_ep,
+                    rights: EpRights::SendRecv,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintShutdown),
+            },
+        ];
+        let resolved = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            Some(mint_reg),
+            root_h,
+            target_dom_h,
+            Some(CapClass::SENTINEL_CORE),
+            &muts,
+        )
+        .unwrap();
+        let req = ConstructRequest {
+            pid: actor_pid,
+            epoch: epc(1),
+            target_domain: target_dom_h,
+            grant_domain: root_h,
+            manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: code,
+            install_mutations: &muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&req, None, (&mut mapper, phys_alloc), |spec, rec| {
+                resolved.resolve(spec, rec)
+            })
+            .unwrap();
+        st.coord
+            .activate_process(actor_pid, epc(1), actor_ep, Priority::DEFAULT)
+            .unwrap();
+        st.modules = Some(active_reg);
+        let _ = enqueue_runnable_under_lock(
+            &mut st,
+            actor_pid.slot_index(),
+            epc(1),
+            Priority::DEFAULT,
+        );
+    }
+
+    reset_kernel_state_for_test(phys_alloc);
+    spawn_shutdown_actor(
+        phys_alloc,
+        &mut manifest,
+        qual_reg,
+        prod_reg,
+        (pid(12), dom(1), ep(120)),
+        prod_deny_asm.as_slice(),
+    );
+    let st_proddeny = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(st_proddeny.faults_handled, 0);
+    assert_eq!(st_proddeny.shutdown_requested, None);
+
+    // 3. Domain with `allow_shutdown = false` MUST fail closed when installing `MintShutdown`!
+    reset_kernel_state_for_test(phys_alloc);
+    {
+        let mut st = KERNEL_STATE.lock();
+        st.modules = Some(qual_reg);
+        let root_h = st
+            .coord
+            .create_root_domain(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let mut no_sd_pol = DomainPolicy::SENTINEL_CORE_ROOT;
+        no_sd_pol.allow_shutdown = false;
+        let child_h = st
+            .coord
+            .create_child_domain(root_h, dom(14), no_sd_pol)
+            .unwrap();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        let muts = [SlotMutation {
+            target_slot: CapSlot(2),
+            op: SlotOp::Replace(CapGrantSpec::MintShutdown),
+        }];
+        let resolved = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            Some(qual_reg),
+            root_h,
+            child_h,
+            Some(CapClass::SENTINEL_CORE),
+            &muts,
+        )
+        .unwrap();
+        let err = st.coord.create_process_shell(
+            CreateProcessShellSpec {
+                pid: pid(13),
+                epoch: epc(1),
+                domain: child_h,
+                priority: Priority::DEFAULT,
+                caller: None,
+                initial_mutations: &muts,
+            },
+            |spec, rec| resolved.resolve(spec, rec),
+            &mut mapper,
+            phys_alloc,
+        );
+        assert!(err.is_err(), "allow_shutdown=false domain MUST reject MintShutdown");
+    }
+
+    // 4. Fully authorized qualification actor (`KernelCap::SystemShutdown` + `allow_shutdown == true`
+    //    + `is_qualification_image() == true`) succeeds cleanly for both exit_code == 0 and exit_code == 7!
+    for &expected_code in &[0u32, 7u32] {
+        reset_kernel_state_for_test(phys_alloc);
+        let mut ok_asm = R3Asm::new();
+        ok_asm.emit_syscall_expect_ok(
+            OpSelector::CapInvoke as u64,
+            [2, cap_invoke::SYSTEM_SHUTDOWN, expected_code as u64, 0, 0, 0],
+        );
+        ok_asm.emit_ud2();
+
+        spawn_shutdown_actor(
+            phys_alloc,
+            &mut manifest,
+            qual_reg,
+            qual_reg,
+            (pid(14), dom(15), ep(140)),
+            ok_asm.as_slice(),
+        );
+
+        let st_ok = run_smp_scheduler(SmpRunConfig {
+            timer_quantum: 0,
+            stop_on_fault: true,
+            max_preempt_ticks: 0,
+            stop_when_idle: false,
+            single_core_only: false,
+        });
+        assert_eq!(st_ok.faults_handled, 0);
+        assert_eq!(st_ok.shutdown_requested, Some((pid(14), expected_code)));
+        // [MUST-FIX-4] Verify `LivePhase::Runnable <-> PerCpu.local_runq` SMP invariant holds
+        // immediately after `CapInvoke::SYSTEM_SHUTDOWN (0x30)` BEFORE teardown!
+        {
+            let st = KERNEL_STATE.lock();
+            assert!(
+                st.verify_invariants_smp().is_ok(),
+                "SMP invariants must hold cleanly after SYSTEM_SHUTDOWN (0x30)"
+            );
+        }
+    }
+
+    reset_kernel_state_for_test(phys_alloc);
+    *M4_SD_PROD_REG.lock() = BootModuleRegistry::empty();
+    *M4_SD_QUAL_REG.lock() = BootModuleRegistry::empty();
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (SYSTEM_SHUTDOWN 0x30: missing cap InvalidCapability + non-qual mint/invoke PermissionDenied + allow_shutdown=false rejected + authorized exit 0 & 7 + 0 leaks)"
+    );
+}
+
+#[test_case]
+fn x86_v06_m4_process_exit_event_queue_full_and_supervisor_core_denied() {
+    use halos_abi::{KernelEvent, ProcessExit};
+    use halos_ipc::KERNEL_EVENT_QUEUE_CAP;
+
+    serial_print!("x86_v06_m4_process_exit_event_queue_full_and_supervisor_core_denied... ");
+    let phys_alloc = phys_frame_allocator().expect("PVH FrameAllocator");
+    reset_kernel_state_for_test(phys_alloc);
+    let free_before = phys_alloc.free_frame_count();
+
+    static M4_EXIT_MANIFEST: Mutex<ManifestBuf> = Mutex::new(EMPTY_MANIFEST);
+    let mut manifest = M4_EXIT_MANIFEST.lock();
+
+    // 1. Ring-3 `SlotRole::SupervisorCore` calling `OpSelector::ProcessExit (0x07)` MUST be
+    //    rejected fail-closed with `SyscallStatus::PermissionDenied`, then park cleanly!
+    let mut core_asm = R3Asm::new();
+    core_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::ProcessExit as u64,
+        args: [0; 6],
+        expect_rax: 0,
+        expect_rdx: SyscallStatus::PermissionDenied as u64,
+    });
+    // Park watching Authority(OBSERVE) in CapSlot(1) so worker ProcessExit wakes Core!
+    core_asm.emit_syscall_expect(SyscallExpect {
+        sel: OpSelector::EndpointWait as u64,
+        args: [1u64 << 1, u64::MAX, 0, 0, 0, 0],
+        expect_rax: 1u64 << 1,
+        expect_rdx: SyscallStatus::Ok as u64,
+    });
+    // After wakeup, park on CapSlot(2) (idle endpoint) so scheduler reaches clean idle.
+    core_asm.emit_syscall_expect_ok(
+        OpSelector::EndpointWait as u64,
+        [1u64 << 2, u64::MAX, 0, 0, 0, 0],
+    );
+    core_asm.emit_ud2();
+
+    // 2. Worker calls `OpSelector::ProcessExit (0x07)` cleanly -> wakes parked SupervisorCore!
+    let mut worker_exit_asm = R3Asm::new();
+    worker_exit_asm.emit_syscall_expect_ok(
+        OpSelector::ProcessExit as u64,
+        [42, 0, 0, 0, 0, 0],
+    );
+    worker_exit_asm.emit_ud2();
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        let root_h = st
+            .coord
+            .create_root_domain(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        let wdom_h = st
+            .coord
+            .create_child_domain(root_h, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
+            .unwrap();
+        st.coord.create_endpoint(ep(1), root_h, epc(1)).unwrap();
+        st.coord.create_endpoint(ep(2), wdom_h, epc(1)).unwrap();
+
+        // Spawn SupervisorCore (PID 1) with CapSlot(1)=Authority(SENTINEL_CORE) & CapSlot(2)=ep(1).
+        let core_muts = [
+            SlotMutation {
+                target_slot: CapSlot(1),
+                op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
+                    target_domain: dom(1),
+                    rights: CapClass::SENTINEL_CORE,
+                }),
+            },
+            SlotMutation {
+                target_slot: CapSlot(2),
+                op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
+                    endpoint: ep(1),
+                    rights: EpRights::SendRecv,
+                }),
+            },
+        ];
+        let core_res = ResolvedGrantTable::prepare(
+            st.coord.runtime(),
+            None,
+            root_h,
+            root_h,
+            None,
+            &core_muts,
+        )
+        .unwrap();
+        st.coord
+            .create_process_shell_with_role(
+                CreateProcessShellSpec {
+                    pid: pid(1),
+                    epoch: epc(1),
+                    domain: root_h,
+                    priority: Priority::new(1).unwrap(),
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                SlotRole::SupervisorCore,
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(1),
+            epc(1),
+            CODE_VA,
+            core_asm.as_slice().len() as u64,
+            &[],
+            &[
+                CSpaceSlotSpec::new(1, ExpectedCapKind::SupervisorCore, CapClass::SENTINEL_CORE.bits(), 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            ],
+        );
+        let core_req = ConstructRequest {
+            pid: pid(1),
+            epoch: epc(1),
+            target_domain: root_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: core_asm.as_slice(),
+            install_mutations: &core_muts,
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&core_req, None, (&mut mapper, phys_alloc), |s, r| core_res.resolve(s, r))
+            .unwrap();
+        st.single_core_only = true;
+        st.coord.activate_process(pid(1), epc(1), ep(1), Priority::new(1).unwrap()).unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, pid(1).slot_index(), epc(1), Priority::new(1).unwrap());
+
+        // Spawn Worker A (PID 2) at lower priority so Core attempts ProcessExit & parks first!
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(2),
+                    epoch: epc(1),
+                    domain: wdom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(2),
+            epc(1),
+            CODE_VA,
+            worker_exit_asm.as_slice().len() as u64,
+            &[],
+            &[],
+        );
+        let w_req = ConstructRequest {
+            pid: pid(2),
+            epoch: epc(1),
+            target_domain: wdom_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: worker_exit_asm.as_slice(),
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&w_req, None, (&mut mapper, phys_alloc), |_, _| Err(CapError::InvalidGrantSpec))
+            .unwrap();
+        st.coord.activate_process(pid(2), epc(1), ep(2), Priority::DEFAULT).unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, pid(2).slot_index(), epc(1), Priority::DEFAULT);
+    }
+
+    let st1 = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: true,
+    });
+    assert_eq!(st1.faults_handled, 0, "SupervisorCore ProcessExit denial + Worker ProcessExit wakeup must not fault");
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(st.coord.runtime().processes().get(pid(1)).unwrap().summary_state(), ProcessState::ParkedWaitSet);
+        assert_eq!(st.coord.runtime().processes().get(pid(2)).unwrap().summary_state(), ProcessState::Exited);
+        assert_eq!(st.coord.runtime().worker_event_count(), 1);
+        assert!(st.verify_invariants_smp().is_ok());
+    }
+
+    // 3. Saturate `KERNEL_EVENT_QUEUE_CAP = 128`, then run Worker B calling Ring-3 `ProcessExit (0x07)`!
+    //    MUST NOT panic in Ring 0, MUST transition Worker B cleanly to `Exited`, and MUST pass SMP invariants!
+    {
+        let mut st = KERNEL_STATE.lock();
+        let mut mapper = X86PageMapper::new(phys_alloc, 0);
+        let root_h = st.coord.domains().lookup_by_id(dom(1)).unwrap();
+        let wdom_h = st.coord.domains().lookup_by_id(dom(2)).unwrap();
+        while st.coord.runtime().worker_event_count() < KERNEL_EVENT_QUEUE_CAP {
+            let woken = st
+                .coord
+                .push_kernel_event(KernelEvent::ProcessExited(ProcessExit {
+                    pid: pid(2),
+                    epoch: epc(1),
+                    exit_code: 0,
+                }))
+                .expect("saturate worker event FIFO");
+            let _ = crate::kernel::scheduler::enqueue_woken_under_lock(&mut st, &woken);
+        }
+        assert_eq!(st.coord.runtime().worker_event_count(), KERNEL_EVENT_QUEUE_CAP);
+
+        st.coord
+            .create_process_shell(
+                CreateProcessShellSpec {
+                    pid: pid(3),
+                    epoch: epc(1),
+                    domain: wdom_h,
+                    priority: Priority::DEFAULT,
+                    caller: None,
+                    initial_mutations: &[],
+                },
+                |_, _| Err(CapError::InvalidGrantSpec),
+                &mut mapper,
+                phys_alloc,
+            )
+            .unwrap();
+        fill_stackful_native_manifest(
+            &mut manifest,
+            pid(3),
+            epc(1),
+            CODE_VA,
+            worker_exit_asm.as_slice().len() as u64,
+            &[],
+            &[],
+        );
+        let w3_req = ConstructRequest {
+            pid: pid(3),
+            epoch: epc(1),
+            target_domain: wdom_h,
+            grant_domain: root_h,
+            manifest: &manifest,
+            budget: STACKFUL_DEFAULT_BUDGET,
+            image_bytes: worker_exit_asm.as_slice(),
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        st.coord
+            .construct_process(&w3_req, None, (&mut mapper, phys_alloc), |_, _| Err(CapError::InvalidGrantSpec))
+            .unwrap();
+        st.coord.activate_process(pid(3), epc(1), ep(2), Priority::DEFAULT).unwrap();
+        let _ = enqueue_runnable_under_lock(&mut st, pid(3).slot_index(), epc(1), Priority::DEFAULT);
+    }
+
+    let st2 = run_smp_scheduler(SmpRunConfig {
+        timer_quantum: 0,
+        stop_on_fault: true,
+        max_preempt_ticks: 0,
+        stop_when_idle: true,
+        single_core_only: false,
+    });
+    assert_eq!(st2.faults_handled, 0, "Worker ProcessExit under saturated EventQueue (128) must not fault or panic");
+    {
+        let st = KERNEL_STATE.lock();
+        assert_eq!(st.coord.runtime().processes().get(pid(3)).unwrap().summary_state(), ProcessState::Exited);
+        assert_eq!(st.coord.runtime().worker_event_count(), KERNEL_EVENT_QUEUE_CAP);
+        assert!(st.verify_invariants_smp().is_ok());
+    }
+
+    reset_kernel_state_for_test(phys_alloc);
+    assert_eq!(phys_alloc.free_frame_count(), free_before);
+    serial_println!(
+        "[ok] (ProcessExit: SupervisorCore PermissionDenied + OBSERVE wakeup + saturated 128-event FIFO 0 panics + 0 leaks)"
     );
 }

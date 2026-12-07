@@ -12,7 +12,7 @@ version = "0.5.0"
 
 [[package]]
 name = "halos-sign"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "halos-sign-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
  "halos-hash",

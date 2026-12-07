@@ -1,8 +1,8 @@
 [package]
 name = "mkinitrd"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
-description = "Zero-dependency HALOS v0.5.0 PVH initrd HALOS_BUNDLE packager with host Berth ELF validation"
+description = "Zero-dependency HALOS v0.6.0 PVH initrd HALOS_BUNDLE v2 packager & SystemBootManifest TOML compiler"
 
 [workspace]
 

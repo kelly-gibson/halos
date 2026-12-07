@@ -1,23 +1,26 @@
-//! Canonical zero-dependency `HALOS_BUNDLE` PVH initrd archive format.
+//! Canonical zero-dependency `HALOS_BUNDLE` v2 PVH initrd archive format
+//! (`BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §1.1`, `ARCH-QA-LOG QA-022 §1`).
 //!
 //! Little-endian, fixed-header binary archive format carrying immutable boot
 //! ELF images (`BundleKind::ElfImage`), host-pre-parsed boot manifests
-//! (`BundleKind::BootManifest`), and AOT-compiled Rune bytecode units
-//! (`BundleKind::RuneUnit`) so Ring-0 kernel `Init` never embeds an ELF
-//! parser or Rune compiler (`SENTINEL §3`).
+//! (`BundleKind::BootManifest`), AOT-compiled Rune bytecode units
+//! (`BundleKind::RuneUnit`), and the canonical declarative `SystemBootManifest`
+//! (`BundleKind::SystemTopology`, `"system.topology"`) so Ring-0 kernel `Init`
+//! never embeds an ELF parser, filename sniffing, or Rune compiler.
 //!
-//! # Wire Layout
+//! # Wire Layout (`HALOS_BUNDLE` v2)
 //!
 //! - Header (`56` bytes, `[0..56]`):
 //!   - `0..8`:   `magic` = `b"HLOSBNDL"`
-//!   - `8..12`:  `version` (`u32` LE) = `1`
-//!   - `12..16`: `entry_count` (`u32` LE, `<= MAX_BUNDLE_ENTRIES`)
+//!   - `8..12`:  `version` (`u32` LE) = `2` (legacy v1 rejected fail-closed)
+//!   - `12..16`: `entry_count` (`u32` LE, `<= MAX_BUNDLE_ENTRIES = 32`)
 //!   - `16..24`: `total_size` (`u64` LE, exact archive byte length)
 //!   - `24..56`: `bundle_blake3` (`[u8; 32]`, keyed/domain-separated BLAKE3 over
-//!     `bytes[0..24]` || `bytes[56..total_size]`)
+//!     `bytes[0..24]` || `bytes[56..total_size]` with [`BUNDLE_HASH_DOMAIN`])
 //! - Entry table (`entry_count * 84` bytes, starting at offset `56`):
 //!   - `0..32`:  `name` (`[u8; 32]`, non-empty UTF-8, NUL-padded with strictly zero tail)
-//!   - `32..36`: `kind` (`u32` LE: `1` = `ElfImage`, `2` = `BootManifest`, `3` = `RuneUnit`)
+//!   - `32..36`: `kind` (`u32` LE: `1` = `ElfImage`, `2` = `BootManifest`,
+//!     `3` = `RuneUnit`, `4` = `SystemTopology`)
 //!   - `36..44`: `offset` (`u64` LE, byte offset from archive start)
 //!   - `44..52`: `len` (`u64` LE, payload byte length)
 //!   - `52..84`: `entry_blake3` (`[u8; 32]`, unkeyed BLAKE3 over entry payload)
@@ -26,8 +29,8 @@
 /// 8-byte archive magic (`"HLOSBNDL"`).
 pub const BUNDLE_MAGIC: [u8; 8] = *b"HLOSBNDL";
 
-/// Current `HALOS_BUNDLE` format version.
-pub const BUNDLE_VERSION: u32 = 1;
+/// Current `HALOS_BUNDLE` format version (`2`; legacy v1 fails closed).
+pub const BUNDLE_VERSION: u32 = 2;
 
 /// Exact encoded byte length of [`BundleHeader`].
 pub const BUNDLE_HEADER_SIZE: usize = 56;
@@ -38,22 +41,33 @@ pub const BUNDLE_ENTRY_SIZE: usize = 84;
 /// Fixed NUL-padded UTF-8 name buffer size per entry.
 pub const BUNDLE_NAME_SIZE: usize = 32;
 
-/// Maximum number of entries permitted in a single `HALOS_BUNDLE`.
-pub const MAX_BUNDLE_ENTRIES: usize = 16;
+/// Maximum number of entries permitted in a single `HALOS_BUNDLE` v2 archive.
+pub const MAX_BUNDLE_ENTRIES: usize = 32;
 
 /// Domain-separation context string for whole-bundle BLAKE3 integrity verification.
-pub const BUNDLE_HASH_DOMAIN: &str = "HALOS v0.5.0 boot bundle";
+pub const BUNDLE_HASH_DOMAIN: &str = "HALOS v0.6.0 boot bundle";
+
+/// Canonical bundle entry name for the declarative [`crate::SystemBootManifest`].
+pub const SYSTEM_TOPOLOGY_ENTRY_NAME: &str = "system.topology";
+
+/// Canonical bundle entry name for the Ring-3 `sentinel-core` ELF image.
+pub const SENTINEL_CORE_ELF_ENTRY_NAME: &str = "sentinel-core.elf";
+
+/// Canonical bundle entry name for the host-pre-parsed `sentinel-core` boot manifest.
+pub const SENTINEL_CORE_MANIFEST_ENTRY_NAME: &str = "sentinel-core.manifest";
 
 /// Kind of payload carried by a [`BundleEntry`].
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum BundleKind {
-    /// Raw ELF64 program image.
+    /// Raw ELF64 program image (`EI_OSABI == HALOS_ELF_OSABI`).
     ElfImage = 1,
-    /// Host-pre-parsed wire-encoded `ManifestBuf` for Ring-0 boot launch.
+    /// Host-pre-parsed wire-encoded `ManifestBuf` for Ring-0 launch of `sentinel-core`.
     BootManifest = 2,
-    /// Ahead-of-time compiled BLAKE3-verified `HRNEUNIT` Rune bytecode unit.
+    /// Ahead-of-time compiled BLAKE3-verified `HRNEUNIT` v2 Rune bytecode unit.
     RuneUnit = 3,
+    /// Canonical wire-encoded `SystemBootManifest` (`"system.topology"`).
+    SystemTopology = 4,
 }
 
 impl BundleKind {
@@ -64,12 +78,13 @@ impl BundleKind {
             1 => Some(Self::ElfImage),
             2 => Some(Self::BootManifest),
             3 => Some(Self::RuneUnit),
+            4 => Some(Self::SystemTopology),
             _ => None,
         }
     }
 }
 
-/// Validation and encoding errors for `HALOS_BUNDLE` archives.
+/// Validation and encoding errors for `HALOS_BUNDLE` v2 archives.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BundleError {
     /// Input slice is shorter than required by header, entry table, or `total_size`.
@@ -78,7 +93,7 @@ pub enum BundleError {
     BufferTooSmall,
     /// Header magic did not match [`BUNDLE_MAGIC`].
     BadMagic,
-    /// Header version did not match [`BUNDLE_VERSION`].
+    /// Header version did not match [`BUNDLE_VERSION`] (`2`).
     UnsupportedVersion(u32),
     /// `entry_count` exceeded [`MAX_BUNDLE_ENTRIES`].
     TooManyEntries(u32),
@@ -96,6 +111,12 @@ pub enum BundleError {
     OverlappingEntries,
     /// Integer arithmetic overflowed while validating archive bounds.
     Overflow,
+    /// Bootable `HALOS_BUNDLE` v2 lacked `"system.topology"` (`BundleKind::SystemTopology`)
+    /// or contained more than one `SystemTopology` entry (`BOOT-SUPPLY-CHAIN-SPEC §1.1`).
+    MissingOrDuplicateSystemTopology,
+    /// Bootable `HALOS_BUNDLE` v2 lacked a mandatory `"sentinel-core.elf"` (`ElfImage`)
+    /// or `"sentinel-core.manifest"` (`BootManifest`) non-empty entry (`QA-022 §1`).
+    MissingRequiredBootEntry,
 }
 
 /// Decoded 56-byte `HALOS_BUNDLE` archive header.
@@ -148,7 +169,7 @@ pub fn encode_name(name: &str) -> Result<[u8; BUNDLE_NAME_SIZE], BundleError> {
 }
 
 /// Validate and slice a NUL-padded UTF-8 name buffer.
-fn decode_name(buf: &[u8; BUNDLE_NAME_SIZE]) -> Result<&str, BundleError> {
+pub(crate) fn decode_name(buf: &[u8; BUNDLE_NAME_SIZE]) -> Result<&str, BundleError> {
     let nul_pos = buf.iter().position(|&b| b == 0).unwrap_or(BUNDLE_NAME_SIZE);
     if nul_pos == 0 {
         return Err(BundleError::InvalidEntryName);
@@ -392,6 +413,58 @@ impl<'a> BundleView<'a> {
         }
         None
     }
+
+    /// Look up the canonical [`BundleKind::SystemTopology`] entry (`"system.topology"`).
+    pub fn find_system_topology(&self) -> Option<(BundleEntry, &'a [u8])> {
+        self.find(SYSTEM_TOPOLOGY_ENTRY_NAME)
+            .filter(|(e, _)| e.kind == BundleKind::SystemTopology)
+    }
+
+    /// Enforce mandatory bootable `HALOS_BUNDLE` v2 well-formedness
+    /// (`BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §1.1`, `QA-022 §1`):
+    ///
+    /// 1. Every entry has non-zero payload length (`len > 0`).
+    /// 2. Exactly **one** entry has `kind == BundleKind::SystemTopology`, with
+    ///    canonical name `"system.topology"` (`MissingOrDuplicateSystemTopology` otherwise).
+    /// 3. `"sentinel-core.elf"` (`BundleKind::ElfImage`) and
+    ///    `"sentinel-core.manifest"` (`BundleKind::BootManifest`) are both present
+    ///    (`MissingRequiredBootEntry` otherwise).
+    pub fn validate_bootable_v2(&self) -> Result<(), BundleError> {
+        let mut topo_count = 0usize;
+        let mut topo_canonical_name = false;
+        let mut has_core_elf = false;
+        let mut has_core_manifest = false;
+
+        for &entry in self.entries() {
+            if entry.len == 0 {
+                return Err(BundleError::EntryOutOfBounds);
+            }
+            let name = entry.name_str()?;
+            match entry.kind {
+                BundleKind::SystemTopology => {
+                    topo_count += 1;
+                    if name == SYSTEM_TOPOLOGY_ENTRY_NAME {
+                        topo_canonical_name = true;
+                    }
+                }
+                BundleKind::ElfImage if name == SENTINEL_CORE_ELF_ENTRY_NAME => {
+                    has_core_elf = true;
+                }
+                BundleKind::BootManifest if name == SENTINEL_CORE_MANIFEST_ENTRY_NAME => {
+                    has_core_manifest = true;
+                }
+                _ => {}
+            }
+        }
+
+        if topo_count != 1 || !topo_canonical_name {
+            return Err(BundleError::MissingOrDuplicateSystemTopology);
+        }
+        if !has_core_elf || !has_core_manifest {
+            return Err(BundleError::MissingRequiredBootEntry);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -505,12 +578,17 @@ mod tests {
             BundleError::BadMagic
         );
 
-        // Unsupported version
+        // Unsupported version (legacy v1 MUST be rejected fail-closed)
         let mut bad_ver = buf;
-        bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bad_ver[8..12].copy_from_slice(&1u32.to_le_bytes());
         assert_eq!(
             BundleView::parse(&bad_ver[..total]).unwrap_err(),
-            BundleError::UnsupportedVersion(2)
+            BundleError::UnsupportedVersion(1)
+        );
+        bad_ver[8..12].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            BundleView::parse(&bad_ver[..total]).unwrap_err(),
+            BundleError::UnsupportedVersion(3)
         );
 
         // Excess entry count (> MAX_BUNDLE_ENTRIES)
@@ -596,38 +674,84 @@ mod tests {
     }
 
     #[test]
-    fn bundle_round_trip_rune_unit_kind() {
+    fn bundle_round_trip_rune_unit_and_system_topology_kinds() {
         assert_eq!(BundleKind::from_u32(3), Some(BundleKind::RuneUnit));
-        assert_eq!(BundleKind::from_u32(4), None);
+        assert_eq!(BundleKind::from_u32(4), Some(BundleKind::SystemTopology));
+        assert_eq!(BundleKind::from_u32(5), None);
+        assert_eq!(BUNDLE_VERSION, 2);
+        assert_eq!(MAX_BUNDLE_ENTRIES, 32);
+        assert_eq!(BUNDLE_HASH_DOMAIN, "HALOS v0.6.0 boot bundle");
 
-        let payload = b"HRNEUNIT-mock-policy-unit";
-        let data_start = BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE;
-        let total = data_start + payload.len();
-        let mut buf = [0u8; 256];
+        let p_elf = b"\x7fELF-sentinel-core-v2";
+        let p_man = b"manifest-wire-bytes-v2";
+        let p_topo = b"HTOPOMAN-mock-topology";
+        let p_unit = b"HRNEUNIT-mock-policy-unit";
 
+        let entries_spec = [
+            (SENTINEL_CORE_ELF_ENTRY_NAME, BundleKind::ElfImage, p_elf.as_slice()),
+            (SENTINEL_CORE_MANIFEST_ENTRY_NAME, BundleKind::BootManifest, p_man.as_slice()),
+            (SYSTEM_TOPOLOGY_ENTRY_NAME, BundleKind::SystemTopology, p_topo.as_slice()),
+            ("default_policy.unit", BundleKind::RuneUnit, p_unit.as_slice()),
+        ];
+
+        let data_start = BUNDLE_HEADER_SIZE + entries_spec.len() * BUNDLE_ENTRY_SIZE;
+        let mut off = data_start as u64;
+        let mut buf = [0u8; 1024];
+        for (i, &(name, kind, data)) in entries_spec.iter().enumerate() {
+            let entry = BundleEntry {
+                name: encode_name(name).unwrap(),
+                kind,
+                offset: off,
+                len: data.len() as u64,
+                entry_blake3: [i as u8 + 1; 32],
+            };
+            write_entry(
+                &mut buf[BUNDLE_HEADER_SIZE + i * BUNDLE_ENTRY_SIZE
+                    ..BUNDLE_HEADER_SIZE + (i + 1) * BUNDLE_ENTRY_SIZE],
+                &entry,
+            )
+            .unwrap();
+            buf[off as usize..off as usize + data.len()].copy_from_slice(data);
+            off += data.len() as u64;
+        }
+        let total = off as usize;
         let hdr = BundleHeader {
             magic: BUNDLE_MAGIC,
             version: BUNDLE_VERSION,
-            entry_count: 1,
+            entry_count: entries_spec.len() as u32,
             total_size: total as u64,
             bundle_blake3: [0xCD; 32],
         };
-        let entry = BundleEntry {
-            name: encode_name("default_policy.unit").unwrap(),
-            kind: BundleKind::RuneUnit,
-            offset: data_start as u64,
-            len: payload.len() as u64,
-            entry_blake3: [0x33; 32],
-        };
-
         write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
-        write_entry(&mut buf[BUNDLE_HEADER_SIZE..data_start], &entry).unwrap();
-        buf[data_start..total].copy_from_slice(payload);
 
-        let view = BundleView::parse(&buf[..total]).expect("valid RuneUnit bundle");
+        let view = BundleView::parse(&buf[..total]).expect("valid v2 bootable bundle");
+        assert_eq!(view.validate_bootable_v2(), Ok(()));
+        let (topo_entry, topo_data) = view.find_system_topology().expect("find system.topology");
+        assert_eq!(topo_entry.kind, BundleKind::SystemTopology);
+        assert_eq!(topo_data, p_topo);
+
         let (found, data) = view.find("default_policy.unit").expect("find RuneUnit");
         assert_eq!(found.kind, BundleKind::RuneUnit);
-        assert_eq!(found.entry_blake3, [0x33; 32]);
-        assert_eq!(data, payload);
+        assert_eq!(data, p_unit);
+
+        // Duplicate SystemTopology entry must fail validate_bootable_v2().
+        let mut dup_topo = buf;
+        let unit_kind_off = BUNDLE_HEADER_SIZE + 3 * BUNDLE_ENTRY_SIZE + 32;
+        dup_topo[unit_kind_off..unit_kind_off + 4]
+            .copy_from_slice(&(BundleKind::SystemTopology as u32).to_le_bytes());
+        let dup_view = BundleView::parse(&dup_topo[..total]).expect("structurally valid");
+        assert_eq!(
+            dup_view.validate_bootable_v2(),
+            Err(BundleError::MissingOrDuplicateSystemTopology)
+        );
+
+        // Missing SystemTopology must fail validate_bootable_v2().
+        let mut two_buf = [0u8; 512];
+        let two_total = build_two_entry_bundle(&mut two_buf);
+        let two_view = BundleView::parse(&two_buf[..two_total]).unwrap();
+        assert_eq!(
+            two_view.validate_bootable_v2(),
+            Err(BundleError::MissingOrDuplicateSystemTopology)
+        );
     }
 }

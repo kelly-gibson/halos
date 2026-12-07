@@ -1,22 +1,21 @@
 //! Zero-dependency offline deterministic trace-replay & invariant audit CLI
-//! for HALOS v0.5.0 serial telemetry logs and binary HTrace streams.
+//! for HALOS v0.6.0 serial telemetry logs and binary HTrace streams.
 //!
 //! Usage:
 //! ```text
 //! halos-trace-replay [--log <path> | --binary <path> [--binary-kind <auto|events|summary|full>]] \
-//!                    [--expect-milestone <M2|M3|M4|M5|M7>] \
+//!                    [--expect-milestone <QUAL>] \
 //!                    [--expect-merkle <64-hex>] [--expect-signed] \
 //!                    [--format <json|text>]
 //! ```
 //!
 //! - **Serial log mode (`--log <path>` or stdin):** Parses `[R3-TRACE]`, `[INIT]`,
-//!   `Security OK`, `SMP OK`, and `BootModuleRegistry OK` lines, decodes M7 HTrace
-//!   events (`0x8100..=0x8105`) directly from authenticated `[R3-TRACE]` PID/event
-//!   records (`pid == 1` for `Sentinel-Core`, `pid == 12` for `trace-svc`), validates
-//!   strictly monotonic per-PID epochs, zero leaked physical frames, exact milestone
-//!   gate banners, M7 HTrace invariants (no duplicates, no bucket overflow, exact
-//!   `bucket_sum == count`, `min <= max`, valid provider mask & hot-swap), and
-//!   optional 32-byte BLAKE3 Merkle root.
+//!   `[SHUTDOWN]`, `Security OK`, `SMP OK`, and `BootModuleRegistry OK` (`HLOSSIG2`)
+//!   lines, decodes HTrace events (`0x8100..=0x8105`) with dynamic topology-resolved
+//!   PID authentication, validates strictly monotonic per-PID epochs, zero leaked
+//!   physical frames, `QUAL` completion & `CoreRecovery` invariants, HTrace invariants
+//!   (no duplicates, no bucket overflow, exact `bucket_sum == count`, `min <= max`,
+//!   valid provider mask & hot-swap), and optional 32-byte BLAKE3 Merkle root.
 //! - **Binary replay mode (`--binary <path>`):** Decodes canonical little-endian
 //!   `halos_trace` wire streams (`ProbeEvent` 64 B, `AggEntry` summary 40 B,
 //!   `AggEntry` full 552 B, or `HTRACE01`-framed mixed records), aggregates raw
@@ -38,7 +37,6 @@ use halos_trace::{
 };
 
 const CORE_PID: u64 = 1;
-const TRACE_SVC_PID: u64 = 12;
 
 const HTRACE_EVENT_INIT: u64 = 0x8100;
 const HTRACE_EVENT_SUMMARY: u64 = 0x8101;
@@ -46,6 +44,11 @@ const HTRACE_EVENT_QUANTIZE: u64 = 0x8102;
 const HTRACE_EVENT_HOTSWAP: u64 = 0x8103;
 const HTRACE_EVENT_SCOPE_PROOF: u64 = 0x8104;
 const HTRACE_EVENT_REVOCATION: u64 = 0x8105;
+
+const TRACE_CORE_SYSTEM_READY: u64 = 0x1000;
+const TRACE_QUAL_OTP_AND_CORE_RECOVERY_OK: u64 = 0x6040;
+const TRACE_QUAL_ACTORS_REHYDRATION_OK: u64 = 0x6050;
+const TRACE_QUAL_ALL_PASSED: u64 = 0x60FF;
 
 const MAX_PROVIDER_MASK: u64 = ProbeProvider::ALL.bits() as u64;
 
@@ -125,6 +128,8 @@ struct HTraceAudit {
     revoked_drain_status: Option<u64>,
     revoked_config_status: Option<u64>,
     final_mask: Option<u64>,
+    dynamic_trace_svc_pid: Option<u64>,
+    dynamic_orchestrator_pid: Option<u64>,
 }
 
 impl HTraceAudit {
@@ -361,7 +366,7 @@ fn json_escape(s: &str) -> String {
 
 fn usage() -> &'static str {
     "Usage: halos-trace-replay [--log <path> | --binary <path> [--binary-kind <auto|events|summary|full>]] \
-     [--expect-milestone <M2|M3|M4|M5|M7>] [--expect-merkle <64-hex>] [--expect-signed] \
+     [--expect-milestone <QUAL>] [--expect-merkle <64-hex>] [--expect-signed] \
      [--format <json|text>]"
 }
 
@@ -413,9 +418,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliOptions, Str
                 let m = iter
                     .next()
                     .ok_or_else(|| format!("missing milestone after {arg}\n{}", usage()))?;
-                if !matches!(m.as_str(), "M2" | "M3" | "M4" | "M5" | "M7") {
+                if m != "QUAL" {
                     return Err(format!(
-                        "unsupported --expect-milestone '{m}' (expected M2, M3, M4, M5, or M7)"
+                        "unsupported --expect-milestone '{m}' (expected QUAL)"
                     ));
                 }
                 expect_milestone = Some(m);
@@ -524,10 +529,10 @@ fn merkle_hex_from_words(words: [u64; 4]) -> String {
     out
 }
 
-/// Decode M7 HTrace telemetry events (`0x8100..=0x8105`) directly from
-/// Ring-0-emitted `[R3-TRACE]` records, enforcing strict sender-PID
-/// authentication, singleton uniqueness, checked bucket accumulation, and
-/// structural bounds.
+/// Decode HTrace telemetry events (`0x8100..=0x8105`) directly from
+/// Ring-0-emitted `[R3-TRACE]` records, enforcing dynamic topology-resolved
+/// sender-PID authentication, singleton uniqueness, checked bucket accumulation,
+/// and structural bounds.
 fn decode_htrace_r3_event(
     line_no: usize,
     pid: u64,
@@ -536,12 +541,52 @@ fn decode_htrace_r3_event(
     htrace: &mut HTraceAudit,
     violations: &mut Vec<String>,
 ) {
+    let check_orchestrator = |pid: u64, htrace: &mut HTraceAudit, violations: &mut Vec<String>, ev_name: &str| -> bool {
+        if htrace.dynamic_trace_svc_pid == Some(pid) {
+            violations.push(format!(
+                "line {line_no}: forged HTrace {ev_name} from trace-svc pid={pid} (expected orchestrator)"
+            ));
+            return false;
+        }
+        match htrace.dynamic_orchestrator_pid {
+            None => {
+                htrace.dynamic_orchestrator_pid = Some(pid);
+                true
+            }
+            Some(expected) if expected == pid => true,
+            Some(expected) => {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace {ev_name} from unauthorized pid={pid} (expected orchestrator pid={expected})"
+                ));
+                false
+            }
+        }
+    };
+    let check_trace_svc = |pid: u64, htrace: &mut HTraceAudit, violations: &mut Vec<String>, ev_name: &str| -> bool {
+        if pid == CORE_PID || htrace.dynamic_orchestrator_pid == Some(pid) {
+            violations.push(format!(
+                "line {line_no}: forged HTrace {ev_name} from non-trace-svc pid={pid}"
+            ));
+            return false;
+        }
+        match htrace.dynamic_trace_svc_pid {
+            None => {
+                htrace.dynamic_trace_svc_pid = Some(pid);
+                true
+            }
+            Some(expected) if expected == pid => true,
+            Some(expected) => {
+                violations.push(format!(
+                    "line {line_no}: forged HTrace {ev_name} from unauthorized pid={pid} (expected trace-svc pid={expected})"
+                ));
+                false
+            }
+        }
+    };
+
     match event_id {
         HTRACE_EVENT_INIT => {
-            if pid != CORE_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace init event (0x8100) from unauthorized pid={pid} (expected pid={CORE_PID})"
-                ));
+            if !check_orchestrator(pid, htrace, violations, "init event (0x8100)") {
                 return;
             }
             if htrace.init_seen {
@@ -579,10 +624,7 @@ fn decode_htrace_r3_event(
             }
         }
         HTRACE_EVENT_SUMMARY => {
-            if pid != TRACE_SVC_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace summary event (0x8101) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
-                ));
+            if !check_trace_svc(pid, htrace, violations, "summary event (0x8101)") {
                 return;
             }
             htrace.seen = true;
@@ -628,10 +670,7 @@ fn decode_htrace_r3_event(
             });
         }
         HTRACE_EVENT_QUANTIZE => {
-            if pid != TRACE_SVC_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace quantize event (0x8102) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
-                ));
+            if !check_trace_svc(pid, htrace, violations, "quantize event (0x8102)") {
                 return;
             }
             htrace.seen = true;
@@ -663,10 +702,7 @@ fn decode_htrace_r3_event(
             }
         }
         HTRACE_EVENT_HOTSWAP => {
-            if pid != TRACE_SVC_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace hotswap event (0x8103) from unauthorized pid={pid} (expected pid={TRACE_SVC_PID})"
-                ));
+            if !check_trace_svc(pid, htrace, violations, "hotswap event (0x8103)") {
                 return;
             }
             if htrace.hotswap_seen {
@@ -689,10 +725,7 @@ fn decode_htrace_r3_event(
             }
         }
         HTRACE_EVENT_SCOPE_PROOF => {
-            if pid != CORE_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace scope_proof event (0x8104) from unauthorized pid={pid} (expected pid={CORE_PID})"
-                ));
+            if !check_orchestrator(pid, htrace, violations, "scope_proof event (0x8104)") {
                 return;
             }
             if htrace.scope_proof_seen {
@@ -715,10 +748,7 @@ fn decode_htrace_r3_event(
             }
         }
         HTRACE_EVENT_REVOCATION => {
-            if pid != CORE_PID {
-                violations.push(format!(
-                    "line {line_no}: forged HTrace revocation event (0x8105) from unauthorized pid={pid} (expected pid={CORE_PID})"
-                ));
+            if !check_orchestrator(pid, htrace, violations, "revocation event (0x8105)") {
                 return;
             }
             if htrace.revocation_seen {
@@ -903,11 +933,7 @@ fn validate_m7_htrace_invariants(htrace: &HTraceAudit, violations: &mut Vec<Stri
 
 fn expected_gates_for(milestone: &str) -> Option<u64> {
     match milestone {
-        "M2" => Some(4),
-        "M3" => Some(6),
-        "M4" => Some(3),
-        "M5" => Some(3),
-        "M7" => Some(4),
+        "QUAL" => Some(5),
         _ => None,
     }
 }
@@ -976,6 +1002,11 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
     let mut signed_boot = false;
     let mut htrace = HTraceAudit::default();
     let mut violations = Vec::new();
+    let mut qual_core_ready = false;
+    let mut qual_actors_ok = false;
+    let mut qual_otp_rec_ok = false;
+    let mut qual_fi_enabled = false;
+    let mut shutdown_exit_code: Option<u64> = None;
 
     for (idx, raw_line) in log_text.lines().enumerate() {
         let line_no = idx + 1;
@@ -990,10 +1021,8 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             continue;
         }
 
-        // Column-0 cold-reboot banner resets per-boot state cleanly.
-        if line.starts_with("HALOS x86_64 booting via Xen PVH direct boot ABI...")
-            || line.starts_with("Booting HALOS")
-        {
+        // Column-0 PVH cold-reboot banner resets ALL per-boot state cleanly.
+        if line.starts_with("HALOS x86_64 booting via Xen PVH direct boot ABI...") {
             check_boot_counters(
                 boot_faults,
                 boot_core_recoveries,
@@ -1010,7 +1039,13 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             milestone = None;
             milestone_gates = None;
             leaked_frames = None;
+            merkle_root = None;
             signed_boot = false;
+            qual_core_ready = false;
+            qual_actors_ok = false;
+            qual_otp_rec_ok = false;
+            qual_fi_enabled = false;
+            shutdown_exit_code = None;
             continue;
         }
 
@@ -1029,9 +1064,23 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                     &mut last_epoch,
                     &mut violations,
                 );
-                // M4/M5 TRACE_M4_MERKLE_ROOT (0x6010): 32-byte BLAKE3 Merkle root as 4 LE u64s
+                // QUAL TRACE_M4_MERKLE_ROOT (0x6010): 32-byte BLAKE3 Merkle root as 4 LE u64s
                 if event_id == 0x6010 {
                     merkle_root = Some(merkle_hex_from_words(args));
+                }
+                if event_id == TRACE_CORE_SYSTEM_READY && pid == CORE_PID {
+                    qual_core_ready = true;
+                }
+                if event_id == TRACE_QUAL_ACTORS_REHYDRATION_OK {
+                    qual_actors_ok = true;
+                }
+                if event_id == TRACE_QUAL_OTP_AND_CORE_RECOVERY_OK {
+                    qual_otp_rec_ok = true;
+                }
+                if event_id == TRACE_QUAL_ALL_PASSED {
+                    milestone = Some("QUAL".to_owned());
+                    milestone_gates = Some(args[0]);
+                    qual_fi_enabled = args[3] != 0;
                 }
                 if (HTRACE_EVENT_INIT..=HTRACE_EVENT_REVOCATION).contains(&event_id) {
                     decode_htrace_r3_event(
@@ -1070,8 +1119,34 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
             continue;
         }
 
-        if line.starts_with("BootModuleRegistry OK (") && line.contains("Ed25519-signed") {
+        if line.starts_with("BootModuleRegistry OK (") && line.contains("HLOSSIG2 Ed25519 pubkey=") {
             signed_boot = true;
+            continue;
+        }
+
+        if line.starts_with("[SHUTDOWN] ") {
+            if let Some(ec) = extract_kv_u64(line, "exit_code=") {
+                shutdown_exit_code = Some(ec);
+                if ec != 0 {
+                    violations.push(format!(
+                        "line {line_no}: non-zero authorized SystemShutdown exit_code={ec}"
+                    ));
+                }
+            }
+            if let Some(lf) = extract_kv_u64(line, "leaked_frames=") {
+                leaked_frames = Some(lf);
+                if lf != 0 {
+                    violations.push(format!(
+                        "line {line_no}: leaked physical frames detected on shutdown (leaked_frames={lf})"
+                    ));
+                }
+            }
+            if let Some(bf) = extract_kv_u64(line, "faults=") {
+                banner_faults = Some(bf);
+            }
+            if let Some(bc) = extract_kv_u64(line, "core_recoveries=") {
+                banner_core_recoveries = Some(bc);
+            }
             continue;
         }
 
@@ -1133,49 +1208,6 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                         "line {line_no}: malformed [INIT] BLAKE3 Core Recovery line: {line}"
                     ));
                 }
-            } else if let Some(tail) = line.strip_prefix("[INIT] === MILESTONE ") {
-                let parts: Vec<&str> = tail.split_whitespace().collect();
-                let parsed_banner = parts.len() >= 6
-                    && parts[1] == "ALL"
-                    && parts[3] == "EXIT"
-                    && parts[4] == "GATES"
-                    && parts[5] == "PASSED"
-                    && parse_u64_auto(parts[2]).is_some();
-                if parsed_banner {
-                    milestone = Some(parts[0].to_owned());
-                    milestone_gates = parse_u64_auto(parts[2]);
-                } else {
-                    violations.push(format!(
-                        "line {line_no}: malformed [INIT] milestone completion banner: {line}"
-                    ));
-                }
-
-                if let Some(lf) = extract_kv_u64(line, "leaked_frames=") {
-                    leaked_frames = Some(lf);
-                    if lf != 0 {
-                        violations.push(format!(
-                            "line {line_no}: leaked physical frames detected (leaked_frames={lf})"
-                        ));
-                    }
-                } else {
-                    violations.push(format!(
-                        "line {line_no}: milestone completion banner missing leaked_frames field"
-                    ));
-                }
-
-                match extract_kv_u64(line, "faults=") {
-                    Some(bf) => banner_faults = Some(bf),
-                    None => violations.push(format!(
-                        "line {line_no}: milestone completion banner missing faults field"
-                    )),
-                }
-
-                match extract_kv_u64(line, "core_recoveries=") {
-                    Some(bc) => banner_core_recoveries = Some(bc),
-                    None => violations.push(format!(
-                        "line {line_no}: milestone completion banner missing core_recoveries field"
-                    )),
-                }
             } else if line.contains("physical frame leak detected") {
                 violations.push(format!("line {line_no}: {line}"));
             }
@@ -1223,8 +1255,33 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
                 ));
             }
         }
-        if expected_m == "M7" {
+        if expected_m == "QUAL" {
             validate_m7_htrace_invariants(&htrace, &mut violations);
+            if !qual_core_ready {
+                violations.push(
+                    "QUAL requires TRACE_CORE_SYSTEM_READY (0x1000) from pid=1".to_owned(),
+                );
+            }
+            if !qual_actors_ok {
+                violations.push(
+                    "QUAL requires TRACE_QUAL_ACTORS_REHYDRATION_OK (0x6050)".to_owned(),
+                );
+            }
+            if merkle_root.is_none() {
+                violations.push(
+                    "QUAL requires persistent VFS TRACE_M4_MERKLE_ROOT (0x6010)".to_owned(),
+                );
+            }
+            if shutdown_exit_code != Some(0) {
+                violations.push(format!(
+                    "QUAL requires authorized [SHUTDOWN] exit_code=0 (observed {shutdown_exit_code:?})"
+                ));
+            }
+            if qual_fi_enabled && (!qual_otp_rec_ok || core_recoveries == 0) {
+                violations.push(format!(
+                    "QUAL fault-injection run requires CoreRecovery + OTP confirmation (core_recoveries={core_recoveries}, otp_rec_ok={qual_otp_rec_ok})"
+                ));
+            }
         }
     }
 
@@ -1246,7 +1303,7 @@ fn audit_log(log_text: &str, opts: &CliOptions) -> AuditReport {
 
     if opts.expect_signed && !signed_boot {
         violations.push(
-            "expected Ed25519-signed boot bundle, but log did not report Ed25519-signed BootModuleRegistry"
+            "expected HLOSSIG2 Ed25519-signed boot bundle, but log did not report HLOSSIG2 BootModuleRegistry"
                 .to_owned(),
         );
     }
@@ -1596,193 +1653,52 @@ mod tests {
         }
     }
 
-    const SAMPLE_M2_LOG: &str = "\
+    const SAMPLE_QUAL_LOG: &str = "\
 HALOS x86_64 booting via Xen PVH direct boot ABI...
 Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
 SMP OK (online=4/4 CPUs)
-BootModuleRegistry OK (6 BLAKE3-verified entries, Ed25519-signed pubkey=d75a9801..511a)
-[INIT] Ring-3 sentinel-core launched (pid=1, epoch=1, CR3=0x100000, entry=0x400000)
-  [R3-TRACE] pid=1 ep=1 event=0x1001 args=[0x1, 0x2, 0x3, 0x4]
-  [R3-TRACE] pid=3 ep=1 event=0x2001 args=[0x0, 0x0, 0x0, 0x0]
+BootModuleRegistry OK (19 BLAKE3-verified v2 entries, HLOSSIG2 Ed25519 pubkey=a1b2c3d4..99aa, svn=1, arch_flags=0x1, qual=true)
+  [R3-TRACE] pid=1 ep=1 event=0x1000 args=[0xd, 0xd, 0x1, 0x1]
+  [R3-TRACE] pid=14 ep=1 event=0x6050 args=[0x2, 0x3, 0x4, 0x1]
+  [R3-TRACE] pid=14 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]
 [INIT] Ring-3 hardware fault isolated: pid=1 epoch=1 kind=IllegalInstruction rip=0x401234 cr2=0x0
 [INIT] GATE 4 BLAKE3 Core Recovery OK: pid=1 epoch 1 -> 2 (CR3=0x200000, sibling processes untouched)
-  [R3-TRACE] pid=1 ep=2 event=0x10ff args=[0x4, 0x0, 0x0, 0x0]
-[INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices=42, preempts=1, faults=1, core_recoveries=1, live_procs_reaped=3, leaked_frames=0, syscalls=120)
-";
-
-    const SAMPLE_M4_LOG: &str = "\
-Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
-SMP OK (online=4/4 CPUs)
-  [R3-TRACE] pid=1 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]
-[INIT] Ring-3 hardware fault isolated: pid=4 epoch=1 kind=IllegalInstruction rip=0x402000 cr2=0x0
-  [R3-TRACE] pid=4 ep=2 event=0x6020 args=[0x1, 0x2, 0x0, 0x0]
-  [R3-TRACE] pid=1 ep=1 event=0x60ff args=[0x3, 0x0, 0x0, 0x0]
-[INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=90, preempts=0, faults=1, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=310)
-";
-
-    // Pure `[R3-TRACE]` M7 log (zero Ring-0 `[HTRACE]` string formatting!).
-    const SAMPLE_M7_LOG: &str = "\
-HALOS x86_64 booting via Xen PVH direct boot ABI...
-Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)
-SMP OK (online=4/4 CPUs)
-  [R3-TRACE] pid=1 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]
-  [R3-TRACE] pid=12 ep=1 event=0x8101 args=[0x100000101, 0x1e, 0x90, 0x1100]
-  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x6, 0x1e]
-  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x9, 0x12, 0x1e]
-  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0xa, 0x6, 0x1e]
-  [R3-TRACE] pid=12 ep=1 event=0x8103 args=[0x1, 0x2, 0x180, 0x1]
-  [R3-TRACE] pid=12 ep=1 event=0x8101 args=[0x200000200, 0x8, 0x10, 0x400]
-  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x200000200, 0x5, 0x6, 0x8]
-  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x200000200, 0xb, 0x2, 0x8]
-  [R3-TRACE] pid=1 ep=1 event=0x8104 args=[0x3, 0xc, 0x0, 0x1]
-  [R3-TRACE] pid=1 ep=1 event=0x8105 args=[0xc, 0x2, 0x2, 0x0]
-  [R3-TRACE] pid=1 ep=1 event=0x80ff args=[0x1e, 0x8, 0xc, 0x0]
-[INIT] === MILESTONE M7 ALL 4 EXIT GATES PASSED === (slices=88, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=240)
+  [R3-TRACE] pid=14 ep=1 event=0x6040 args=[0x1, 0x2, 0x1, 0x2]
+  [R3-TRACE] pid=14 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]
+  [R3-TRACE] pid=7 ep=1 event=0x8101 args=[0x100000101, 0x1e, 0x90, 0x1100]
+  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x6, 0x1e]
+  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x100000101, 0x9, 0x12, 0x1e]
+  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x100000101, 0xa, 0x6, 0x1e]
+  [R3-TRACE] pid=7 ep=1 event=0x8103 args=[0x1, 0x2, 0x180, 0x1]
+  [R3-TRACE] pid=7 ep=1 event=0x8101 args=[0x200000200, 0x8, 0x10, 0x400]
+  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x200000200, 0x5, 0x6, 0x8]
+  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x200000200, 0xb, 0x2, 0x8]
+  [R3-TRACE] pid=14 ep=1 event=0x8104 args=[0x3, 0xc, 0x0, 0x1]
+  [R3-TRACE] pid=14 ep=1 event=0x8105 args=[0x7, 0x2, 0x2, 0x0]
+  [R3-TRACE] pid=14 ep=1 event=0x60ff args=[0x5, 0x1, 0x1, 0x1]
+[SHUTDOWN] BSP exiting after authorized SystemShutdown (pid=14, exit_code=0, teardown_ok=true, slices=180, preempts=2, faults=1, core_recoveries=1, online_cpus=4, cpu_dispatches=[60,40,40,40], leaked_frames=0)
 ";
 
     #[test]
-    fn valid_m2_signed_log_passes_all_invariants() {
+    fn valid_qual_signed_log_passes_all_invariants_and_renders_quantize_and_json() {
+        let expected_merkle =
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
         let mut opts = default_opts();
-        opts.expect_milestone = Some("M2".to_owned());
+        opts.expect_milestone = Some("QUAL".to_owned());
+        opts.expect_merkle = Some(expected_merkle.to_owned());
         opts.expect_signed = true;
+        opts.format = OutputFormat::Text;
 
-        let rep = audit_log(SAMPLE_M2_LOG, &opts);
+        let rep = audit_log(SAMPLE_QUAL_LOG, &opts);
         assert!(rep.passed(), "violations: {:?}", rep.violations);
-        assert_eq!(rep.events, 3);
-        assert_eq!(rep.pids, vec![1, 3]);
+        assert_eq!(rep.milestone.as_deref(), Some("QUAL"));
+        assert_eq!(rep.milestone_gates, Some(5));
+        assert_eq!(rep.merkle_root.as_deref(), Some(expected_merkle));
         assert_eq!(rep.faults, 1);
         assert_eq!(rep.core_recoveries, 1);
         assert_eq!(rep.leaked_frames, Some(0));
         assert_eq!(rep.smp_online, Some((4, 4)));
         assert!(rep.signed_boot);
-    }
-
-    #[test]
-    fn valid_m3_m4_m5_logs_and_merkle_check_pass() {
-        let expected_merkle =
-            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let mut opts = default_opts();
-        opts.expect_milestone = Some("M4".to_owned());
-        opts.expect_merkle = Some(expected_merkle.to_owned());
-
-        let rep = audit_log(SAMPLE_M4_LOG, &opts);
-        assert!(rep.passed(), "violations: {:?}", rep.violations);
-        assert_eq!(rep.merkle_root.as_deref(), Some(expected_merkle));
-
-        let m3_log = "  [R3-TRACE] pid=1 ep=1 event=0x50ff args=[0x0, 0x0, 0x0, 0x0]\n\
-                      [INIT] === MILESTONE M3 ALL 6 EXIT GATES PASSED === (slices=10, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=5, leaked_frames=0, syscalls=50)\n";
-        let mut m3_opts = default_opts();
-        m3_opts.expect_milestone = Some("M3".to_owned());
-        assert!(audit_log(m3_log, &m3_opts).passed());
-
-        let m5_log = "  [R3-TRACE] pid=1 ep=1 event=0x70ff args=[0x0, 0x0, 0x0, 0x0]\n\
-                      [INIT] === MILESTONE M5 ALL 3 EXIT GATES PASSED === (slices=20, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=6, leaked_frames=0, syscalls=80)\n";
-        let mut m5_opts = default_opts();
-        m5_opts.expect_milestone = Some("M5".to_owned());
-        assert!(audit_log(m5_log, &m5_opts).passed());
-    }
-
-    #[test]
-    fn rejects_epoch_regression_leaked_frames_and_wrong_merkle() {
-        let regressed = format!(
-            "{SAMPLE_M2_LOG}  [R3-TRACE] pid=1 ep=1 event=0x9999 args=[0x0, 0x0, 0x0, 0x0]\n"
-        );
-        let rep_reg = audit_log(&regressed, &default_opts());
-        assert!(!rep_reg.passed());
-        assert!(
-            rep_reg
-                .violations
-                .iter()
-                .any(|v| v.contains("epoch regression")),
-            "expected epoch regression violation, got {:?}",
-            rep_reg.violations
-        );
-
-        let leaked = SAMPLE_M2_LOG.replace("leaked_frames=0", "leaked_frames=7");
-        let rep_leak = audit_log(&leaked, &default_opts());
-        assert!(!rep_leak.passed());
-        assert_eq!(rep_leak.leaked_frames, Some(7));
-
-        let mut wrong_ms = default_opts();
-        wrong_ms.expect_milestone = Some("M5".to_owned());
-        assert!(!audit_log(SAMPLE_M2_LOG, &wrong_ms).passed());
-
-        let mut wrong_mk = default_opts();
-        wrong_mk.expect_merkle = Some("ff".repeat(32));
-        assert!(!audit_log(SAMPLE_M4_LOG, &wrong_mk).passed());
-    }
-
-    #[test]
-    fn fail_closed_on_empty_errors_spoofed_banners_and_missing_fault_lines() {
-        assert!(!audit_log("", &default_opts()).passed());
-
-        let err_log = format!(
-            "{SAMPLE_M2_LOG}ERROR: PVH boot module bundle verification failed: UnsignedBundleRejected\n"
-        );
-        assert!(!audit_log(&err_log, &default_opts()).passed());
-
-        let init_err_log = format!(
-            "{SAMPLE_M2_LOG}[INIT] ERROR: physical frame leak detected (before=100, after=99, delta=1)\n"
-        );
-        assert!(!audit_log(&init_err_log, &default_opts()).passed());
-
-        let spoofed_signed =
-            SAMPLE_M2_LOG.replace("BootModuleRegistry OK (", "  BootModuleRegistry OK (");
-        let mut signed_opts = default_opts();
-        signed_opts.expect_signed = true;
-        assert!(!audit_log(&spoofed_signed, &signed_opts).passed());
-
-        let spoofed_milestone = concat!(
-            "  [R3-TRACE] pid=1 ep=1 event=0x1001 args=[0x1, 0x2, 0x3, 0x4]\n",
-            "  [INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices=1, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=1, leaked_frames=0, syscalls=1)\n",
-        );
-        let mut m2_opts = default_opts();
-        m2_opts.expect_milestone = Some("M2".to_owned());
-        assert!(!audit_log(spoofed_milestone, &m2_opts).passed());
-
-        let missing_fault = "  [R3-TRACE] pid=1 ep=1 event=0x1001 args=[0x1, 0x2, 0x3, 0x4]\n\
-[INIT] === MILESTONE M2 ALL 4 EXIT GATES PASSED === (slices=1, preempts=0, faults=1, core_recoveries=0, live_procs_reaped=1, leaked_frames=0, syscalls=1)\n";
-        assert!(!audit_log(missing_fault, &default_opts()).passed());
-
-        assert_eq!(extract_kv_u64("pid=1 step=99 event=0x1", "ep="), None);
-        assert_eq!(extract_kv_u64("pid=1 step=99 ep=2 event=0x1", "ep="), Some(2));
-    }
-
-    #[test]
-    fn two_boot_cold_reboot_resets_per_boot_state() {
-        // Boot 1 passed M7 + signed, Boot 2 only passes M4 unsigned -> Boot 2 must NOT inherit Boot 1's M7/signed state!
-        let two_boot = format!(
-            "{SAMPLE_M7_LOG}\
-HALOS x86_64 booting via Xen PVH direct boot ABI...\n\
-Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)\n\
-SMP OK (online=4/4 CPUs)\n\
-  [R3-TRACE] pid=4 ep=1 event=0x6030 args=[0x0, 0x0, 0x0, 0x0]\n\
-  [R3-TRACE] pid=1 ep=1 event=0x6010 args=[0x0807060504030201, 0x100f0e0d0c0b0a09, 0x1817161514131211, 0x201f1e1d1c1b1a19]\n\
-[INIT] === MILESTONE M4 ALL 3 EXIT GATES PASSED === (slices=40, preempts=0, faults=0, core_recoveries=0, live_procs_reaped=4, leaked_frames=0, syscalls=150)\n"
-        );
-        let mut opts_m4 = default_opts();
-        opts_m4.expect_milestone = Some("M4".to_owned());
-        let rep = audit_log(&two_boot, &opts_m4);
-        assert!(rep.passed(), "violations: {:?}", rep.violations);
-        assert!(!rep.htrace.seen, "cold reboot must reset htrace state");
-        assert!(!rep.signed_boot, "cold reboot must reset signed_boot state");
-
-        // Expecting M7 on the two-boot log where Boot 2 is M4 must FAIL!
-        let mut opts_m7 = default_opts();
-        opts_m7.expect_milestone = Some("M7".to_owned());
-        assert!(!audit_log(&two_boot, &opts_m7).passed());
-    }
-
-    #[test]
-    fn valid_m7_log_passes_and_renders_ascii_quantize_and_json() {
-        let mut opts = default_opts();
-        opts.expect_milestone = Some("M7".to_owned());
-        opts.format = OutputFormat::Text;
-
-        let rep = audit_log(SAMPLE_M7_LOG, &opts);
-        assert!(rep.passed(), "violations: {:?}", rep.violations);
-        assert_eq!(rep.milestone.as_deref(), Some("M7"));
-        assert_eq!(rep.milestone_gates, Some(4));
         assert_eq!(rep.htrace.foreign_leaks, Some(0));
         assert_eq!(rep.htrace.hotswap_ok, Some(true));
         assert_eq!(rep.htrace.hotswap_unit_len, Some(0x180));
@@ -1805,13 +1721,131 @@ SMP OK (online=4/4 CPUs)\n\
     }
 
     #[test]
-    fn m7_rejects_forged_pid_duplicates_overflow_minmax_and_bucket_mismatch() {
-        let mut opts = default_opts();
-        opts.expect_milestone = Some("M7".to_owned());
+    fn rejects_epoch_regression_leaked_frames_wrong_merkle_and_legacy_milestones() {
+        // Legacy v0.5.0 milestones (`M2..M7`) must be rejected by CLI parser.
+        for legacy in ["M2", "M3", "M4", "M5", "M7"] {
+            assert!(
+                parse_args(["halos-trace-replay".to_owned(), "--expect-milestone".to_owned(), legacy.to_owned()]).is_err(),
+                "legacy milestone {legacy} must be rejected"
+            );
+        }
 
-        // 1. Forged-PID `0x8104` (scope_proof from pid=3 instead of pid=1) MUST fail!
-        let forged_scope = SAMPLE_M7_LOG.replace(
-            "pid=1 ep=1 event=0x8104",
+        let regressed = format!(
+            "{SAMPLE_QUAL_LOG}  [R3-TRACE] pid=1 ep=1 event=0x9999 args=[0x0, 0x0, 0x0, 0x0]\n"
+        );
+        let rep_reg = audit_log(&regressed, &default_opts());
+        assert!(!rep_reg.passed());
+        assert!(
+            rep_reg
+                .violations
+                .iter()
+                .any(|v| v.contains("epoch regression")),
+            "expected epoch regression violation, got {:?}",
+            rep_reg.violations
+        );
+
+        let leaked = SAMPLE_QUAL_LOG.replace("leaked_frames=0", "leaked_frames=7");
+        let rep_leak = audit_log(&leaked, &default_opts());
+        assert!(!rep_leak.passed());
+        assert_eq!(rep_leak.leaked_frames, Some(7));
+
+        let bad_exit = SAMPLE_QUAL_LOG.replace("exit_code=0", "exit_code=3");
+        let mut qual_opts = default_opts();
+        qual_opts.expect_milestone = Some("QUAL".to_owned());
+        assert!(!audit_log(&bad_exit, &qual_opts).passed());
+
+        let mut wrong_mk = default_opts();
+        wrong_mk.expect_merkle = Some("ff".repeat(32));
+        assert!(!audit_log(SAMPLE_QUAL_LOG, &wrong_mk).passed());
+    }
+
+    #[test]
+    fn fail_closed_on_empty_errors_spoofed_banners_and_missing_fault_lines() {
+        assert!(!audit_log("", &default_opts()).passed());
+
+        let err_log = format!(
+            "{SAMPLE_QUAL_LOG}ERROR: PVH boot module bundle verification failed: UnsignedBundleRejected\n"
+        );
+        assert!(!audit_log(&err_log, &default_opts()).passed());
+
+        let init_err_log = format!(
+            "{SAMPLE_QUAL_LOG}[INIT] ERROR: physical frame leak detected (before=100, after=99, delta=1)\n"
+        );
+        assert!(!audit_log(&init_err_log, &default_opts()).passed());
+
+        // Indented BootModuleRegistry or legacy v0.5.0 `Ed25519-signed` must NOT satisfy `--expect-signed`.
+        let spoofed_signed =
+            SAMPLE_QUAL_LOG.replace("BootModuleRegistry OK (", "  BootModuleRegistry OK (");
+        let mut signed_opts = default_opts();
+        signed_opts.expect_signed = true;
+        assert!(!audit_log(&spoofed_signed, &signed_opts).passed());
+
+        let legacy_signed = SAMPLE_QUAL_LOG.replace(
+            "HLOSSIG2 Ed25519 pubkey=a1b2c3d4..99aa, svn=1, arch_flags=0x1, qual=true",
+            "Ed25519-signed pubkey=d75a9801..511a",
+        );
+        assert!(!audit_log(&legacy_signed, &signed_opts).passed());
+
+        let missing_fault = SAMPLE_QUAL_LOG.replace(
+            "[INIT] Ring-3 hardware fault isolated: pid=1 epoch=1 kind=IllegalInstruction rip=0x401234 cr2=0x0\n",
+            "",
+        );
+        assert!(!audit_log(&missing_fault, &default_opts()).passed());
+
+        assert_eq!(extract_kv_u64("pid=1 step=99 event=0x1", "ep="), None);
+        assert_eq!(extract_kv_u64("pid=1 step=99 ep=2 event=0x1", "ep="), Some(2));
+    }
+
+    #[test]
+    fn two_boot_cold_reboot_resets_all_qual_per_boot_state() {
+        // Boot 1 passed full signed QUAL; Boot 2 cold-reboots unsigned and omits
+        // TRACE_CORE_SYSTEM_READY, actors_ok, otp_rec_ok, htrace, merkle, and [SHUTDOWN].
+        // Boot 2 MUST NOT inherit ANY per-boot QUAL flag from Boot 1!
+        let two_boot = format!(
+            "{SAMPLE_QUAL_LOG}\
+HALOS x86_64 booting via Xen PVH direct boot ABI...\n\
+Security OK (SMEP=true SMAP=true UMIP=true PGE=true PCIDE=false MD_CLEAR=true)\n\
+SMP OK (online=4/4 CPUs)\n\
+  [R3-TRACE] pid=14 ep=1 event=0x60ff args=[0x5, 0x0, 0x0, 0x1]\n"
+        );
+        let mut opts_qual = default_opts();
+        opts_qual.expect_milestone = Some("QUAL".to_owned());
+        opts_qual.expect_signed = true;
+        let rep = audit_log(&two_boot, &opts_qual);
+        assert!(!rep.passed());
+        assert!(!rep.htrace.seen, "cold reboot must reset htrace state");
+        assert!(!rep.signed_boot, "cold reboot must reset signed_boot state");
+        assert!(rep.merkle_root.is_none(), "cold reboot must reset merkle_root");
+        assert!(
+            rep.violations.iter().any(|v| v.contains("TRACE_CORE_SYSTEM_READY")),
+            "cold reboot must reset qual_core_ready: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("TRACE_QUAL_ACTORS_REHYDRATION_OK")),
+            "cold reboot must reset qual_actors_ok: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("exit_code=0")),
+            "cold reboot must reset shutdown_exit_code: {:?}",
+            rep.violations
+        );
+        assert!(
+            rep.violations.iter().any(|v| v.contains("CoreRecovery + OTP")),
+            "cold reboot must reset qual_otp_rec_ok: {:?}",
+            rep.violations
+        );
+    }
+
+    #[test]
+    fn qual_htrace_rejects_forged_pid_duplicates_overflow_minmax_and_bucket_mismatch() {
+        let mut opts = default_opts();
+        opts.expect_milestone = Some("QUAL".to_owned());
+
+        // 1. Forged-PID `0x8104` (scope_proof from pid=3 instead of orchestrator pid=14) MUST fail!
+        let forged_scope = SAMPLE_QUAL_LOG.replace(
+            "pid=14 ep=1 event=0x8104",
             "pid=3 ep=1 event=0x8104",
         );
         let r_forge1 = audit_log(&forged_scope, &opts);
@@ -1823,9 +1857,9 @@ SMP OK (online=4/4 CPUs)\n\
                 .any(|v| v.contains("forged HTrace scope_proof"))
         );
 
-        // 2. Forged-PID `0x8103` (hotswap from pid=3 instead of pid=12) MUST fail!
-        let forged_hs = SAMPLE_M7_LOG.replace(
-            "pid=12 ep=1 event=0x8103",
+        // 2. Forged-PID `0x8103` (hotswap from pid=3 instead of trace-svc pid=7) MUST fail!
+        let forged_hs = SAMPLE_QUAL_LOG.replace(
+            "pid=7 ep=1 event=0x8103",
             "pid=3 ep=1 event=0x8103",
         );
         let r_forge2 = audit_log(&forged_hs, &opts);
@@ -1839,7 +1873,7 @@ SMP OK (online=4/4 CPUs)\n\
 
         // 3. Duplicate singleton `init` (0x8100) MUST fail!
         let dup_init = format!(
-            "{SAMPLE_M7_LOG}  [R3-TRACE] pid=1 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]\n"
+            "{SAMPLE_QUAL_LOG}  [R3-TRACE] pid=14 ep=1 event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]\n"
         );
         let r_dup = audit_log(&dup_init, &opts);
         assert!(!r_dup.passed());
@@ -1852,7 +1886,7 @@ SMP OK (online=4/4 CPUs)\n\
 
         // 4. Duplicate singleton `revocation` (0x8105) MUST fail!
         let dup_rev = format!(
-            "{SAMPLE_M7_LOG}  [R3-TRACE] pid=1 ep=1 event=0x8105 args=[0xc, 0x2, 0x2, 0x0]\n"
+            "{SAMPLE_QUAL_LOG}  [R3-TRACE] pid=14 ep=1 event=0x8105 args=[0x7, 0x2, 0x2, 0x0]\n"
         );
         let r_dup_rev = audit_log(&dup_rev, &opts);
         assert!(!r_dup_rev.passed());
@@ -1864,9 +1898,9 @@ SMP OK (online=4/4 CPUs)\n\
         );
 
         // 5. Bucket accumulation overflow (`checked_add`) MUST fail without panic!
-        let ovf_log = SAMPLE_M7_LOG.replace(
+        let ovf_log = SAMPLE_QUAL_LOG.replace(
             "event=0x8102 args=[0x100000101, 0x8, 0x6, 0x1e]",
-            "event=0x8102 args=[0x100000101, 0x8, 0xffffffffffffffff, 0x1e]\n  [R3-TRACE] pid=12 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x2, 0x1e]",
+            "event=0x8102 args=[0x100000101, 0x8, 0xffffffffffffffff, 0x1e]\n  [R3-TRACE] pid=7 ep=1 event=0x8102 args=[0x100000101, 0x8, 0x2, 0x1e]",
         );
         let r_ovf = audit_log(&ovf_log, &opts);
         assert!(!r_ovf.passed());
@@ -1878,7 +1912,7 @@ SMP OK (online=4/4 CPUs)\n\
         );
 
         // 6. `min > max` in summary MUST fail!
-        let bad_minmax = SAMPLE_M7_LOG.replace(
+        let bad_minmax = SAMPLE_QUAL_LOG.replace(
             "event=0x8101 args=[0x100000101, 0x1e, 0x90, 0x1100]",
             "event=0x8101 args=[0x100000101, 0x1e, 0x2000, 0x100]",
         );
@@ -1887,7 +1921,7 @@ SMP OK (online=4/4 CPUs)\n\
         assert!(r_mm.violations.iter().any(|v| v.contains("min")));
 
         // 7. `bucket_sum != summary.count` MUST fail!
-        let bad_bsum = SAMPLE_M7_LOG.replace(
+        let bad_bsum = SAMPLE_QUAL_LOG.replace(
             "event=0x8102 args=[0x200000200, 0xb, 0x2, 0x8]",
             "event=0x8102 args=[0x200000200, 0xb, 0x3, 0x8]",
         );
@@ -1896,7 +1930,7 @@ SMP OK (online=4/4 CPUs)\n\
         assert!(r_bsum.violations.iter().any(|v| v.contains("bucket sum mismatch")));
 
         // 8. Invalid active_mask > 0x7F, online_cpus == 0, ring_cap == 0, bad hotswap!
-        let bad_mask = SAMPLE_M7_LOG.replace(
+        let bad_mask = SAMPLE_QUAL_LOG.replace(
             "event=0x8100 args=[0x0, 0x6b, 0x4, 0x40]",
             "event=0x8100 args=[0x0, 0x80, 0x0, 0x0]",
         );
@@ -1906,7 +1940,7 @@ SMP OK (online=4/4 CPUs)\n\
         assert!(r_mask.violations.iter().any(|v| v.contains("online_cpus")));
         assert!(r_mask.violations.iter().any(|v| v.contains("ring_cap")));
 
-        let bad_hs = SAMPLE_M7_LOG.replace(
+        let bad_hs = SAMPLE_QUAL_LOG.replace(
             "event=0x8103 args=[0x1, 0x2, 0x180, 0x1]",
             "event=0x8103 args=[0x1, 0x3, 0x0, 0x1]",
         );

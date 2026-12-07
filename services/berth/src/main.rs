@@ -12,6 +12,8 @@
 use core::arch::asm;
 use core::panic::PanicInfo;
 
+#[cfg(feature = "fault-injection")]
+use halos_abi::privileged::BERTH_FLAG_TRIGGER_CRASH;
 use halos_abi::privileged::{BerthEvent, BerthParseReq, ParseError, ParseFailed};
 use halos_abi::{
     CapSlot, Epoch, HandleKind, ProcessId, RECV_NO_LEASED_SLOT, RecvMode, SyscallStatus,
@@ -40,11 +42,10 @@ halos_rt::halos_entry_stackful!(berth_main);
 const BERTH_PARSE_REQ_TAG: u32 = 0xB001;
 /// IPC tag for Berth -> Core wire-encoded `BerthEvent` reply.
 const BERTH_PARSE_REPLY_TAG: u32 = 0xB002;
-/// Request flag requesting a deliberate `#UD` crash (Gate 3 containment proof).
-const FLAG_TRIGGER_CRASH: u32 = 1;
 
 const TRACE_BERTH_READY: u32 = 0x2001;
 const TRACE_BERTH_PARSED: u32 = 0x2002;
+#[cfg(feature = "fault-injection")]
 const TRACE_BERTH_CRASH_TRIGGER: u32 = 0x20FF;
 
 const MAX_ELF_IMAGE_BYTES: usize = 131_072;
@@ -145,7 +146,9 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
             continue;
         };
 
-        if req.flags == FLAG_TRIGGER_CRASH {
+        #[cfg(feature = "fault-injection")]
+        if req.flags == BERTH_FLAG_TRIGGER_CRASH {
+            halos_abi::mark_fault_injection_active();
             let _ = syscall_trace(&TraceRecord::new(
                 TRACE_BERTH_CRASH_TRIGGER,
                 TraceLevel::Warn,

@@ -241,6 +241,7 @@ pub struct FrameAllocator {
 **Allocator Invariants:**
 - **Zero Arbitrary Frame Ceilings:** Both `MAX_PHYS_FRAMES = 65_536` and `MAX_PT_FRAMES = 64` are abolished. Intermediate `PDPT`/`PD`/`PT` frames of an `X86PageTableRoot` and leaf frames of `RegionBacking::{Ram, DmaPinned}` chain directly through `FrameMeta.next_frame` with $O(1)$ prepend and zero auxiliary array limits.
 - **Unconditional Release-Mode Bounds & State Policing:** `FrameAllocator::free_frame(&self, frame: OwnedPhysFrame, expected_state: FrameState)` executes unconditional `assert!` checks in **both debug and release builds** (`idx < self.frame_count`, `expected_state != Reserved && expected_state != Free && expected_state != DmaPinned`, `meta[idx].state == expected_state`, and `(prev_bitmap & mask) != 0`), preventing phantom-tail unsealing and double-frees (`ADR-0001-frame-and-arena-ordering.md §3`).
+- **Absorbing `KernelStatic` Stage-Then-Seal Commit (`ARCH-QA-LOG QA-023`):** `FrameState::KernelStatic` is strictly absorbing (never transitions to `Free` or any other state). Fallible multi-frame boot/supervisor allocations (`TopologyStateFrames::allocate_kernel_static`) stage linear `OwnedPhysFrame`s in a directly-freeable state (`FrameState::UserRam`) so partial OOM/mapper errors roll back cleanly via `free_frame`, and then commit each frame one-way via `FrameAllocator::seal_kernel_static(&self, frame: OwnedPhysFrame, expected: FrameState) -> PhysFrameId`.
 - **DMA Unpin Gate:** A `FrameState::DmaPinned` frame **cannot** be passed to `free_frame`. Only `IommuDomain::unmap_and_flush_iotlb` (`IOMMU-IO-SPEC-v0_6_0.md`) may transition a frame from `FrameState::DmaPinned` to `FrameState::UserRam` after synchronous SLPT clearing and IOTLB invalidation completion, after which `free_frame(..., FrameState::UserRam)` reclaims it cleanly.
 
 ### 4.3 Virtual Layer: Linear Typestate Page Tables (`StagingRoot` → `PublishedRoot`)
@@ -784,7 +785,7 @@ On any error prior to Step 6, dropping `StagingRoot` and the uncommitted `Region
 ```rust
 pub const START_RECORD_MAGIC: u32 = 0x4841_4C53; // "HALS"
 pub const START_RECORD_VERSION: u16 = 2;
-pub const MAX_START_HANDLES: usize = 16;
+pub const MAX_START_HANDLES: usize = 32; // Matches `MAX_SLOT_MUTATIONS = 32` (`START_RECORD_BYTES = 288`; `QA-026`)
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]

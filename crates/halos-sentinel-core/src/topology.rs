@@ -319,6 +319,12 @@ impl Topology {
         self.node_slot(pid).and_then(|idx| self.nodes[idx].as_ref())
     }
 
+    /// Iterate over all live process nodes registered in the topology graph.
+    #[inline]
+    pub fn nodes(&self) -> impl Iterator<Item = &Node> + '_ {
+        self.nodes.iter().flatten()
+    }
+
     /// Iterate over all edges incident to `pid` (`edge.from == pid || edge.to == pid`).
     pub fn edges_for(&self, pid: ProcessId) -> impl Iterator<Item = Edge> + '_ {
         self.edges
@@ -796,6 +802,83 @@ impl Topology {
             n.state = state;
             n.epoch = epoch;
         }
+    }
+
+    /// Clear every domain, group, node, and edge slot in place with zero stack
+    /// copy (`SENTINEL-SPEC §4.3.2` recovery hydration).
+    pub(crate) fn clear_in_place(&mut self) {
+        self.domains.fill(None);
+        self.domain_count = 0;
+        self.groups.fill(None);
+        self.group_count = 0;
+        self.nodes.fill(None);
+        self.node_count = 0;
+        self.edges.fill(None);
+        self.edge_count = 0;
+    }
+
+    #[inline]
+    pub(crate) fn domain_slots(&self) -> &[Option<Domain>; MAX_DOMAINS] {
+        &self.domains
+    }
+
+    #[inline]
+    pub(crate) fn group_slots(&self) -> &[Option<Group>; MAX_GROUPS] {
+        &self.groups
+    }
+
+    #[inline]
+    pub(crate) fn node_slots(&self) -> &[Option<Node>; MAX_NODES] {
+        &self.nodes
+    }
+
+    #[inline]
+    pub(crate) fn edge_slots(&self) -> &[Option<Edge>; MAX_EDGES] {
+        &self.edges
+    }
+
+    #[inline]
+    pub(crate) fn push_raw_domain(&mut self, domain: Domain) -> Result<(), TopologyError> {
+        let idx = self.domain_count;
+        if idx >= MAX_DOMAINS {
+            return Err(TopologyError::DomainCapacityExceeded);
+        }
+        self.domains[idx] = Some(domain);
+        self.domain_count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn push_raw_group(&mut self, group: Group) -> Result<(), TopologyError> {
+        let idx = self.group_count;
+        if idx >= MAX_GROUPS {
+            return Err(TopologyError::GroupCapacityExceeded);
+        }
+        self.groups[idx] = Some(group);
+        self.group_count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn push_raw_node(&mut self, node: Node) -> Result<(), TopologyError> {
+        let idx = self.node_count;
+        if idx >= MAX_NODES {
+            return Err(TopologyError::NodeCapacityExceeded);
+        }
+        self.nodes[idx] = Some(node);
+        self.node_count += 1;
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn push_raw_edge(&mut self, edge: Edge) -> Result<(), TopologyError> {
+        let idx = self.edge_count;
+        if idx >= MAX_EDGES {
+            return Err(TopologyError::EdgeCapacityExceeded);
+        }
+        self.edges[idx] = Some(edge);
+        self.edge_count += 1;
+        Ok(())
     }
 
     // ── Transactional multi-step operations (SENTINEL §7) ──

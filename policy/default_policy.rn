@@ -10,6 +10,7 @@
 //     PID arithmetic!) and restart only the faulted worker + downstream peers,
 //     sparing upstream peers; tear down the faulted worker + downstream peers on burst.
 
+const GROUP_UNGROUPED: i64 = 0;
 const GROUP_ONE_FOR_ONE: i64 = 1;
 const GROUP_ONE_FOR_ALL: i64 = 2;
 const GROUP_REST_FOR_ONE: i64 = 3;
@@ -17,15 +18,33 @@ const GROUP_REST_FOR_ONE: i64 = 3;
 const MAX_RESTARTS: i64 = 2;
 const RESTART_WINDOW_TICKS: i64 = 1000;
 
+state g0_restarts: i64 = 0;
 state g1_restarts: i64 = 0;
 state g2_restarts: i64 = 0;
 state g3_restarts: i64 = 0;
+state g0_window_start: i64 = 0;
 state g1_window_start: i64 = 0;
 state g2_window_start: i64 = 0;
 state g3_window_start: i64 = 0;
 
 fn on_event(ev: PolicyEvent) {
     if ev.kind != EventKind::Fault {
+        return;
+    }
+
+    if ev.group_id == GROUP_UNGROUPED {
+        if g0_restarts == 0 || (ev.timestamp_tsc - g0_window_start) > RESTART_WINDOW_TICKS {
+            g0_restarts = 0;
+            g0_window_start = ev.timestamp_tsc;
+        }
+        g0_restarts += 1;
+        if g0_restarts <= MAX_RESTARTS {
+            trace(0x0001, TraceLevel::Info, ev.pid, ev.group_id, g0_restarts, ev.reason_code);
+            emit_restart(ev.pid, RestartMode::RehydrateIfAvailable, 0x0001);
+        } else {
+            trace(0x00FF, TraceLevel::Warn, ev.pid, ev.group_id, g0_restarts, ev.reason_code);
+            emit_teardown(ev.pid, 0x00FF);
+        }
         return;
     }
 

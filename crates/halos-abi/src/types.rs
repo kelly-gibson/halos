@@ -16,8 +16,8 @@ pub const FRAME_SIZE: usize = 4096;
 pub const MAX_REGIONS: usize = 32;
 
 /// System upper bound on inline handles in a [`crate::memory::StartRecord`]
-/// (`HALOS-MEMORY §6.3`).
-pub const MAX_START_HANDLES: usize = 16;
+/// (`HALOS-MEMORY §6.3`, `ARCH-QA-LOG QA-026`).
+pub const MAX_START_HANDLES: usize = 32;
 
 /// System upper bound on CSpace capability slots per process (`SENTINEL §3.2`).
 pub const MAX_CSPACE_SLOTS: usize = 64;
@@ -80,6 +80,18 @@ pub struct CapacityError;
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug)]
 pub struct Epoch(pub NonZeroU64);
+
+/// Authoritative boot `Epoch` minted for root `CORE_DOMAIN` (`DomainId(1)`) by
+/// `DomainTable::new().create_root(...)` (`ARCH-QA-LOG QA-026 §2`).
+///
+/// `DomainTable::new()` seeds `next_epoch = Epoch::INITIAL (1)` and pre-increments
+/// on the first `create_root`, yielding `Epoch(2)`. Because `CORE_DOMAIN` is never
+/// revoked, its handle epoch remains permanently `Epoch(2)` across cold boot and
+/// every `CoreRecovery`.
+pub const ROOT_CORE_DOMAIN_EPOCH: Epoch = match Epoch::INITIAL.checked_next() {
+    Some(e) => e,
+    None => unreachable!(),
+};
 
 /// Normative alias matching `HALOS-MEMORY-SPEC §2` and `HTRACE-SPEC §3.1`.
 pub type NonZeroEpoch = Epoch;

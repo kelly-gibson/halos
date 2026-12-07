@@ -1836,6 +1836,15 @@ fn full_64bit_epoch_across_u32_wrap_boundary_never_aliases() {
     );
 }
 
+#[test]
+fn root_core_domain_epoch_matches_fresh_domain_table_create_root() {
+    let mut domains = DomainTable::new();
+    let root = domains
+        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .expect("create root CORE_DOMAIN");
+    assert_eq!(root.epoch(), halos_abi::ROOT_CORE_DOMAIN_EPOCH);
+}
+
 // ── 8. Unconditional Release-Mode Armed Linear RAII Drop Assertions ────────
 
 #[test]
