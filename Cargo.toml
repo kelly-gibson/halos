@@ -1,6 +1,6 @@
 [package]
 name = "halos"
-version = "0.1.0"
+version = "0.6.0-dev"
 edition = "2024"
 license-file = "LICENSE"
 
@@ -9,57 +9,64 @@ name = "halos"
 test = true
 bench = false
 
-# sets the panic strategy to abort, instead of unwinding the stack.
-#[profile.dev]
-#panic = "abort"
+[profile.dev]
+panic = "abort"
 
 [profile.release]
 panic = "abort"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[package.metadata.bootimage]
-# The cargo subcommand that will be used for building the kernel.
-#
-# For building using the `cargo-xbuild` crate, set this to `xbuild`.
-build-command = ["build"]
-# The command invoked with the created bootimage (the "{}" will be replaced
-# with the path to the bootable disk image)
-# Applies to `bootimage run` and `bootimage runner`
-run-command = ["qemu-system-x86_64", "-drive", "format=raw,file={}"]
-
-# Additional arguments passed to the run command for non-test executables
-# Applies to `bootimage run` and `bootimage runner`
-run-args = []
-
-# Additional arguments passed to the run command for test executables
-# Applies to `bootimage runner`
-test-args = [
-    "-device",
-    "isa-debug-exit,iobase=0xf4,iosize=0x04",
-    "-serial",
-    "stdio",
-    "-display",
-    "none",
-]
-
-# An exit code that should be considered as success for test executables
-#test-success-exit-code = {integer}
-test-success-exit-code = 33 # (0x10 << 1) | 1
-
-# The timeout for running a test through `bootimage test` or `bootimage runner` (in seconds)
-test-timeout = 300
-
-# Whether the `-no-reboot` flag should be passed to test executables
-test-no-reboot = true
+[features]
+default = ["require-iommu"]
+require-iommu = []
+insecure-tsc-entropy = []
+require-signed-boot = []
+insecure-ci-test-signing-key = []
 
 [dependencies]
-bootloader = "0.9.8"
-volatile = "0.2.6"
-spin = { version = "0.5.2" }
-x86_64 = "0.15.4"
-uart_16550 = "0.6.0"
+halos-abi = { path = "crates/halos-abi", features = ["privileged"] }
+halos-hash = { path = "crates/halos-hash" }
+halos-sign = { path = "crates/halos-sign" }
+halos-kmem = { path = "crates/halos-kmem" }
+halos-cap = { path = "crates/halos-cap" }
+halos-mem = { path = "crates/halos-mem" }
+halos-ipc = { path = "crates/halos-ipc" }
+halos-trace = { path = "crates/halos-trace" }
 
-[dependencies.lazy_static]
-version = "1.0"
-features = ["spin_no_std"]
+[dev-dependencies]
+halos-berth = { path = "crates/halos-berth" }
+halos-sentinel-core = { path = "crates/halos-sentinel-core" }
+halos-vfs-svc = { path = "crates/halos-vfs-svc" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "forbid"
+unused_must_use = "forbid"
+static_mut_refs = "forbid"
+non_ascii_idents = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Strictly 3 purely cosmetic prose/annotation pedantic adjustments (centralized ONLY;
+# all numeric cast, pointer cast, control-flow, and `too_many_lines` pedantic lints remain DENY):
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# HALOS-P10 high-assurance clippy::restriction & strict-provenance safety lints:
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"

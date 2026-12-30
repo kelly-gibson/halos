@@ -1,0 +1,64 @@
+[package]
+name = "halos-uefi-loader"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-external-crate HALOS-P10 x86_64 UEFI boot loader with dual-artifact HLOSSIG2 verification, NVRAM anti-rollback SVN, TCG2 PCR 4/8 measurement, and 64-bit Ring-0 handoff"
+
+[workspace]
+
+[[bin]]
+name = "halos-uefi-loader"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[features]
+default = []
+require-signed-boot = []
+insecure-ci-test-signing-key = []
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi" }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-sign = { path = "../../crates/halos-sign" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "forbid"
+unused_must_use = "forbid"
+static_mut_refs = "forbid"
+non_ascii_idents = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Strictly 3 purely cosmetic prose/annotation pedantic adjustments (centralized ONLY;
+# all numeric cast, pointer cast, control-flow, and `too_many_lines` pedantic lints remain DENY):
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# HALOS-P10 high-assurance clippy::restriction & strict-provenance safety lints:
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"

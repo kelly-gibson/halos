@@ -1,0 +1,12 @@
+[package]
+name = "halos-loom-kmem"
+version = "0.6.0"
+edition = "2024"
+publish = false
+description = "Standalone dev-verification loom concurrency proofs for crates/halos-kmem (OnceInit & FrameAllocator Release/Acquire handoff)"
+
+[dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

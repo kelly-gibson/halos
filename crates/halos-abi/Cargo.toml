@@ -1,0 +1,30 @@
+[package]
+name = "halos-abi"
+version = "0.6.0"
+edition = "2024"
+description = "Normative HALOS v0.6.0 pure slot-capability ABI types, NonZero IDs, syscall conventions, and canonical fixed-record wire codec"
+
+[features]
+default = []
+# Gates manifest and Berth parser types so Berth can parse ELF images without
+# referencing privileged kernel lifecycle commands.
+manifest = []
+# Gates Sentinel-Core -> Kernel lifecycle/constructor commands (implies `manifest`).
+kernel-cmd = ["manifest"]
+# Convenience umbrella enabling both manifest and kernel-command surfaces.
+privileged = ["manifest", "kernel-cmd"]
+# Enables synthetic fault-injection tags for resilience qualification ONLY.
+# Forbidden in default features and production release builds (SENTINEL-SPEC §6).
+fault-injection = []
+
+[dependencies]
+
+[dev-dependencies]
+halos-hash = { path = "../halos-hash" }
+
+[[test]]
+name = "adversarial_fuzz"
+required-features = ["privileged"]
+
+[lints]
+workspace = true

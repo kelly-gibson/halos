@@ -1,0 +1,29 @@
+// HALOS v0.6.0 Hot-Swap Policy v2 (policy/policy_v2.rn)
+//
+// Demonstrates live policy hot-swap without restarting Sentinel-Core:
+//   - Raises restart intensity limit from 2 to 5.
+//   - Emits distinct trace tag `0x5002` and distinct reason_hint `0x5002`.
+
+const MAX_RESTARTS_V2: i64 = 5;
+const TRACE_TAG_V2: i64 = 0x5002;
+const REASON_RESTART_V2: i64 = 0x5002;
+const REASON_ESCALATE_V2: i64 = 0x50FF;
+
+state total_restarts: i64 = 0;
+
+fn on_event(ev: PolicyEvent) {
+    if ev.kind != EventKind::Fault {
+        return;
+    }
+
+    total_restarts += 1;
+    if total_restarts <= MAX_RESTARTS_V2 {
+        trace(TRACE_TAG_V2, TraceLevel::Info, ev.pid, ev.group_id, total_restarts, ev.epoch);
+        emit_restart(ev.pid, RestartMode::RehydrateIfAvailable, REASON_RESTART_V2);
+        return;
+    }
+
+    trace(REASON_ESCALATE_V2, TraceLevel::Warn, ev.pid, ev.group_id, total_restarts, ev.epoch);
+    emit_teardown(ev.pid, REASON_ESCALATE_V2);
+    return;
+}

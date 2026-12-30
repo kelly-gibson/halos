@@ -1,0 +1,47 @@
+[package]
+name = "mkinitrd"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-dependency HALOS v0.6.0 PVH initrd HALOS_BUNDLE v2 packager & SystemBootManifest TOML compiler"
+
+[workspace]
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi", features = ["manifest"] }
+halos-berth = { path = "../../crates/halos-berth" }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-rune-vm = { path = "../../crates/halos-rune-vm" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "forbid"
+unused_must_use = "forbid"
+static_mut_refs = "forbid"
+non_ascii_idents = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Strictly 3 purely cosmetic prose/annotation pedantic adjustments (centralized ONLY;
+# all numeric cast, pointer cast, control-flow, and `too_many_lines` pedantic lints remain DENY):
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# HALOS-P10 high-assurance clippy::restriction & strict-provenance safety lints:
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"

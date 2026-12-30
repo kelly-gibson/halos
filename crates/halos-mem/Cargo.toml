@@ -1,0 +1,14 @@
+[package]
+name = "halos-mem"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-dependency #![no_std] #![forbid(unsafe_code)] kernel memory subsystem and zero-writable-instant W^X atomic constructor for HALOS v0.6.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi", features = ["privileged"] }
+halos-kmem = { path = "../halos-kmem" }
+halos-cap = { path = "../halos-cap" }
+halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

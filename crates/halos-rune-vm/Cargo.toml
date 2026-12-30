@@ -1,0 +1,16 @@
+[package]
+name = "halos-rune-vm"
+version = "0.6.0"
+edition = "2024"
+description = "HALOS v0.6.0 clean-room #![no_std] #![forbid(unsafe_code)] transactional HRNEUNIT v2 bytecode VM"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }
+halos-trace = { path = "../halos-trace" }
+
+[dev-dependencies]
+halos-rt = { path = "../halos-rt" }
+
+[lints]
+workspace = true

@@ -1,0 +1,61 @@
+[package]
+name = "halos-sentinel-logic-svc"
+version = "0.6.0"
+edition = "2024"
+description = "Unprivileged Ring-3 HALOS Sentinel-Logic Rune policy VM service (zero external crates)"
+
+[[bin]]
+name = "sentinel-logic"
+path = "src/main.rs"
+
+[features]
+fault-injection = ["halos-abi/fault-injection"]
+
+[dependencies]
+halos-abi = { path = "../../crates/halos-abi", default-features = false }
+halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
+halos-rune-host = { path = "../../crates/halos-rune-host" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = "debuginfo"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
+unconditional_recursion = "forbid"
+unused_must_use = "forbid"
+static_mut_refs = "forbid"
+non_ascii_idents = "forbid"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Strictly 3 purely cosmetic prose/annotation pedantic adjustments (centralized ONLY;
+# all numeric cast, pointer cast, control-flow, and `too_many_lines` pedantic lints remain DENY):
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+# HALOS-P10 high-assurance clippy::restriction & strict-provenance safety lints:
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+transmute_ptr_to_ptr = "deny"

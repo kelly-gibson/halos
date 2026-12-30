@@ -1,0 +1,63 @@
+// HALOS v0.6.0 HTrace Probe Script v2 (policy/trace_ipc_audit.rn)
+//
+// AOT-compiled into a BLAKE3-verified 96-byte `HRNEUNIT` v2 `UnitKind::TraceProbe`
+// via `tools/halos-runec` and hot-swapped LIVE into Ring-3 `services/trace-svc`
+// (zero process restart).
+//
+// Focus: IPC (`provider == 2`), CAP (`provider == 8`), and LIFECYCLE (`provider == 32`)
+// probes aggregated into native 2-D `(pid, probe_id)` DTrace tables. Ignores SYSCALL
+// and USDT noise via `ProbeOutcome::FilterOut`.
+
+const PROVIDER_IPC: i64 = 2;
+const PROVIDER_CAP: i64 = 8;
+const PROVIDER_LIFECYCLE: i64 = 32;
+const PROVIDER_USDT: i64 = 64;
+const PROBE_USDT_USER: i64 = 0x0700;
+
+state matched_v2: i64 = 0;
+
+#[trace_probe]
+pub fn on_probe(p: ProbeEvent) -> ProbeOutcome {
+    let pid: i64 = p.pid;
+    if pid <= 0 {
+        return ProbeOutcome::FilterOut;
+    }
+
+    let provider: i64 = p.provider;
+    let id: i64 = p.probe_id;
+
+    if provider == PROVIDER_IPC {
+        let mut bytes: i64 = p.arg1;
+        if bytes <= 0 {
+            bytes = 1;
+        }
+        matched_v2 += 1;
+        agg_quantize(0, pid, id, bytes);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    if provider == PROVIDER_CAP {
+        matched_v2 += 1;
+        agg_count(1, pid, id, 1);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    if provider == PROVIDER_LIFECYCLE {
+        let mut val: i64 = p.arg0;
+        if val <= 0 {
+            val = 1;
+        }
+        matched_v2 += 1;
+        agg_scalar(2, pid, id, val);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    if provider == PROVIDER_USDT && id == PROBE_USDT_USER {
+        let event_id: i64 = p.arg0;
+        matched_v2 += 1;
+        agg_count(3, pid, event_id, 1);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    return ProbeOutcome::FilterOut;
+}

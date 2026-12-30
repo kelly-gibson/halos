@@ -1,0 +1,28 @@
+[package]
+name = "halos-rt"
+version = "0.6.0"
+edition = "2024"
+description = "HALOS v0.6.0 Ring-3 no_std memory runtime, out-of-band slab ArenaRecycler, StartRecord v2 entry glue, and cooperative stackless reactor"
+
+[features]
+default = []
+# Opt-in unstable `core::alloc::Allocator` implementation on `ArenaAllocator`
+# (HALOS-MEMORY §5). Off by default so the crate builds without nightly
+# `allocator_api`.
+allocator-api = []
+# Opt-in x86_64 Ring-3 raw `syscall` inline-assembly wrappers and
+# `SyscallEndpointPoller`. Off by default to keep host + Miri + kernel clean.
+user-syscall = []
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }
+halos-kmem = { path = "../halos-kmem" }
+halos-rt-macros = { path = "../halos-rt-macros" }
+
+[lib]
+name = "halos_rt"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

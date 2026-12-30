@@ -1,0 +1,48 @@
+// HALOS v0.6.0 `#[sentinelproc]` Stackless Rune Actor (apps/rune-stackless/counter.rn)
+//
+// Command-driven stackless counter actor with declarative `cspace { ... }` layout
+// and flat continuation `Frame` state hoisted across `await ipc_recv(CMD_RECV_EP)`
+// (`Opcode::ParkAwait` -> `LivePhase::QuiescentAwait`):
+// - `CMD_ADD (1)`: adds `w0 + step` to `counter`, advances `step += w1`, emits
+//   structured trace `0xA002`, and sends the updated `(counter, step)` via `REPLY_SEND_EP`.
+// - `CMD_STOP (2)`: terminates the command loop, emits trace `0xA003`, and returns `counter`.
+
+const CMD_ADD: i64 = 1;
+const CMD_STOP: i64 = 2;
+const OP_ENDPOINT_SEND: i64 = 0x01;
+
+cspace {
+    slot CMD_RECV_EP: EndpointRecv = 1;
+    slot REPLY_SEND_EP: EndpointSend = 2;
+}
+
+#[sentinelproc]
+async fn run() -> i32 {
+    let mut counter: i64 = 10;
+    let mut step: i64 = 5;
+    let mut running: i64 = 1;
+
+    trace(0xA001, TraceLevel::Info, 0, counter, step, 0);
+
+    while running != 0 {
+        let (_sender_pid, msg_tag, w0, w1, _w2, _w3) = await ipc_recv(CMD_RECV_EP);
+        if msg_tag == CMD_ADD {
+            counter += w0 + step;
+            step += w1;
+            trace(0xA002, TraceLevel::Info, 1, counter, step, w0);
+            match invoke!(REPLY_SEND_EP, OP_ENDPOINT_SEND, counter, step) {
+                Ok(_sent) => {}
+                Err(st) => {
+                    trace(0xA0FE, TraceLevel::Warn, 2, st, counter, 0);
+                }
+            }
+        } else {
+            if msg_tag == CMD_STOP {
+                running = 0;
+            }
+        }
+    }
+
+    trace(0xA003, TraceLevel::Info, 3, counter, step, 0);
+    return counter;
+}

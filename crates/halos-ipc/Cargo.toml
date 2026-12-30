@@ -1,0 +1,14 @@
+[package]
+name = "halos-ipc"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-dependency no_std kernel Two-Tier IPC (512 B Tier-A + RAII 64 KiB Tier-B), single-root ProcessSlotState ProcessTable, EndpointWait (0x06), LeaseUntilReply, O(1) bitmap scheduler, and audit ring for HALOS v0.6.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi", features = ["privileged"] }
+halos-kmem = { path = "../halos-kmem" }
+halos-cap = { path = "../halos-cap" }
+halos-mem = { path = "../halos-mem" }
+
+[lints]
+workspace = true

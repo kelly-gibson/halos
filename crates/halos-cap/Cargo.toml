@@ -1,0 +1,11 @@
+[package]
+name = "halos-cap"
+version = "0.6.0"
+edition = "2024"
+description = "MAC-free Ring-0 pure slot-capability CSpace, generational GenHandle/TableMinter, armed linear RAII grants, and live DomainTable for HALOS v0.6.0"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+
+[lints]
+workspace = true

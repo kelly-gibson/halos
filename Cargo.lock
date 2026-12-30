@@ -3,92 +3,96 @@
 version = 4
 
 [[package]]
-name = "bit_field"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc827186963e592360843fb5ba4b973e145841266c1357f7180c43526f2e5b61"
-
-[[package]]
-name = "bitflags"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
-
-[[package]]
-name = "bootloader"
-version = "0.9.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13f6a8a495d2f93fe3d6eb3a224f9aa749a63cfd746ed03eb5ddcbd00ade7d8f"
-
-[[package]]
-name = "const_fn"
-version = "0.4.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "413d67b29ef1021b4d60f4aa1e925ca031751e213832b4b1d588fae623c05c60"
-
-[[package]]
 name = "halos"
-version = "0.1.0"
+version = "0.6.0-dev"
 dependencies = [
- "bootloader",
- "lazy_static",
- "spin",
- "uart_16550",
- "volatile 0.2.7",
- "x86_64",
+ "halos-abi",
+ "halos-berth",
+ "halos-cap",
+ "halos-hash",
+ "halos-ipc",
+ "halos-kmem",
+ "halos-mem",
+ "halos-sentinel-core",
+ "halos-sign",
+ "halos-trace",
+ "halos-vfs-svc",
 ]
 
 [[package]]
-name = "lazy_static"
-version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2abad23fbc42b3700f2f279844dc832adb2b2eb069b2df918f455c4e18cc646"
-dependencies = [
- "spin",
-]
-
-[[package]]
-name = "rustversion"
-version = "1.0.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ffc183a10b4478d04cbbbfc96d0873219d962dd5accaff2ffbd4ceb7df837f4"
-
-[[package]]
-name = "spin"
-version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e63cff320ae2c57904679ba7cb63280a3dc4613885beafb148ee7bf9aa9042d"
-
-[[package]]
-name = "uart_16550"
+name = "halos-abi"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22ee77075ecbc5e1c9b1236d03ff013dd77c7bb06da181c5c44f1f39b6cf3ff2"
+
+[[package]]
+name = "halos-berth"
+version = "0.6.0"
 dependencies = [
- "bitflags",
+ "halos-abi",
 ]
 
 [[package]]
-name = "volatile"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b06ad3ed06fef1713569d547cdbdb439eafed76341820fb0e0344f29a41945"
-
-[[package]]
-name = "volatile"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
-
-[[package]]
-name = "x86_64"
-version = "0.15.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7841fa0098ceb15c567d93d3fae292c49e10a7662b4936d5f6a9728594555ba"
+name = "halos-cap"
+version = "0.6.0"
 dependencies = [
- "bit_field",
- "bitflags",
- "const_fn",
- "rustversion",
- "volatile 0.4.6",
+ "halos-abi",
+]
+
+[[package]]
+name = "halos-hash"
+version = "0.5.0"
+
+[[package]]
+name = "halos-ipc"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-cap",
+ "halos-kmem",
+ "halos-mem",
+]
+
+[[package]]
+name = "halos-kmem"
+version = "0.6.0"
+
+[[package]]
+name = "halos-mem"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-cap",
+ "halos-hash",
+ "halos-kmem",
+]
+
+[[package]]
+name = "halos-sentinel-core"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-hash",
+]
+
+[[package]]
+name = "halos-sign"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-hash",
+]
+
+[[package]]
+name = "halos-trace"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-hash",
+]
+
+[[package]]
+name = "halos-vfs-svc"
+version = "0.6.0"
+dependencies = [
+ "halos-abi",
+ "halos-hash",
 ]

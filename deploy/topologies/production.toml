@@ -1,0 +1,588 @@
+# HALOS v0.6.0 Production Permanent Daemon Topology Manifest
+# Normative contract: BOOT-SUPPLY-CHAIN-SPEC-v0_6_0.md §1.2 & §4.1, ARCH-QA-LOG QA-021 §3a & QA-022 §4
+#
+# Security guarantees enforced at compile time (`tools/mkinitrd --topology`) and boot time:
+# - `allow_shutdown = false` across EVERY domain (including root DomainId(1)).
+# - ZERO `SystemShutdown` capability slot grants anywhere in the topology.
+# - `HLOSSIG2.target_arch_flags` omits `ARCH_FLAG_QUALIFICATION_IMAGE`.
+# - Every service's `slots` cross-checked against its ELF `.note.halos` `CSpaceLayout` (`0x4841_0003`).
+
+[topology]
+supervision_policy_unit = "default_policy.unit"
+
+# ── Failure & Capability-Ceiling Domains (domains[0] MUST be root DomainId(1)) ──
+
+[[domains]]
+id = 1
+name = "sentinel-core"
+preset = "SENTINEL_CORE_ROOT"
+allow_shutdown = false
+
+[[domains]]
+id = 2
+name = "berth"
+parent = 1
+preset = "BERTH_ZERO_PRIVILEGE"
+
+[[domains]]
+id = 4
+name = "sentinel-logic"
+parent = 1
+preset = "LOGIC_SANDBOX"
+
+[[domains]]
+id = 10
+name = "virtio-blk"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 13
+name = "virtio-console"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 14
+name = "virtio-rng"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 1024
+
+[[domains]]
+id = 16
+name = "virtio-net"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = ["MMIO", "DMA", "IRQ"]
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 12
+name = "trace-svc"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = ["READ_RING", "CONFIGURE"]
+max_trace_scope = "System"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 11
+name = "vfs-svc"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = []
+max_trace_scope = "None"
+allow_vfs_mount = true
+allow_shutdown = false
+max_processes = 2
+max_memory_frames = 2048
+
+[[domains]]
+id = 3
+name = "echo-stackless"
+parent = 1
+allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
+allowed_io_classes = []
+allow_io_queue = false
+allowed_trace_classes = ["READ_RING", "CONFIGURE"]
+max_trace_scope = "OwnDomain"
+allow_vfs_mount = false
+allow_shutdown = false
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 8
+name = "rune-stackless"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+[[domains]]
+id = 9
+name = "rune-stackful"
+parent = 1
+preset = "WORKER_DEFAULT"
+max_processes = 4
+max_memory_frames = 1024
+
+# ── Capability-Scoped IPC Endpoints ──
+
+[[endpoints]]
+id = 20
+owner_domain = 2
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 21
+owner_domain = 1
+peer_domain = 2
+bulk_quota = 4
+
+[[endpoints]]
+id = 40
+owner_domain = 4
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 41
+owner_domain = 1
+peer_domain = 4
+bulk_quota = 4
+
+[[endpoints]]
+id = 72
+owner_domain = 10
+peer_domain = 11
+bulk_quota = 8
+
+[[endpoints]]
+id = 73
+owner_domain = 11
+peer_domain = 10
+bulk_quota = 8
+
+[[endpoints]]
+id = 76
+owner_domain = 10
+bulk_quota = 4
+
+[[endpoints]]
+id = 100
+owner_domain = 13
+peer_domain = 12
+bulk_quota = 32
+
+[[endpoints]]
+id = 101
+owner_domain = 12
+peer_domain = 13
+bulk_quota = 4
+
+[[endpoints]]
+id = 102
+owner_domain = 13
+bulk_quota = 4
+
+[[endpoints]]
+id = 110
+owner_domain = 14
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 111
+owner_domain = 1
+peer_domain = 14
+bulk_quota = 4
+
+[[endpoints]]
+id = 112
+owner_domain = 14
+bulk_quota = 4
+
+[[endpoints]]
+id = 120
+owner_domain = 16
+peer_domain = 1
+bulk_quota = 8
+
+[[endpoints]]
+id = 121
+owner_domain = 1
+peer_domain = 16
+bulk_quota = 8
+
+[[endpoints]]
+id = 122
+owner_domain = 16
+bulk_quota = 4
+
+[[endpoints]]
+id = 80
+owner_domain = 12
+peer_domain = 1
+bulk_quota = 8
+
+[[endpoints]]
+id = 81
+owner_domain = 1
+peer_domain = 12
+bulk_quota = 8
+
+[[endpoints]]
+id = 82
+owner_domain = 12
+bulk_quota = 4
+
+[[endpoints]]
+id = 70
+owner_domain = 11
+peer_domain = 1
+bulk_quota = 8
+
+[[endpoints]]
+id = 71
+owner_domain = 1
+peer_domain = 11
+bulk_quota = 8
+
+[[endpoints]]
+id = 77
+owner_domain = 11
+peer_domain = 3
+bulk_quota = 32
+
+[[endpoints]]
+id = 78
+owner_domain = 3
+peer_domain = 11
+bulk_quota = 32
+
+[[endpoints]]
+id = 30
+owner_domain = 3
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 31
+owner_domain = 1
+peer_domain = 3
+bulk_quota = 4
+
+[[endpoints]]
+id = 60
+owner_domain = 8
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 61
+owner_domain = 1
+peer_domain = 8
+bulk_quota = 4
+
+[[endpoints]]
+id = 62
+owner_domain = 9
+peer_domain = 1
+bulk_quota = 4
+
+[[endpoints]]
+id = 63
+owner_domain = 1
+peer_domain = 9
+bulk_quota = 4
+
+# ── Hardware PCIe Device Bindings (VirtIO 1.2: Block, Console, RNG, Net) ──
+
+[[device_bindings]]
+name = "virtio-blk-dev"
+vendor_id = 0x1AF4
+device_id = 0x1042
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 10
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-console-dev"
+vendor_id = 0x1AF4
+device_id = 0x1043
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 13
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-rng-dev"
+vendor_id = 0x1AF4
+device_id = 0x1044
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 14
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+[[device_bindings]]
+name = "virtio-net-dev"
+vendor_id = 0x1AF4
+device_id = 0x1041
+class_code_mask = 0
+instance_ordinal = 0
+isolation = "HardwareIommu"
+iommu_domain = 16
+io_rights = ["MMIO", "DMA", "IRQ"]
+
+# ── Services & Least-Privilege Initial CSpace Grants (QA-021 §3a & QA-022 §4) ──
+
+# Wave 0: Zero-privilege ELF parser
+[[services]]
+name = "berth"
+elf = "berth.elf"
+domain = 2
+entry_endpoint = 20
+boot_wave = 0
+priority = 16
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 20 },
+    { slot = 2, kind = "EndpointSend", endpoint = 21 },
+]
+
+# Wave 1: Unprivileged supervision policy engine
+[[services]]
+name = "sentinel-logic"
+elf = "sentinel-logic.elf"
+domain = 4
+entry_endpoint = 40
+boot_wave = 1
+priority = 16
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 40 },
+    { slot = 2, kind = "EndpointSend", endpoint = 41 },
+    { slot = 3, kind = "ImageRead", module = "default_policy.unit" },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 block driver
+[[services]]
+name = "virtio-blk"
+elf = "virtio-blk.elf"
+domain = 10
+entry_endpoint = 72
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 72 },
+    { slot = 2, kind = "EndpointSend", endpoint = 73 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-blk-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 76 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 multiport console driver (`halos.htrace.v2`)
+[[services]]
+name = "virtio-console"
+elf = "virtio-console.elf"
+domain = 13
+entry_endpoint = 100
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 100 },
+    { slot = 2, kind = "EndpointSend", endpoint = 101 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-console-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 102 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 CSPRNG entropy driver (DevWrite-only DMA)
+[[services]]
+name = "virtio-rng"
+elf = "virtio-rng.elf"
+domain = 14
+entry_endpoint = 110
+boot_wave = 1
+priority = 20
+arena_bytes = 131072
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 110 },
+    { slot = 2, kind = "EndpointSend", endpoint = 111 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-rng-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 112 },
+]
+
+# Wave 1: IOMMU-isolated VirtIO 1.2 network driver
+[[services]]
+name = "virtio-net"
+elf = "virtio-net.elf"
+domain = 16
+entry_endpoint = 120
+boot_wave = 1
+priority = 20
+arena_bytes = 262144
+stack_bytes = 262144
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 120 },
+    { slot = 2, kind = "EndpointSend", endpoint = 121 },
+    { slot = 3, kind = "DeviceBinding", binding = "virtio-net-dev" },
+    { slot = 5, kind = "EndpointRecv", endpoint = 122 },
+]
+
+# Wave 2: Autonomous binary HTRACE02 observability & probe daemon (depends on virtio-console)
+[[services]]
+name = "trace-svc"
+elf = "trace-svc.elf"
+domain = 12
+entry_endpoint = 80
+boot_wave = 2
+priority = 24
+arena_bytes = 524288
+stack_bytes = 65536
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 16, exclude_owner_domain = true },
+    { slot = 2, kind = "EndpointRecv", endpoint = 82 },
+    { slot = 3, kind = "EndpointSend", endpoint = 100 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 80 },
+    { slot = 5, kind = "ImageRead", module = "trace_syscall_latency.unit" },
+    { slot = 6, kind = "EndpointRecv", endpoint = 101 },
+    { slot = 7, kind = "EndpointSend", endpoint = 81 },
+    { slot = 8, kind = "ImageRead", module = "trace_ipc_audit.unit" },
+]
+
+# Wave 2: Persistent 4 KiB CoW Merkle VFS daemon (depends on virtio-blk)
+[[services]]
+name = "vfs-svc"
+elf = "vfs-svc.elf"
+domain = 11
+entry_endpoint = 70
+boot_wave = 2
+priority = 24
+arena_bytes = 524288
+stack_bytes = 131072
+max_regions = 16
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 70 },
+    { slot = 2, kind = "EndpointRecv", endpoint = 77 },
+    { slot = 3, kind = "EndpointSend", endpoint = 72 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 73 },
+    { slot = 5, kind = "EndpointSend", endpoint = 71 },
+    { slot = 6, kind = "EndpointSend", endpoint = 78 },
+]
+
+# Wave 2: Native stackless worker (OTP GroupId(1) one_for_one)
+[[services]]
+name = "echo-stackless"
+elf = "echo-stackless.elf"
+domain = 3
+group = 1
+entry_endpoint = 30
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 30 },
+    { slot = 2, kind = "EndpointSend", endpoint = 31 },
+]
+
+# Wave 2: Rune stackless worker (mandatory CapSlot(3) = counter.unit)
+[[services]]
+name = "rune-stackless"
+elf = "rune-stackless.elf"
+domain = 8
+entry_endpoint = 60
+boot_wave = 2
+priority = 32
+arena_bytes = 131072
+stack_bytes = 0
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 60 },
+    { slot = 2, kind = "EndpointSend", endpoint = 61 },
+    { slot = 3, kind = "ImageRead", module = "counter.unit" },
+]
+
+# Wave 2: Rune stackful worker (CapSlot(2) = stackful_worker.unit, CapSlot(3) = EndpointSend)
+[[services]]
+name = "rune-stackful"
+elf = "rune-stackful.elf"
+domain = 9
+entry_endpoint = 62
+boot_wave = 2
+priority = 32
+arena_bytes = 262144
+stack_bytes = 65536
+max_regions = 12
+poll_quota_tsc = 0
+slots = [
+    { slot = 1, kind = "EndpointRecv", endpoint = 62 },
+    { slot = 2, kind = "ImageRead", module = "stackful_worker.unit" },
+    { slot = 3, kind = "EndpointSend", endpoint = 63 },
+]
+
+# ── Supervision Groups ──
+
+[[groups]]
+id = 1
+domain = 3
+members = ["echo-stackless"]
+
+# ── Topology Dependency Edges ──
+
+[[edges]]
+from = "vfs-svc"
+to = "virtio-blk"
+kind = "DependsOn"
+
+[[edges]]
+from = "trace-svc"
+to = "virtio-console"
+kind = "DependsOn"

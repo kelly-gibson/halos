@@ -1,0 +1,12 @@
+[package]
+name = "halos-rt-macros"
+version = "0.6.0"
+edition = "2024"
+description = "Zero-external-dependency proc-macro derive for HALOS v0.6.0 PodContinuation"
+
+[lib]
+proc-macro = true
+path = "src/lib.rs"
+
+[lints]
+workspace = true

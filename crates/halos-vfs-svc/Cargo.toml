@@ -1,0 +1,12 @@
+[package]
+name = "halos-vfs-svc"
+version = "0.6.0"
+edition = "2024"
+description = "HALOS v0.6.0 unprivileged 4 KiB CoW Merkle storage service (SuperblockV2, 64-block circular WAL, persistent CoW extent store)"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

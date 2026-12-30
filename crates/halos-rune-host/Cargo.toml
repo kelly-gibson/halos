@@ -1,0 +1,14 @@
+[package]
+name = "halos-rune-host"
+version = "0.6.0"
+edition = "2024"
+description = "HALOS v0.6.0 mandatory unified Rune host choke point (PolicyEngine, StacklessProcEngine, StackfulEngine, TraceProbeEngine)"
+
+[dependencies]
+halos-abi = { path = "../halos-abi" }
+halos-cap = { path = "../halos-cap" }
+halos-rune-vm = { path = "../halos-rune-vm" }
+halos-trace = { path = "../halos-trace" }
+
+[lints]
+workspace = true
