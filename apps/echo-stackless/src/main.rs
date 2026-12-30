@@ -1,6 +1,6 @@
 //! Unprivileged Ring-3 **`(HalosNative, Stackless)`** actor (`apps/echo-stackless`).
 //!
-//! Demonstrates (`EXEC-MODEL-SPEC v0.6.0 §2, §4, §7`):
+//! Demonstrates (`EXEC-MODEL-SPEC v0.6.0 §2, §4, §7`, `QA-033 §1a, §2a`):
 //! - `.note.halos` v2 (`0x4841_0002` + `0x4841_0003`) emitting `(HalosNative, Stackless)`
 //!   and compile-time-validated `CSpaceLayout` bound via `TypedSlot<R>`
 //! - Flat, zero-padding `#[derive(PodContinuation)]` continuation state (`EchoFrame`)
@@ -8,8 +8,10 @@
 //!   running on per-CPU Option B `CorePollStack` and parking in `QuiescentAwait` via
 //!   `OpSelector::PollPark (0x05)`
 //! - Cross-CR3 copy-only Tier-A & Tier-B echo replies stamped with live `EchoFrame.counter`
-//! - M7 process-scoped HTrace confinement proof (`ECHO_SCOPE_PROOF_TAG`)
-//! - Deliberate Ring-3 `#PF` (`0xDEAD_BEEF`) on `ECHO_FAULT_TAG` (Gate 2 proof)
+//! - Process-scoped HTrace confinement proof (`ECHO_SCOPE_PROOF_TAG`, `READ_RING | CONFIGURE`)
+//! - Cross-domain VFS confinement attack proof (`ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG`,
+//!   pure cooperative stackless IPC over optional `CapSlot(4)`/`CapSlot(5)`)
+//! - Deliberate Ring-3 `#PF` (`0xDEAD_BEEF`) on `ECHO_FAULT_TAG` (`#[cfg(feature = "fault-injection")]`)
 
 #![no_std]
 #![no_main]
@@ -19,10 +21,10 @@ use core::panic::PanicInfo;
 
 #[cfg(feature = "fault-injection")]
 use halos_abi::ECHO_FAULT_TAG;
-use halos_abi::syscall::cap_invoke;
 use halos_abi::{
-    CapSlot, HandleKind, RecvMode, SLOT_FLAG_OPTIONAL, SyscallStatus, TraceClass, TraceLevel,
-    TraceRecord,
+    CapSlot, FileId, HandleKind, RecvMode, SLOT_FLAG_OPTIONAL, SyscallStatus, TraceClass,
+    TraceLevel, TraceRecord, VFS_CMD_TAG, VFS_REPLY_TAG, VfsRequest, VfsRequestHeader,
+    VfsResponseHeader, decode_vfs_response, encode_vfs_request,
 };
 use halos_rt::{
     EndpointRecvRole, EndpointSendRole, PodContinuation, PollDisposition, PollInput, StartContext,
@@ -34,21 +36,22 @@ use halos_rt::{
 /// - Slot 0: `HeapGrant` (`ReadWrite`)
 /// - Slot 1: `ECHO_REQ_EP` (`EndpointRecv`)
 /// - Slot 2: `ECHO_REPLY_EP` (`EndpointSend`)
-/// - Slot 3: Process-scoped `TraceSession` (`TraceClass::ALL`, optional for M7 Gate 3b)
+/// - Slot 3: Process-scoped `TraceSession` (`TraceClass::READ_RING | CONFIGURE`, optional)
+/// - Slot 4: Optional `VFS_ALT_SEND` (`EndpointSend`, cross-domain VFS attack probe)
+/// - Slot 5: Optional `VFS_ALT_RECV` (`EndpointRecv`, cross-domain VFS attack probe)
 const SLOT_ECHO_REQ: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
 const SLOT_ECHO_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
 const SLOT_TRACE_SESSION: TypedSlot<TraceSessionRole> = TypedSlot::new(CapSlot(3));
+const SLOT_VFS_ALT_SEND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(4));
+const SLOT_VFS_ALT_RECV: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(5));
 
-/// Flat, zero-padding cross-ASLR continuation record (`16 B`, 8-byte aligned).
-///
-/// Survives `CaptureFrame` (`QuiescentAwait`) -> `ConstructAddressSpace` rehydration
-/// across differing ASLR `synth_va_base` addresses with zero pointer fix-ups and
-/// zero user-space `FrameHeader` bytes.
+/// Flat, zero-padding cross-ASLR continuation record (`24 B`, 8-byte aligned).
 #[repr(C)]
 #[derive(Copy, Clone, PodContinuation)]
 struct EchoFrame {
     counter: u64,
     last_heap_start: u64,
+    vfs_attack_pending: u64,
 }
 
 halos_rt::halos_note_cspace_schema!([
@@ -56,6 +59,8 @@ halos_rt::halos_note_cspace_schema!([
     SLOT_ECHO_REQ.default_spec(),
     SLOT_ECHO_REPLY.default_spec(),
     SLOT_TRACE_SESSION.spec(TraceClass::READ_RING.0, SLOT_FLAG_OPTIONAL),
+    SLOT_VFS_ALT_SEND.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_VFS_ALT_RECV.spec(0, SLOT_FLAG_OPTIONAL),
 ]);
 halos_rt::halos_entry_stackless!(EchoFrame, echo_poll_step);
 
@@ -63,6 +68,8 @@ const ECHO_PING_TAG: u32 = 0xE001;
 const ECHO_PONG_TAG: u32 = 0xE002;
 const ECHO_SCOPE_PROOF_TAG: u32 = 0xE007;
 const ECHO_SCOPE_PROOF_REPLY_TAG: u32 = 0xE008;
+const ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG: u32 = 0xE009;
+const ECHO_VFS_CROSS_DOMAIN_REPLY_TAG: u32 = 0xE00A;
 
 const TRACE_ECHO_STATE0_POLL: u32 = 0x3001;
 const TRACE_ECHO_PONG: u32 = 0x3002;
@@ -71,9 +78,13 @@ const TRACE_ECHO_SCOPE_USDT: u32 = 0x3070;
 const TRACE_ECHO_FAULT_TRIGGER: u32 = 0x30FF;
 
 const STATE_AWAIT_REQ: u32 = 1;
+const STATE_AWAIT_VFS_REPLY: u32 = 2;
 const MAX_ECHO_PAYLOAD: usize = 2048;
 const SCOPE_DRAIN_EVENTS: usize = 32;
 const PROBE_EVENT_BYTES: usize = 64;
+
+/// `ProbeProvider::SYSCALL (0x01) | ProbeProvider::USDT (0x40)` for own-process session test.
+const OWN_SCOPE_PROVIDER_MASK: u64 = 0x41;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -82,7 +93,7 @@ fn panic(_info: &PanicInfo) -> ! {
 
 #[inline(never)]
 fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
-    if len < 12 {
+    if len < 16 {
         return;
     }
     let trace_slot = CapSlot(u32::from_le_bytes([
@@ -91,9 +102,39 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
     let expected_pid = u64::from_le_bytes([
         rx_buf[4], rx_buf[5], rx_buf[6], rx_buf[7], rx_buf[8], rx_buf[9], rx_buf[10], rx_buf[11],
     ]);
+    let mode = u32::from_le_bytes([rx_buf[12], rx_buf[13], rx_buf[14], rx_buf[15]]);
 
-    // Emit own-PID USDT probes to guarantee non-empty process-scoped capture.
-    for seq in 1..=3u64 {
+    // Mode 0: negative check under `READ_RING`-only grant — `CONFIGURE` MUST be denied!
+    if mode == 0 {
+        let config_status =
+            match syscall_trace_configure(trace_slot, OWN_SCOPE_PROVIDER_MASK, None) {
+                Ok(_) => SyscallStatus::Ok as u32,
+                Err(st) => st as u32,
+            };
+        tx_buf[0..4].copy_from_slice(&0u32.to_le_bytes());
+        tx_buf[4..8].copy_from_slice(&config_status.to_le_bytes());
+        tx_buf[8..12].copy_from_slice(&0u32.to_le_bytes());
+        tx_buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        tx_buf[16..24].copy_from_slice(&0u64.to_le_bytes());
+        let _ = syscall_send(
+            SLOT_ECHO_REPLY.slot(),
+            ECHO_SCOPE_PROOF_REPLY_TAG,
+            &tx_buf[..24],
+            None,
+            0,
+        );
+        return;
+    }
+
+    // Mode 1: full `READ_RING | CONFIGURE` process-scoped session (`QA-033 §2a`).
+    // 1. Enable SYSCALL | USDT exclusively on our own `Process(expected_pid)` session.
+    let config_status = match syscall_trace_configure(trace_slot, OWN_SCOPE_PROVIDER_MASK, None) {
+        Ok(_) => SyscallStatus::Ok as u32,
+        Err(st) => st as u32,
+    };
+
+    // 2. Emit 8 own-PID USDT probes to guarantee deterministic non-empty capture.
+    for seq in 1..=8u64 {
         let _ = syscall_trace(&TraceRecord::new(
             TRACE_ECHO_SCOPE_USDT,
             TraceLevel::Info,
@@ -102,22 +143,18 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
         ));
     }
 
-    // 1. Prove Process-scoped TraceSession is denied TRACE_CONFIGURE.
-    let config_status =
-        match syscall_trace_configure(trace_slot, cap_invoke::TRACE_CONFIGURE_QUERY, None) {
-            Ok(_) => SyscallStatus::Ok as u32,
-            Err(st) => st as u32,
-        };
-
-    // 2. Drain and audit every event's PID field (offset 8..16 in 64 B ProbeEvent).
+    // 3. Drain & audit every event's PID field (offset 8..16 in 64 B ProbeEvent) + missed count.
     let mut scope_buf = [0u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES];
     let mut drain_status = SyscallStatus::Ok as u32;
     let mut own_events = 0u32;
     let mut foreign_leaks = 0u32;
-    let mut total_events = 0u32;
-    for _ in 0..4 {
-        match syscall_trace_drain(trace_slot, &mut scope_buf, SCOPE_DRAIN_EVENTS, None) {
-            Ok((written, _missed)) => {
+    let mut missed_total = 0u64;
+    for _ in 0..16 {
+        let mut missed = 0u64;
+        match syscall_trace_drain(trace_slot, &mut scope_buf, SCOPE_DRAIN_EVENTS, Some(&mut missed))
+        {
+            Ok((written, _missed_clamped)) => {
+                missed_total = missed_total.saturating_add(missed);
                 let n = (written as usize).min(SCOPE_DRAIN_EVENTS);
                 if n == 0 {
                     break;
@@ -134,7 +171,6 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
                         scope_buf[off + 14],
                         scope_buf[off + 15],
                     ]);
-                    total_events = total_events.saturating_add(1);
                     if evt_pid == expected_pid {
                         own_events = own_events.saturating_add(1);
                     } else {
@@ -153,11 +189,11 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
     tx_buf[4..8].copy_from_slice(&config_status.to_le_bytes());
     tx_buf[8..12].copy_from_slice(&own_events.to_le_bytes());
     tx_buf[12..16].copy_from_slice(&foreign_leaks.to_le_bytes());
-    tx_buf[16..20].copy_from_slice(&total_events.to_le_bytes());
+    tx_buf[16..24].copy_from_slice(&missed_total.to_le_bytes());
     let _ = syscall_send(
         SLOT_ECHO_REPLY.slot(),
         ECHO_SCOPE_PROOF_REPLY_TAG,
-        &tx_buf[..20],
+        &tx_buf[..24],
         None,
         0,
     );
@@ -176,6 +212,7 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
         PollInput::Initial => {
             state.counter = 1;
             state.last_heap_start = heap_start;
+            state.vfs_attack_pending = 0;
             let _ = syscall_trace(&TraceRecord::new(
                 TRACE_ECHO_STATE0_POLL,
                 TraceLevel::Info,
@@ -189,7 +226,6 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
             ));
         }
         PollInput::Rehydrated { .. } => {
-            // Preserve rehydrated `state.counter`; record the fresh ASLR `heap_start`.
             state.last_heap_start = heap_start;
             let _ = syscall_trace(&TraceRecord::new(
                 TRACE_ECHO_STATE0_POLL,
@@ -209,7 +245,49 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
     let mut rx_buf = [0u8; MAX_ECHO_PAYLOAD];
     let mut tx_buf = [0u8; MAX_ECHO_PAYLOAD + 4];
 
-    // Drain any ready message(s) non-blockingly, then unwind CorePollStack into QuiescentAwait.
+    // If awaiting cross-domain VFS attack reply on `SLOT_VFS_ALT_RECV`, drain it first.
+    if state.vfs_attack_pending != 0 {
+        match syscall_recv(SLOT_VFS_ALT_RECV.slot(), RecvMode::NonBlocking, &mut rx_buf) {
+            Ok(meta) => {
+                state.vfs_attack_pending = 0;
+                let (is_err, err_code) = if meta.tag == VFS_REPLY_TAG {
+                    match decode_vfs_response(&rx_buf[..(meta.len as usize).min(rx_buf.len())]) {
+                        Ok(resp) => match resp.header {
+                            VfsResponseHeader::Err(e) => (1u32, e as u32),
+                            _ => (0u32, u32::MAX),
+                        },
+                        Err(_) => (1u32, 0xFFFF),
+                    }
+                } else {
+                    (1u32, 0xFFFE)
+                };
+                tx_buf[0..4].copy_from_slice(&is_err.to_le_bytes());
+                tx_buf[4..8].copy_from_slice(&err_code.to_le_bytes());
+                let _ = syscall_send(
+                    SLOT_ECHO_REPLY.slot(),
+                    ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                    &tx_buf[..8],
+                    None,
+                    0,
+                );
+            }
+            Err(SyscallStatus::WouldBlock) => {}
+            Err(_) => {
+                state.vfs_attack_pending = 0;
+                tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                tx_buf[4..8].copy_from_slice(&0xFFFDu32.to_le_bytes());
+                let _ = syscall_send(
+                    SLOT_ECHO_REPLY.slot(),
+                    ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                    &tx_buf[..8],
+                    None,
+                    0,
+                );
+            }
+        }
+    }
+
+    // Drain ready messages on `SLOT_ECHO_REQ` non-blockingly, then unwind into `QuiescentAwait`.
     for _ in 0..8 {
         let meta = match syscall_recv(SLOT_ECHO_REQ.slot(), RecvMode::NonBlocking, &mut rx_buf) {
             Ok(m) => m,
@@ -249,6 +327,45 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
             ECHO_SCOPE_PROOF_TAG => {
                 handle_scope_proof(&rx_buf, len, &mut tx_buf);
             }
+            ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG => {
+                let claimed_slot = if len >= 4 {
+                    u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
+                } else {
+                    11
+                };
+                let req = VfsRequest {
+                    header: VfsRequestHeader::ReadFileRange {
+                        cap_slot: CapSlot(claimed_slot),
+                        file_id: FileId(1),
+                        offset: 0,
+                        max_len: 64,
+                    },
+                    data: &[],
+                };
+                if let Ok(wlen) = encode_vfs_request(&req, &mut tx_buf)
+                    && syscall_send(
+                        SLOT_VFS_ALT_SEND.slot(),
+                        VFS_CMD_TAG,
+                        &tx_buf[..wlen],
+                        None,
+                        0,
+                    )
+                    .is_ok()
+                {
+                    state.vfs_attack_pending = 1;
+                    break;
+                } else {
+                    tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    tx_buf[4..8].copy_from_slice(&0xFFFCu32.to_le_bytes());
+                    let _ = syscall_send(
+                        SLOT_ECHO_REPLY.slot(),
+                        ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                        &tx_buf[..8],
+                        None,
+                        0,
+                    );
+                }
+            }
             #[cfg(feature = "fault-injection")]
             ECHO_FAULT_TAG => {
                 halos_abi::mark_fault_injection_active();
@@ -258,7 +375,6 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
                     0,
                     &[0xDEAD_BEEF, 0, 0, 0],
                 ));
-                // Gate 2: Real hardware Ring-3 `#PF` at unmapped address `0xDEAD_BEEF`.
                 let _ = unsafe { core::ptr::read_volatile(0xDEAD_BEEF as *const u64) };
                 unsafe { core::arch::asm!("ud2", options(noreturn)) }
             }
@@ -266,8 +382,15 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
         }
     }
 
-    PollDisposition::WaitEndpoints {
-        mask: SLOT_ECHO_REQ.slot_bit(),
-        next_state: STATE_AWAIT_REQ,
+    if state.vfs_attack_pending != 0 {
+        PollDisposition::WaitEndpoints {
+            mask: SLOT_ECHO_REQ.slot_bit() | SLOT_VFS_ALT_RECV.slot_bit(),
+            next_state: STATE_AWAIT_VFS_REPLY,
+        }
+    } else {
+        PollDisposition::WaitEndpoints {
+            mask: SLOT_ECHO_REQ.slot_bit(),
+            next_state: STATE_AWAIT_REQ,
+        }
     }
 }

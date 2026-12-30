@@ -840,7 +840,7 @@ mod tests {
         };
         assert_eq!(
             engine.eval_probe(&sc_entry, &mut scratch, &mut aggs, 5_000, &mut traces),
-            Ok(ProbeOutcome::FilterOut)
+            Ok(ProbeOutcome::RecordRawEvent)
         );
         assert_eq!(scratch[0].len(), 1);
 
@@ -907,7 +907,7 @@ mod tests {
             Ok(ProbeOutcome::FilterOut)
         );
 
-        // Hot-swap LIVE to v2: ignores SYSCALL/USDT, aggregates IPC/CAP/LIFECYCLE!
+        // Hot-swap LIVE to v2: ignores SYSCALL, aggregates IPC/CAP/LIFECYCLE/USDT!
         engine.load_unit(&v2.bytes).unwrap();
         aggs = AggregationTableV2::new();
         assert_eq!(
@@ -916,8 +916,9 @@ mod tests {
         );
         assert_eq!(
             engine.eval_probe(&usdt, &mut scratch, &mut aggs, 5_000, &mut traces),
-            Ok(ProbeOutcome::FilterOut)
+            Ok(ProbeOutcome::RecordRawEvent)
         );
+        assert_eq!(aggs.get(3, AggKey::new(7, 0x3002)).unwrap().count, 1);
         assert_eq!(
             engine.eval_probe(&ipc_ev, &mut scratch, &mut aggs, 5_000, &mut traces),
             Ok(ProbeOutcome::RecordRawEvent)
@@ -965,6 +966,45 @@ mod tests {
         let lc_s = aggs.get(2, AggKey::new(5, 0x0600)).unwrap();
         assert_eq!(lc_s.agg_kind, AggKind::ScalarStats);
         assert_eq!(lc_s.sum, 77);
+
+        // Hot-swap LIVE to `trace_trap_rollback.rn`: verify transactional `StepEffects` rollback
+        // on `VmError::DivisionByZero` (`0x81EE` with `arg1 == 0`; `QA-033 §2b`).
+        let trap_unit = compile_source(&repo_file("policy/trace_trap_rollback.rn"))
+            .expect("trace_trap_rollback.rn must compile");
+        assert_eq!(trap_unit.kind, UnitKind::TraceProbe);
+        engine.load_unit(&trap_unit.bytes).unwrap();
+        for m in &mut scratch {
+            m.reset();
+        }
+        aggs = AggregationTableV2::new();
+        assert_eq!(
+            engine.eval_probe(&usdt, &mut scratch, &mut aggs, 5_000, &mut traces),
+            Ok(ProbeOutcome::RecordRawEvent)
+        );
+        assert_eq!(engine.global(0), Some(1));
+        assert_eq!(aggs.get(0, AggKey::new(7, 0x3002)).unwrap().count, 1);
+
+        let trap_ev = ProbeEvent {
+            timestamp_tsc: 14_000,
+            pid: 7,
+            domain: 1,
+            probe_id: 0x0700,
+            provider: 64,
+            cpu_id: 0,
+            flags: 0,
+            arg0: 0x81EE,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+        };
+        assert_eq!(
+            engine.eval_probe(&trap_ev, &mut scratch, &mut aggs, 5_000, &mut traces),
+            Err(halos_rune_host::HostVmError::DivisionByZero)
+        );
+        // 100% rollback: global, scratch[0], and agg_id=9 are completely untouched!
+        assert_eq!(engine.global(0), Some(1));
+        assert_eq!(scratch[0].len(), 0);
+        assert!(aggs.get(9, AggKey::new(7, 0x81EE)).is_none());
     }
 
     #[test]
@@ -996,12 +1036,13 @@ mod tests {
         };
         assert_eq!(eng.run_main(2_000, &mut bridge), Ok(35));
 
-        // Determinism across all 6 repo `.rn` scripts.
+        // Determinism across all 7 repo `.rn` scripts.
         for rel in [
             "policy/default_policy.rn",
             "policy/policy_v2.rn",
             "policy/trace_syscall_latency.rn",
             "policy/trace_ipc_audit.rn",
+            "policy/trace_trap_rollback.rn",
             "apps/rune-stackless/counter.rn",
             "apps/rune-stackful/worker.rn",
         ] {

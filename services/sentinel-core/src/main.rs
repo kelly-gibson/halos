@@ -34,20 +34,26 @@ use halos_abi::{
     BootGrantKind, CAPTURED_FRAME_HEADER_SIZE, CAPTURED_FRAME_MAGIC, CAPTURED_FRAME_MAX_WIRE_SIZE,
     CAPTURED_FRAME_VERSION, CORE_CTRL_HOTSWAP_POLICY_TAG, CORE_CTRL_LOOKUP_SVC_TAG,
     CORE_CTRL_REBIND_TRACE_SESSION_TAG, CORE_CTRL_REHYDRATE_SVC_TAG, CORE_CTRL_REPLY_TAG,
-    CORE_CTRL_STATUS_TAG, CSpaceLayout, CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot,
-    CapTransfer, CapTransferMode, CapturedFrameHeader, DeviceIsolationMode, DomainId, EdgeKind,
-    EndpointId, EpRights, Epoch, ExpectedCapKind, KernelEvent, KernelRecoveryHeader,
-    LOGIC_ACTION_REPLY_TAG, LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG,
-    LifecycleState, LogicActionReply, LogicLoadReply, LogicLoadReq, LogicPolicyReq,
-    MAX_BOOT_DEVICE_BINDINGS, MAX_BOOT_DOMAINS, MAX_BOOT_SERVICES, MAX_SLOT_MUTATIONS, ModuleId,
-    OpSelector, PciBdf, PolicyEventKind, ProcessId, ProcessState, RecvMode, ResourceBudget, RightsAttenuation, SLOT_FLAG_OPTIONAL, SlotMutation, SlotOp, SyscallStatus,
-    SystemBootManifest, TOPOLOGY_BANK_BYTES, TOPOLOGY_RECOVERY_HEADER_SIZE, TOPOLOGY_REGION_VA,
-    TopologyBankId, TraceClass, TraceLevel, TraceRecord, TraceScope, WireCodec, ct_eq_32,
+    CORE_CTRL_REVOKE_VFS_MOUNT_TAG, CORE_CTRL_STATUS_TAG, CORE_CTRL_TRACE_CMD_TAG,
+    CORE_CTRL_VFS_STATUS_TAG, CSpaceLayout,
+    CSpaceSlotSpec, CapClass, CapGrantSpec, CapSlot, CapTransfer, CapTransferMode,
+    CapturedFrameHeader, DeviceIsolationMode, DomainId, EdgeKind, EndpointId, EpRights, Epoch,
+    ExpectedCapKind, HtraceSymbolRecord, KernelEvent, KernelRecoveryHeader, LOGIC_ACTION_REPLY_TAG,
+    LOGIC_LOAD_REPLY_TAG, LOGIC_LOAD_UNIT_TAG, LOGIC_POLICY_EVENT_TAG, LifecycleState,
+    LogicActionReply, LogicLoadReply, LogicLoadReq, LogicPolicyReq, MAX_BOOT_DEVICE_BINDINGS,
+    MAX_BOOT_DOMAINS, MAX_BOOT_SERVICES, MAX_SLOT_MUTATIONS, ModuleId, OpSelector, PciBdf,
+    PolicyEventKind, ProcessId, ProcessState, RecvMode, ResourceBudget, RightsAttenuation,
+    SLOT_FLAG_OPTIONAL, SlotMutation, SlotOp, StorageError, SyscallStatus, SystemBootManifest,
+    TOPOLOGY_BANK_BYTES, TOPOLOGY_RECOVERY_HEADER_SIZE, TOPOLOGY_REGION_VA, TRACE_CTRL_REPLY_TAG,
+    TRACE_CTRL_REPLY_WIRE_SIZE, TRACE_CTRL_TAG, TRACE_RING_DEFAULT_PAGES_PER_CPU, TopologyBankId,
+    TraceClass, TraceCtrlCmd, TraceCtrlReply, TraceLevel, TraceRecord, TraceScope,
+    VFS_ADMIN_REPLY_TAG, VFS_ADMIN_TAG, VfsAdminCmd, VfsAdminReply, WireCodec, ct_eq_32,
 };
+use halos_hash::Hasher;
 use halos_rt::{
     CSpaceSchemaNote, ClaimOnceStatic, EndpointRecvRole, EndpointSendRecvRole, EndpointSendRole,
-    ImageReadRole, SupervisorCoreRole, TYPED_SLOT_HEAP, TraceSessionRole, TypedSlot,
-    parse_stackful_auxv, read_image_cap, syscall_activate_process, syscall_cap_invoke,
+    IMAGE_READ_CHUNK_BYTES, ImageReadRole, SupervisorCoreRole, TYPED_SLOT_HEAP, TraceSessionRole,
+    TypedSlot, parse_stackful_auxv, read_image_cap, syscall_activate_process, syscall_cap_invoke,
     syscall_capture_frame, syscall_commit_topology_region, syscall_create_endpoint,
     syscall_destroy_process, syscall_endpoint_wait, syscall_find_pci_device, syscall_privileged,
     syscall_query_process_table, syscall_recv, syscall_send, syscall_trace,
@@ -168,6 +174,8 @@ static CAPTURE_BUF: ClaimOnceStatic<[u8; CAPTURED_FRAME_MAX_WIRE_SIZE]> =
     ClaimOnceStatic::new([0u8; CAPTURED_FRAME_MAX_WIRE_SIZE]);
 static CSPACE_CACHE: ClaimOnceStatic<[Option<CSpaceLayout>; MAX_BOOT_SERVICES]> =
     ClaimOnceStatic::new([None; MAX_BOOT_SERVICES]);
+static ELF_DIGEST_CACHE: ClaimOnceStatic<[Option<[u8; 32]>; MAX_BOOT_SERVICES]> =
+    ClaimOnceStatic::new([None; MAX_BOOT_SERVICES]);
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -261,10 +269,12 @@ struct StructuralRoles {
     logic_cmd_ep: EndpointId,
     logic_reply_ep: EndpointId,
     logic_policy_slot: CapSlot,
+    trace_pair: Option<(usize, EndpointId, EndpointId)>,
+    vfs_pair: Option<(usize, EndpointId, EndpointId)>,
     ctrl_pair: Option<(EndpointId, EndpointId)>,
 }
 
-/// Purely structural role discovery from `SystemBootManifest` (`QA-025 §1`):
+/// Purely structural role discovery from `SystemBootManifest` (`QA-025 §1`, `QA-033 §1c, §2a`):
 /// ZERO filename sniffing and ZERO `ServiceBootSpec.name` string comparisons!
 fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
     let services = manifest.services();
@@ -309,6 +319,57 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
         .map(|e| e.id)
         .unwrap_or_else(|| abort_step(10, 6));
 
+    // Structural discovery of autonomous HTrace daemon: unique service holding a boot
+    // `BootGrantKind::TraceSession` grant with a `CORE_DOMAIN`-bridged control endpoint pair.
+    let trace_pair = manifest.slot_grants().iter().find_map(|g| {
+        if !matches!(g.grant, BootGrantKind::TraceSession { .. }) {
+            return None;
+        }
+        let idx = g.service_idx as usize;
+        let dom = services.get(idx)?.domain;
+        let ctrl_ep = services[idx].entry_endpoint;
+        let ep_spec = manifest.find_endpoint(ctrl_ep)?;
+        if ep_spec.owner_domain != dom || ep_spec.peer_domain != Some(CORE_DOMAIN) {
+            return None;
+        }
+        let reply_ep = endpoints
+            .iter()
+            .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(dom))?
+            .id;
+        Some((idx, ctrl_ep, reply_ep))
+    });
+    let trace_dom = trace_pair.map(|(idx, _, _)| services[idx].domain);
+
+    // Structural discovery of persistent VFS daemon: unique service whose domain permits
+    // `allow_vfs_mount`, holds ZERO `BootGrantKind::VfsMount` grants of its own, and
+    // bridges its `entry_endpoint` (`admin_ep`) with `CORE_DOMAIN` (`QA-033 §1c`).
+    let vfs_pair = services.iter().enumerate().find_map(|(idx, svc)| {
+        if idx == berth_idx || idx == logic_idx || Some(svc.domain) == trace_dom {
+            return None;
+        }
+        let dom_spec = manifest.find_domain(svc.domain)?;
+        if !dom_spec.policy.allow_vfs_mount {
+            return None;
+        }
+        let holds_vfs_mount = manifest.slot_grants().iter().any(|g| {
+            g.service_idx as usize == idx && matches!(g.grant, BootGrantKind::VfsMount { .. })
+        });
+        if holds_vfs_mount {
+            return None;
+        }
+        let admin_ep = svc.entry_endpoint;
+        let ep_spec = manifest.find_endpoint(admin_ep)?;
+        if ep_spec.owner_domain != svc.domain || ep_spec.peer_domain != Some(CORE_DOMAIN) {
+            return None;
+        }
+        let reply_ep = endpoints
+            .iter()
+            .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(svc.domain))?
+            .id;
+        Some((idx, admin_ep, reply_ep))
+    });
+    let vfs_dom = vfs_pair.map(|(idx, _, _)| services[idx].domain);
+
     // Optional control endpoint pair (present in `qual.toml`, absent in `production.toml`):
     // bridged between `CORE_DOMAIN` and a peer domain with `allow_shutdown == true`.
     let ctrl_pair = endpoints.iter().find_map(|recv_ep| {
@@ -316,6 +377,8 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
         if recv_ep.owner_domain != CORE_DOMAIN
             || peer_dom == berth_dom
             || peer_dom == logic_dom
+            || Some(peer_dom) == trace_dom
+            || Some(peer_dom) == vfs_dom
             || !manifest
                 .find_domain(peer_dom)
                 .is_some_and(|d| d.policy.allow_shutdown)
@@ -336,6 +399,8 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
         logic_cmd_ep,
         logic_reply_ep,
         logic_policy_slot: policy_grant.target_slot,
+        trace_pair,
+        vfs_pair,
         ctrl_pair,
     }
 }
@@ -349,6 +414,10 @@ struct CoreDaemon<'a> {
     berth_recv_slot: CapSlot,
     logic_send_slot: CapSlot,
     logic_recv_slot: CapSlot,
+    trace_ctrl_send_slot: Option<CapSlot>,
+    trace_ctrl_recv_slot: Option<CapSlot>,
+    vfs_admin_send_slot: Option<CapSlot>,
+    vfs_admin_recv_slot: Option<CapSlot>,
     ctrl_recv_slot: Option<CapSlot>,
     ctrl_send_slot: Option<CapSlot>,
     active_policy_slot: CapSlot,
@@ -368,6 +437,7 @@ struct CoreDaemon<'a> {
     snap_wire: &'a mut [u8; MAX_SNAPSHOTS * PROCESS_SNAPSHOT_WIRE_SIZE],
     capture_buf: &'a mut [u8; CAPTURED_FRAME_MAX_WIRE_SIZE],
     cspace_cache: &'a mut [Option<CSpaceLayout>; MAX_BOOT_SERVICES],
+    elf_digest_cache: &'a mut [Option<[u8; 32]>; MAX_BOOT_SERVICES],
 }
 
 impl CoreDaemon<'_> {
@@ -448,9 +518,212 @@ impl CoreDaemon<'_> {
         self.berth_recv_slot = self.install_core_ep(self.roles.berth_reply_ep, EpRights::Recv);
         self.logic_send_slot = self.install_core_ep(self.roles.logic_cmd_ep, EpRights::Send);
         self.logic_recv_slot = self.install_core_ep(self.roles.logic_reply_ep, EpRights::Recv);
+        if let Some((_, trace_cmd, trace_reply)) = self.roles.trace_pair {
+            self.trace_ctrl_send_slot = Some(self.install_core_ep(trace_cmd, EpRights::Send));
+            self.trace_ctrl_recv_slot = Some(self.install_core_ep(trace_reply, EpRights::Recv));
+        }
+        if let Some((_, vfs_admin, vfs_reply)) = self.roles.vfs_pair {
+            self.vfs_admin_send_slot = Some(self.install_core_ep(vfs_admin, EpRights::Send));
+            self.vfs_admin_recv_slot = Some(self.install_core_ep(vfs_reply, EpRights::Recv));
+        }
         if let Some((ctrl_recv, ctrl_reply)) = self.roles.ctrl_pair {
             self.ctrl_recv_slot = Some(self.install_core_ep(ctrl_recv, EpRights::Recv));
             self.ctrl_send_slot = Some(self.install_core_ep(ctrl_reply, EpRights::Send));
+        }
+    }
+
+    fn send_vfs_admin(&mut self, cmd: &VfsAdminCmd) -> VfsAdminReply {
+        let Some(send_slot) = self.vfs_admin_send_slot else {
+            return VfsAdminReply::Err(StorageError::InvalidCapability);
+        };
+        let Some(recv_slot) = self.vfs_admin_recv_slot else {
+            return VfsAdminReply::Err(StorageError::InvalidCapability);
+        };
+        let mut req_buf = [0u8; 128];
+        let req_len = cmd
+            .encode_to_slice(&mut req_buf)
+            .unwrap_or_else(|_| abort_step(60, 1));
+        syscall_send(send_slot, VFS_ADMIN_TAG, &req_buf[..req_len], None, 0)
+            .unwrap_or_else(|st| abort_step(60, 0x100 | st as u64));
+        let (tag, rlen) = self.wait_and_recv(recv_slot);
+        if tag != VFS_ADMIN_REPLY_TAG {
+            abort_step(60, 0x200 | tag as u64);
+        }
+        VfsAdminReply::decode_exact(&self.wire_rx[..rlen]).unwrap_or_else(|_| abort_step(60, 0x300))
+    }
+
+    /// Pre-activation VFS volume & mount-grant provisioning (`QA-033 §1c`):
+    /// runs strictly AFTER `ConstructAddressSpace(client)` and BEFORE `ActivateProcess(client)`.
+    fn provision_vfs_mounts_for_service(
+        &mut self,
+        svc_idx: usize,
+        pid: ProcessId,
+        old_epoch: Option<Epoch>,
+        new_epoch: Epoch,
+    ) {
+        if self.vfs_admin_send_slot.is_none() {
+            return;
+        }
+        let svc_domain = self.manifest.services()[svc_idx].domain;
+        let mut grants = [(
+            CapSlot(0),
+            halos_abi::VolumeId::new(1).unwrap(),
+            Epoch::INITIAL,
+            halos_abi::MountRights::ReadOnly,
+        ); 8];
+        let mut g_count = 0usize;
+        for g in self.manifest.slot_grants() {
+            if g.service_idx as usize != svc_idx {
+                continue;
+            }
+            if let BootGrantKind::VfsMount {
+                volume_id,
+                volume_epoch,
+                rights,
+            } = g.grant
+                && g_count < grants.len()
+            {
+                grants[g_count] = (g.target_slot, volume_id, volume_epoch, rights);
+                g_count += 1;
+            }
+        }
+        if g_count == 0 {
+            return;
+        }
+        if let Some(old_ep) = old_epoch {
+            let _ = self.send_vfs_admin(&VfsAdminCmd::RevokeProcessGrants {
+                client_pid: pid,
+                client_epoch: old_ep,
+            });
+        }
+        for &(cap_slot, volume_id, volume_epoch, rights) in &grants[..g_count] {
+            match self.send_vfs_admin(&VfsAdminCmd::CreateVolume {
+                volume_id,
+                owner_domain: svc_domain,
+                initial_epoch: volume_epoch,
+            }) {
+                VfsAdminReply::Ok { .. }
+                | VfsAdminReply::Err(StorageError::DuplicateVolume) => {}
+                VfsAdminReply::Err(e) => abort_step(61, e as u64),
+                VfsAdminReply::Status { .. } => abort_step(61, 0xFF),
+            }
+            match self.send_vfs_admin(&VfsAdminCmd::RegisterMountGrant {
+                client_pid: pid,
+                client_domain: svc_domain,
+                client_epoch: new_epoch,
+                cap_slot,
+                volume_id,
+                volume_epoch,
+                rights,
+            }) {
+                VfsAdminReply::Ok { .. } => {}
+                VfsAdminReply::Err(e) => abort_step(62, e as u64),
+                VfsAdminReply::Status { .. } => abort_step(62, 0xFF),
+            }
+        }
+    }
+
+    fn compute_module_blake3(&mut self, module_id: ModuleId) -> [u8; 32] {
+        let slot = self.stage_core_image(module_id);
+        let Ok(total_len_u64) = syscall_cap_invoke(slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0) else {
+            return [0u8; 32];
+        };
+        let total_len = total_len_u64 as usize;
+        let mut hasher = Hasher::new();
+        let mut offset = 0usize;
+        while offset < total_len {
+            let chunk = (total_len - offset).min(IMAGE_READ_CHUNK_BYTES);
+            let dst_ptr = self.wire_rx.as_mut_ptr().expose_provenance() as u64;
+            let Ok(n_u64) = syscall_cap_invoke(
+                slot,
+                cap_invoke::IMAGE_READ_SLICE,
+                offset as u64,
+                dst_ptr,
+                chunk as u64,
+            ) else {
+                break;
+            };
+            let n = (n_u64 as usize).min(chunk);
+            if n == 0 {
+                break;
+            }
+            hasher.update(&self.wire_rx[..n]);
+            offset += n;
+        }
+        hasher.finalize()
+    }
+
+    fn send_trace_ctrl(&mut self, cmd: &TraceCtrlCmd) -> TraceCtrlReply {
+        let Some(send_slot) = self.trace_ctrl_send_slot else {
+            return TraceCtrlReply {
+                status: SyscallStatus::NotFound as u32,
+                ..Default::default()
+            };
+        };
+        let Some(recv_slot) = self.trace_ctrl_recv_slot else {
+            return TraceCtrlReply {
+                status: SyscallStatus::NotFound as u32,
+                ..Default::default()
+            };
+        };
+        let mut req_buf = [0u8; 160];
+        let req_len = cmd
+            .encode_to_slice(&mut req_buf)
+            .unwrap_or_else(|_| abort_step(63, 1));
+        syscall_send(send_slot, TRACE_CTRL_TAG, &req_buf[..req_len], None, 0)
+            .unwrap_or_else(|st| abort_step(63, 0x100 | st as u64));
+        let (tag, rlen) = self.wait_and_recv(recv_slot);
+        if tag != TRACE_CTRL_REPLY_TAG || rlen != TRACE_CTRL_REPLY_WIRE_SIZE {
+            abort_step(63, 0x200 | tag as u64);
+        }
+        TraceCtrlReply::decode_exact(&self.wire_rx[..rlen])
+            .unwrap_or_else(|_| abort_step(63, 0x300))
+    }
+
+    fn register_core_symbol(&mut self) {
+        if self.trace_ctrl_send_slot.is_none() {
+            return;
+        }
+        let Some((trace_idx, _, _)) = self.roles.trace_pair else {
+            return;
+        };
+        if self.service_pids[trace_idx].is_none() {
+            return;
+        }
+        let name = self.manifest.domains()[0].name_str().unwrap_or("core");
+        if let Some(rec) = HtraceSymbolRecord::new(CORE_PID, self.core_epoch, CORE_DOMAIN, name, [0u8; 32]) {
+            let reply = self.send_trace_ctrl(&TraceCtrlCmd::RegisterSymbol(rec));
+            if reply.status != 0 {
+                abort_step(64, reply.status as u64);
+            }
+        }
+    }
+
+    fn register_service_symbol(&mut self, svc_idx: usize, pid: ProcessId, epoch: Epoch) {
+        if self.trace_ctrl_send_slot.is_none() {
+            return;
+        }
+        let Some((trace_idx, _, _)) = self.roles.trace_pair else {
+            return;
+        };
+        if self.service_pids[trace_idx].is_none() {
+            return;
+        }
+        let svc = self.manifest.services()[svc_idx];
+        let digest = match self.elf_digest_cache[svc_idx] {
+            Some(d) => d,
+            None => {
+                let d = self.compute_module_blake3(svc.elf_module);
+                self.elf_digest_cache[svc_idx] = Some(d);
+                d
+            }
+        };
+        let name = svc.name_str().unwrap_or("svc");
+        if let Some(rec) = HtraceSymbolRecord::new(pid, epoch, svc.domain, name, digest) {
+            let reply = self.send_trace_ctrl(&TraceCtrlCmd::RegisterSymbol(rec));
+            if reply.status != 0 {
+                abort_step(65, reply.status as u64);
+            }
         }
     }
 
@@ -682,6 +955,10 @@ impl CoreDaemon<'_> {
 
         self.exec_construct_cmd(svc.elf_module, 0, None);
 
+        // Pre-activation VFS volume & mount grant provisioning (`QA-033 §1c`):
+        // guaranteed to complete strictly before client enters Ring 3.
+        self.provision_vfs_mounts_for_service(svc_idx, pid, None, epoch);
+
         let act_cmd = self
             .ctrl
             .on_construct_committed(pid, epoch)
@@ -698,6 +975,16 @@ impl CoreDaemon<'_> {
             .unwrap_or_else(|e| abort_step(25, core_err_code(e)));
         commit_topology(self.ctrl, self.core_epoch);
         self.service_pids[svc_idx] = Some(pid);
+
+        // Synchronize with VFS daemon startup mount/format before any later-wave client spawns.
+        if let Some((vfs_idx, _, _)) = self.roles.vfs_pair
+            && svc_idx == vfs_idx
+        {
+            match self.send_vfs_admin(&VfsAdminCmd::QueryStatus) {
+                VfsAdminReply::Status { .. } => {}
+                _ => abort_step(66, 1),
+            }
+        }
     }
 
     fn send_logic_load_unit(&mut self, unit_cap_slot: CapSlot) -> LogicLoadReply {
@@ -799,9 +1086,9 @@ impl CoreDaemon<'_> {
         }
     }
 
-    /// Rebind optional endpoint slots on every live `DependsOn` dependent of `target_svc_idx`
-    /// purely from declarative `SystemBootManifest` grants + ELF `.note.halos` `CSpaceLayout`
-    /// (`QA-025 §3`, zero service-name checks!).
+    /// Unconditionally rebind exact manifest-declared `g.target_slot`s IN-PLACE on every
+    /// live `DependsOn` dependent of `target_svc_idx` (`QA-033 §1b`, superseding `QA-025 §3`
+    /// optional-slot redirection so optional secondary client endpoints are never clobbered!).
     fn rebind_depends_on_dependents(&mut self, target_svc_idx: usize) {
         let target_dom = self.manifest.services()[target_svc_idx].domain;
         let edge_count = self.manifest.edges().len();
@@ -821,19 +1108,8 @@ impl CoreDaemon<'_> {
                 continue;
             }
 
-            // Ensure dependent's `CSpaceLayout` is cached (re-parse via Berth post-CoreRecovery if needed).
-            if self.cspace_cache[dep_idx].is_none() {
-                let dep_elf = self.manifest.services()[dep_idx].elf_module;
-                self.parse_via_berth(dep_pid, dep_node.epoch, dep_elf);
-                self.cspace_cache[dep_idx] = self.manifest_scratch.validated_cspace_layout();
-            }
-            let Some(dep_layout) = self.cspace_cache[dep_idx] else {
-                continue;
-            };
-
-            // Collect `D`'s manifest endpoint grants targeting `target_dom`, sorted ascending by boot `target_slot`.
-            let mut dep_grants = [(CapSlot(0), EndpointId::new(1).unwrap(), EpRights::Send); 8];
-            let mut dg_count = 0usize;
+            let mut muts = [SlotMutation::EMPTY; 8];
+            let mut mut_count = 0usize;
             for g in self.manifest.slot_grants() {
                 if g.service_idx as usize != dep_idx {
                     continue;
@@ -842,43 +1118,11 @@ impl CoreDaemon<'_> {
                     && let Some(ep_spec) = self.manifest.find_endpoint(endpoint)
                     && (ep_spec.owner_domain == target_dom
                         || ep_spec.peer_domain == Some(target_dom))
-                    && dg_count < dep_grants.len()
+                    && mut_count < muts.len()
                 {
-                    dep_grants[dg_count] = (g.target_slot, endpoint, rights);
-                    dg_count += 1;
-                }
-            }
-            // Insertion-sort ascending by boot `target_slot`.
-            for i in 1..dg_count {
-                let mut j = i;
-                while j > 0 && dep_grants[j - 1].0.0 > dep_grants[j].0.0 {
-                    dep_grants.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
-
-            // Pair each grant in order with an unused `SLOT_FLAG_OPTIONAL` slot of matching direction.
-            let mut muts = [SlotMutation::EMPTY; 8];
-            let mut mut_count = 0usize;
-            let mut used_opt_mask = 0u64;
-            for &(_, ep_id, rights) in &dep_grants[..dg_count] {
-                let want_kind = match rights {
-                    EpRights::Send => ExpectedCapKind::EndpointSend,
-                    EpRights::Recv => ExpectedCapKind::EndpointRecv,
-                    EpRights::SendRecv => ExpectedCapKind::EndpointSendRecv,
-                };
-                if let Some(opt_spec) = dep_layout.slots().iter().find(|s| {
-                    s.is_optional()
-                        && s.expected_kind == want_kind
-                        && (used_opt_mask & (1u64 << s.slot)) == 0
-                }) {
-                    used_opt_mask |= 1u64 << opt_spec.slot;
                     muts[mut_count] = SlotMutation {
-                        target_slot: CapSlot(opt_spec.slot as u32),
-                        op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
-                            endpoint: ep_id,
-                            rights,
-                        }),
+                        target_slot: g.target_slot,
+                        op: SlotOp::Replace(CapGrantSpec::MintEndpoint { endpoint, rights }),
                     };
                     mut_count += 1;
                 }
@@ -956,6 +1200,9 @@ impl CoreDaemon<'_> {
         )
         .unwrap_or_else(|st| abort_step(29, 0x300 | st as u64));
 
+        // Pre-activation VFS mount re-provisioning on client restart (`QA-033 §1c`).
+        self.provision_vfs_mounts_for_service(svc_idx, pid, Some(old_epoch), new_epoch);
+
         let act_cmd = self
             .ctrl
             .on_construct_committed(pid, new_epoch)
@@ -975,6 +1222,7 @@ impl CoreDaemon<'_> {
         if has_deps {
             self.rebind_depends_on_dependents(svc_idx);
         }
+        self.register_service_symbol(svc_idx, pid, new_epoch);
     }
 
     fn execute_applied_batch(&mut self) {
@@ -1358,8 +1606,14 @@ impl CoreDaemon<'_> {
                     0 => SlotOp::Revoke,
                     1 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
                         scope: TraceScope::Process(pid),
+                        rights: TraceClass::READ_RING.union(TraceClass::CONFIGURE),
+                        ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
+                        exclude_owner_domain: false,
+                    }),
+                    2 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                        scope: TraceScope::Process(pid),
                         rights: TraceClass::READ_RING,
-                        ring_pages_per_cpu: 2,
+                        ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
                         exclude_owner_domain: false,
                     }),
                     _ => {
@@ -1389,7 +1643,7 @@ impl CoreDaemon<'_> {
                                         op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
                                             scope: TraceScope::System,
                                             rights: TraceClass::CONFIGURE,
-                                            ring_pages_per_cpu: 1,
+                                            ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
                                             exclude_owner_domain: true,
                                         }),
                                     }],
@@ -1424,6 +1678,100 @@ impl CoreDaemon<'_> {
                         self.send_ctrl_reply(&out);
                     }
                 }
+            }
+
+            CORE_CTRL_REVOKE_VFS_MOUNT_TAG => {
+                let mut out = [0u8; 8];
+                if len < 12 {
+                    out[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                }
+                let ep_raw = read_u64_le(self.wire_rx, 0);
+                let target_slot = CapSlot(read_u32_le(self.wire_rx, 8));
+                let Some(ep_id) = EndpointId::new(ep_raw) else {
+                    out[0..4].copy_from_slice(&2u32.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                };
+                let Some(svc_idx) = self.service_idx_by_entry_ep(ep_id) else {
+                    out[0..4].copy_from_slice(&3u32.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                };
+                let Some(pid) = self.service_pids[svc_idx] else {
+                    out[0..4].copy_from_slice(&4u32.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                };
+                let Some(node) = self.ctrl.topology().get_node(pid).copied() else {
+                    out[0..4].copy_from_slice(&5u32.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                };
+                // Revoke ONLY in Ring-0 CSpace (do NOT call `VfsAdminCmd::RevokeProcessGrants`)
+                // so qualification proves real-time `VFS_VERIFY_CLIENT_MOUNT (0x25)` denial!
+                let status = match self.rebind_slots(
+                    pid,
+                    node.epoch,
+                    &[SlotMutation {
+                        target_slot,
+                        op: SlotOp::Revoke,
+                    }],
+                ) {
+                    Ok(()) => 0u32,
+                    Err(st) => st as u32,
+                };
+                out[0..4].copy_from_slice(&status.to_le_bytes());
+                out[4..8].copy_from_slice(&target_slot.0.to_le_bytes());
+                self.send_ctrl_reply(&out);
+            }
+
+            CORE_CTRL_TRACE_CMD_TAG => {
+                let reply = match TraceCtrlCmd::decode_exact(&self.wire_rx[..len]) {
+                    Ok(cmd) => self.send_trace_ctrl(&cmd),
+                    Err(_) => TraceCtrlReply {
+                        status: SyscallStatus::InvalidArgument as u32,
+                        ..Default::default()
+                    },
+                };
+                let mut out = [0u8; TRACE_CTRL_REPLY_WIRE_SIZE];
+                if let Ok(n) = reply.encode_to_slice(&mut out) {
+                    self.send_ctrl_reply(&out[..n]);
+                }
+            }
+
+            CORE_CTRL_VFS_STATUS_TAG => {
+                let mut out = [0u8; 60];
+                match self.send_vfs_admin(&VfsAdminCmd::QueryStatus) {
+                    VfsAdminReply::Status {
+                        boot_mode,
+                        tx_seq,
+                        checkpoint_lsn,
+                        head_lsn,
+                        sb_gen,
+                        total_blocks,
+                        allocated_blocks,
+                        volume_count,
+                    } => {
+                        out[0..4].copy_from_slice(&0u32.to_le_bytes());
+                        out[4..8].copy_from_slice(&(boot_mode as u32).to_le_bytes());
+                        out[8..16].copy_from_slice(&tx_seq.to_le_bytes());
+                        out[16..24].copy_from_slice(&checkpoint_lsn.to_le_bytes());
+                        out[24..32].copy_from_slice(&head_lsn.to_le_bytes());
+                        out[32..40].copy_from_slice(&sb_gen.to_le_bytes());
+                        out[40..48].copy_from_slice(&total_blocks.to_le_bytes());
+                        out[48..56].copy_from_slice(&allocated_blocks.to_le_bytes());
+                        out[56..60].copy_from_slice(&volume_count.to_le_bytes());
+                    }
+                    VfsAdminReply::Err(e) => {
+                        out[0..4].copy_from_slice(&(100 + e as u32).to_le_bytes());
+                    }
+                    VfsAdminReply::Ok { .. } => {
+                        out[0..4].copy_from_slice(&1u32.to_le_bytes());
+                    }
+                }
+                self.send_ctrl_reply(&out);
             }
 
             #[cfg(feature = "fault-injection")]
@@ -1509,6 +1857,9 @@ impl CoreDaemon<'_> {
         self.resolve_device_bindings();
 
         // 4. Spawn all services in ascending `boot_wave` order via `CoreController`.
+        //    Push `TopologySymbolBatch` synchronously as soon as the HTrace daemon is live
+        //    so `TraceSession` configuration strictly happens-before Wave 3 & `0x1000` (`QA-033 §2a`).
+        let mut core_symbols_pushed = false;
         let max_wave = self
             .manifest
             .services()
@@ -1520,7 +1871,24 @@ impl CoreDaemon<'_> {
             for svc_idx in 0..self.manifest.services().len() {
                 if self.manifest.services()[svc_idx].boot_wave == wave {
                     self.spawn_service_cold(svc_idx);
+                    if core_symbols_pushed
+                        && let Some(pid) = self.service_pids[svc_idx]
+                    {
+                        self.register_service_symbol(svc_idx, pid, Epoch::INITIAL);
+                    }
                 }
+            }
+            if !core_symbols_pushed
+                && let Some((trace_idx, _, _)) = self.roles.trace_pair
+                && self.service_pids[trace_idx].is_some()
+            {
+                self.register_core_symbol();
+                for s_idx in 0..self.manifest.services().len() {
+                    if let Some(pid) = self.service_pids[s_idx] {
+                        self.register_service_symbol(s_idx, pid, Epoch::INITIAL);
+                    }
+                }
+                core_symbols_pushed = true;
             }
         }
 
@@ -1571,6 +1939,9 @@ impl CoreDaemon<'_> {
                 self.core_epoch.get(),
             ],
         ));
+        if self.roles.ctrl_pair.is_none() && self.trace_ctrl_send_slot.is_some() {
+            let _ = self.send_trace_ctrl(&TraceCtrlCmd::FlushNow);
+        }
     }
 
     fn warm_recovery(&mut self, hdr: KernelRecoveryHeader) {
@@ -1683,10 +2054,10 @@ impl CoreDaemon<'_> {
             false
         };
 
-        // 6. Commit reconciled bank via `0x109`, deliver `CoreRecovered` to `sentinel-logic`
-        //    when it remained live, and let the reactive event loop drain all preserved worker
-        //    `KernelEvent`s (including any concurrent `sentinel-logic` fault)!
+        // 6. Commit reconciled bank via `0x109`, publish Core's new epoch symbol to HTrace,
+        //    deliver `CoreRecovered` to `sentinel-logic` when live, and drain preserved worker faults.
         commit_topology(self.ctrl, self.core_epoch);
+        self.register_core_symbol();
 
         if logic_alive {
             let recovered_ev = CoreController::build_core_recovered_event(
@@ -1798,6 +2169,10 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
         berth_recv_slot: CapSlot(0),
         logic_send_slot: CapSlot(0),
         logic_recv_slot: CapSlot(0),
+        trace_ctrl_send_slot: None,
+        trace_ctrl_recv_slot: None,
+        vfs_admin_send_slot: None,
+        vfs_admin_recv_slot: None,
         ctrl_recv_slot: None,
         ctrl_send_slot: None,
         active_policy_slot: roles.logic_policy_slot,
@@ -1817,6 +2192,7 @@ extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
         snap_wire: SNAP_WIRE.claim_or_abort().into_mut(),
         capture_buf: CAPTURE_BUF.claim_or_abort().into_mut(),
         cspace_cache: CSPACE_CACHE.claim_or_abort().into_mut(),
+        elf_digest_cache: ELF_DIGEST_CACHE.claim_or_abort().into_mut(),
     };
 
     if hdr.recovery_count == 0 {

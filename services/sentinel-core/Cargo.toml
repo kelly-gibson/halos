@@ -13,6 +13,7 @@ fault-injection = ["halos-abi/fault-injection"]
 
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false, features = ["manifest", "kernel-cmd"] }
+halos-hash = { path = "../../crates/halos-hash" }
 halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
 halos-sentinel-core = { path = "../../crates/halos-sentinel-core" }
 

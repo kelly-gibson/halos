@@ -897,14 +897,33 @@ pub struct ConsoleRespHeader {
 }
 
 impl ConsoleRespHeader {
+    /// Bit 29 of `QueryPorts` `aux` indicating multiport Port 0 (`halos.powercut`)
+    /// was added by the host hypervisor (`QA-033 §2a, §3c`).
+    pub const QUERY_AUX_PORT0_ADDED: u32 = 1u32 << 29;
+
     /// Pack `QueryPorts` summary flags into `aux` (`QA-029 §3`):
     /// `bit 31 = multiport`, `bit 30 = htrace_port_found`, `bits 15..0 = htrace_port_id`.
     #[inline]
     pub const fn pack_query_aux(multiport: bool, htrace_port_id: Option<u32>) -> u32 {
+        Self::pack_query_aux_full(multiport, htrace_port_id, false)
+    }
+
+    /// Pack `QueryPorts` summary flags including `port0_added` bit 29 (`QA-033 §2a, §3c`).
+    #[inline]
+    pub const fn pack_query_aux_full(
+        multiport: bool,
+        htrace_port_id: Option<u32>,
+        port0_added: bool,
+    ) -> u32 {
         let mp = if multiport { 1u32 << 31 } else { 0 };
+        let p0 = if port0_added {
+            Self::QUERY_AUX_PORT0_ADDED
+        } else {
+            0
+        };
         match htrace_port_id {
-            Some(pid) => mp | (1u32 << 30) | (pid & 0xFFFF),
-            None => mp,
+            Some(pid) => mp | p0 | (1u32 << 30) | (pid & 0xFFFF),
+            None => mp | p0,
         }
     }
 
@@ -918,6 +937,12 @@ impl ConsoleRespHeader {
             None
         };
         (multiport, htrace_port)
+    }
+
+    /// Return `true` iff multiport Port 0 (`halos.powercut`) was advertised (`QA-033 §3c`).
+    #[inline]
+    pub const fn query_aux_has_port0(aux: u32) -> bool {
+        (aux & Self::QUERY_AUX_PORT0_ADDED) != 0
     }
 }
 

@@ -122,7 +122,7 @@ parent = 1
 allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
 allowed_io_classes = []
 allow_io_queue = false
-allowed_trace_classes = ["READ_RING"]
+allowed_trace_classes = ["READ_RING", "CONFIGURE"]
 max_trace_scope = "OwnDomain"
 allow_vfs_mount = false
 allow_shutdown = false
@@ -170,10 +170,10 @@ allowed_io_classes = []
 allow_io_queue = false
 allowed_trace_classes = []
 max_trace_scope = "None"
-allow_vfs_mount = false
+allow_vfs_mount = true
 allow_shutdown = true
 max_processes = 1
-max_memory_frames = 1024
+max_memory_frames = 2048
 
 # ── Capability-Scoped IPC Endpoints ──
 
@@ -233,12 +233,12 @@ bulk_quota = 4
 [[endpoints]]
 id = 100
 owner_domain = 13
-peer_domain = 15
-bulk_quota = 16
+peer_domain = 12
+bulk_quota = 32
 
 [[endpoints]]
 id = 101
-owner_domain = 15
+owner_domain = 12
 peer_domain = 13
 bulk_quota = 4
 
@@ -246,6 +246,18 @@ bulk_quota = 4
 id = 102
 owner_domain = 13
 bulk_quota = 4
+
+[[endpoints]]
+id = 103
+owner_domain = 13
+peer_domain = 15
+bulk_quota = 8
+
+[[endpoints]]
+id = 104
+owner_domain = 15
+peer_domain = 13
+bulk_quota = 8
 
 [[endpoints]]
 id = 110
@@ -284,24 +296,53 @@ bulk_quota = 4
 [[endpoints]]
 id = 80
 owner_domain = 12
-peer_domain = 15
+peer_domain = 1
 bulk_quota = 8
 
 [[endpoints]]
 id = 81
-owner_domain = 15
+owner_domain = 1
 peer_domain = 12
 bulk_quota = 8
 
 [[endpoints]]
+id = 82
+owner_domain = 12
+bulk_quota = 4
+
+[[endpoints]]
 id = 70
 owner_domain = 11
-peer_domain = 15
+peer_domain = 1
 bulk_quota = 8
 
 [[endpoints]]
 id = 71
+owner_domain = 1
+peer_domain = 11
+bulk_quota = 8
+
+[[endpoints]]
+id = 77
+owner_domain = 11
+peer_domain = 15
+bulk_quota = 32
+
+[[endpoints]]
+id = 78
 owner_domain = 15
+peer_domain = 11
+bulk_quota = 32
+
+[[endpoints]]
+id = 79
+owner_domain = 11
+peer_domain = 3
+bulk_quota = 8
+
+[[endpoints]]
+id = 83
+owner_domain = 3
 peer_domain = 11
 bulk_quota = 8
 
@@ -502,7 +543,7 @@ slots = [
     { slot = 7, kind = "EndpointSend", endpoint = 75 },
 ]
 
-# Wave 1: IOMMU-isolated VirtIO 1.2 multiport console driver (`halos.htrace.v2`)
+# Wave 1: IOMMU-isolated VirtIO 1.2 multiport console driver (`halos.htrace.v2` + qual port 0)
 [[services]]
 name = "virtio-console"
 elf = "virtio-console.elf"
@@ -519,6 +560,8 @@ slots = [
     { slot = 2, kind = "EndpointSend", endpoint = 101 },
     { slot = 3, kind = "DeviceBinding", binding = "virtio-console-dev" },
     { slot = 5, kind = "EndpointRecv", endpoint = 102 },
+    { slot = 6, kind = "EndpointRecv", endpoint = 103 },
+    { slot = 7, kind = "EndpointSend", endpoint = 104 },
 ]
 
 # Wave 1: IOMMU-isolated VirtIO 1.2 CSPRNG entropy driver (DevWrite-only DMA)
@@ -559,27 +602,31 @@ slots = [
     { slot = 5, kind = "EndpointRecv", endpoint = 122 },
 ]
 
-# Wave 1: Capability-scoped HTrace aggregation & probe service
+# Wave 2: Autonomous binary HTRACE02 observability & probe daemon (depends on virtio-console)
 [[services]]
 name = "trace-svc"
 elf = "trace-svc.elf"
 domain = 12
 entry_endpoint = 80
-boot_wave = 1
+boot_wave = 2
 priority = 24
 arena_bytes = 524288
 stack_bytes = 65536
 max_regions = 16
 poll_quota_tsc = 0
 slots = [
-    { slot = 1, kind = "EndpointRecv", endpoint = 80 },
-    { slot = 2, kind = "EndpointSend", endpoint = 81 },
-    { slot = 3, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 2, exclude_owner_domain = true },
-    { slot = 4, kind = "ImageRead", module = "trace_syscall_latency.unit" },
-    { slot = 5, kind = "ImageRead", module = "trace_ipc_audit.unit" },
+    { slot = 1, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 16, exclude_owner_domain = true },
+    { slot = 2, kind = "EndpointRecv", endpoint = 82 },
+    { slot = 3, kind = "EndpointSend", endpoint = 100 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 80 },
+    { slot = 5, kind = "ImageRead", module = "trace_syscall_latency.unit" },
+    { slot = 6, kind = "EndpointRecv", endpoint = 101 },
+    { slot = 7, kind = "EndpointSend", endpoint = 81 },
+    { slot = 8, kind = "ImageRead", module = "trace_ipc_audit.unit" },
+    { slot = 9, kind = "ImageRead", module = "trace_trap_rollback.unit" },
 ]
 
-# Wave 2: Persistent journaled VFS daemon (depends on virtio-blk)
+# Wave 2: Persistent 4 KiB CoW Merkle VFS daemon (depends on virtio-blk)
 [[services]]
 name = "vfs-svc"
 elf = "vfs-svc.elf"
@@ -588,24 +635,28 @@ entry_endpoint = 70
 boot_wave = 2
 priority = 24
 arena_bytes = 524288
-stack_bytes = 65536
+stack_bytes = 131072
 max_regions = 16
 poll_quota_tsc = 0
 slots = [
     { slot = 1, kind = "EndpointRecv", endpoint = 70 },
-    { slot = 2, kind = "EndpointSend", endpoint = 71 },
+    { slot = 2, kind = "EndpointRecv", endpoint = 77 },
     { slot = 3, kind = "EndpointSend", endpoint = 72 },
     { slot = 4, kind = "EndpointRecv", endpoint = 73 },
+    { slot = 5, kind = "EndpointSend", endpoint = 71 },
+    { slot = 6, kind = "EndpointSend", endpoint = 78 },
+    { slot = 7, kind = "EndpointRecv", endpoint = 79 },
+    { slot = 8, kind = "EndpointSend", endpoint = 83 },
 ]
 
-# Wave 2: Native stackless worker (OTP GroupId(1) one_for_one)
+# Wave 3: Native stackless worker (OTP GroupId(1) + cross-domain VFS attack probe)
 [[services]]
 name = "echo-stackless"
 elf = "echo-stackless.elf"
 domain = 3
 group = 1
 entry_endpoint = 30
-boot_wave = 2
+boot_wave = 3
 priority = 32
 arena_bytes = 131072
 stack_bytes = 0
@@ -614,6 +665,8 @@ poll_quota_tsc = 0
 slots = [
     { slot = 1, kind = "EndpointRecv", endpoint = 30 },
     { slot = 2, kind = "EndpointSend", endpoint = 31 },
+    { slot = 4, kind = "EndpointSend", endpoint = 79 },
+    { slot = 5, kind = "EndpointRecv", endpoint = 83 },
 ]
 
 # Wave 2: OTP GroupId(2) (`one_for_all`) worker peers
@@ -722,13 +775,13 @@ slots = [
     { slot = 3, kind = "EndpointSend", endpoint = 63 },
 ]
 
-# Wave 2: Unprivileged Ring-3 Qualification Gate Runner (sole holder of SystemShutdown)
+# Wave 3: Unprivileged Ring-3 Qualification Gate Runner (sole holder of SystemShutdown)
 [[services]]
 name = "qual-runner"
 elf = "qual-runner.elf"
 domain = 15
 entry_endpoint = 90
-boot_wave = 2
+boot_wave = 3
 priority = 32
 arena_bytes = 262144
 stack_bytes = 65536
@@ -743,10 +796,10 @@ slots = [
     { slot = 6, kind = "EndpointRecv", endpoint = 61 },
     { slot = 7, kind = "EndpointSend", endpoint = 62 },
     { slot = 8, kind = "EndpointRecv", endpoint = 63 },
-    { slot = 9, kind = "EndpointSend", endpoint = 70 },
-    { slot = 10, kind = "EndpointRecv", endpoint = 71 },
-    { slot = 11, kind = "EndpointSend", endpoint = 80 },
-    { slot = 12, kind = "EndpointRecv", endpoint = 81 },
+    { slot = 9, kind = "EndpointSend", endpoint = 77 },
+    { slot = 10, kind = "EndpointRecv", endpoint = 78 },
+    { slot = 11, kind = "VfsMount", volume_id = 1, volume_epoch = 1, rights = "SnapshotAdmin" },
+    { slot = 12, kind = "VfsMount", volume_id = 1, volume_epoch = 1, rights = "ReadOnly" },
     { slot = 13, kind = "EndpointSend", endpoint = 91 },
     { slot = 14, kind = "EndpointSend", endpoint = 50 },
     { slot = 15, kind = "EndpointRecv", endpoint = 51 },
@@ -758,8 +811,8 @@ slots = [
     { slot = 21, kind = "EndpointRecv", endpoint = 57 },
     { slot = 22, kind = "EndpointSend", endpoint = 74 },
     { slot = 23, kind = "EndpointRecv", endpoint = 75 },
-    { slot = 24, kind = "EndpointSend", endpoint = 100 },
-    { slot = 25, kind = "EndpointRecv", endpoint = 101 },
+    { slot = 24, kind = "EndpointSend", endpoint = 103 },
+    { slot = 25, kind = "EndpointRecv", endpoint = 104 },
     { slot = 26, kind = "EndpointSend", endpoint = 110 },
     { slot = 27, kind = "EndpointRecv", endpoint = 111 },
     { slot = 28, kind = "EndpointSend", endpoint = 120 },
@@ -793,9 +846,4 @@ kind = "DependsOn"
 [[edges]]
 from = "qual-runner"
 to = "vfs-svc"
-kind = "DependsOn"
-
-[[edges]]
-from = "qual-runner"
-to = "trace-svc"
 kind = "DependsOn"

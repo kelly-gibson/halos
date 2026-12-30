@@ -116,6 +116,15 @@ pub const CORE_CTRL_HOTSWAP_POLICY_TAG: u32 = 0xC003;
 pub const CORE_CTRL_REHYDRATE_SVC_TAG: u32 = 0xC004;
 /// Rebind or revoke a `TraceSession` slot on a service identified by `entry_endpoint`.
 pub const CORE_CTRL_REBIND_TRACE_SESSION_TAG: u32 = 0xC005;
+/// Revoke a `VfsMount` capability slot in Ring 0 (`RebindCapabilities(SlotOp::Revoke)`)
+/// on a service identified by `entry_endpoint` (`QA-033 §1c`).
+pub const CORE_CTRL_REVOKE_VFS_MOUNT_TAG: u32 = 0xC006;
+/// Forward an authenticated `TraceCtrlCmd` (`HotSwapUnit`, `FlushNow`, `SetProviderMask`)
+/// to `trace-svc` on `CORE_DOMAIN`-owned `ctrl_ep` (`QA-033 §2a`).
+pub const CORE_CTRL_TRACE_CMD_TAG: u32 = 0xC007;
+/// Query read-only `VfsAdminCmd::QueryStatus` engine health (`boot_mode`, `tx_seq`,
+/// `checkpoint_lsn`, `head_lsn`, `sb_gen`, `total_blocks`, `allocated_blocks`, `volume_count`).
+pub const CORE_CTRL_VFS_STATUS_TAG: u32 = 0xC008;
 /// Canonical reply tag emitted by `sentinel-core` on its control reply endpoint.
 pub const CORE_CTRL_REPLY_TAG: u32 = 0xC080;
 
@@ -1329,7 +1338,7 @@ impl SystemBootManifest {
                 } => {
                     if TraceClass::from_bits(rights.0).is_none()
                         || rights.is_empty()
-                        || ring_pages_per_cpu == 0
+                        || crate::trace::validate_trace_ring_pages(ring_pages_per_cpu).is_none()
                     {
                         return Err(TopologyManifestError::InvalidGrantRights);
                     }

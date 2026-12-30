@@ -11,6 +11,8 @@
 const PROVIDER_IPC: i64 = 2;
 const PROVIDER_CAP: i64 = 8;
 const PROVIDER_LIFECYCLE: i64 = 32;
+const PROVIDER_USDT: i64 = 64;
+const PROBE_USDT_USER: i64 = 0x0700;
 
 state matched_v2: i64 = 0;
 
@@ -47,6 +49,13 @@ pub fn on_probe(p: ProbeEvent) -> ProbeOutcome {
         }
         matched_v2 += 1;
         agg_scalar(2, pid, id, val);
+        return ProbeOutcome::RecordRawEvent;
+    }
+
+    if provider == PROVIDER_USDT && id == PROBE_USDT_USER {
+        let event_id: i64 = p.arg0;
+        matched_v2 += 1;
+        agg_count(3, pid, event_id, 1);
         return ProbeOutcome::RecordRawEvent;
     }
 

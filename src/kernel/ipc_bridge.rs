@@ -31,7 +31,8 @@ use halos_abi::{
     EpRights, Epoch, FRAME_SIZE, IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoClass, IoQueueSetupReq,
     MAX_SLOT_MUTATIONS, NonZeroEpoch, OpSelector, PciBdf, ProcessId, RECV_META_WIRE_SIZE,
     RecvMode, ResourceBudget, SlotMutation, SyscallStatus, TopologyBankId, TraceClass,
-    USER_SPACE_VA_LIMIT, VirtAddr, WireCodec, WireError, WireReader, WireWriter,
+    TraceNotifyBindOp, USER_SPACE_VA_LIMIT, VirtAddr, VolumeId, WireCodec, WireError, WireReader,
+    WireWriter,
 };
 use halos_cap::{AuthorityScope, DomainHandle, EndpointHandle, KernelCap, MAX_DOMAINS};
 use halos_ipc::{
@@ -52,7 +53,9 @@ use crate::arch::percpu::{self, FRAME_SCRATCH_BYTES, PerCpu, WIRE_SCRATCH_BYTES}
 use crate::arch::syscall::{self, SyscallFrame};
 use crate::arch::{self, idt, pci, uaccess};
 use crate::kernel::KernelError;
-use crate::kernel::htrace::{self, MAX_DRAIN_EVENTS_PER_CALL, TraceDrainRequest};
+use crate::kernel::htrace::{
+    self, MAX_DRAIN_EVENTS_PER_CALL, ResolvedNotifyUpdate, TraceDrainRequest,
+};
 use crate::kernel::io_caps::DeferredIoReclaim;
 use crate::kernel::{io_queue, irq};
 use crate::kernel::pcb::{
@@ -563,14 +566,8 @@ pub fn dispatch_syscall_smp(
         phys_alloc,
     };
 
-    let is_trace_meta_op = selector == OpSelector::CapInvoke
-        && matches!(
-            frame.arg1,
-            cap_invoke::TRACE_SESSION_DRAIN | cap_invoke::TRACE_SESSION_CONFIGURE
-        );
-    let trace_syscall =
-        !is_trace_meta_op && htrace::is_provider_enabled(ProbeProvider::SYSCALL);
-    let start_tsc = if trace_syscall {
+    let emitted_entry = htrace::is_provider_enabled(ProbeProvider::SYSCALL);
+    let start_tsc = if emitted_entry {
         let ts = idt::read_tsc();
         let mut entry_evt = ProbeEvent::new_optional(
             ProbeProvider::SYSCALL,
@@ -607,7 +604,7 @@ pub fn dispatch_syscall_smp(
         OpSelector::CommitTopologyRegion => handle_commit_topology_region(caller, &frame),
     };
 
-    if trace_syscall {
+    if emitted_entry {
         let end_tsc = idt::read_tsc();
         let elapsed = end_tsc.wrapping_sub(start_tsc);
         let mut evt = ProbeEvent::new_optional(
@@ -675,8 +672,8 @@ fn handle_endpoint_send(
             .then(|| cpu.core_poll_stack_active_frames());
         let reset_log = ResetOutcomeLog::new(&mut deferred_io);
         let send_res = {
-            let (rt, io) = st.coord.split_mut();
-            let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+            let (rt, io, vfs) = st.coord.split_mut();
+            let mut cap = Ring0CapReclaimer::new(io, vfs, &reset_log);
             rt.send_user_va_message(
                 caller.pid,
                 caller.epoch,
@@ -790,8 +787,8 @@ fn handle_endpoint_recv(
             let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
             let reset_log = ResetOutcomeLog::new(&mut deferred_io);
             let r = {
-                let (rt, io) = st.coord.split_mut();
-                let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+                let (rt, io, vfs) = st.coord.split_mut();
+                let mut cap = Ring0CapReclaimer::new(io, vfs, &reset_log);
                 rt.park_on_recv_user_va(
                     caller.pid,
                     caller.epoch,
@@ -850,7 +847,12 @@ fn handle_endpoint_recv(
                     probe_id::IPC_RECV,
                     Some(caller.pid),
                     caller.domain,
-                    [slot_u32 as u64, meta.len as u64, meta.tag as u64, 0],
+                    [
+                        slot_u32 as u64,
+                        meta.len as u64,
+                        meta.sender_pid.get(),
+                        meta.sender_domain.get(),
+                    ],
                 ));
             }
             ok_ret(meta.len as u64, SyscallStatus::Ok)
@@ -975,10 +977,49 @@ fn handle_endpoint_wait(
         };
     }
     match outcome {
-        Ok(EndpointWaitOutcome::Ready(ready_mask)) => ok_ret(ready_mask, SyscallStatus::Ok),
-        Ok(EndpointWaitOutcome::WouldBlock) => ok_ret(0, SyscallStatus::WouldBlock),
+        Ok(EndpointWaitOutcome::Ready(ready_mask)) => {
+            if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                htrace::emit_probe(ProbeEvent::new_optional(
+                    ProbeProvider::IPC,
+                    probe_id::IPC_WAIT,
+                    Some(caller.pid),
+                    caller.domain,
+                    [ep_slot_mask, ready_mask, timeout_ns, SyscallStatus::Ok as u64],
+                ));
+            }
+            ok_ret(ready_mask, SyscallStatus::Ok)
+        }
+        Ok(EndpointWaitOutcome::WouldBlock) => {
+            if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                htrace::emit_probe(ProbeEvent::new_optional(
+                    ProbeProvider::IPC,
+                    probe_id::IPC_WAIT,
+                    Some(caller.pid),
+                    caller.domain,
+                    [
+                        ep_slot_mask,
+                        0,
+                        timeout_ns,
+                        SyscallStatus::WouldBlock as u64,
+                    ],
+                ));
+            }
+            ok_ret(0, SyscallStatus::WouldBlock)
+        }
         Ok(EndpointWaitOutcome::Parked) => {
             if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                htrace::emit_probe(ProbeEvent::new_optional(
+                    ProbeProvider::IPC,
+                    probe_id::IPC_WAIT,
+                    Some(caller.pid),
+                    caller.domain,
+                    [
+                        ep_slot_mask,
+                        0,
+                        timeout_ns,
+                        SyscallStatus::WouldBlock as u64,
+                    ],
+                ));
                 htrace::emit_probe(ProbeEvent::new_optional(
                     ProbeProvider::IPC,
                     probe_id::IPC_PARK,
@@ -995,7 +1036,19 @@ fn handle_endpoint_wait(
                 },
             }
         }
-        Err(err) => ok_ret(0, err.to_syscall_status()),
+        Err(err) => {
+            let status = err.to_syscall_status();
+            if htrace::is_provider_enabled(ProbeProvider::IPC) {
+                htrace::emit_probe(ProbeEvent::new_optional(
+                    ProbeProvider::IPC,
+                    probe_id::IPC_WAIT,
+                    Some(caller.pid),
+                    caller.domain,
+                    [ep_slot_mask, 0, timeout_ns, status as u64],
+                ));
+            }
+            ok_ret(0, status)
+        }
     }
 }
 
@@ -1056,12 +1109,11 @@ fn handle_trace(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispatchResul
         return ok_ret(0, SyscallStatus::InvalidArgument);
     }
 
-    let (res, trace_logging) = {
+    let res = {
         let st = KERNEL_STATE.lock();
         let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-        let trace_res = validate_caller_read(&st, &mapper, caller, frame.arg0, wire_len)
-            .and_then(|slice| syscall::emit_trace_from_frame(&slice));
-        (trace_res, st.trace_logging)
+        validate_caller_read(&st, &mapper, caller, frame.arg0, wire_len)
+            .and_then(|slice| syscall::emit_trace_from_frame(&slice))
     };
 
     match res {
@@ -1076,18 +1128,6 @@ fn handle_trace(caller: CallerCtx, frame: &SyscallFrame) -> SyscallDispatchResul
                 );
                 evt.flags = rec.level as u16;
                 htrace::emit_probe(evt);
-            }
-            if trace_logging {
-                crate::serial_println!(
-                    "  [R3-TRACE] pid={} ep={} event={:#x} args=[{:#x}, {:#x}, {:#x}, {:#x}]",
-                    caller.pid.get(),
-                    caller.epoch.get(),
-                    rec.event_id,
-                    rec.args[0],
-                    rec.args[1],
-                    rec.args[2],
-                    rec.args[3],
-                );
             }
             ok_ret(rec.event_id as u64, SyscallStatus::Ok)
         }
@@ -1229,13 +1269,24 @@ fn handle_poll_park(
         send_wake_ipis(wake_mask);
     }
     match res {
-        Ok(_) => SyscallDispatchResult {
-            ret_val: 0,
-            status: SyscallStatus::Ok,
-            disposition: SyscallDisposition::Reschedule {
-                already_left_root: true,
-            },
-        },
+        Ok(_) => {
+            if !need_async_fault && htrace::is_provider_enabled(ProbeProvider::SCHED) {
+                htrace::emit_probe(ProbeEvent::new_optional(
+                    ProbeProvider::SCHED,
+                    probe_id::SCHED_POLL_PARK,
+                    Some(caller.pid),
+                    caller.domain,
+                    [caller.epoch.get(), next_state as u64, req.wait_ep_mask, 0],
+                ));
+            }
+            SyscallDispatchResult {
+                ret_val: 0,
+                status: SyscallStatus::Ok,
+                disposition: SyscallDisposition::Reschedule {
+                    already_left_root: true,
+                },
+            }
+        }
         Err(err) => ok_ret(0, err.to_syscall_status()),
     }
 }
@@ -1491,8 +1542,8 @@ fn handle_cap_invoke(
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
                 let reset_log = ResetOutcomeLog::new(&mut deferred_io);
                 let close_res = {
-                    let (rt, io) = st.coord.split_mut();
-                    let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+                    let (rt, io, vfs) = st.coord.split_mut();
+                    let mut cap = Ring0CapReclaimer::new(io, vfs, &reset_log);
                     rt.close_endpoint_with(ep_id, &mut cap, Some(caller.phys_alloc))
                 };
                 reset_log.flush_live_unpins(
@@ -1593,62 +1644,105 @@ fn handle_cap_invoke(
             let Ok(out_status_cap) = usize::try_from(frame.arg4) else {
                 return ok_ret(0, SyscallStatus::InvalidArgument);
             };
-            let st = KERNEL_STATE.lock();
-            let (session_handle, scope, _) =
-                match validate_caller_trace(&st, caller, slot_raw, TraceClass::CONFIGURE, sub_sel) {
+            let mut wake_mask = 0u64;
+            let cfg_res = {
+                let mut st = KERNEL_STATE.lock();
+                let (session_handle, _scope, _) = match validate_caller_trace(
+                    &st,
+                    caller,
+                    slot_raw,
+                    TraceClass::CONFIGURE,
+                    sub_sel,
+                ) {
                     Ok(t) => t,
                     Err(status) => return ok_ret(0, status),
                 };
-            if scope != halos_abi::TraceScope::System {
-                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, sub_sel);
-                return ok_ret(0, SyscallStatus::PermissionDenied);
-            }
-            let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-            let out_status_slice = if out_status_ptr != 0 {
-                if out_status_cap < cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE {
-                    return ok_ret(0, SyscallStatus::CapacityExceeded);
-                }
-                match validate_caller_write(
-                    &st,
-                    &mapper,
-                    caller,
-                    out_status_ptr,
-                    cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE,
-                ) {
-                    Ok(s) => Some(s),
+                let Some(notify_op) = cap_invoke::unpack_trace_notify_bind(frame.arg5) else {
+                    return ok_ret(0, SyscallStatus::InvalidArgument);
+                };
+                let resolved_notify = match notify_op {
+                    TraceNotifyBindOp::Keep => ResolvedNotifyUpdate::Keep,
+                    TraceNotifyBindOp::Unbind => ResolvedNotifyUpdate::Unbind,
+                    TraceNotifyBindOp::Bind {
+                        ep_slot,
+                        signal_bit,
+                        watermark,
+                    } => {
+                        let slots_per_cpu = match htrace::session_ring_slots_per_cpu(session_handle)
+                        {
+                            Ok(n) => n,
+                            Err(status) => return ok_ret(0, status),
+                        };
+                        if watermark == 0 || u64::from(watermark) > slots_per_cpu {
+                            return ok_ret(0, SyscallStatus::InvalidArgument);
+                        }
+                        let (ep_handle, _) = match validate_caller_notify_endpoint(
+                            &st,
+                            caller,
+                            u64::from(ep_slot.0),
+                            sub_sel,
+                        ) {
+                            Ok(pair) => pair,
+                            Err(status) => return ok_ret(0, status),
+                        };
+                        ResolvedNotifyUpdate::Bind {
+                            ep: ep_handle,
+                            signal_bit,
+                            watermark,
+                        }
+                    }
+                };
+                let target_mask = if new_mask_raw == cap_invoke::TRACE_CONFIGURE_QUERY {
+                    None
+                } else {
+                    let Ok(mask_u32) = u32::try_from(new_mask_raw) else {
+                        return ok_ret(0, SyscallStatus::InvalidArgument);
+                    };
+                    let Some(new_mask) = ProbeProvider::from_bits(mask_u32) else {
+                        return ok_ret(0, SyscallStatus::InvalidArgument);
+                    };
+                    Some(new_mask)
+                };
+                let status_rec = match htrace::preview_session_status(session_handle, target_mask) {
+                    Ok(s) => s,
                     Err(status) => return ok_ret(0, status),
-                }
-            } else {
-                None
-            };
-            let target_mask = if new_mask_raw == cap_invoke::TRACE_CONFIGURE_QUERY {
-                None
-            } else {
-                let Ok(mask_u32) = u32::try_from(new_mask_raw) else {
-                    return ok_ret(0, SyscallStatus::InvalidArgument);
                 };
-                let Some(new_mask) = ProbeProvider::from_bits(mask_u32) else {
-                    return ok_ret(0, SyscallStatus::InvalidArgument);
-                };
-                Some(new_mask)
-            };
-            let status_rec = match htrace::preview_session_status(session_handle, target_mask) {
-                Ok(s) => s,
-                Err(status) => return ok_ret(0, status),
-            };
-            if let Some(status_slice) = out_status_slice {
-                let mut buf = [0u8; cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE];
-                let _ = status_rec.encode_bytes(&mut buf);
-                if uaccess::copy_to_validated(&status_slice, &buf).is_err() {
-                    return ok_ret(0, SyscallStatus::InvalidArgument);
+                if out_status_ptr != 0 {
+                    if out_status_cap < cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE {
+                        return ok_ret(0, SyscallStatus::CapacityExceeded);
+                    }
+                    let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                    let status_slice = match validate_caller_write(
+                        &st,
+                        &mapper,
+                        caller,
+                        out_status_ptr,
+                        cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE,
+                    ) {
+                        Ok(s) => s,
+                        Err(status) => return ok_ret(0, status),
+                    };
+                    let mut buf = [0u8; cap_invoke::TRACE_SESSION_STATUS_WIRE_SIZE];
+                    let _ = status_rec.encode_bytes(&mut buf);
+                    if uaccess::copy_to_validated(&status_slice, &buf).is_err() {
+                        return ok_ret(0, SyscallStatus::InvalidArgument);
+                    }
                 }
+                match htrace::commit_session_config(session_handle, target_mask, resolved_notify) {
+                    Ok(active_mask) => {
+                        wake_mask = htrace::flush_pending_wakes_under_lock(&mut st);
+                        Ok(active_mask)
+                    }
+                    Err(status) => Err(status),
+                }
+            };
+            if wake_mask != 0 {
+                send_wake_ipis(wake_mask);
             }
-            if let Some(new_mask) = target_mask
-                && let Err(status) = htrace::commit_session_mask(session_handle, new_mask)
-            {
-                return ok_ret(0, status);
+            match cfg_res {
+                Ok(active_mask) => ok_ret(active_mask as u64, SyscallStatus::Ok),
+                Err(status) => ok_ret(0, status),
             }
-            ok_ret(status_rec.session_provider_mask as u64, SyscallStatus::Ok)
         }
         cap_invoke::TRACE_SESSION_DRAIN => {
             let dst_ptr = frame.arg2;
@@ -1673,41 +1767,57 @@ fn handle_cap_invoke(
                 return ok_ret(0, SyscallStatus::InvalidArgument);
             };
 
-            let mut scratch = cpu.borrow_scratch();
-            let st = KERNEL_STATE.lock();
-            let (session_handle, scope, _) =
-                match validate_caller_trace(&st, caller, slot_raw, TraceClass::READ_RING, sub_sel) {
+            let mut wake_mask = 0u64;
+            let drain_res = {
+                let mut scratch = cpu.borrow_scratch();
+                let mut st = KERNEL_STATE.lock();
+                let (session_handle, scope, _) = match validate_caller_trace(
+                    &st,
+                    caller,
+                    slot_raw,
+                    TraceClass::READ_RING,
+                    sub_sel,
+                ) {
                     Ok(t) => t,
                     Err(status) => return ok_ret(0, status),
                 };
-            let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-            let (dst_slice, out_missed_slice) = if out_missed_ptr != 0 {
-                match validate_caller_write_pair(
-                    &st,
-                    &mapper,
-                    caller,
-                    (dst_ptr, max_copy_bytes),
-                    (out_missed_ptr, 8),
-                ) {
-                    Ok((d, m)) => (d, Some(m)),
-                    Err(status) => return ok_ret(0, status),
+                let mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
+                let (dst_slice, out_missed_slice) = if out_missed_ptr != 0 {
+                    match validate_caller_write_pair(
+                        &st,
+                        &mapper,
+                        caller,
+                        (dst_ptr, max_copy_bytes),
+                        (out_missed_ptr, 8),
+                    ) {
+                        Ok((d, m)) => (d, Some(m)),
+                        Err(status) => return ok_ret(0, status),
+                    }
+                } else {
+                    match validate_caller_write(&st, &mapper, caller, dst_ptr, max_copy_bytes) {
+                        Ok(d) => (d, None),
+                        Err(status) => return ok_ret(0, status),
+                    }
+                };
+                let res = htrace::drain_to_user(
+                    TraceDrainRequest {
+                        session: session_handle,
+                        scope,
+                        dst: dst_slice,
+                        max_events: requested_limit,
+                        out_missed: out_missed_slice,
+                    },
+                    &mut scratch.drain_wire,
+                );
+                if res.is_ok() {
+                    wake_mask = htrace::flush_pending_wakes_under_lock(&mut st);
                 }
-            } else {
-                match validate_caller_write(&st, &mapper, caller, dst_ptr, max_copy_bytes) {
-                    Ok(d) => (d, None),
-                    Err(status) => return ok_ret(0, status),
-                }
+                res
             };
-            match htrace::drain_to_user(
-                TraceDrainRequest {
-                    session: session_handle,
-                    scope,
-                    dst: dst_slice,
-                    max_events: requested_limit,
-                    out_missed: out_missed_slice,
-                },
-                &mut scratch.drain_wire,
-            ) {
+            if wake_mask != 0 {
+                send_wake_ipis(wake_mask);
+            }
+            match drain_res {
                 Ok((written, missed)) => {
                     let missed_clamped = missed.min(u32::MAX as u64) as u32;
                     ok_ret(
@@ -1717,6 +1827,136 @@ fn handle_cap_invoke(
                 }
                 Err(status) => ok_ret(0, status),
             }
+        }
+        cap_invoke::VFS_VERIFY_CLIENT_MOUNT => {
+            // VFS-SPEC §5.1, QA-031 §1, QA-032 §4c:
+            // RDI = client_ep CapSlot (live Endpoint + EpRights::Recv + ep.domain == caller_domain + allow_vfs_mount)
+            // RSI = 0x25, RDX = sender_pid, R10 = sender_epoch,
+            // R8 = pack_vfs_verify_r8(client_slot, required_rights), R9 = full 64-bit volume_id.
+            let st = KERNEL_STATE.lock();
+            let Ok(ep_slot_u32) = u32::try_from(slot_raw) else {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, sub_sel);
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            };
+            if ep_slot_u32 >= 64 {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, sub_sel);
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            }
+            let caller_cspace = match st.coord.runtime().cspace(caller.pid, caller.epoch) {
+                Ok(cs) => cs,
+                Err(err) => {
+                    let status = err.to_syscall_status();
+                    emit_cap_deny(caller, slot_raw, status, sub_sel);
+                    return ok_ret(0, status);
+                }
+            };
+            let ep_entry = match caller_cspace.get_live(st.coord.domains(), CapSlot(ep_slot_u32)) {
+                Ok(e) => e,
+                Err(halos_cap::CapError::DomainRevoked) => {
+                    emit_cap_deny(caller, slot_raw, SyscallStatus::StaleEpoch, sub_sel);
+                    return ok_ret(0, SyscallStatus::StaleEpoch);
+                }
+                Err(err) => {
+                    let status = err.to_syscall_status();
+                    emit_cap_deny(caller, slot_raw, status, sub_sel);
+                    return ok_ret(0, status);
+                }
+            };
+            let KernelCap::Endpoint { ep, rights } = &ep_entry.cap else {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::InvalidCapability, sub_sel);
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            };
+            if !EpRights::Recv.is_subset_of(*rights) {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, sub_sel);
+                return ok_ret(0, SyscallStatus::PermissionDenied);
+            }
+            let Some(ep_obj) = st.coord.runtime().endpoints().get_by_handle(*ep) else {
+                return ok_ret(0, SyscallStatus::NotFound);
+            };
+            if !ep_obj.open {
+                return ok_ret(0, SyscallStatus::NotFound);
+            }
+            let Some(caller_domain_handle) = st
+                .coord
+                .runtime()
+                .processes()
+                .get_live(caller.pid, caller.epoch)
+                .ok()
+                .and_then(|s| s.body())
+                .map(|b| b.domain_handle)
+            else {
+                return ok_ret(0, SyscallStatus::InvalidState);
+            };
+            if ep_obj.domain_handle != caller_domain_handle {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, sub_sel);
+                return ok_ret(0, SyscallStatus::PermissionDenied);
+            }
+            let caller_policy = match st.coord.domains().policy_of(caller_domain_handle) {
+                Ok(p) => p,
+                Err(err) => {
+                    let status = err.to_syscall_status();
+                    emit_cap_deny(caller, slot_raw, status, sub_sel);
+                    return ok_ret(0, status);
+                }
+            };
+            if !caller_policy.allow_vfs_mount {
+                emit_cap_deny(caller, slot_raw, SyscallStatus::PermissionDenied, sub_sel);
+                return ok_ret(0, SyscallStatus::PermissionDenied);
+            }
+
+            let Some(sender_pid) = ProcessId::new(frame.arg2) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let Some(sender_epoch) = Epoch::new(frame.arg3) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let Some((client_slot, required_rights)) = cap_invoke::unpack_vfs_verify_r8(frame.arg4)
+            else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            let Some(volume_id) = VolumeId::new(frame.arg5) else {
+                return ok_ret(0, SyscallStatus::InvalidArgument);
+            };
+            if client_slot == CapSlot(0) || !client_slot.is_valid() {
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            }
+
+            let sender_slot = match st
+                .coord
+                .runtime()
+                .processes()
+                .get_live(sender_pid, sender_epoch)
+            {
+                Ok(s) => s,
+                Err(err) => return ok_ret(0, err.to_syscall_status()),
+            };
+            let ProcessSlotState::Live { body, .. } = sender_slot else {
+                return ok_ret(0, SyscallStatus::InvalidState);
+            };
+            let mount_entry = match body.cspace.get_live(st.coord.domains(), client_slot) {
+                Ok(e) => e,
+                Err(halos_cap::CapError::DomainRevoked) => {
+                    return ok_ret(0, SyscallStatus::StaleEpoch);
+                }
+                Err(err) => return ok_ret(0, err.to_syscall_status()),
+            };
+            let KernelCap::VfsMount { mount } = &mount_entry.cap else {
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            };
+            if mount.volume_id() != volume_id {
+                return ok_ret(0, SyscallStatus::InvalidCapability);
+            }
+            if !st.coord.vfs_mounts().verify_live(
+                mount.handle(),
+                volume_id,
+                mount.volume_epoch(),
+            ) {
+                return ok_ret(0, SyscallStatus::StaleEpoch);
+            }
+            if !required_rights.is_subset_of(mount.rights()) {
+                return ok_ret(0, SyscallStatus::PermissionDenied);
+            }
+            ok_ret(mount.volume_epoch().get(), SyscallStatus::Ok)
         }
         cap_invoke::SYSTEM_SHUTDOWN => {
             // Table 5.2b (`SENTINEL-SPEC §5.2`, `BOOT-SUPPLY-CHAIN-SPEC §4.1`, `QA-024 §2`):
@@ -1853,7 +2093,7 @@ fn handle_cap_invoke_io(
                         Err(status) => return ok_ret(0, status),
                     };
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
+                let (rt, io, _) = st.coord.split_mut();
                 let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
                 else {
                     return ok_ret(0, SyscallStatus::NotFound);
@@ -1893,7 +2133,7 @@ fn handle_cap_invoke_io(
                         Err(status) => return ok_ret(0, status),
                     };
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
+                let (rt, io, _) = st.coord.split_mut();
                 let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
                 else {
                     return ok_ret(0, SyscallStatus::NotFound);
@@ -1925,7 +2165,7 @@ fn handle_cap_invoke_io(
                         Err(status) => return ok_ret(0, status),
                     };
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
-                let (rt, io) = st.coord.split_mut();
+                let (rt, io, _) = st.coord.split_mut();
                 let Ok((domains, mem)) = rt.domains_and_proc_mem_mut(caller.pid, caller.epoch)
                 else {
                     return ok_ret(0, SyscallStatus::NotFound);
@@ -1989,7 +2229,7 @@ fn handle_cap_invoke_io(
                         }
                     }
                 } else {
-                    let (rt, io) = st.coord.split_mut();
+                    let (rt, io, _) = st.coord.split_mut();
                     let Ok(mem) = rt.proc_mem(caller.pid, caller.epoch) else {
                         return ok_ret(0, SyscallStatus::NotFound);
                     };
@@ -2057,7 +2297,7 @@ fn handle_cap_invoke_io(
             else {
                 return ok_ret(0, SyscallStatus::NotFound);
             };
-            let (_, io) = st.coord.split_mut();
+            let (_, io, _) = st.coord.split_mut();
             match io.reset_device((caller.pid, caller.epoch, dom, bdf, grant_epoch)) {
                 Ok(()) => ok_ret(0, SyscallStatus::Ok),
                 Err(status) => ok_ret(0, status),
@@ -2793,9 +3033,10 @@ fn handle_create_process_wire(
         let Some(domain_handle) = st.coord.domains().lookup_by_id(cmd.domain) else {
             return ok_ret(0, SyscallStatus::NotFound);
         };
+        let modules = st.modules;
         let resolved = match ResolvedGrantTable::prepare(
-            st.coord.runtime(),
-            st.modules,
+            st.coord.runtime_mut(),
+            modules,
             caller_grant_domain,
             domain_handle,
             Some(caller_rights),
@@ -2818,6 +3059,7 @@ fn handle_create_process_wire(
             (&mut mapper, caller.phys_alloc),
             deferred_io,
         );
+        resolved.refund_unclaimed_trace_frames(st.coord.runtime_mut().domains_mut());
         if res.is_ok() && htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
             htrace::emit_probe(ProbeEvent::new(
                 ProbeProvider::LIFECYCLE,
@@ -2919,9 +3161,10 @@ fn handle_construct_address_space_wire(
         };
 
         let install_muts = &decoded.install_mutations[..decoded.mutation_count];
+        let modules = st.modules;
         let resolved = match ResolvedGrantTable::prepare(
-            st.coord.runtime(),
-            st.modules,
+            st.coord.runtime_mut(),
+            modules,
             caller_grant_domain,
             target_domain,
             Some(caller_rights),
@@ -2948,13 +3191,15 @@ fn handle_construct_address_space_wire(
             rehydrated_from_epoch: None,
         };
 
-        match st.coord.construct_process_with_rehydration_deferred(
+        let construct_call = st.coord.construct_process_with_rehydration_deferred(
             &req,
             (initial_frame, Some((caller.pid, caller.epoch))),
             (&mut mapper, caller.phys_alloc),
             |spec, rec| resolved.resolve(spec, rec),
             &mut scratch.deferred,
-        ) {
+        );
+        resolved.refund_unclaimed_trace_frames(st.coord.runtime_mut().domains_mut());
+        match construct_call {
             Ok(_) => {
                 if htrace::is_provider_enabled(ProbeProvider::LIFECYCLE) {
                     let dom = process_domain(&st, decoded.pid, decoded.epoch);
@@ -3011,9 +3256,10 @@ fn handle_rebind_capabilities_wire(
             Some(dh) => dh,
             None => return ok_ret(0, SyscallStatus::NotFound),
         };
+        let modules = st.modules;
         let resolved = match ResolvedGrantTable::prepare(
-            st.coord.runtime(),
-            st.modules,
+            st.coord.runtime_mut(),
+            modules,
             caller_grant_domain,
             target_domain,
             Some(caller_rights),
@@ -3025,8 +3271,8 @@ fn handle_rebind_capabilities_wire(
         let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
         let reset_log = ResetOutcomeLog::new(deferred_io);
         let rebind_res = {
-            let (rt, io) = st.coord.split_mut();
-            let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+            let (rt, io, vfs) = st.coord.split_mut();
+            let mut cap = Ring0CapReclaimer::new(io, vfs, &reset_log);
             let caller_opt = if (cmd.pid, cmd.epoch) == (caller.pid, caller.epoch) {
                 None
             } else {
@@ -3046,6 +3292,7 @@ fn handle_rebind_capabilities_wire(
             &mut mapper,
             caller.phys_alloc,
         );
+        resolved.refund_unclaimed_trace_frames(st.coord.runtime_mut().domains_mut());
         match rebind_res {
             Ok((n, woken)) => {
                 wake_mask = enqueue_woken_under_lock(&mut st, &woken);
@@ -3053,7 +3300,7 @@ fn handle_rebind_capabilities_wire(
                     let dom = process_domain(&st, cmd.pid, cmd.epoch);
                     htrace::emit_probe(ProbeEvent::new_optional(
                         ProbeProvider::CAP,
-                        probe_id::CAP_REBIND,
+                        probe_id::CAP_SLOT_MUTATE,
                         Some(cmd.pid),
                         dom,
                         [cmd.pid.get(), cmd.epoch.get(), n as u64, 0],
@@ -3130,8 +3377,8 @@ fn handle_manage_domain_cmd(caller: CallerCtx, cmd: ManageDomainCmd) -> SyscallD
                 let mut mapper = X86PageMapper::new(caller.phys_alloc, caller.core);
                 let reset_log = ResetOutcomeLog::new(&mut deferred_io);
                 let begin_res = {
-                    let (rt, io) = st.coord.split_mut();
-                    let mut cap = Ring0CapReclaimer::new(io, &reset_log);
+                    let (rt, io, vfs) = st.coord.split_mut();
+                    let mut cap = Ring0CapReclaimer::new(io, vfs, &reset_log);
                     rt.revoke_domain_begin_and_close_endpoints(
                         dom_h,
                         &mut revoked,

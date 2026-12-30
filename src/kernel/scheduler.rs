@@ -269,6 +269,7 @@ pub static KERNEL_STATE: IrqSpinLock<GlobalKernelState> =
 
 static SMP_SCHEDULER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMP_SCHEDULER_STOP: AtomicBool = AtomicBool::new(false);
+static SMP_SCHED_GO: AtomicBool = AtomicBool::new(false);
 static SMP_SCHED_EPOCH: AtomicU64 = AtomicU64::new(0);
 static JOINED_SCHED_APS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_SCHED_APS: AtomicUsize = AtomicUsize::new(0);
@@ -761,6 +762,14 @@ pub fn ap_join_smp_scheduler() {
     ACTIVE_SCHED_APS.fetch_add(1, Ordering::AcqRel);
     JOINED_SCHED_APS.fetch_add(1, Ordering::Release);
 
+    // Wait for BSP to confirm all online APs have joined before dispatching any process
+    // so a fast AP cannot finish the workload and set `SMP_SCHEDULER_STOP = true` while
+    // sibling APs are still waking up from `hlt` (which would starve `JOINED_SCHED_APS`).
+    while !SMP_SCHED_GO.load(Ordering::Acquire) && !SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
+        tlb::service_pending_if_needed();
+        core::hint::spin_loop();
+    }
+
     unsafe {
         context::enter_scheduler_loop(cpu, scheduler_loop_entry);
     }
@@ -825,20 +834,24 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
     let use_aps = !single_core_only && online > 1;
 
     SMP_SCHEDULER_STOP.store(false, Ordering::Release);
+    SMP_SCHED_GO.store(false, Ordering::Release);
     bsp.resched_pending.store(false, Ordering::Release);
 
     if use_aps {
         JOINED_SCHED_APS.store(0, Ordering::Release);
         SMP_SCHED_EPOCH.fetch_add(1, Ordering::AcqRel);
-        SMP_SCHEDULER_ACTIVE.store(true, Ordering::Release);
+        SMP_SCHEDULER_ACTIVE.store(true, Ordering::SeqCst);
         apic::send_ipi_all_excluding_self(apic::IPI_WORK_WAKE_VECTOR);
 
-        // Wait until every online AP has joined `scheduler_loop_entry` so all
+        // Wait until every online AP has joined before releasing `SMP_SCHED_GO` so all
         // cores participate symmetrically from the very first Ring-3 dispatch.
         while JOINED_SCHED_APS.load(Ordering::Acquire) < (online - 1) {
             tlb::service_pending_if_needed();
             core::hint::spin_loop();
         }
+        SMP_SCHED_GO.store(true, Ordering::Release);
+    } else {
+        SMP_SCHED_GO.store(true, Ordering::Release);
     }
 
     bsp.in_scheduler.store(true, Ordering::Release);
@@ -973,9 +986,10 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
                 break 'sched (None, 0, false);
             }
 
-            // 1. Wake any expired finite `EndpointWait` deadlines.
+            // 1. Wake any expired finite `EndpointWait` deadlines & pending HTrace watermark notifications.
             let expired = st.coord.tick_deadlines(idt::read_tsc());
             let mut wake_mask = enqueue_woken_under_lock(&mut st, &expired);
+            wake_mask |= htrace::flush_pending_wakes_under_lock(&mut st);
 
             // 2. Pop local_runq or try_lock-steal from a peer core, skipping any entry
             //    whose `pending_teardown` just transitioned it cleanly to `Suspended`,
@@ -1167,6 +1181,16 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
         if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
             continue;
         }
+        if htrace::has_pending_wakes() {
+            let trace_wake = {
+                let mut st = KERNEL_STATE.lock();
+                htrace::flush_pending_wakes_under_lock(&mut st)
+            };
+            if trace_wake != 0 {
+                send_wake_ipis(trace_wake);
+                continue;
+            }
+        }
         if !cpu.local_runq.lock().is_empty() {
             continue;
         }
@@ -1220,6 +1244,11 @@ pub fn handle_syscall_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
             // syscall (even during `StacklessPolling`), isolate cleanly before returning to Ring 3!
             if cpu.async_fault_pending.load(Ordering::Acquire) {
                 handle_pending_async_fault_trap(cpu, tf);
+            }
+            // QA-032 §2: Flush any pending HTrace watermark notification latched during this
+            // syscall before returning to Ring 3.
+            if htrace::has_pending_wakes() {
+                htrace::flush_pending_wakes_blocking();
             }
             // QA-020 rule 3: never preempt mid-poll during non-preemptible `StacklessPolling`!
             let interrupted_by_resched = !cpu.is_in_stackless_poll()
@@ -1304,7 +1333,7 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
     let mut need_async_fault_isolate = false;
     let wake_mask = {
         let mut st = KERNEL_STATE.lock();
-        let mut wm = 0u64;
+        let mut wm = htrace::flush_pending_wakes_under_lock(&mut st);
         if tf.vector == apic::TIMER_IRQ_VECTOR as u64 {
             st.preemptions = st.preemptions.saturating_add(1);
             let slot_idx = pid.slot_index();
@@ -1908,8 +1937,8 @@ fn teardown_domain_endpoints_once(dom: DomainId, phys_alloc: &'static FrameAlloc
             let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
             let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
             {
-                let (rt, io) = st.coord.split_mut();
-                let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, &reset_log);
+                let (rt, io, vfs) = st.coord.split_mut();
+                let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, vfs, &reset_log);
                 let _ = rt.teardown_domain_endpoints_with(dom_h, &mut cap, Some(phys_alloc));
             }
             reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
@@ -1998,7 +2027,6 @@ pub fn teardown_all_live_state(phys_alloc: &'static FrameAllocator) -> Result<us
             .map_err(|_| "KERNEL_STATE SMP invariant check failed after teardown")?;
     }
 
-    let _ = htrace::set_enabled_mask(ProbeProvider::NONE);
     Ok(live_count)
 }
 
@@ -2013,8 +2041,8 @@ pub fn drain_remaining_for_shutdown(phys_alloc: &'static FrameAllocator) {
         let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
         let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
         {
-            let (rt, io) = st.coord.split_mut();
-            let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, &reset_log);
+            let (rt, io, vfs) = st.coord.split_mut();
+            let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, vfs, &reset_log);
             let mut mem =
                 crate::kernel::pcb::Ring0MemReclaimer::new(&mut mapper, phys_alloc, &reset_log);
             let mut reclaimers = halos_ipc::KernelReclaimers {
@@ -2043,8 +2071,8 @@ pub fn reset_kernel_state_for_test(phys_alloc: &'static FrameAllocator) {
         let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
         let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
         {
-            let (rt, io) = st.coord.split_mut();
-            let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, &reset_log);
+            let (rt, io, vfs) = st.coord.split_mut();
+            let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, vfs, &reset_log);
             let mut mem =
                 crate::kernel::pcb::Ring0MemReclaimer::new(&mut mapper, phys_alloc, &reset_log);
             let mut reclaimers = halos_ipc::KernelReclaimers {
@@ -2057,8 +2085,19 @@ pub fn reset_kernel_state_for_test(phys_alloc: &'static FrameAllocator) {
         reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
     }
     finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+    assert_eq!(
+        htrace::active_session_count(),
+        0,
+        "HTrace TraceSession leaked across reset_kernel_state_for_test"
+    );
     {
         let mut st = KERNEL_STATE.lock();
+        assert_eq!(
+            st.coord.vfs_mounts().active_count(),
+            0,
+            "VfsMountRegistry slot leaked across reset_kernel_state_for_test"
+        );
+        st.coord.vfs_mounts_mut().reset_in_place();
         st.coord.runtime_mut().reset_empty_in_place();
         st.modules = None;
         st.reset_run_metadata();

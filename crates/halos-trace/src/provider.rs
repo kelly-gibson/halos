@@ -148,8 +148,6 @@ pub mod probe_id {
     pub const CAP_MINT: u16 = 0x0400;
     /// Process CSpace atomic slot mutation (`arg0 = target_pid, arg1 = target_epoch, arg2 = mutated_count`).
     pub const CAP_SLOT_MUTATE: u16 = 0x0401;
-    /// Transitional alias for [`CAP_SLOT_MUTATE`] (`QA-027 §4`).
-    pub const CAP_REBIND: u16 = CAP_SLOT_MUTATE;
     /// Capability validation/scope/rights denial (`arg0 = slot_raw, arg1 = syscall_status, arg2 = op_or_sub_sel`).
     pub const CAP_DENY: u16 = 0x0402;
 

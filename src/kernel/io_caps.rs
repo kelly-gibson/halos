@@ -37,7 +37,8 @@ use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
 use crate::arch::iommu::{self, DetachedIommuDomain};
 use crate::arch::paging::{X86PageMapper, X86PublishedRoot, direct_map_limit};
 use crate::arch::{self, pci, percpu, tlb, uaccess};
-use crate::kernel::{htrace, irq};
+use crate::kernel::htrace;
+use crate::kernel::irq;
 
 /// Validate a readable caller buffer for I/O input structs, supporting active
 /// `CorePollStack` buffers uniformly with `ipc_bridge::validate_caller_read`.
@@ -185,6 +186,7 @@ pub struct DeferredIoReclaim {
     extra_credit_domains: [Option<DomainHandle>; MAX_DEFERRED_IO_CREDITS],
     extra_credit_freed: [u32; MAX_DEFERRED_IO_CREDITS],
     extra_credit_len: u8,
+    detached_trace_mask: u16,
 }
 
 impl Default for DeferredIoReclaim {
@@ -213,6 +215,7 @@ impl DeferredIoReclaim {
             extra_credit_domains: [None; MAX_DEFERRED_IO_CREDITS],
             extra_credit_freed: [0; MAX_DEFERRED_IO_CREDITS],
             extra_credit_len: 0,
+            detached_trace_mask: 0,
         }
     }
 
@@ -223,6 +226,7 @@ impl DeferredIoReclaim {
             && self.shootdown_len == 0
             && self.chain_len == 0
             && self.extra_credit_len == 0
+            && self.detached_trace_mask == 0
     }
 
     /// Record a deferred domain-selective IOTLB invalidation for `(domain_id, unit_idx)`.
@@ -252,6 +256,15 @@ impl DeferredIoReclaim {
         );
         self.detached_domains[len] = Some((domain, detached));
         self.detached_domain_len = (len + 1) as u8;
+    }
+
+    /// Record a detached `TraceSession` slot index whose cross-CPU IRQ-quiescent barrier
+    /// and `FrameState::TraceRing` frame reclamation must execute strictly OUTSIDE
+    /// `KERNEL_STATE` (`HTRACE-SPEC §3.3`, `QA-032 §1b`).
+    #[inline]
+    pub fn push_detached_trace(&mut self, slot_idx: u16) {
+        debug_assert!((slot_idx as usize) < htrace::MAX_TRACE_SESSIONS);
+        self.detached_trace_mask |= 1u16 << slot_idx;
     }
 
     /// Record a deferred `(pcid, ever_loaded_cpus)` TLB shootdown, coalescing masks
@@ -369,6 +382,13 @@ impl DeferredIoReclaim {
             }
         }
         self.extra_credit_len = 0;
+
+        // Step 4: Cross-CPU IRQ-quiescent barrier + `FrameState::TraceRing` reclamation (`QA-032 §1b`).
+        let trace_mask = self.detached_trace_mask;
+        if trace_mask != 0 {
+            self.detached_trace_mask = 0;
+            htrace::reclaim_detached_sessions_outside_lock(trace_mask, frame_alloc, &mut credits);
+        }
         credits
     }
 

@@ -697,7 +697,7 @@ fn parse_slot_grant(
                 .ok_or_else(|| format!("{ctx}: TraceSession requires 'rights'"))?;
             let rights = parse_trace_class_list(rights_val, ctx)?;
             let ring_pages_per_cpu =
-                u16::try_from(opt_u64(tbl, "ring_pages_per_cpu", ctx)?.unwrap_or(2))
+                u16::try_from(opt_u64(tbl, "ring_pages_per_cpu", ctx)?.unwrap_or(16))
                     .map_err(|_| format!("{ctx}: ring_pages_per_cpu exceeds u16"))?;
             let exclude_owner_domain =
                 opt_bool(tbl, "exclude_owner_domain", ctx)?.unwrap_or(false);

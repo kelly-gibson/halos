@@ -60,7 +60,7 @@ Blocks `0` and `1` hold alternating checkpoint generations (`target_block = sb_g
 | `0x088` | 32 | `alloc_merkle_root: [u8; 32]` | Domain-separated BLAKE3 digest of `AllocTreeRootBlock` |
 | `0x0A8` | 3892 | `reserved_zero: [u8; 3892]` | Must be all `0x00` |
 | `0xFDC` | 4 | `crc32c: u32` | Castagnoli CRC-32C over `bytes[0x000..0xFDC]` |
-| `0xFE0` | 32 | `sb_blake3: [u8; 32]` | `halos_hash::hash_domain("HALOS-VFS-SB-v2", &bytes[0x000..0xFE0])` |
+| `0xFE0` | 32 | `sb_blake3: [u8; 32]` | `halos_hash::derive_key("HALOS-VFS-SB-v2", &bytes[0x000..0xFE0])` (`ct_eq_32`; `QA-031`) |
 
 **Superblock Selection Rule:** At mount, `vfs-svc` reads both Block `0` and Block `1` and validates `magic`, `version`, geometry bounds, zeroed reserved bytes, `crc32c`, and constant-time `sb_blake3`. If both are valid, the superblock with the strictly larger `sb_gen` wins (`sb0.sb_gen == sb1.sb_gen` is rejected as `StorageError::WalCorrupt`). If only one is valid (e.g., power loss mid-write on the newer slot), the surviving valid superblock wins cleanly. If neither is valid, mount fails closed with `StorageError::UnformattedOrCorrupt` unless all `0..=1` bytes are `0x00` **and** `SystemBootManifest` explicitly authorizes initial blank formatting.
 
@@ -80,7 +80,7 @@ Logical WAL sequence number `lsn: u64` maps deterministically to physical disk b
 | `0x018` | 8 | `base_checkpoint_lsn: u64` | Active `checkpoint_lsn` (`lsn - base_checkpoint_lsn < 64`) |
 | `0x020` | 4 | `payload_len: u32` | Canonical byte length in `0x048..0x048 + payload_len` (`1..=4024`) |
 | `0x024` | 4 | `crc32c: u32` | CRC-32C over `bytes[0x000..0x024] \|\| bytes[0x048..0x1000]` |
-| `0x028` | 32 | `block_blake3: [u8; 32]` | `halos_hash::hash_domain("HALOS-VFS-WAL-v2", header[0..0x28] \|\| payload[0..4024])` |
+| `0x028` | 32 | `block_blake3: [u8; 32]` | `Hasher::new_derive_key("HALOS-VFS-WAL-v2")` over `header[0..0x28] \|\| payload[0..4024]` (`QA-031`) |
 | `0x048` | 4024 | `payload: [u8; 4024]` | `op_count` canonical `WalDeltaOp` entries + zero-padded tail |
 
 #### Metadata-Only `WalDeltaOp` Records (Why 1 Tx Always Fits in 1 WAL Block)
@@ -107,21 +107,23 @@ pub struct ExtentPtr {
 }
 ```
 
-#### Hierarchical CoW Metadata DAG
+#### Hierarchical CoW Metadata DAG (`ARCH-QA-LOG QA-031`)
+All domain-separated BLAKE3 digests across `SuperblockV2`, `WalBlockV2`, data extents (`"HALOS-VFS-DATA-v2"`), and CoW metadata blocks use `halos_hash::Hasher::new_derive_key(context)` (verified in constant time via `halos_abi::ct_eq_32`). Every metadata block in `66..total_blocks` is exact `4096` bytes with `block_blake3` at `0x20..0x40` covering `bytes[0..32] || bytes[64..4096]` and zeroed unused slots/padding:
 1. **`CatalogRootBlock` (`4096` B exact, pointed to by `SuperblockV2.root_extent_block`):**
-   - Header (`64` B: `magic = *b"HCAT"`, `tx_seq: u64`, `domain_count: u32 <= MAX_VFS_VOLUMES (28)`, `_reserved: [u8; 12]`, `catalog_blake3: [u8; 32]`) + `28 × DomainDescriptor` (`136` B each, naturally 8-byte aligned = `3,808` B) + `reserved_zero: [u8; 224]` (`64 + 3808 + 224 == 4096` B exact):
-     - `volume_id: VolumeId` (`8` B), `owner_domain: NonZeroDomainId` (`8` B), `live_epoch: NonZeroEpoch` (`8` B), `live_inode_tree: ExtentPtr` (`40` B), `snap_table_block: ExtentPtr` (`40` B), `domain_merkle_root: [u8; 32]` (`32` B).
+   - Header (`64` B: `magic = *b"HCAT"`, `version = 2u32`, `tx_seq: u64`, `domain_count: u32 <= MAX_VFS_VOLUMES (28)`, `_reserved: [u8; 12]`, `catalog_blake3: [u8; 32]` under `"HALOS-VFS-CATALOG-v2"`) + `28 × DomainDescriptor` (`136` B each, naturally 8-byte aligned = `3,808` B) + `reserved_zero: [u8; 224]` (`64 + 3808 + 224 == 4096` B exact):
+     - `volume_id: VolumeId` (`8` B), `owner_domain: NonZeroDomainId` (`8` B), `live_epoch: NonZeroEpoch` (`8` B), `live_inode_tree: ExtentPtr` (`40` B), `snap_table_block: ExtentPtr` (`40` B, pointing to `SnapTableBlock`: `64` B `*b"HSNP"` header + `42 × 96` B `SnapshotRecordV2` under `"HALOS-VFS-SNAP-TBL-v2"`), `domain_merkle_root: [u8; 32]` (`32` B under `"HALOS-VFS-DOMAIN-v2"`).
 2. **`InodeLeafBlock` / `InodeInternalBlock` (`4096` B CoW Radix/B+Tree keyed by `FileId(u64)`):**
-   - Each `InodeLeafBlock` holds a `256`-byte block header + **`15` × `256`-byte `InodeRecordV2` entries**:
+   - `InodeInternalBlock` (`96` B `*b"HIIN"` header under `"HALOS-VFS-INODE-INT-v2"` + `80 × 48` B `(min_file_id: u64, child_ptr: ExtentPtr)` + `160` B `reserved_zero`).
+   - Each `InodeLeafBlock` holds a `256`-byte `*b"HILF"` header (`"HALOS-VFS-INODE-LEAF-v2"`) + **`15` × `256`-byte `InodeRecordV2` entries**:
      - `0x00..0x08`: `file_id: u64`
-     - `0x08..0x10`: `byte_len: u64` (exact byte size — arbitrary lengths from `0` to `41,123,840` bytes!)
-     - `0x10..0x14`: `extent_count: u32`
+     - `0x08..0x10`: `byte_len: u64` (exact byte size — arbitrary lengths from `0` to `MAX_FILE_BYTES = 40,976,384` bytes = `10,004 × 4 KiB`!)
+     - `0x10..0x14`: `extent_count: u32` (`== byte_len.div_ceil(4096)`)
      - `0x14..0x18`: `flags: u32`
      - `0x18..0xB8`: `direct_extents: [ExtentPtr; 4]` (`0..=16 KiB` inline with **zero** indirect lookups)
-     - `0xB8..0xE0`: `indirect_root: ExtentPtr` (for `byte_len > 16 KiB`: depth-1 `ExtentIndexBlock` holds `100 × ExtentPtr = 400 KiB`; depth-2 holds `100 × 100 × 4 KiB = 40 MiB`)
-     - `0xE0..0x100`: `file_merkle_root: [u8; 32]` (`BLAKE3("HALOS-VFS-FILE-v2", file_id || byte_len || leaf_extent_digests)`).
-3. **`AllocTreeRootBlock` & Per-Domain CoW Refcount Leaves (`4096` B):**
-   - Tracks 2-bit allocation/lifecycle state + `u32` CoW reference count (`live + snapshots`) per physical block in `66..total_blocks`, tagged by `owner_domain: Option<NonZeroDomainId>`.
+     - `0xB8..0xE0`: `indirect_root: ExtentPtr` (for `extent_count > 4`, pointing to `4096` B `ExtentIndexBlock` `*b"HEIX"` under `"HALOS-VFS-EXTENT-IDX-v2"`, `96` B header + `100 × 40` B `ExtentPtr`: `level == 1` when `5 <= extent_count <= 104` up to `416 KiB`; `level == 2` when `105 <= extent_count <= 10_004` up to `40,976,384` B; indirect freed-extent chains use `4096` B `FreedListBlock` `*b"HFRL"` under `"HALOS-VFS-FREED-v2"`, `96` B header with `next_freed: ExtentPtr` + `500 × u64`)
+     - `0xE0..0x100`: `file_merkle_root: [u8; 32]` (`Hasher::new_derive_key("HALOS-VFS-FILE-v2")` over `file_id_le8 || byte_len_le8 || leaf_extent_digests`).
+3. **`AllocTreeRootBlock` & `AllocTreeLeafBlock` (`4096` B each, `"HALOS-VFS-ALLOC-v2"`):**
+   - `AllocTreeRootBlock` (`96` B `*b"HALR"` header + `100 × 40` B `ExtentPtr`) indexes `AllocTreeLeafBlock`s (`96` B `*b"HALL"` header + `1000 × 4` B `AllocEntry { owner_vol_slot: u8 /* 0=free, 1..=28=volume_slot+1, 0xFF=shared_global_meta */, flags: u8, refcount: u16 }`, scaling up to `100,000` blocks = `400 MiB`).
    - **Zero Cross-Domain Deduplication Invariant:** Content-addressed CoW sharing operates **strictly within a single `VolumeId` volume** (between live files and snapshots of the same domain). Two distinct domains NEVER share physical extent blocks, and any block released by a domain (`ExpireDomain` or checkpoint reclaim) is **zero-filled (`[0u8; 4096]`) and flushed** before returning to the cross-domain free pool.
 
 ---
@@ -224,11 +226,9 @@ Synthetic `TORN_TAIL_GARBAGE` injection is forbidden as a substitute for real po
    - Installed by `Sentinel-Core` during `CreateProcess` / `ConstructAddressSpace` / `RebindCapabilities` via `SlotMutation { target_slot, op: SlotOp::Replace(CapGrantSpec::MintVfsMount { volume_id, volume_epoch, rights }) }`, gated by `target_domain.policy.allow_vfs_mount` (`SENTINEL-SPEC-v0_6_0.md §3.3–§3.5`).
    - Delegated/attenuated strictly via `CapTransfer { src_slot, mode, attenuate_rights }` (monotonically non-increasing `MountRights`).
    - Dropping `OwnedVfsMount` (on client crash, `DestroyProcess`, or `SlotOp::Revoke`) immediately invalidates `handle` in the kernel `VfsMountRegistry` in O(1).
-2. **Mandatory `VfsService` + `MountGrantTable` Authentication in `services/vfs-svc`:**
-   - `services/vfs-svc` receives **two** distinct endpoints at boot from `SystemBootManifest`:
-     - `admin_ep` (`CapSlot 1`): Exclusively bound to `Sentinel-Core` (`sender_domain == CORE_DOMAIN`) for `VfsAdminCmd::{CreateDomain, RegisterMountGrant, RevokeProcessGrants, RebindDomainEpoch}`.
-     - `client_ep` (`CapSlot 2`): Shared service endpoint for unprivileged VFS clients.
-   - On `OpSelector::EndpointRecv (0x001)` from `client_ep`, Ring 0 writes the canonical 40-byte `RecvMeta` record (`SENTINEL-SPEC-v0_6_0.md` Table 5.2e, `EXEC-MODEL-SPEC-v0_6_0.md §3.3`) to `out_meta_ptr` (`R8`):
+2. **Mandatory `VfsService` + `MountGrantTable` Authentication & `.note.halos` `CSpaceLayout` in `services/vfs-svc` (`ARCH-QA-LOG QA-033 §1a, §1c`):**
+   - `services/vfs-svc` declares `CapSlot(0) = HeapGrant`, `CapSlot(1) = admin_ep` (`EndpointRecv`, exclusively bridged to `CORE_DOMAIN` for `VfsAdminCmd`), `CapSlot(2) = client_ep` (`EndpointRecv`, `bulk_quota >= 16` for `61,440` B Tier-B transfers), `CapSlot(3) = blk_req_ep` (`EndpointSend`, immutable), `CapSlot(4) = blk_reply_ep` (`EndpointRecv`, immutable), `CapSlot(5) = admin_reply_ep` (`EndpointSend`), `CapSlot(6) = client_reply_ep` (`EndpointSend`, `bulk_quota >= 16`), plus optional secondary client slots `CapSlot(7)`/`CapSlot(8)` (`SLOT_FLAG_OPTIONAL`) for multi-domain client topologies. `Sentinel-Core` discovers `vfs-svc` structurally and executes `CreateVolume` + `RegisterMountGrant` strictly after `ConstructAddressSpace(client)` and before `ActivateProcess(client)`.
+   - On `OpSelector::EndpointRecv (0x001)` from `client_ep` (`CapSlot 2` or optional `CapSlot 7`), Ring 0 writes the canonical 40-byte `RecvMeta` record (`SENTINEL-SPEC-v0_6_0.md` Table 5.2e, `EXEC-MODEL-SPEC-v0_6_0.md §3.3`) to `out_meta_ptr` (`R8`):
      ```rust
      #[repr(C)]
      #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
@@ -242,11 +242,11 @@ Synthetic `TORN_TAIL_GARBAGE` injection is forbidden as a substitute for real po
          pub leased_cap_slot: u32,      // 36..40 (`0..64` if CapTransfer/Lease installed, else `u32::MAX`)
      }
      ```
-   - `VfsService::dispatch(recv_meta, req)` authenticates `(recv_meta.sender_pid, recv_meta.sender_domain, recv_meta.sender_epoch, req.cap_slot)` against `MountGrantTable` **and** confirms live `CSpace` possession via `cap_invoke::VFS_VERIFY_CLIENT_MOUNT = 0x25` (`RSI = 0x25` on `client_ep` `CapSlot(2)`: `RDX = sender_pid.0, R10 = sender_epoch.0, R8 = req.cap_slot.0, R9 = (volume_id.0 & 0xFFFF_FFFF) | ((required_rights as u64) << 32)` -> O(1) Ring-0 slot lookup verifying `(sender_pid, sender_epoch, req.cap_slot)` currently holds an unrevoked `KernelCap::VfsMount` matching `(volume_id, >= required_rights)` and returning `RAX = volume_epoch.0`).
+   - `VfsService::dispatch(recv_meta, req)` authenticates `(recv_meta.sender_pid, recv_meta.sender_domain, recv_meta.sender_epoch, req.cap_slot)` against `MountGrantTable` **and** confirms live `CSpace` possession via `cap_invoke::VFS_VERIFY_CLIENT_MOUNT = 0x25` (`RSI = 0x25` on `client_ep` `CapSlot`, requiring caller domain `policy.allow_vfs_mount == true` and `ep.owner_domain == caller_domain`; `ARCH-QA-LOG QA-031`: `RDX = sender_pid.get(), R10 = sender_epoch.get(), R8 = pack_vfs_verify_r8(req.cap_slot, required_rights) /* (req.cap_slot.0 as u64) | ((required_rights as u64) << 32) */, R9 = volume_id.get()` -> O(1) Ring-0 slot lookup verifying `(sender_pid, sender_epoch, req.cap_slot)` currently holds an unrevoked `KernelCap::VfsMount` matching full 64-bit `(volume_id, >= required_rights)` and returning `RAX = volume_epoch.get()`).
 
-### 5.2 De-Spoofed `VfsRequest` & `VfsResponse` Wire Schema (`halos-abi::vfs`)
+### 5.2 De-Spoofed Stack-Safe `VfsRequest` & `VfsResponse` Wire Schema (`halos-abi::storage`, `QA-031`)
 
-`caller: ProcessId` is **removed from every variant**. Control requests (`<= 512` B) travel over Tier-A inline IPC; payload transfers (`<= 61,440` B, up to `15 × 4 KiB` extents per call) travel over Tier-B copy-only IPC:
+`caller: ProcessId` is **removed from every variant** (alongside administrative `VfsAdminCmd` / `VfsAdminReply` on `admin_ep` with `VFS_ADMIN_TAG = 0x7103` / `VFS_ADMIN_REPLY_TAG = 0x7104`). Control requests (`<= 512` B) travel over Tier-A inline IPC; payload transfers (`<= 61,440` B = `VFS_MAX_INLINE_DATA`, up to `15 × 4 KiB` extents per call) travel over Tier-B copy-only IPC using compact `Copy` headers (`VfsRequestHeader` / `VfsResponseHeader`) paired with zero-copy borrowed payload slices (`VfsRequest<'a>` / `VfsResponse<'a>`, avoiding 60 KiB Ring-3 stack frames):
 
 ```rust
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -329,14 +329,14 @@ pub enum VfsRequest {
 - **Stackful Daemon (`services/vfs-svc`):** Multiplexes `admin_ep`, `client_ep`, and `blk_reply_ep` using a single blocking `OpSelector::EndpointWait (0x006)` (`RDI = wait_ep_mask, RSI = timeout_ns`; `SENTINEL-SPEC-v0_6_0.md` Table 5.2a) loop (**0% idle CPU**, zero `syscall_yield()` spin-loops), pipelining non-conflicting domain reads while tracking in-flight `BlkReqHeader.req_id` continuations.
 - **Stackless Clients (`Option B O(cores)`):** A stackless actor sends `VfsRequest` on its VFS `Send` slot and returns from `poll_step` via `OpSelector::PollPark (0x005)` (`RDI = next_state, RSI = 1u64 << vfs_reply_slot, RDX = arena_bump_off`), unwinding the core-local `CorePollStack` (`PML4[255]`, `O(online_cpus)`) and entering `ProcessState::QuiescentAwait`. When `vfs-svc` replies, Ring 0 wakes the actor for its next `poll_step` (and `CaptureFrame (0x107)` can snapshot the actor cleanly at `QuiescentAwait` into `vfs-svc` itself!).
 
-### 5.4 Transparent `virtio-blk` Crash Recovery (Zero `RebindBlockDriver`)
+### 5.4 Transparent `virtio-blk` Crash Recovery (Zero `RebindBlockDriver`, `ARCH-QA-LOG QA-033 §1b`)
 
 1. The IPC channel pair `(blk_req_ep, blk_reply_ep)` between `vfs-svc` and `virtio-blk` is a durable supervised service channel owned by `Sentinel-Core`'s topology edge (`vfs-svc --DependsOn--> virtio-blk`).
 2. `vfs-svc` holds `blk_req_ep` (`Send`) and `blk_reply_ep` (`Recv`) at **immutable `CapSlot` indices** (`CapSlot 3` and `CapSlot 4`) across the entire lifetime of `vfs-svc`.
 3. If `virtio-blk` faults mid-I/O:
-   - Ring 0 tears down `virtio-blk`'s `OwnedDeviceGrant` / `OwnedIoQueueGrant` (halting DMA and reclaiming frames), purges any unread half-processed message in `blk_req_ep`, and delivers `FaultNotification` to `Sentinel-Core`.
-   - `Sentinel-Core` reconstructs `virtio-blk` under `epoch + 1`, re-attaches the new `virtio-blk` instance's `Recv`/`Send` slots to the **same** `(blk_req_ep, blk_reply_ep)` endpoints, and sets `Endpoint.peer_restarted_flag` waking `vfs-svc`'s `OpSelector::EndpointWait`.
-   - Because all Phases A–D writes target shadow-free CoW blocks (`!checkpoint_allocated`) and idempotent WAL slot `2 + (head_lsn % 64)`, `vfs-svc` simply re-transmits its unacknowledged `BlkReqHeader { req_id, op, block_idx }` on the **exact same `CapSlot(3)`** with zero `RebindBlockDriver` RPC and zero failed client transactions!
+   - Ring 0 tears down `virtio-blk`'s `OwnedDeviceGrant` / `OwnedIoQueueGrant` (halting DMA and reclaiming frames) and delivers `FaultNotification` to `Sentinel-Core`.
+   - `Sentinel-Core` rotates `(blk_req_ep, blk_reply_ep)` (`CLOSE_ENDPOINT` + `CREATE_ENDPOINT`, purging any half-processed request and waking `vfs-svc` from `OpSelector::EndpointWait`), reconstructs `virtio-blk` under `epoch + 1`, and atomically rebinds `vfs-svc`'s **exact `CapSlot(3)` and `CapSlot(4)` in-place** via `OpSelector::RebindCapabilities` (`SlotOp::Replace(CapGrantSpec::MintEndpoint)`).
+   - If `vfs-svc` wakes before in-place rebind completes (`NotFound | StaleEpoch | InvalidCapability`), `BlkIpcDevice` blocks cleanly via bounded `OpSelector::EndpointWait` on `admin_ep` (`0` `syscall_yield`) until rebind lands; if in-place rebind already completed (`WouldBlock` on the fresh `epoch + 1` mailbox), `BlkIpcDevice` probes `BlkOp::Capacity` and compares Ring-0-stamped `RecvMeta.sender_epoch` against `known_blk_epoch` so slow TCG completions are never double-submitted while genuine `epoch + 1` restarts immediately re-transmit the purged `BlkReqHeader { req_id, op, block_idx }` on the **exact same `CapSlot(3)`** (shadow-free CoW blocks `!checkpoint_allocated` + idempotent WAL slot `2 + (head_lsn % 64)`), yielding zero `RebindBlockDriver` RPCs and zero failed client transactions!
 
 ---
 

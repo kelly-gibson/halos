@@ -542,6 +542,9 @@ impl KernelCap {
                 if rights.is_empty() || TraceClass::from_bits(rights.0).is_none() {
                     return Err(CapError::InvalidRights);
                 }
+                if !matches!(session.ring_pages_per_cpu, 16 | 32 | 64) {
+                    return Err(CapError::InvalidRights);
+                }
                 if matches!(session.scope, TraceScope::Process(_)) && session.scope_domain.is_none()
                 {
                     return Err(CapError::InvalidRights);

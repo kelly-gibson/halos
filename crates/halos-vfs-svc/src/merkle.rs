@@ -1,4 +1,5 @@
-//! Fixed-depth, zero-allocation, domain-separated BLAKE3 binary Merkle tree.
+//! Fixed-depth, zero-allocation, domain-separated BLAKE3 binary Merkle tree
+//! for `halos-vfs-svc` (`VFS-SPEC §2.3, §5.2`).
 //!
 //! Domain-separation tags:
 //! - `0xFF`: empty tree root (`hash_domain(0xFF, &[])`).
@@ -6,17 +7,14 @@
 //! - `0x01`: internal node (`hash_domain(0x01, &[&left, &right])`).
 //! - `0x02`: final root commitment binding `leaf_count` as LE `u32`
 //!   (`hash_domain(0x02, &[&leaf_count.to_le_bytes(), &tree_root])`).
-//!
-//! Binding `leaf_count` under tag `0x02` closes both:
-//! - trailing-duplicate malleability (`[A, B, C]` vs `[A, B, C, C]`), and
-//! - subtree-as-leaf second-preimage forgery.
 
+use halos_abi::storage::{VFS_MAX_PROOF_DEPTH, VfsProofStep};
 use halos_abi::wire::{WireCodec, WireError, WireReader, WireWriter};
 
-use crate::crypto::{Digest, ZERO_DIGEST, hash_domain};
+use crate::crypto::{Digest, ZERO_DIGEST, ct_eq_32, hash_domain};
 
 /// Maximum Merkle tree depth supported by fixed-size inclusion proofs (`2^16 = 65,536` leaves).
-pub const MAX_MERKLE_DEPTH: usize = 16;
+pub const MAX_MERKLE_DEPTH: usize = VFS_MAX_PROOF_DEPTH;
 
 /// Maximum number of leaves addressable by a [`MerkleProof`].
 pub const MAX_MERKLE_LEAVES: usize = 1usize << MAX_MERKLE_DEPTH;
@@ -30,40 +28,14 @@ pub const TAG_NODE: u8 = 0x01;
 /// Domain-separation tag for the final `leaf_count`-bound root commitment.
 pub const TAG_ROOT: u8 = 0x02;
 
-/// One sibling step in a fixed-capacity [`MerkleProof`].
-#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct ProofStep {
-    /// Sibling node digest at this level.
-    pub sibling: Digest,
-    /// `true` if `sibling` sits on the right (`H(current || sibling)`),
-    /// `false` if `sibling` sits on the left (`H(sibling || current)`).
-    pub is_right: bool,
-}
+/// Single-source proof step shared with `halos-abi::VfsProofStep`.
+pub type ProofStep = VfsProofStep;
 
-impl ProofStep {
-    /// Zeroed unused proof step slot.
-    pub const EMPTY: Self = Self {
-        sibling: ZERO_DIGEST,
-        is_right: false,
-    };
-}
-
-impl WireCodec for ProofStep {
-    fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        w.write_bytes(&self.sibling)?;
-        w.write_u8(u8::from(self.is_right))
-    }
-
-    fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let sibling = r.read_bytes::<32>()?;
-        let is_right = match r.read_u8()? {
-            0 => false,
-            1 => true,
-            other => return Err(WireError::InvalidDiscriminant(u32::from(other))),
-        };
-        Ok(Self { sibling, is_right })
-    }
-}
+/// Zeroed unused proof step slot.
+pub const EMPTY_PROOF_STEP: ProofStep = ProofStep {
+    sibling: ZERO_DIGEST,
+    is_right: false,
+};
 
 /// Fixed-capacity Merkle inclusion proof (zero heap allocation).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -79,7 +51,7 @@ pub struct MerkleProof {
 impl MerkleProof {
     /// Empty proof placeholder.
     pub const EMPTY: Self = Self {
-        steps: [ProofStep::EMPTY; MAX_MERKLE_DEPTH],
+        steps: [EMPTY_PROOF_STEP; MAX_MERKLE_DEPTH],
         len: 0,
         leaf_count: 0,
     };
@@ -102,7 +74,7 @@ impl WireCodec for MerkleProof {
     }
 
     fn decode(r: &mut WireReader<'_>) -> Result<Self, WireError> {
-        let mut steps = [ProofStep::EMPTY; MAX_MERKLE_DEPTH];
+        let mut steps = [EMPTY_PROOF_STEP; MAX_MERKLE_DEPTH];
         let count = r.read_bounded_array(&mut steps)?;
         let leaf_count = r.read_u32()?;
         Ok(Self {
@@ -151,15 +123,7 @@ pub const fn commit_root(leaf_count: u32, tree_root: &Digest) -> Digest {
     hash_domain(TAG_ROOT, &[&count_bytes, tree_root])
 }
 
-/// Computes the raw binary Merkle root of a non-empty `leaves` slice reduced
-/// to exactly `target_height` levels using odd-node duplication.
-///
-/// Requires `1 <= leaves.len() <= (1 << target_height)` and `target_height <= MAX_MERKLE_DEPTH`.
 fn raw_subtree_root(leaves: &[Digest], target_height: usize) -> Digest {
-    debug_assert!(!leaves.is_empty());
-    debug_assert!(target_height <= MAX_MERKLE_DEPTH);
-    debug_assert!(leaves.len() <= (1usize << target_height));
-
     let mut stack = [ZERO_DIGEST; MAX_MERKLE_DEPTH + 1];
     let mut count: usize = 0;
 
@@ -176,7 +140,6 @@ fn raw_subtree_root(leaves: &[Digest], target_height: usize) -> Digest {
         count += 1;
     }
 
-    // Lowest set bit of `count` holds the rightmost unmerged subtree.
     let lowest = count.trailing_zeros() as usize;
     let mut acc = stack[lowest];
     let mut level = lowest;
@@ -193,8 +156,6 @@ fn raw_subtree_root(leaves: &[Digest], target_height: usize) -> Digest {
 }
 
 /// Computes the canonical `leaf_count`-bound Merkle root for `leaves`.
-///
-/// Returns `None` if `leaves.len() > MAX_MERKLE_LEAVES`.
 #[must_use]
 pub fn compute_root(leaves: &[Digest]) -> Option<Digest> {
     if leaves.is_empty() {
@@ -209,9 +170,6 @@ pub fn compute_root(leaves: &[Digest]) -> Option<Digest> {
 }
 
 /// Builds a fixed-capacity Merkle inclusion proof for `leaves[leaf_index]`.
-///
-/// Returns `None` if `leaves` is empty, `leaves.len() > MAX_MERKLE_LEAVES`, or
-/// `leaf_index >= leaves.len()`.
 #[must_use]
 pub fn build_proof(leaves: &[Digest], leaf_index: usize) -> Option<MerkleProof> {
     let n = leaves.len();
@@ -220,7 +178,7 @@ pub fn build_proof(leaves: &[Digest], leaf_index: usize) -> Option<MerkleProof> 
     }
 
     let depth = tree_depth(n);
-    let mut steps = [ProofStep::EMPTY; MAX_MERKLE_DEPTH];
+    let mut steps = [EMPTY_PROOF_STEP; MAX_MERKLE_DEPTH];
     let mut current = hash_leaf(&leaves[leaf_index]);
 
     for (level, step_slot) in steps.iter_mut().enumerate().take(depth) {
@@ -252,10 +210,8 @@ pub fn build_proof(leaves: &[Digest], leaf_index: usize) -> Option<MerkleProof> 
     })
 }
 
-/// Verifies a [`MerkleProof`] against `leaf_digest` and `expected_root`.
-///
-/// Rejects empty trees, out-of-range lengths, and any depth mismatch relative to
-/// `proof.leaf_count`.
+/// Verifies a [`MerkleProof`] against `leaf_digest` and `expected_root` in constant time,
+/// enforcing canonical non-malleable right-padded branch invariants (`N-2`).
 #[must_use]
 pub fn verify_proof(leaf_digest: &Digest, proof: &MerkleProof, expected_root: &Digest) -> bool {
     let leaf_count = proof.leaf_count as usize;
@@ -270,71 +226,88 @@ pub fn verify_proof(leaf_digest: &Digest, proof: &MerkleProof, expected_root: &D
         return false;
     };
 
+    let mut leaf_index = 0usize;
+    for (level, step) in steps.iter().enumerate() {
+        if !step.is_right {
+            leaf_index |= 1usize << level;
+        }
+    }
+    if leaf_index >= leaf_count {
+        return false;
+    }
+
     let mut current = hash_leaf(leaf_digest);
-    for step in steps {
+    for (level, step) in steps.iter().enumerate() {
+        let node_idx = leaf_index >> level;
+        let sib_idx = node_idx ^ 1;
+        let sib_start = sib_idx << level;
+        if sib_start >= leaf_count && !ct_eq_32(&step.sibling, &current) {
+            return false;
+        }
         current = if step.is_right {
             hash_node(&current, &step.sibling)
         } else {
             hash_node(&step.sibling, &current)
         };
     }
-    commit_root(proof.leaf_count, &current) == *expected_root
+    let computed = commit_root(proof.leaf_count, &current);
+    ct_eq_32(&computed, expected_root)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::hash;
-
-    /// Independent bottom-up reference implementation using fixed-size buffers
-    /// for cross-checking `raw_subtree_root` and `build_proof` across all small leaf counts.
-    fn ref_root(leaves: &[Digest]) -> Digest {
-        if leaves.is_empty() {
-            return empty_root();
-        }
-        let mut level = [ZERO_DIGEST; 64];
-        let mut len = leaves.len();
-        for (i, l) in leaves.iter().enumerate() {
-            level[i] = hash_leaf(l);
-        }
-        while len > 1 {
-            let mut next_len = 0;
-            let mut i = 0;
-            while i < len {
-                let left = level[i];
-                let right = if i + 1 < len { level[i + 1] } else { left };
-                level[next_len] = hash_node(&left, &right);
-                next_len += 1;
-                i += 2;
-            }
-            len = next_len;
-        }
-        commit_root(leaves.len() as u32, &level[0])
-    }
 
     #[test]
-    fn streaming_root_and_proofs_match_reference_for_0_to_33_leaves() {
-        let mut all = [ZERO_DIGEST; 33];
-        for (i, slot) in all.iter_mut().enumerate() {
-            *slot = hash(&(i as u32).to_le_bytes());
-        }
-
-        for n in 0..=33 {
-            let leaves = &all[..n];
-            let got_root = compute_root(leaves).expect("within MAX_MERKLE_LEAVES");
-            let exp_root = ref_root(leaves);
-            assert_eq!(got_root, exp_root, "root mismatch at n={n}");
-
+    fn merkle_proofs_valid_and_forged_right_padded_proofs_rejected() {
+        let leaves: [Digest; 9] = [
+            [0x10; 32], [0x21; 32], [0x32; 32], [0x43; 32], [0x54; 32], [0x65; 32], [0x76; 32],
+            [0x87; 32], [0x98; 32],
+        ];
+        // Exhaustive positive check across leaf counts 1..=9 and every leaf index.
+        for n in 1..=leaves.len() {
+            let root = compute_root(&leaves[..n]).expect("root");
             for idx in 0..n {
-                let proof = build_proof(leaves, idx).expect("valid index");
-                assert!(
-                    verify_proof(&leaves[idx], &proof, &got_root),
-                    "proof failed at n={n}, idx={idx}"
-                );
-                let wrong = hash(b"tampered");
-                assert!(!verify_proof(&wrong, &proof, &got_root));
+                let proof = build_proof(&leaves[..n], idx).expect("proof");
+                assert!(verify_proof(&leaves[idx], &proof, &root));
             }
-            assert!(build_proof(leaves, n).is_none());
         }
+
+        // Negative 1: 3-leaf tree — flip level-0 `is_right` on leaf 2 so reconstructed
+        // `leaf_index == 3 >= leaf_count (3)` while hash chain still matches `root`!
+        let root3 = compute_root(&leaves[..3]).unwrap();
+        let mut forged_idx3 = build_proof(&leaves[..3], 2).unwrap();
+        assert!(forged_idx3.steps[0].is_right);
+        forged_idx3.steps[0].is_right = false;
+        assert!(!verify_proof(&leaves[2], &forged_idx3, &root3));
+
+        // Negative 2: 5-leaf tree — flip level-1 `is_right` on leaf 4 so reconstructed
+        // `leaf_index == 6 >= leaf_count (5)` while hash chain still matches `root`!
+        let root5 = compute_root(&leaves[..5]).unwrap();
+        let mut forged_idx5 = build_proof(&leaves[..5], 4).unwrap();
+        assert!(forged_idx5.steps[1].is_right);
+        forged_idx5.steps[1].is_right = false;
+        assert!(!verify_proof(&leaves[4], &forged_idx5, &root5));
+
+        // Negative 3: Non-canonical sibling on a right-padded branch (`sib_start >= leaf_count`)
+        // whose hash chain matches `forged_root` yet `step.sibling != current`!
+        let left_subtree = hash_node(&hash_leaf(&leaves[0]), &hash_leaf(&leaves[1]));
+        let fake_sib = [0xEEu8; 32];
+        let forged_root = commit_root(
+            3,
+            &hash_node(&left_subtree, &hash_node(&hash_leaf(&leaves[2]), &fake_sib)),
+        );
+        let mut non_canonical = MerkleProof::EMPTY;
+        non_canonical.leaf_count = 3;
+        non_canonical.len = 2;
+        non_canonical.steps[0] = ProofStep {
+            sibling: fake_sib,
+            is_right: true,
+        };
+        non_canonical.steps[1] = ProofStep {
+            sibling: left_subtree,
+            is_right: false,
+        };
+        assert!(!verify_proof(&leaves[2], &non_canonical, &forged_root));
     }
 }

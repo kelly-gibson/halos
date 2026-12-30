@@ -438,14 +438,16 @@ pub fn handle_device_irq_vector(vector: u8) {
 
     let wake_mask = {
         let mut st = KERNEL_STATE.lock();
-        match st
+        let mut wm = match st
             .coord
             .runtime_mut()
             .signal_endpoint_irq(notify_ep, signal_bit)
         {
             Ok(woken) => enqueue_woken_under_lock(&mut st, &woken),
             Err(_) => 0,
-        }
+        };
+        wm |= htrace::flush_pending_wakes_under_lock(&mut st);
+        wm
     };
 
     apic::eoi();

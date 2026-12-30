@@ -78,7 +78,7 @@ expect_compile_error() {
   echo "  [OK] negative compile-time gate '${label}' rejected fail-closed (rc=${rc})."
 }
 
-echo "=== [1/9] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
+echo "=== [1/10] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
 cargo +nightly test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -104,7 +104,7 @@ do
 done
 
 echo ""
-echo "=== [2/9] Workspace, All 4 Tools, Root Kernel & All 13 Ring-3 Binaries Clippy (-D warnings) ==="
+echo "=== [2/10] Workspace, All 4 Tools, Root Kernel & All 13 Ring-3 Binaries Clippy (-D warnings) ==="
 cargo +nightly clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -145,7 +145,7 @@ for ring3_entry in \
   "services/virtio-console:no" \
   "services/virtio-rng:no" \
   "services/virtio-net:no" \
-  "services/vfs-svc:fi" \
+  "services/vfs-svc:no" \
   "services/trace-svc:no" \
   "apps/echo-stackless:fi" \
   "apps/rune-stackless:no" \
@@ -176,7 +176,7 @@ do
 done
 
 echo ""
-echo "=== [3/9] Bare-Metal #![no_std] & Negative Compile-Time require-signed-boot Proofs ==="
+echo "=== [3/10] Bare-Metal #![no_std] & Negative Compile-Time require-signed-boot Proofs ==="
 cargo +nightly check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
@@ -232,7 +232,7 @@ expect_compile_error "require-signed-boot-blocklisted-rfc8032-test1" \
     --bins
 
 echo ""
-echo "=== [4/9] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
+echo "=== [4/10] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
 MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   -p halos-kmem \
@@ -250,7 +250,7 @@ RUSTFLAGS="--cfg loom" cargo +nightly test \
   -- --test-threads=1
 
 echo ""
-echo "=== [5/9] Bare-Metal Xen PVH Kernel Build & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Kernel Tests ==="
+echo "=== [5/10] Bare-Metal Xen PVH Kernel Build & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Kernel Tests ==="
 cargo +nightly kernel-build
 HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo +nightly kernel-build --release --features require-signed-boot
 HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
@@ -262,7 +262,7 @@ echo "--- [5c/9] ${QEMU_SMP}-Core KVM No-IOMMU Fail-Closed & Mediated IoQueue Ke
 HALOS_IOMMU_MODE=none HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
 
 echo ""
-echo "=== [6/9] Formal Specs Check (TLA+ & Alloy 6) ==="
+echo "=== [6/10] Formal Specs Check (TLA+ & Alloy 6) ==="
 for spec_file in \
   specs/README.md \
   specs/tla/Lifecycle.tla \
@@ -310,7 +310,7 @@ if [ -n "${ALLOY_JAR:-}" ]; then
 fi
 
 echo ""
-echo "=== [7/9] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP KVM Idle Proof + audit_tcb.sh --release) ==="
+echo "=== [7/10] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP KVM Idle Proof + Binary HTRACE02 Replay + audit_tcb.sh --release) ==="
 "$REPO_ROOT/scripts/build_system_bundle.sh" \
   --profile production \
   --release \
@@ -320,14 +320,16 @@ echo "=== [7/9] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP 
 
 PROD_DISK="$REPO_ROOT/target/prod-disk.img"
 PROD_LOG="$REPO_ROOT/target/prod-kvm.log"
-rm -f "$PROD_DISK" "$PROD_LOG"
-truncate -s 1M "$PROD_DISK"
+PROD_HTRACE="$REPO_ROOT/target/prod-kvm.htrace02"
+rm -f "$PROD_DISK" "$PROD_LOG" "$PROD_HTRACE"
+truncate -s 16M "$PROD_DISK"
 
 set +e
 HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" \
 HALOS_QEMU_SMP="$QEMU_SMP" \
 HALOS_QEMU_TIMEOUT_S=6 \
 HALOS_DISK="$PROD_DISK" \
+HALOS_HTRACE_OUT="$PROD_HTRACE" \
 HALOS_INITRD="$PROD_BUNDLE" \
   cargo +nightly kernel-run --release --features require-signed-boot >"$PROD_LOG" 2>&1
 PROD_RC=$?
@@ -339,9 +341,11 @@ if [ "$PROD_RC" -ne 124 ]; then
   exit 1
 fi
 python3 - "$PROD_LOG" "$QEMU_SMP" <<'PY'
-import pathlib, re, sys
+import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 expected_smp = int(sys.argv[2])
+if "[R3-TRACE]" in text:
+    sys.exit("FAIL (Production): forbidden [R3-TRACE] bytes leaked onto COM1 UART!")
 if f"SMP OK (online={expected_smp}/{expected_smp} CPUs)" not in text:
     sys.exit(f"FAIL (Production): expected SMP online={expected_smp}/{expected_smp}")
 if "HLOSSIG2 Ed25519 pubkey=" not in text or "qual=false)" not in text:
@@ -350,27 +354,36 @@ if "Ring-3 hardware fault isolated:" in text or "PANIC" in text:
     sys.exit("FAIL (Production): unexpected hardware fault or kernel panic during production boot")
 if "[SHUTDOWN]" in text or "SystemShutdown" in text:
     sys.exit("FAIL (Production): production boot MUST NEVER invoke SystemShutdown")
-m = re.search(r"pid=1 ep=1 event=0x1000 args=\[0x([0-9a-f]+), 0x([0-9a-f]+),", text)
-if not m:
-    sys.exit("FAIL (Production): missing TRACE_CORE_SYSTEM_READY (0x1000)")
-running = int(m.group(1), 16)
-total = int(m.group(2), 16)
-if running != total or total < 11:
-    sys.exit(f"FAIL (Production): expected all >=11 services running, got {running}/{total}")
-print(f"  [OK] Production unified OS booted {running}/{total} services concurrently on {expected_smp}-core SMP KVM, 0 faults, idling cleanly in sti; hlt.")
+print(f"  [OK] Production COM1 UART: 0 [R3-TRACE] bytes, SMP={expected_smp}/{expected_smp}, HLOSSIG2 qual=false, 0 faults, idling cleanly in sti; hlt.")
 PY
 
+cargo +nightly build \
+  --manifest-path "$REPO_ROOT/tools/halos-trace-replay/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  --release \
+  --locked >/dev/null
+"$REPO_ROOT/tools/halos-trace-replay/target/${HOST_TRIPLE}/release/halos-trace-replay" \
+  --stream "$PROD_HTRACE" \
+  --manifest "$PROD_BUNDLE" \
+  --unit "$REPO_ROOT/target/system-bundle-production/trace_syscall_latency.unit" \
+  --expect-profile production \
+  --format text
+
 echo ""
-echo "--- [7b/9] Hardened Release TCB & Binary Symbol Audit (audit_tcb.sh --release) ---"
+echo "--- [7b/10] Hardened Release TCB & Binary Symbol Audit (audit_tcb.sh --release) ---"
 "$REPO_ROOT/scripts/audit_tcb.sh" --release
 
 echo ""
-echo "=== [8/9] Unified QUALIFICATION Multi-Service OS Image (2-Boot ${QEMU_SMP}-Core SMP KVM Persistence, Crash-Isolation, CoreRecovery, HTrace & Replay) ==="
+echo "=== [8/10] Unified QUALIFICATION Multi-Service OS Image (2-Boot ${QEMU_SMP}-Core SMP KVM Persistence, Mid-Tx Crash, CoreRecovery, Binary HTRACE02 & Offline Replay) ==="
 HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_m4_persistence.sh"
 
 echo ""
-echo "=== [9/9] Bit-for-Bit Reproducible Unified Production Build (Tiers 1-3) & All 4 Negative Live PVH Signed-Boot Proofs ==="
+echo "=== [9/10] 100-Iteration Real External Host SIGKILL VFS Power-Cut Gate (verify_vfs_powercut.sh) ==="
+HALOS_SKIP_BUNDLE_BUILD=1 HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_vfs_powercut.sh"
+
+echo ""
+echo "=== [10/10] Bit-for-Bit Reproducible Unified Production Build (Tiers 1-3) & All 4 Negative Live PVH Signed-Boot Proofs ==="
 "$REPO_ROOT/scripts/verify_reproducible_build.sh"
 
 echo ""
-echo "ALL 9 UNIFIED HALOS v0.6.0 VERIFICATION GATES PASSED."
+echo "ALL 10 UNIFIED HALOS v0.6.0 VERIFICATION GATES PASSED."

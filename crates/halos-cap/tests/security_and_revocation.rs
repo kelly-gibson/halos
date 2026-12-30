@@ -202,7 +202,7 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
                 trace_minter.mint(0, ep(1)),
                 dom_id(2),
                 dom_id(2),
-                2,
+                16,
                 false,
             ),
             rights: TraceClass::READ_RING,
@@ -270,7 +270,7 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
                 trace_minter.mint(9, ep(1)),
                 dom_id(2),
                 dom_id(2),
-                2,
+                16,
                 false,
             ),
             rights: TraceClass::NONE,
@@ -1136,7 +1136,7 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
                 session: OwnedTraceSession::new_system(
                     trace_minter.mint(0, ep(1)),
                     dom_id(1),
-                    2,
+                    16,
                     false,
                 ),
                 rights: TraceClass::ALL,
@@ -1537,7 +1537,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                     trace_minter.mint(0, ep(1)),
                     dom_id(10),
                     dom_id(10),
-                    2,
+                    16,
                     false,
                 ),
                 rights: TraceClass::READ_RING,
@@ -1560,7 +1560,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                         trace_minter.mint(1, ep(1)),
                         dom_id(20),
                         dom_id(10),
-                        2,
+                        16,
                         false,
                     ),
                     rights: TraceClass::READ_RING,
@@ -1583,7 +1583,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                     session: OwnedTraceSession::new_system(
                         trace_minter.mint(2, ep(1)),
                         dom_id(10),
-                        2,
+                        16,
                         false,
                     ),
                     rights: TraceClass::READ_RING,
@@ -1607,7 +1607,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                     pid(100),
                     dom_id(10),
                     dom_id(10),
-                    2,
+                    16,
                     false,
                 ),
                 rights: TraceClass::READ_RING,
@@ -1631,7 +1631,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                         pid(200),
                         dom_id(20),
                         dom_id(10),
-                        2,
+                        16,
                         false,
                     ),
                     rights: TraceClass::READ_RING,
@@ -1656,7 +1656,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                         pid(201),
                         dom_id(20),
                         dom_id(1),
-                        2,
+                        16,
                         false,
                     ),
                     rights: TraceClass::ALL,
@@ -1678,7 +1678,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
                         pid(101),
                         dom_id(10),
                         dom_id(1),
-                        2,
+                        16,
                         false,
                     ),
                     rights: TraceClass::ALL,
@@ -1878,7 +1878,7 @@ fn armed_trace_session_drop_without_reclaimer_panics_even_in_release() {
     let _leaked = OwnedTraceSession::new_system(
         minter.mint(0, ep(1)),
         dom_id(1),
-        2,
+        16,
         false,
     );
 }
@@ -2156,4 +2156,171 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
 
     src.drain_all(&mut rec);
     dst.drain_all(&mut rec);
+}
+
+#[test]
+fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
+    let mut domains = DomainTable::new();
+    let root = domains
+        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let trace_minter = TableMinter::<TraceSessionTag>::new();
+    let vfs_minter = TableMinter::<VfsMountTag>::new();
+    let mut cs_a = CSpace::new();
+    let mut cs_b = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+
+    // 1. Invalid ring_pages_per_cpu (0, 2, 8, 24, 128) rejected fail-closed & disarmed cleanly!
+    for bad_pages in [0u16, 2, 8, 24, 128] {
+        let err = cs_a
+            .install_at(
+                &domains,
+                root,
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Trace {
+                        session: OwnedTraceSession::new_system(
+                            trace_minter.mint(0, ep(1)),
+                            dom_id(1),
+                            bad_pages,
+                            true,
+                        ),
+                        rights: TraceClass::ALL,
+                    },
+                ),
+                &mut rec,
+            )
+            .unwrap_err();
+        assert_eq!(err, CapError::InvalidRights);
+    }
+    assert_eq!(rec.trace, 5);
+
+    // Valid concrete ring_pages_per_cpu: 16, 32, 64 succeed and are strictly move-only (linear).
+    for (slot_idx, pages) in [(1u32, 16u16), (2, 32), (3, 64)] {
+        cs_a.install_at(
+            &domains,
+            root,
+            CapSlot(slot_idx),
+            CSpaceSlotEntry::new(
+                root,
+                KernelCap::Trace {
+                    session: OwnedTraceSession::new_system(
+                        trace_minter.mint(slot_idx as u16, ep(slot_idx as u64)),
+                        dom_id(1),
+                        pages,
+                        true,
+                    ),
+                    rights: TraceClass::ALL,
+                },
+            ),
+            &mut rec,
+        )
+        .unwrap();
+    }
+    // Copy fails (linear), Move with attenuation (READ_RING) succeeds!
+    assert_eq!(
+        transfer_cap(
+            &mut cs_a,
+            &mut cs_b,
+            &domains,
+            root,
+            CapTransfer {
+                src_slot: CapSlot(1),
+                mode: CapTransferMode::Copy {
+                    dst_slot: CapSlot(1),
+                },
+                attenuate_rights: RightsAttenuation::Keep,
+            },
+            &mut rec,
+        ),
+        Err(CapError::LinearCapCannotCopy)
+    );
+    transfer_cap(
+        &mut cs_a,
+        &mut cs_b,
+        &domains,
+        root,
+        CapTransfer {
+            src_slot: CapSlot(1),
+            mode: CapTransferMode::Move {
+                dst_slot: CapSlot(1),
+            },
+            attenuate_rights: RightsAttenuation::Trace(TraceClass::READ_RING),
+        },
+        &mut rec,
+    )
+    .unwrap();
+    let (sess, r) = cs_b
+        .validate_trace(&domains, CapSlot(1), TraceClass::READ_RING)
+        .unwrap();
+    assert_eq!(sess.ring_pages_per_cpu(), 16);
+    assert!(sess.exclude_owner_domain());
+    assert_eq!(r, TraceClass::READ_RING);
+    assert_eq!(
+        cs_b.validate_trace(&domains, CapSlot(1), TraceClass::CONFIGURE),
+        Err(CapError::InsufficientRights)
+    );
+
+    // 2. Full 64-bit VolumeId (> 2^32) VfsMount mint, attenuated Copy, validate, and revoke.
+    let big_vol = vol_id((1u64 << 40) + 0xBEEF);
+    let other_vol = vol_id(0xBEEF); // collides if lower 32 bits truncated!
+    cs_a.install_at(
+        &domains,
+        root,
+        CapSlot(10),
+        CSpaceSlotEntry::new(
+            root,
+            KernelCap::VfsMount {
+                mount: OwnedVfsMount::new(
+                    vfs_minter.mint(4, ep(9)),
+                    big_vol,
+                    ep(42),
+                    MountRights::SnapshotAdmin,
+                ),
+            },
+        ),
+        &mut rec,
+    )
+    .unwrap();
+    assert_eq!(
+        cs_a.validate_vfs_mount(&domains, CapSlot(10), other_vol, MountRights::ReadOnly),
+        Err(CapError::TargetMismatch)
+    );
+    let m = cs_a
+        .validate_vfs_mount(&domains, CapSlot(10), big_vol, MountRights::SnapshotAdmin)
+        .unwrap();
+    assert_eq!(m.volume_id(), big_vol);
+    assert_eq!(m.volume_epoch(), ep(42));
+
+    // Attenuated Copy to ReadWrite into cs_b slot 10; escalation back to SnapshotAdmin fails.
+    transfer_cap(
+        &mut cs_a,
+        &mut cs_b,
+        &domains,
+        root,
+        CapTransfer {
+            src_slot: CapSlot(10),
+            mode: CapTransferMode::Copy {
+                dst_slot: CapSlot(10),
+            },
+            attenuate_rights: RightsAttenuation::VfsMount(MountRights::ReadWrite),
+        },
+        &mut rec,
+    )
+    .unwrap();
+    assert_eq!(rec.vfs_clones, 1);
+    assert_eq!(
+        cs_b.validate_vfs_mount(&domains, CapSlot(10), big_vol, MountRights::SnapshotAdmin),
+        Err(CapError::InsufficientRights)
+    );
+    assert!(
+        cs_b.validate_vfs_mount(&domains, CapSlot(10), big_vol, MountRights::ReadWrite)
+            .is_ok()
+    );
+
+    cs_a.drain_all(&mut rec);
+    cs_b.drain_all(&mut rec);
+    assert_eq!(rec.trace, 5 + 3);
+    assert_eq!(rec.vfs_mount, 2);
 }

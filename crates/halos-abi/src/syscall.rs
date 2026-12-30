@@ -289,7 +289,7 @@ pub mod cap_invoke {
 
     /// Fixed little-endian byte size of `TraceSessionStatus` written by
     /// [`TRACE_SESSION_CONFIGURE`] (`HTRACE-SPEC §4.2`).
-    pub const TRACE_SESSION_STATUS_WIRE_SIZE: usize = 40;
+    pub const TRACE_SESSION_STATUS_WIRE_SIZE: usize = crate::trace::TRACE_SESSION_STATUS_WIRE_SIZE;
 
     /// Pack `(events_written, missed_clamped)` into the `RAX` return word for
     /// [`TRACE_SESSION_DRAIN`].
@@ -304,6 +304,40 @@ pub mod cap_invoke {
     pub const fn unpack_trace_drain_rax(rax: u64) -> (u32, u32) {
         (rax as u32, (rax >> 32) as u32)
     }
+
+    /// Pack `(client_slot, required_rights)` into `R8` for [`VFS_VERIFY_CLIENT_MOUNT`]
+    /// (`0x25`), keeping `R9` free for the full untruncated 64-bit `VolumeId`
+    /// (`VFS-SPEC §5.1`, `QA-031 §1`).
+    #[inline]
+    pub const fn pack_vfs_verify_r8(
+        client_slot: crate::types::CapSlot,
+        required_rights: crate::cap::MountRights,
+    ) -> u64 {
+        (client_slot.0 as u64) | ((required_rights as u64) << 32)
+    }
+
+    /// Unpack and fail-closed validate `R8` for [`VFS_VERIFY_CLIENT_MOUNT`] (`0x25`)
+    /// (`VFS-SPEC §5.1`, `QA-031 §1`).
+    ///
+    /// Rejects any non-zero reserved upper bits (`r8 >> 40 != 0`) or undefined
+    /// `MountRights` discriminant. Ring 0 subsequently checks `client_slot.is_valid()`.
+    #[inline]
+    pub const fn unpack_vfs_verify_r8(
+        r8: u64,
+    ) -> Option<(crate::types::CapSlot, crate::cap::MountRights)> {
+        if (r8 >> 40) != 0 {
+            return None;
+        }
+        let raw_rights = ((r8 >> 32) & 0xFF) as u8;
+        let Some(rights) = crate::cap::MountRights::from_u8(raw_rights) else {
+            return None;
+        };
+        Some((crate::types::CapSlot(r8 as u32), rights))
+    }
+
+    pub use crate::trace::{
+        TraceNotifyBindOp, pack_trace_notify_bind, unpack_trace_notify_bind,
+    };
 }
 
 /// Receive mode flag for [`OpSelector::EndpointRecv`] (`SENTINEL-SPEC` Table 5.2a).

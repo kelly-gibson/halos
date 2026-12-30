@@ -323,7 +323,7 @@ fn construct_and_activate_core(
     );
     let install_mutations = &mutations_buf[..mut_count];
     let resolved = ResolvedGrantTable::prepare(
-        coord.runtime(),
+        coord.runtime_mut(),
         measured.modules,
         measured.core_domain_handle,
         measured.core_domain_handle,
@@ -347,13 +347,15 @@ fn construct_and_activate_core(
         core: crate::arch::core_id(),
         rehydrated_from_epoch: None,
     };
-    if let Err(err) = coord.construct_supervisor_process_deferred(
+    let construct_res = coord.construct_supervisor_process_deferred(
         &req,
         ctx.topology_frames,
         (ctx.mapper, ctx.frame_alloc),
         |spec, rec| resolved.resolve(spec, rec),
         ctx.deferred,
-    ) {
+    );
+    resolved.refund_unclaimed_trace_frames(coord.runtime_mut().domains_mut());
+    if let Err(err) = construct_res {
         let _ = coord.destroy_process_deferred(
             measured.core_pid,
             next_epoch,

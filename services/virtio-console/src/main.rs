@@ -5,7 +5,7 @@
 mod driver;
 
 use core::panic::PanicInfo;
-use driver::{SLOT_CON_REPLY, SLOT_CON_REQ, SLOT_DEVICE_IO, SLOT_IO_QUEUE, SLOT_IRQ_NOTIFY};
+use driver::{SLOT_ALT_REPLY, SLOT_ALT_REQ, SLOT_CON_REPLY, SLOT_CON_REQ, SLOT_DEVICE_IO, SLOT_IO_QUEUE, SLOT_IRQ_NOTIFY};
 use halos_abi::{IoClass, SLOT_FLAG_OPTIONAL};
 use halos_rt::TYPED_SLOT_HEAP;
 
@@ -17,6 +17,8 @@ halos_rt::halos_note_cspace_schema!([
     SLOT_DEVICE_IO.spec(IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0, SLOT_FLAG_OPTIONAL),
     SLOT_IO_QUEUE.spec(0, SLOT_FLAG_OPTIONAL),
     SLOT_IRQ_NOTIFY.default_spec(),
+    SLOT_ALT_REQ.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_ALT_REPLY.spec(0, SLOT_FLAG_OPTIONAL),
 ]);
 halos_rt::halos_entry_stackful_safe!(driver::run);
 

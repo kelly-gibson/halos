@@ -80,7 +80,7 @@ fi
 DISK_PATH="${HALOS_DISK:-}"
 if [ -z "$DISK_PATH" ] && [ "${HALOS_NO_DISK:-0}" != "1" ]; then
   EPHEMERAL_DISK="$(mktemp /tmp/halos-test-disk.XXXXXX.img)"
-  truncate -s 1M "$EPHEMERAL_DISK"
+  truncate -s 16M "$EPHEMERAL_DISK"
   DISK_PATH="$EPHEMERAL_DISK"
 fi
 
@@ -104,6 +104,14 @@ if { [ -n "${HALOS_INITRD:-}" ] || [ "${HALOS_VIRTIO_ALL:-0}" = "1" ]; } && [ "$
     -chardev "${HTRACE_CHARDEV}"
     -device "virtio-serial-pci,id=vser0,max_ports=4,vectors=8,disable-legacy=on${VIRTIO_IOMMU_FLAG}"
     -device "virtserialport,bus=vser0.0,nr=1,name=halos.htrace.v2,chardev=htrace_ch"
+  )
+  if [ -n "${HALOS_POWERCUT_SOCK:-}" ]; then
+    EXTRA_ARGS+=(
+      -chardev "socket,id=pwr_ch,path=${HALOS_POWERCUT_SOCK}"
+      -device "virtconsole,bus=vser0.0,chardev=pwr_ch"
+    )
+  fi
+  EXTRA_ARGS+=(
     -device "virtio-rng-pci,disable-legacy=on${VIRTIO_IOMMU_FLAG}"
     -netdev "user,id=n0"
     -device "virtio-net-pci,netdev=n0,disable-legacy=on${VIRTIO_IOMMU_FLAG}"

@@ -107,6 +107,7 @@ name = "halos-trace"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
 ]
 
 [[package]]

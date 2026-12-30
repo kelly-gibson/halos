@@ -38,10 +38,9 @@ dependencies = [
 
 [[package]]
 name = "halos-vfs-svc-bin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "halos-abi",
- "halos-hash",
  "halos-rt",
  "halos-vfs-svc",
 ]

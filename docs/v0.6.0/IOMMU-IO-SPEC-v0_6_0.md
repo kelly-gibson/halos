@@ -397,7 +397,7 @@ All VirtIO drivers share `crates/halos-virtio` (`#![no_std]`, `#![forbid(unsafe_
 
 ### 7.2 `services/virtio-console` (`PCI 0x1AF4:0x1043` / `0x1003`)
 - **Purpose:** High-bandwidth, zero-Ring-0-UART structured output & **primary binary `HTRACE02` streaming transport** (`HTRACE-SPEC-v0_6_0 §6`).
-- **Queues & Ports:** Initializes `receiveq0` / `transmitq0` (plus `control_rxq` / `control_txq` + `receiveq1` / `transmitq1` when `VIRTIO_CONSOLE_F_MULTIPORT` is negotiated, binding port name `"halos.htrace.v2"`).
+- **Queues & Ports:** Initializes `receiveq0` / `transmitq0` (plus `control_rxq` / `control_txq` + `receiveq1` / `transmitq1` when `VIRTIO_CONSOLE_F_MULTIPORT` is negotiated, binding port name `"halos.htrace.v2"`). Primary `CapSlot(1..=2)` connects `services/trace-svc`; optional `CapSlot(6..=7)` (`SLOT_FLAG_OPTIONAL`) serves Port-0 control/qualification clients while rejecting `ConsoleOp::WriteHtrace` on secondary slots so `"halos.htrace.v2"` remains strictly pure binary `HTRACE02` (`ARCH-QA-LOG QA-033 §2a, §3c`, with `QueryPorts` `aux` bit `29` reporting `port_state(0).added`).
 - **IPC Interface (`CONSOLE_REQ_TAG = 0x7201`, `CONSOLE_RESP_TAG = 0x7202`; `QA-029 §3`):** 20-byte LE `ConsoleReqHeader { req_id: u64, op: ConsoleOp /* QueryPorts=1, WritePort=2, WriteHtrace=3, ReadPort=4 */, port_id: u32, flags: u32 }` (+ Tier-B payload `<= 61,440 B`) and 20-byte LE `ConsoleRespHeader { req_id: u64, status: u32, port_id: u32, aux: u32 }`, transmitting non-blocking DMA chains with `CAP_IRQ` TX-completion reclamation. Never invokes `OpSelector::Trace` or kernel COM1 PIO.
 
 ### 7.3 `services/virtio-rng` (`PCI 0x1AF4:0x1044` / `0x1005`)

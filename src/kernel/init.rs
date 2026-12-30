@@ -109,7 +109,7 @@ fn launch_initial_core(
         build_core_initial_mutations(CORE_DOMAIN, CORE_ENTRY_EP, Some(launch.system_topology_mod));
     let core_mutations = &mutations_buf[..mut_count];
     let resolved_core = ResolvedGrantTable::prepare(
-        coord.runtime(),
+        coord.runtime_mut(),
         Some(launch.mods),
         launch.core_domain_handle,
         launch.core_domain_handle,
@@ -133,14 +133,14 @@ fn launch_initial_core(
         core: arch::core_id(),
         rehydrated_from_epoch: None,
     };
-    coord
-        .construct_supervisor_process(
-            &core_req,
-            Some(launch.topo_frames),
-            (mapper, phys_alloc),
-            |spec, rec| resolved_core.resolve(spec, rec),
-        )
-        .map_err(|_| "failed to construct Ring-3 sentinel-core address space")?;
+    let construct_res = coord.construct_supervisor_process(
+        &core_req,
+        Some(launch.topo_frames),
+        (mapper, phys_alloc),
+        |spec, rec| resolved_core.resolve(spec, rec),
+    );
+    resolved_core.refund_unclaimed_trace_frames(coord.runtime_mut().domains_mut());
+    construct_res.map_err(|_| "failed to construct Ring-3 sentinel-core address space")?;
     coord
         .activate_process(CORE_PID, Epoch::INITIAL, CORE_ENTRY_EP, Priority::DEFAULT)
         .map_err(|_| "failed to activate Ring-3 sentinel-core")?;

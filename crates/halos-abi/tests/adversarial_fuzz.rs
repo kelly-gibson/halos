@@ -15,8 +15,10 @@ use halos_abi::{
     BundleEntry, BundleHeader, BundleKind, BundleView, CapGrantSpec, CapSlot, CapTransfer,
     CapTransferMode, DomainId, DomainPolicy, EndpointId, EpRights, Epoch, LogicActionReply,
     LogicVmStatus, ModuleId, ProcessId, RecvMeta, ResourceBudget, RestartMode, RightsAttenuation,
-    SlotMutation, SlotOp, TopologyAction, TopologyActionBatch, VFS_FILE_BLOCK_SIZE, VfsClientCmd,
-    WireCodec, WireWriter, encode_name, write_entry, write_header,
+    SlotMutation, SlotOp, SnapshotId, TopologyAction, TopologyActionBatch, TraceCtrlCmd,
+    VFS_WRITE_TRUNCATE, VfsAdminCmd, VfsRequest, VfsRequestHeader, VolumeId, WireCodec, WireWriter,
+    decode_vfs_request, encode_name, encode_vfs_request, write_entry, write_header,
+    FileId, MountRights,
 };
 
 fn mutate_bytes(rng: &mut XorShift64, seed: &[u8], mode: usize) -> Vec<u8> {
@@ -248,24 +250,67 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
     };
 
     let vfs_seeds = [
-        VfsClientCmd::InitOrRecover,
-        VfsClientCmd::WriteFile {
-            file_id: 42,
-            data: [0x42; VFS_FILE_BLOCK_SIZE],
+        VfsRequest {
+            header: VfsRequestHeader::WriteFileRange {
+                cap_slot: CapSlot(3),
+                file_id: FileId(42),
+                offset: 0,
+                flags: VFS_WRITE_TRUNCATE,
+                data_len: 16,
+            },
+            data: b"0123456789abcdef",
         },
-        VfsClientCmd::ReadFile { file_id: 42 },
-        VfsClientCmd::CreateSnapshot { snap_id: 1 },
-        VfsClientCmd::RebindBlockDriver {
-            blk_req_slot: CapSlot(5),
-            blk_reply_slot: CapSlot(6),
+        VfsRequest {
+            header: VfsRequestHeader::ReadFileRange {
+                cap_slot: CapSlot(3),
+                file_id: FileId(42),
+                offset: 0,
+                max_len: 4096,
+            },
+            data: &[],
+        },
+        VfsRequest {
+            header: VfsRequestHeader::CreateSnapshot {
+                cap_slot: CapSlot(3),
+                snap_id: SnapshotId(1),
+            },
+            data: &[],
+        },
+        VfsRequest {
+            header: VfsRequestHeader::Checkpoint {
+                cap_slot: CapSlot(3),
+            },
+            data: &[],
         },
     ]
     .iter()
-    .map(|cmd| {
-        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+    .map(|req| {
+        let n = encode_vfs_request(req, &mut enc_buf).unwrap();
         enc_buf[..n].to_vec()
     })
     .collect::<Vec<_>>();
+
+    let vfs_admin_seed = {
+        let cmd = VfsAdminCmd::RegisterMountGrant {
+            client_pid: ProcessId::new(7).unwrap(),
+            client_domain: DomainId::new(2).unwrap(),
+            client_epoch: Epoch::INITIAL,
+            cap_slot: CapSlot(4),
+            volume_id: VolumeId::new(100).unwrap(),
+            volume_epoch: Epoch::INITIAL,
+            rights: MountRights::ReadWrite,
+        };
+        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+        enc_buf[..n].to_vec()
+    };
+
+    let trace_ctrl_seed = {
+        let cmd = TraceCtrlCmd::SetProviderMask {
+            provider_mask: 0x00FF,
+        };
+        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+        enc_buf[..n].to_vec()
+    };
 
     let bundle_seed = build_seed_bundle();
     let mut reenc = [0u8; 8192];
@@ -316,9 +361,21 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
         }
 
         let v_in = mutate_bytes(&mut rng, &vfs_seeds[i % vfs_seeds.len()], mode);
-        if let Ok(decoded) = VfsClientCmd::decode_exact(&v_in) {
-            let n = decoded.encode_to_slice(&mut reenc).unwrap();
+        if let Ok(decoded) = decode_vfs_request(&v_in) {
+            let n = encode_vfs_request(&decoded, &mut reenc).unwrap();
             assert_eq!(&reenc[..n], v_in.as_slice());
+        }
+
+        let va_in = mutate_bytes(&mut rng, &vfs_admin_seed, mode);
+        if let Ok(decoded) = VfsAdminCmd::decode_exact(&va_in) {
+            let n = decoded.encode_to_slice(&mut reenc).unwrap();
+            assert_eq!(&reenc[..n], va_in.as_slice());
+        }
+
+        let tc_in = mutate_bytes(&mut rng, &trace_ctrl_seed, mode);
+        if let Ok(decoded) = TraceCtrlCmd::decode_exact(&tc_in) {
+            let n = decoded.encode_to_slice(&mut reenc).unwrap();
+            assert_eq!(&reenc[..n], tc_in.as_slice());
         }
 
         let mut bun_in = mutate_bytes(&mut rng, &bundle_seed, mode);

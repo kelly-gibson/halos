@@ -666,7 +666,7 @@ Ring 0 validates user buffer pointers exclusively via `ValidatedUserSlice<'space
 | `0x19` | `IO_READ_DEVICE_CFG` | `DeviceIo(MMIO)` or `IoQueue` | `RDX=cfg_offset, R10=dst_ptr, R8=byte_len` | `byte_len` |
 | `0x20` | `TRACE_SESSION_CONFIGURE` | `TraceSession` (`CONFIGURE`) | `RDX=provider_mask, R10=out_status_ptr_or_0, R8=out_cap, R9=notify_bind_packed` (`HTRACE-SPEC §4.2`) | `session_provider_mask` |
 | `0x21` | `TRACE_SESSION_DRAIN` | `TraceSession` (`READ_RING`) | `RDX=dst_ptr, R10=dst_cap, R8=max_events, R9=out_missed_ptr` (`HTRACE-SPEC §4.3`) | `(missed_u32 << 32) \| count_u32` |
-| `0x25` | `VFS_VERIFY_CLIENT_MOUNT` | `EndpointRecv` (VFS `client_ep`) | `RDX=sender_pid, R10=sender_epoch, R8=client_slot, R9=packed_vol_and_rights` (`VFS-SPEC §5.1`) | `volume_epoch.0` |
+| `0x25` | `VFS_VERIFY_CLIENT_MOUNT` | `EndpointRecv` (VFS `client_ep`, `allow_vfs_mount`) | `RDX=sender_pid, R10=sender_epoch, R8=packed_slot_and_rights, R9=volume_id.0` (`VFS-SPEC §5.1`, `QA-031`) | `volume_epoch.0` |
 | `0x30` | `SYSTEM_SHUTDOWN` | `SystemShutdown` (`allow_shutdown && ARCH_FLAG_QUALIFICATION_IMAGE`; `QA-024`) | `RDX=shutdown_code` (`R10..R9 = 0`; forbidden in production daemon domains) | `!` |
 
 #### Table 5.2c — `SyscallStatus` (`#[repr(u64)]`, Returned in `RDX`)

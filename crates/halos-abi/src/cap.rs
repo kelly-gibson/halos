@@ -5,7 +5,7 @@
 
 use crate::io::PciBdf;
 use crate::memory::Protection;
-use crate::trace::{TraceClass, TraceScope, TraceScopeCeiling};
+use crate::trace::{TraceClass, TraceScope, TraceScopeCeiling, validate_trace_ring_pages};
 use crate::types::{
     CapSlot, CapacityError, DomainId, EndpointId, Epoch, MAX_CSPACE_SLOTS, ModuleId, VolumeId,
 };
@@ -1069,6 +1069,9 @@ impl WireCodec for CapGrantSpec {
                 if rights.is_empty() || TraceClass::from_bits(rights.0).is_none() {
                     return Err(WireError::InvalidFlags(u32::from(rights.0)));
                 }
+                if validate_trace_ring_pages(ring_pages_per_cpu).is_none() {
+                    return Err(WireError::InvalidFlags(u32::from(ring_pages_per_cpu)));
+                }
                 w.write_u32(5)?;
                 scope.encode(w)?;
                 rights.encode(w)?;
@@ -1138,10 +1141,14 @@ impl WireCodec for CapGrantSpec {
                 if rights.is_empty() {
                     return Err(WireError::InvalidFlags(0));
                 }
+                let ring_pages_per_cpu = r.read_u16()?;
+                if validate_trace_ring_pages(ring_pages_per_cpu).is_none() {
+                    return Err(WireError::InvalidFlags(u32::from(ring_pages_per_cpu)));
+                }
                 Ok(Self::MintTraceSession {
                     scope,
                     rights,
-                    ring_pages_per_cpu: r.read_u16()?,
+                    ring_pages_per_cpu,
                     exclude_owner_domain: decode_bool(r)?,
                 })
             }

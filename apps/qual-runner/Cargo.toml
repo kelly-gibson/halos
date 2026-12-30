@@ -14,6 +14,7 @@ fault-injection = ["halos-abi/fault-injection"]
 [dependencies]
 halos-abi = { path = "../../crates/halos-abi", default-features = false }
 halos-rt = { path = "../../crates/halos-rt", default-features = false, features = ["user-syscall"] }
+halos-vfs-svc = { path = "../../crates/halos-vfs-svc" }
 
 [profile.dev]
 panic = "abort"

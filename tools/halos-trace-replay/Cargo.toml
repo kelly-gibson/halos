@@ -2,10 +2,15 @@
 name = "halos-trace-replay"
 version = "0.6.0"
 edition = "2024"
-description = "Zero-dependency offline deterministic serial and binary HTrace trace-replay and invariant audit CLI for HALOS v0.6.0"
+description = "Zero-dependency decoupled offline binary HTRACE02 verifier, symbol resolver, and bit-for-bit TraceProbeEngine replay CLI for HALOS v0.6.0"
 
 [workspace]
 
 [dependencies]
-halos-abi = { path = "../../crates/halos-abi" }
+halos-abi = { path = "../../crates/halos-abi", features = ["manifest"] }
+halos-hash = { path = "../../crates/halos-hash" }
+halos-rune-host = { path = "../../crates/halos-rune-host" }
 halos-trace = { path = "../../crates/halos-trace" }
+
+[dev-dependencies]
+halos-rune-vm = { path = "../../crates/halos-rune-vm" }

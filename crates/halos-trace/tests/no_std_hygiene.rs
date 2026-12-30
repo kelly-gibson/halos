@@ -9,10 +9,10 @@ use core::mem::{align_of, size_of};
 use halos_abi::syscall::cap_invoke::{pack_trace_drain_rax, unpack_trace_drain_rax};
 use halos_abi::{DomainId, ProcessId};
 use halos_trace::{
-    AGG_ENTRY_WIRE_SIZE, AGG_SUMMARY_WIRE_SIZE, AggEntry, AggregationTable, MAX_AGG_KEYS,
-    PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent, ProbeProvider, QUANTIZE_BUCKETS,
-    TRACE_SESSION_STATUS_WIRE_SIZE, TraceScope, TraceSessionStatus, probe_id, quantize_bucket,
-    quantize_bucket_bounds,
+    AGG_V2_FULL_WIRE_SIZE, AGG_V2_SUMMARY_WIRE_SIZE, AggEntryV2, AggKey, AggKind,
+    AggregationTableV2, MAX_AGG_ENTRIES, PROBE_EVENT_WIRE_SIZE, PerCpuTraceRing, ProbeEvent,
+    ProbeProvider, QUANTIZE_BUCKETS, TRACE_SESSION_STATUS_WIRE_SIZE, TraceScope,
+    TraceSessionStatus, probe_id, quantize_bucket, quantize_bucket_bounds,
 };
 
 #[test]
@@ -21,10 +21,10 @@ fn layout_and_constants_match_spec() {
     assert_eq!(align_of::<ProbeEvent>(), 64);
     assert_eq!(PROBE_EVENT_WIRE_SIZE, 64);
     assert_eq!(TRACE_SESSION_STATUS_WIRE_SIZE, 40);
-    assert_eq!(MAX_AGG_KEYS, 32);
+    assert_eq!(MAX_AGG_ENTRIES, 128);
     assert_eq!(QUANTIZE_BUCKETS, 64);
-    assert_eq!(AGG_SUMMARY_WIRE_SIZE, 40);
-    assert_eq!(AGG_ENTRY_WIRE_SIZE, 552);
+    assert_eq!(AGG_V2_SUMMARY_WIRE_SIZE, 80);
+    assert_eq!(AGG_V2_FULL_WIRE_SIZE, 592);
     assert_eq!(size_of::<ProbeProvider>(), size_of::<u32>());
 }
 
@@ -60,7 +60,6 @@ fn provider_bitflags_and_probe_id_mapping() {
     assert_eq!(probe_id::provider_for(probe_id::SCHED_SWITCH), ProbeProvider::SCHED);
     assert_eq!(probe_id::provider_for(probe_id::SCHED_POLL_PARK), ProbeProvider::SCHED);
     assert_eq!(probe_id::provider_for(probe_id::CAP_SLOT_MUTATE), ProbeProvider::CAP);
-    assert_eq!(probe_id::CAP_REBIND, probe_id::CAP_SLOT_MUTATE);
     assert_eq!(probe_id::provider_for(probe_id::CAP_DENY), ProbeProvider::CAP);
     assert_eq!(probe_id::provider_for(probe_id::FAULT_RING3), ProbeProvider::FAULT);
     assert_eq!(probe_id::provider_for(probe_id::FAULT_IOMMU_DMA), ProbeProvider::FAULT);
@@ -161,19 +160,18 @@ fn no_std_ring_and_agg_smoke() {
     assert_eq!(st.overwritten_missed, 0);
     assert_eq!(out[0], e);
 
-    let mut agg = AggregationTable::new();
-    assert!(agg.record(1, 0));
-    assert!(agg.record(1, 4));
+    let mut agg = AggregationTableV2::new();
+    let key = AggKey::new(1, 0);
+    assert!(agg.record_quantize(0, key, 0));
+    assert!(agg.record_quantize(0, key, 4));
     assert_eq!(quantize_bucket(0), 0);
     assert_eq!(quantize_bucket(4), 3);
     assert_eq!(quantize_bucket_bounds(0), Some((0, 0)));
     assert_eq!(quantize_bucket_bounds(3), Some((4, 7)));
 
-    let entry = AggEntry {
-        key: 1,
-        stats: *agg.get(1).unwrap(),
-    };
-    let mut full = [0u8; AGG_ENTRY_WIRE_SIZE];
-    assert_eq!(entry.encode_full(&mut full), Some(AGG_ENTRY_WIRE_SIZE));
-    assert_eq!(AggEntry::decode_full(&full), Some(entry));
+    let entry = *agg.get(0, key).unwrap();
+    assert_eq!(entry.agg_kind, AggKind::QuantizeLog2);
+    let mut full = [0u8; AGG_V2_FULL_WIRE_SIZE];
+    assert_eq!(entry.encode_full(&mut full), Some(AGG_V2_FULL_WIRE_SIZE));
+    assert_eq!(AggEntryV2::decode_full(&full), Some(entry));
 }

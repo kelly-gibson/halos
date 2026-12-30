@@ -13,7 +13,7 @@
 //! - **Wait-Free / Lock-Free Per-CPU Seqlock Ring** (`ring`):
 //!   non-destructive, multi-consumer cursor-based `PerCpuTraceRing<SLOTS>`
 //!   with exact overwrite drop accounting and zero `unsafe`.
-//! - **DTrace-Style `AggregationTable` & `AggregationTableV2`** (`agg`):
+//! - **DTrace-Style `AggregationTableV2`** (`agg`):
 //!   fixed-capacity per-key `Count`, 64-bucket log2 `Quantize`, linear
 //!   `LQuantize`, and `Scalar` (`sum`/`min`/`max`/`avg`) aggregations with
 //!   deterministic `merge`, `reset`, and compact wire helpers.
@@ -29,11 +29,13 @@ pub mod event;
 pub mod provider;
 pub mod ring;
 pub mod scratch;
+pub mod wire;
 
-pub use halos_abi::{TraceClass, TraceScope};
+pub use halos_abi::{HtraceSymbolRecord, TraceClass, TraceScope};
 
 pub use agg::*;
 pub use event::*;
 pub use provider::*;
 pub use ring::*;
 pub use scratch::*;
+pub use wire::*;

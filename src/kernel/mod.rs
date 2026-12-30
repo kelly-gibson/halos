@@ -9,6 +9,7 @@ pub mod ipc_bridge;
 pub mod irq;
 pub mod pcb;
 pub mod scheduler;
+pub mod vfs_caps;
 
 pub use core_recovery::{
     CoreRecoveryContext, CoreRecoveryError, MeasuredCoreImage, MeasuredCoreSpec, RecoveredCore,
@@ -24,3 +25,4 @@ pub use pcb::{
 pub use scheduler::{
     DEFAULT_SMP_TIMER_QUANTUM, GlobalKernelState, KERNEL_STATE, SmpRunConfig, SmpRunStats,
 };
+pub use vfs_caps::VfsMountRegistry;

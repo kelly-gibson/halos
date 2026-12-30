@@ -6,14 +6,14 @@
 //! [`ProcessMemory<X86PublishedRoot>`] and [`SavedProcessCtx`] live inline
 //! inside [`Ring0Runtime`] (`KernelRuntime<ProcessMemory<X86PublishedRoot>, SavedProcessCtx>`).
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use halos_abi::{
     CORE_POLL_STACK_TOP_VA, CapClass, CapGrantSpec, DomainId, DomainPolicy, EndpointId, Epoch,
     FaultKind, FaultNotification, IoClass, KernelEvent, MAX_SLOT_MUTATIONS, ModuleId, MountRights,
     NonZeroEpoch, PciBdf, ProcessId, SentinelFaultEvent, SlotMutation, SlotOp, SyscallStatus,
-    TraceClass, TraceScope, VolumeId,
+    TraceClass, TraceScope, TraceScopeCeiling, VolumeId,
 };
 use halos_cap::{
     AuthorityScope, BootImageHandle, CSpaceSlotEntry, CapError, CapReclaimer, DomainHandle,
@@ -42,6 +42,7 @@ use crate::kernel::io_caps::{
     MAX_DEFERRED_IO_BATCH,
 };
 use crate::kernel::io_queue;
+use crate::kernel::vfs_caps::VfsMountRegistry;
 
 /// Kernel-wide monotonic 64-bit generation counter stamping every newly minted
 /// [`OwnedDeviceGrant`] and [`OwnedIoQueueGrant`] (`NEW-MF-1`).
@@ -191,6 +192,11 @@ impl<'a> ResetOutcomeLog<'a> {
         self.deferred_io.borrow_mut().push_credit(domain, freed);
     }
 
+    #[inline]
+    pub fn push_detached_trace(&self, slot_idx: u16) {
+        self.deferred_io.borrow_mut().push_detached_trace(slot_idx);
+    }
+
     /// Synchronous helper strictly for single-core/test [`Ring0MemReclaimer`]:
     /// flush detached `IommuDomain`s and apply credits BEFORE `reclaim_published_memory`
     /// frees DMA RAM.
@@ -249,16 +255,33 @@ impl<'a> ResetOutcomeLog<'a> {
 /// `MF-2`, `NEW-MF-1`).
 pub struct Ring0CapReclaimer<'a, 'b> {
     io_tracker: &'a mut IoResourceTracker,
+    vfs_mounts: &'a mut VfsMountRegistry,
     reset_log: &'a ResetOutcomeLog<'b>,
 }
 
 impl<'a, 'b> Ring0CapReclaimer<'a, 'b> {
     #[inline]
-    pub fn new(io_tracker: &'a mut IoResourceTracker, reset_log: &'a ResetOutcomeLog<'b>) -> Self {
+    pub fn new(
+        io_tracker: &'a mut IoResourceTracker,
+        vfs_mounts: &'a mut VfsMountRegistry,
+        reset_log: &'a ResetOutcomeLog<'b>,
+    ) -> Self {
         Self {
             io_tracker,
+            vfs_mounts,
             reset_log,
         }
+    }
+
+    /// Mint a fresh generation-tracked [`OwnedVfsMount`] in [`VfsMountRegistry`] (`QA-032 §4a`).
+    #[inline]
+    pub fn mint_vfs_mount(
+        &mut self,
+        volume_id: VolumeId,
+        volume_epoch: Epoch,
+        rights: MountRights,
+    ) -> Result<OwnedVfsMount, CapError> {
+        self.vfs_mounts.mint(volume_id, volume_epoch, rights)
     }
 }
 
@@ -308,29 +331,32 @@ impl CapReclaimer for Ring0CapReclaimer<'_, '_> {
         _exclude_owner_domain: bool,
         _rights: TraceClass,
     ) {
-        htrace::destroy_session(handle);
+        if let Some(detached) = htrace::detach_session(handle) {
+            self.reset_log.push_detached_trace(detached);
+        }
     }
 
     fn reclaim_vfs_mount(
         &mut self,
-        _handle: VfsMountHandle,
+        handle: VfsMountHandle,
         _volume_id: VolumeId,
         _volume_epoch: Epoch,
         _rights: MountRights,
     ) {
-        // Persistent VfsMountRegistry lands in v0.6-M6.
+        self.vfs_mounts.release(handle);
     }
 
     fn reclaim_shutdown(&mut self) {}
 
     fn clone_vfs_mount(
         &mut self,
-        _handle: VfsMountHandle,
-        _volume_id: VolumeId,
-        _volume_epoch: Epoch,
-        _new_rights: MountRights,
+        handle: VfsMountHandle,
+        volume_id: VolumeId,
+        volume_epoch: Epoch,
+        new_rights: MountRights,
     ) -> Result<OwnedVfsMount, CapError> {
-        Err(CapError::InvalidGrantSpec)
+        self.vfs_mounts
+            .clone_grant(handle, volume_id, volume_epoch, new_rights)
     }
 }
 
@@ -486,10 +512,12 @@ impl MemReclaimer<ProcessMemory<X86PublishedRoot>> for DeferredMemReclaimer<'_, 
 /// Pre-resolved Ring-0 kernel handles for one batch of up to `MAX_SLOT_MUTATIONS`
 /// `CapGrantSpec` entries (avoids overlapping borrows against `Ring0Runtime`
 /// while keeping grant resolution 100% centralized and auditable).
-#[derive(Copy, Clone, Debug)]
+#[derive(Debug)]
 pub struct ResolvedGrantTable {
     grant_domain: DomainHandle,
+    target_domain_handle: DomainHandle,
     target_domain_id: DomainId,
+    unclaimed_trace_frames: Cell<u32>,
     endpoints: [Option<(EndpointId, EndpointHandle)>; MAX_SLOT_MUTATIONS],
     ep_len: usize,
     images: [Option<(ModuleId, BootImageHandle)>; MAX_SLOT_MUTATIONS],
@@ -501,10 +529,15 @@ pub struct ResolvedGrantTable {
 }
 
 impl ResolvedGrantTable {
-    /// Pre-resolve all endpoint, boot-image, domain, and trace-target handles
-    /// referenced by `mutations` from immutable views of `runtime` and `modules`.
+    /// Pre-resolve all endpoint, boot-image, domain, VFS-mount, and trace-session
+    /// handles referenced by `mutations`, enforcing `DomainPolicy` ceilings and
+    /// pre-charging `FrameState::TraceRing` memory frames against `target_domain`
+    /// (`QA-032 §1c, §4b`).
+    ///
+    /// Callers MUST invoke [`Self::refund_unclaimed_trace_frames`] after the
+    /// accompanying `apply_slot_mutations` call returns (`Ok` or `Err`).
     pub fn prepare(
-        runtime: &Ring0Runtime,
+        runtime: &mut Ring0Runtime,
         modules: Option<&BootModuleRegistry>,
         grant_domain: DomainHandle,
         target_domain: DomainHandle,
@@ -512,9 +545,13 @@ impl ResolvedGrantTable {
         mutations: &[SlotMutation],
     ) -> Result<Self, CapError> {
         let target_domain_id = runtime.domains().domain_id_of(target_domain)?;
+        let target_policy = runtime.domains().policy_of(target_domain)?;
+        let mut total_trace_frames = 0u32;
         let mut out = Self {
             grant_domain,
+            target_domain_handle: target_domain,
             target_domain_id,
+            unclaimed_trace_frames: Cell::new(0),
             endpoints: [None; MAX_SLOT_MUTATIONS],
             ep_len: 0,
             images: [None; MAX_SLOT_MUTATIONS],
@@ -620,7 +657,12 @@ impl ResolvedGrantTable {
                         return Err(CapError::InvalidGrantSpec);
                     }
                 }
-                CapGrantSpec::MintTraceSession { scope, rights, .. } => {
+                CapGrantSpec::MintTraceSession {
+                    scope,
+                    rights,
+                    ring_pages_per_cpu,
+                    ..
+                } => {
                     if let Some(cr) = caller_rights
                         && !CapClass::OBSERVE.is_subset_of(cr)
                     {
@@ -629,7 +671,13 @@ impl ResolvedGrantTable {
                     if rights.is_empty() {
                         return Err(CapError::InvalidRights);
                     }
-                    if let TraceScope::Process(target_pid) = scope {
+                    let (_, session_frames) =
+                        htrace::compute_session_frame_count(ring_pages_per_cpu)
+                            .ok_or(CapError::InvalidGrantSpec)?;
+                    if !rights.is_subset_of(target_policy.allowed_trace_classes) {
+                        return Err(CapError::DomainCeilingExceeded);
+                    }
+                    let proc_dom_opt = if let TraceScope::Process(target_pid) = scope {
                         let proc_dom = runtime
                             .processes()
                             .get(target_pid)
@@ -641,7 +689,22 @@ impl ResolvedGrantTable {
                                 Some((target_pid, proc_dom));
                             out.trace_proc_len += 1;
                         }
+                        Some(proc_dom)
+                    } else {
+                        None
+                    };
+                    match target_policy.max_trace_scope {
+                        TraceScopeCeiling::None => return Err(CapError::DomainCeilingExceeded),
+                        TraceScopeCeiling::OwnDomain => match (scope, proc_dom_opt) {
+                            (TraceScope::Domain(dom), _) if dom == target_domain_id => {}
+                            (TraceScope::Process(_), Some(pd)) if pd == target_domain_id => {}
+                            _ => return Err(CapError::DomainCeilingExceeded),
+                        },
+                        TraceScopeCeiling::System => {}
                     }
+                    total_trace_frames = total_trace_frames
+                        .checked_add(session_frames)
+                        .ok_or(CapError::MemoryBudgetExceeded)?;
                 }
                 CapGrantSpec::MintSupervisor {
                     target_domain: sup_dom,
@@ -674,18 +737,50 @@ impl ResolvedGrantTable {
                     }
                 }
                 CapGrantSpec::MintVfsMount { .. } => {
-                    return Err(CapError::InvalidGrantSpec);
+                    if let Some(cr) = caller_rights
+                        && !CapClass::SANDBOX.is_subset_of(cr)
+                    {
+                        return Err(CapError::InsufficientRights);
+                    }
+                    if !target_policy.allow_vfs_mount {
+                        return Err(CapError::DomainCeilingExceeded);
+                    }
                 }
             }
         }
+
+        if total_trace_frames > 0 {
+            runtime
+                .domains_mut()
+                .charge_frames(target_domain, total_trace_frames)?;
+            out.unclaimed_trace_frames.set(total_trace_frames);
+        }
+
         Ok(out)
     }
 
+    /// Take and zero any pre-charged `FrameState::TraceRing` frames not yet claimed by
+    /// a successfully minted `TraceSession` (`QA-032 §1c`).
+    #[inline]
+    pub fn take_unclaimed_trace_frames(&self) -> u32 {
+        self.unclaimed_trace_frames.replace(0)
+    }
+
+    /// Credit any pre-charged `FrameState::TraceRing` frames not claimed by a live
+    /// `TraceSession` back to `target_domain` (`QA-032 §1c`).
+    #[inline]
+    pub fn refund_unclaimed_trace_frames(&self, domains: &mut DomainTable) {
+        let rem = self.take_unclaimed_trace_frames();
+        if rem > 0 {
+            domains.credit_frames(self.target_domain_handle, rem);
+        }
+    }
+
     /// Resolve a single [`CapGrantSpec`] into an armed [`CSpaceSlotEntry`].
-    pub fn resolve<R: CapReclaimer>(
+    pub fn resolve(
         &self,
         spec: &CapGrantSpec,
-        _reclaimer: &mut R,
+        reclaimer: &mut Ring0CapReclaimer<'_, '_>,
     ) -> Result<CSpaceSlotEntry, CapError> {
         let cap = match *spec {
             CapGrantSpec::DelegateFromCaller { .. } => return Err(CapError::InvalidGrantSpec),
@@ -771,40 +866,58 @@ impl ResolvedGrantTable {
                 if rights.is_empty() {
                     return Err(CapError::InvalidRights);
                 }
-                let handle = htrace::create_session(scope)?;
+                let proc_dom_opt = if let TraceScope::Process(target_pid) = scope {
+                    let Some((_, proc_dom)) = self.trace_proc_domains[..self.trace_proc_len]
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .find(|&(p, _)| p == target_pid)
+                    else {
+                        return Err(CapError::InvalidGrantSpec);
+                    };
+                    Some(proc_dom)
+                } else {
+                    None
+                };
+                let frame_alloc = crate::arch::paging::phys_frame_allocator()
+                    .ok_or(CapError::MemoryBudgetExceeded)?;
+                let (handle, norm_pages, allocated_frames) = htrace::create_session(
+                    scope,
+                    self.target_domain_id,
+                    self.target_domain_handle,
+                    ring_pages_per_cpu,
+                    exclude_owner_domain,
+                    frame_alloc,
+                )?;
+                let prev_unclaimed = self.unclaimed_trace_frames.get();
+                assert!(
+                    prev_unclaimed >= allocated_frames,
+                    "ResolvedGrantTable unclaimed_trace_frames underflow ({prev_unclaimed} < {allocated_frames})"
+                );
+                self.unclaimed_trace_frames
+                    .set(prev_unclaimed - allocated_frames);
                 let session = match scope {
                     TraceScope::System => OwnedTraceSession::new_system(
                         handle,
                         self.target_domain_id,
-                        ring_pages_per_cpu,
+                        norm_pages,
                         exclude_owner_domain,
                     ),
                     TraceScope::Domain(dom) => OwnedTraceSession::new_domain(
                         handle,
                         dom,
                         self.target_domain_id,
-                        ring_pages_per_cpu,
+                        norm_pages,
                         exclude_owner_domain,
                     ),
-                    TraceScope::Process(target_pid) => {
-                        let Some((_, proc_dom)) = self.trace_proc_domains[..self.trace_proc_len]
-                            .iter()
-                            .flatten()
-                            .copied()
-                            .find(|&(p, _)| p == target_pid)
-                        else {
-                            htrace::destroy_session(handle);
-                            return Err(CapError::InvalidGrantSpec);
-                        };
-                        OwnedTraceSession::new_process(
-                            handle,
-                            target_pid,
-                            proc_dom,
-                            self.target_domain_id,
-                            ring_pages_per_cpu,
-                            exclude_owner_domain,
-                        )
-                    }
+                    TraceScope::Process(target_pid) => OwnedTraceSession::new_process(
+                        handle,
+                        target_pid,
+                        proc_dom_opt.expect("validated above"),
+                        self.target_domain_id,
+                        norm_pages,
+                        exclude_owner_domain,
+                    ),
                 };
                 KernelCap::Trace { session, rights }
             }
@@ -828,7 +941,14 @@ impl ResolvedGrantTable {
             CapGrantSpec::MintShutdown => KernelCap::SystemShutdown {
                 grant: OwnedShutdownGrant::new(),
             },
-            CapGrantSpec::MintVfsMount { .. } => return Err(CapError::InvalidGrantSpec),
+            CapGrantSpec::MintVfsMount {
+                volume_id,
+                volume_epoch,
+                rights,
+            } => {
+                let mount = reclaimer.mint_vfs_mount(volume_id, volume_epoch, rights)?;
+                KernelCap::VfsMount { mount }
+            }
         };
         Ok(CSpaceSlotEntry::new(self.grant_domain, cap))
     }
@@ -875,6 +995,7 @@ struct ConstructOptions<'a> {
 pub struct KernelCoordinator {
     runtime: Ring0Runtime,
     io_tracker: IoResourceTracker,
+    vfs_mounts: VfsMountRegistry,
 }
 
 #[allow(clippy::new_without_default)]
@@ -886,6 +1007,7 @@ impl KernelCoordinator {
         Self {
             runtime: KernelRuntime::new(),
             io_tracker: IoResourceTracker::new(),
+            vfs_mounts: VfsMountRegistry::new(),
         }
     }
 
@@ -897,6 +1019,7 @@ impl KernelCoordinator {
         Self {
             runtime: KernelRuntime::new_per_cpu(),
             io_tracker: IoResourceTracker::new(),
+            vfs_mounts: VfsMountRegistry::new(),
         }
     }
 
@@ -918,10 +1041,28 @@ impl KernelCoordinator {
         &self.io_tracker
     }
 
-    /// Simultaneously borrow `&mut Ring0Runtime` and `&mut IoResourceTracker`.
+    /// Borrow the persistent Ring-0 [`VfsMountRegistry`] (`QA-032 §4a`).
     #[inline]
-    pub(crate) fn split_mut(&mut self) -> (&mut Ring0Runtime, &mut IoResourceTracker) {
-        (&mut self.runtime, &mut self.io_tracker)
+    pub const fn vfs_mounts(&self) -> &VfsMountRegistry {
+        &self.vfs_mounts
+    }
+
+    /// Mutably borrow the persistent Ring-0 [`VfsMountRegistry`] (`QA-032 §4a`).
+    #[inline]
+    pub fn vfs_mounts_mut(&mut self) -> &mut VfsMountRegistry {
+        &mut self.vfs_mounts
+    }
+
+    /// Simultaneously borrow `&mut Ring0Runtime`, `&mut IoResourceTracker`, and `&mut VfsMountRegistry`.
+    #[inline]
+    pub(crate) fn split_mut(
+        &mut self,
+    ) -> (
+        &mut Ring0Runtime,
+        &mut IoResourceTracker,
+        &mut VfsMountRegistry,
+    ) {
+        (&mut self.runtime, &mut self.io_tracker, &mut self.vfs_mounts)
     }
 
     /// Borrow the live Ring-0 [`DomainTable`].
@@ -1015,7 +1156,7 @@ impl KernelCoordinator {
             // `ProcessMemory` (even if the `IoQueue` cap was `Move`d to a mailbox outside `root`!).
             self.pre_halt_domain_subtree_io(root, frame_alloc, &reset_log);
             let r = {
-                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
                 let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
                 let mut reclaimers = KernelReclaimers {
                     cap: &mut cap,
@@ -1104,7 +1245,7 @@ impl KernelCoordinator {
         let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new(deferred_io);
         let res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             self.runtime
                 .close_endpoint_with(id, &mut cap, Some(frame_alloc))
         };
@@ -1194,7 +1335,7 @@ impl KernelCoordinator {
             let reset_log = ResetOutcomeLog::new(&mut deferred_io);
             self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
             let r = {
-                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
                 let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
                 let mut reclaimers = KernelReclaimers {
                     cap: &mut cap,
@@ -1233,7 +1374,7 @@ impl KernelCoordinator {
         let reset_log = ResetOutcomeLog::new(&mut deferred.io);
         self.pre_halt_process_io(report.pid, report.epoch, frame_alloc, &reset_log);
         let res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
@@ -1262,7 +1403,7 @@ impl KernelCoordinator {
         let reset_log = ResetOutcomeLog::new(&mut deferred.io);
         self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
         let res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
@@ -1289,7 +1430,7 @@ impl KernelCoordinator {
         let reset_log = ResetOutcomeLog::new(&mut deferred.io);
         self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
         let res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             let mut mem = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
@@ -1335,7 +1476,7 @@ impl KernelCoordinator {
         let (mapper, frame_alloc) = hw;
         let reset_log = ResetOutcomeLog::new(deferred_io);
         let res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             self.runtime
                 .create_process_shell_with_role(spec, role, resolve_grant, &mut cap)
         };
@@ -1526,7 +1667,7 @@ impl KernelCoordinator {
         let cspace_layout = req.manifest.validated_cspace_layout();
         let reset_log = ResetOutcomeLog::new(&mut deferred.io);
         let commit_res = {
-            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+            let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
             let mut mem_rec = DeferredMemReclaimer::new(&mut deferred.mem, frame_alloc, &reset_log);
             let mut reclaimers = KernelReclaimers {
                 cap: &mut cap,
@@ -1835,7 +1976,7 @@ impl KernelCoordinator {
             let reset_log = ResetOutcomeLog::new(&mut deferred_io);
             self.pre_halt_process_io(pid, epoch, frame_alloc, &reset_log);
             let r = {
-                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &reset_log);
+                let mut cap = Ring0CapReclaimer::new(&mut self.io_tracker, &mut self.vfs_mounts, &reset_log);
                 let mut mem = Ring0MemReclaimer::new(mapper, frame_alloc, &reset_log);
                 let mut reclaimers = KernelReclaimers {
                     cap: &mut cap,

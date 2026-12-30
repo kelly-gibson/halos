@@ -104,12 +104,11 @@ pub enum TraceScope {
 }
 ```
 
-Ring 0 maintains `TraceSessionTable` (`MAX_TRACE_SESSIONS = 16` slots), indexed by `GenHandle<TraceSessionTag> { slot: u16, epoch: NonZeroEpoch }`:
+Ring 0 maintains `TraceSessionTable` (`MAX_TRACE_SESSIONS = 16` slots), indexed by `GenHandle<TraceSessionTag> { slot: u16, epoch: NonZeroEpoch }`, where each active session is **uniquely and linearly owned** (move-only, zero `Copy`/`Clone` duplication; `QA-004`, `QA-031`) by a single `KernelCap::Trace(OwnedTraceSession)`:
 
 ```rust
 pub struct TraceSession {
     pub epoch: NonZeroEpoch,
-    pub ref_count: AtomicU32, // Number of live `KernelCap::Trace` slots referencing this session
     pub scope: TraceScope,
     pub owner_domain: NonZeroDomainId,
     pub exclude_owner_domain: bool,
@@ -146,12 +145,12 @@ pub struct TraceSession {
 1. **Configurable Budget-Charged Rings (`>= 64 KiB/core`):**
    - `ring_order_pages_per_cpu` defaults to `4` (`16 × 4 KiB = 64 KiB/core = 1,024 slots/core`, `16×` larger than v0.5.0's 64-slot ring) and accepts `4, 5, 6` (`64 KiB, 128 KiB, 256 KiB` per online CPU).
    - All `online_cpus * (1 << ring_order)` physical frames are charged to `owner_domain`'s `max_memory_frames` budget at `CapGrantSpec::MintTraceSession` (`SyscallStatus::OutOfMemory` / `CapacityExceeded` rollback if budget exceeded).
-2. **100% Exact Session-Local `overwritten_missed`:**
-   - `SessionCpuRing` uses the Miri-verified odd/even seqlock protocol (`slot.seq = (s << 1) | 1` -> `Release` -> 8 `AtomicU64` stores -> `slot.seq = (s + 1) << 1`).
+2. **100% Exact Session-Local `overwritten_missed` (`ARCH-QA-LOG QA-032`):**
+   - `SessionCpuRing` maps `64 × 64` B `ProbeEvent`s directly per 4 KiB `FrameState::TraceRing` page (`16 | 32 | 64` pages/CPU -> exact `1,024 | 2,048 | 4,096` slots/CPU with zero extra uncharged metadata frames) under a `SeqCst`-guarded `(write_start_seq, write_done_seq)` double-checked seqlock (`write_start_seq.store(s + 1, SeqCst); fence(SeqCst);` -> 8 `AtomicU64` stores -> `write_done_seq.store(s + 1, Release)`).
    - Because `session.rings` receives **only** events authorized by `session.scope`, `overwritten_missed` during `TRACE_SESSION_DRAIN` measures **exclusively** that scope's own event overflow and is reported **accurately and unmasked** for `TraceScope::System`, `TraceScope::Domain`, and `TraceScope::Process` alike.
-3. **O(1) RAII `Drop` Reclamation:**
-   - `KernelCap::Trace(OwnedTraceSession)` increments `ref_count` on `CapTransfer` clone and decrements on `Drop`.
-   - When `ref_count` reaches `0`:
+3. **O(1) Linear RAII `CapReclaimer` Reclamation (`QA-004`, `QA-031`):**
+   - `KernelCap::Trace(OwnedTraceSession)` is strictly linear (`is_linear() == true`; `CapTransferMode::Copy` fails closed with `CapError::LinearCapCannotCopy`), guaranteeing a unique 1:1 consumer slot per `TraceSession`.
+   - When the owning `KernelCap::Trace` is revoked or its process tears down (`CapReclaimer::reclaim_trace_session`):
      1. Clear bit in `ACTIVE_SESSION_MASK` and recompute `GLOBAL_ACTIVE_PROVIDERS`.
      2. Execute a cross-CPU IRQ-quiescent barrier (waiting for any active `without_interrupts` `emit_slow` section on remote cores to exit).
      3. Detach `notify_target`, return all `online_cpus * (1 << ring_order)` `OwnedPhysFrame`s (`FrameState::TraceRing = 7`, `HALOS-MEMORY-SPEC-v0_6_0.md §4.2`) to `FrameAllocator::free_frame(..., FrameState::TraceRing)`, credit `owner_domain`'s `max_memory_frames` quota, and advance the slot's `NonZeroEpoch`.
@@ -169,14 +168,14 @@ pub struct TraceSession {
 
 ### 4.2 `cap_invoke::TRACE_SESSION_CONFIGURE = 0x20` (`RSI = 0x20`)
 - **Required Cap (`RDI`):** `KernelCap::Trace` with `TraceClass::CONFIGURE` (**permitted for ANY `TraceScope` — modifies ONLY this `TraceSession`'s `provider_mask`!**).
-- **Args:** `rdx = provider_mask` (or `u64::MAX` = `TRACE_CONFIGURE_QUERY`), `r10 = out_status_ptr_or_0`, `r8 = out_cap` (`>= 40` when `r10 != 0`), `r9 = pack_notify_bind(notify_ep_slot_or_max, signal_bit, watermark)` (`0` to leave notification binding unchanged).
+- **Args:** `rdx = provider_mask` (or `u64::MAX` = `TRACE_CONFIGURE_QUERY`), `r10 = out_status_ptr_or_0`, `r8 = out_cap` (`>= 40` when `r10 != 0`), `r9 = pack_trace_notify_bind(op)` (`0` = `TraceNotifyBindOp::Keep` leaving binding unchanged; when bit `63 == 1`: bits `0..16 = slot_or_u16_max` in `1..64` or `u16::MAX` to unbind, bits `16..24 = signal_bit < 64`, bits `24..32 = 0`, bits `32..63 = watermark` in `1..=4096` and `<= ring_slots_per_cpu`; non-zero reserved bits or `bit 63 == 0 && r9 != 0` rejected fail-closed with `InvalidArgument`; `ARCH-QA-LOG QA-031`).
 - **40-Byte `TraceSessionStatus` Wire Record:** `session_provider_mask: u32 (0x00)`, `online_cpus: u32 (0x04)`, `session_epoch: u64 (0x08)`, `ring_slots_per_cpu: u64 (0x10)`, `total_emitted_session: u64 (0x18)`, `total_missed_session: u64 (0x20)`. Written via `ValidatedUserSlice` **before** committing mask mutation.
 - **Return:** `RAX = active_provider_mask as u64`, `RDX = SyscallStatus::Ok`.
 
 ### 4.3 `cap_invoke::TRACE_SESSION_DRAIN = 0x21` (`RSI = 0x21`)
 - **Required Cap (`RDI`):** `KernelCap::Trace` with `TraceClass::READ_RING`.
 - **Args:** `rdx = dst_ptr`, `r10 = dst_cap` (`>= 64`), `r8 = max_events` (`0` = `dst_cap / 64`), `r9 = out_missed_ptr` (`0` or valid `u64` user pointer).
-- **Semantics:** Drains round-robin across `0..online_cpus` from `session.rings` into `ValidatedUserSliceMut`, writing exact session-local `missed_delta: u64` to `out_missed_ptr` and advancing `session.cursors` **atomically only after all user copies succeed**.
+- **Semantics:** Drains round-robin across `0..online_cpus` (up to `MAX_DRAIN_EVENTS_PER_CALL = 1024` events = `64 KiB` per call so user buffers fit inside `MAX_VALIDATED_SLICE_PAGES = 20`; `QA-032`) from `session.rings` into `ValidatedUserSliceMut`, writing exact session-local `missed_delta: u64` to `out_missed_ptr` and advancing `session.cursors` **atomically only after all user copies succeed**.
 - **Return:** `RAX = ((missed_clamped_u32 as u64) << 32) | (events_written_u32 as u64)`, `RDX = SyscallStatus::Ok`.
 
 ---
@@ -223,15 +222,15 @@ In `UnitKind::TraceProbe` (`4`), `Unit::parse` **statically rejects (`UnitError:
 | `0x76` | `EmitProbeLQuantize` | `aux = steps (1..=62), arg16 = agg_id, arg32 = step_u32` | Pops `(k0, k1, sample, base)`; stages `ProbeSampleEmission::LQuantize { agg_id, key: AggKey { k0, k1 }, value: sample, base, step: step_u32, steps }`. |
 | `0x77` | `EmitProbeScalar` | `aux = 0, arg16 = agg_id` | Pops `(k0, k1, sample)`; stages `count, sum, min, max` scalar summary emission (`AggKind::ScalarStats = 2`, `QA-019`) without histogram buckets. |
 
-#### Example: Paired `SYSCALL_ENTRY` / `SYSCALL_EXIT` Latency Clause (`policy/trace_syscall_latency.rn`)
+#### Example: Paired `SYSCALL_ENTRY` / `SYSCALL_EXIT` Latency Clause (`policy/trace_syscall_latency.rn`, `QA-033 §2b`)
 ```rust
 #[trace_probe]
 pub fn on_probe(ev: ProbeEvent) -> ProbeOutcome {
     let scratch_key = (ev.pid << 16) | ev.cpu_id;
     if ev.probe_id == 0x0100 {
-        // syscall:entry -> record RDTSC in session-local scratch map 0
+        // syscall:entry -> record RDTSC in scratch map 0 & emit raw event for lossless offline replay
         scratch_set(0, scratch_key, ev.timestamp_tsc);
-        return ProbeOutcome::FilterOut;
+        return ProbeOutcome::RecordRawEvent;
     }
     if ev.probe_id == 0x0101 {
         // syscall:exit -> atomically take entry RDTSC (`take_flag = 1`) & quantize by (pid, selector)
@@ -240,6 +239,7 @@ pub fn on_probe(ev: ProbeEvent) -> ProbeOutcome {
             let delta = ev.timestamp_tsc - start_tsc;
             agg_quantize(0, ev.pid, ev.arg0, delta);
             agg_lquantize(1, ev.pid, ev.arg0, delta, 0, 500, 50);
+            return ProbeOutcome::RecordRawEvent;
         }
     }
     return ProbeOutcome::FilterOut;
@@ -271,17 +271,20 @@ pub fn on_probe(ev: ProbeEvent) -> ProbeOutcome {
 
 ### 6.1 Autonomous Daemon Architecture (Zero Test-RPC Puppetry)
 
-`services/trace-svc` boots concurrently alongside all production services via `SystemBootManifest` with:
-- `CapSlot(1)`: `KernelCap::Trace(OwnedTraceSession)` (`exclude_owner_domain = true`, `notify_ep_slot = 2`),
-- `CapSlot(2)`: `ring_wake_ep` (`Endpoint` receiving kernel watermark notifications),
-- `CapSlot(3)`: `stream_sink_ep` (`Endpoint` `Send` bound to `services/virtio-console` port `"halos.htrace.v2"` or downstream telemetry sink),
-- `CapSlot(4)`: `ctrl_ep` (`Endpoint` `Recv` accepting authenticated `TraceCtrlCmd::{HotSwapUnit, FlushNow, SetProviderMask}` verified via `RecvMeta.sender_domain`),
-- `CapSlot(5)`: initial signed `HRNEUNIT` v2 `UnitKind::TraceProbe` `IMAGE_READ` capability.
+`services/trace-svc` boots concurrently alongside all production services via `SystemBootManifest` (`ARCH-QA-LOG QA-033 §2a–§2b`) with:
+- `CapSlot(1)`: `KernelCap::Trace(OwnedTraceSession)` (`SLOT_FLAG_OPTIONAL`, `ring_pages_per_cpu = 16`, `exclude_owner_domain = true`, `notify_ep_slot = 2`),
+- `CapSlot(2)`: `ring_wake_ep` (self-owned `EndpointRecv` receiving kernel watermark notifications),
+- `CapSlot(3)`: `stream_sink_ep` (`EndpointSend`, `bulk_quota = 16`, bound to `services/virtio-console` primary `req_ep` for port `"halos.htrace.v2"`),
+- `CapSlot(4)`: `ctrl_ep` (`EndpointRecv`, `entry_endpoint`, accepting `CORE_DOMAIN`-authenticated `TraceCtrlCmd::{HotSwapUnit, FlushNow, SetProviderMask, RegisterSymbol}` on `TRACE_CTRL_TAG = 0x7A10`),
+- `CapSlot(5)`: initial signed `HRNEUNIT` v2 `UnitKind::TraceProbe` `IMAGE_READ` capability (`"trace_syscall_latency.unit"`),
+- `CapSlot(6)`: `stream_reply_ep` (`EndpointRecv` from `services/virtio-console` primary `reply_ep` for lossless per-frame backpressure),
+- `CapSlot(7)`: `ctrl_reply_ep` (`EndpointSend` to `CORE_DOMAIN` for `TRACE_CTRL_REPLY_TAG = 0x7A11`),
+- `CapSlot(8)` / `CapSlot(9)`: optional hot-swap `UnitKind::TraceProbe` `IMAGE_READ` capabilities (`SLOT_FLAG_OPTIONAL`).
 
 At startup, `trace-svc` loads and BLAKE3-verifies its `TraceProbe` unit via `halos_rune_host::TraceProbeEngine`, calls `TRACE_SESSION_CONFIGURE (0x20)`, emits `Htrace02FrameKind::SessionStart`, and enters a permanent `OpSelector::EndpointWait (0x006)` (`wait_ep_mask = (1 << 2) | (1 << 4), timeout_ns = flush_interval_ns`) loop:
 1. Drains batches of 64-byte `ProbeEvent`s via `TRACE_SESSION_DRAIN (0x21)`.
-2. Evaluates each event against the active `TraceProbe` unit in `TraceProbeEngine` (`halos-rune-vm`).
-3. Periodically (every `flush_interval_ns` or when staged raw events / aggregation dirty thresholds fill) encodes binary `HTRACE02` frames and sends them over `stream_sink_ep` (`RecvMeta`-authenticated at `services/virtio-console`) via Tier-B copy-only IPC. **Zero calls to `OpSelector::Trace` and zero Ring-0 UART output occur.**
+2. Evaluates each event against the active `TraceProbe` unit in `TraceProbeEngine` (`halos-rune-host`). If `eval_probe` traps (`Err(VmError)`), `StepEffects` rolls back completely, `vm_trap_drops` increments, and the triggering raw `ProbeEvent` is recorded into `ProbeEventBatch (0x02)` so offline replay reproduces both `0` leaked mutations and exact `vm_trap_drops`.
+3. Periodically (every `flush_interval_ns`, on `FlushNow`, or before `HotSwapUnit`) flushes all staged `ProbeEventBatch (0x02)` frames strictly *before* emitting per-unit-epoch `AggSnapshotBatch (0x03)` / `DropAudit (0x04)` (resetting `AggregationTableV2` and `[ScratchMap<256>; 4]` cleanly across `UnitHotSwap (0x06)`), capping each `HTRACE02` frame at `payload_len <= 61,376` (`64 + payload_len <= MAX_CONSOLE_WRITE_BYTES = 61,440`) over `stream_sink_ep` + `stream_reply_ep`. **Zero calls to `OpSelector::Trace` and zero Ring-0 `[R3-TRACE]` UART output occur.**
 
 ### 6.2 Canonical `HTRACE02` Binary Stream Format (`crates/halos-trace::wire`)
 
@@ -296,12 +299,12 @@ Every `HTRACE02` frame begins with a **64-byte cache-line-aligned header** (`Htr
 | `0x0C` | 4 | `payload_len: u32` | `0..=61_440` (fits inside one 64 KiB Tier-B IPC transfer) |
 | `0x10` | 8 | `session_epoch: u64` | `NonZeroEpoch` of the originating `TraceSession` |
 | `0x18` | 8 | `frame_seq: u64` | Strictly monotonic `0, 1, 2, ...` sequence number |
-| `0x20` | 32 | `frame_blake3: [u8; 32]` | `halos_hash::hash_domain("HALOS-HTRACE02-FRAME", header[0..0x20] \|\| payload)` |
+| `0x20` | 32 | `frame_blake3: [u8; 32]` | `Hasher::new_derive_key("HALOS-HTRACE02-FRAME")` over `header[0..0x20] \|\| payload` (`ct_eq_32`; `QA-031`) |
 
-#### Frame Payload Kinds (`Htrace02FrameKind`)
-- **`0x01` (`SessionStart`):** `scope_subject: u64`, `provider_mask: u32`, `online_cpus: u32`, `ring_slots_per_cpu: u64`, `active_unit_blake3: [u8; 32]` (`56` B).
+#### Frame Payload Kinds (`Htrace02FrameKind`, `ARCH-QA-LOG QA-031`)
+- **`0x01` (`SessionStart`):** `scope_subject: u64` (`0` iff `System`), `provider_mask: u32`, `online_cpus: u16` (`1..=64`), `scope_kind: u8` (`0 = System`, `1 = Process`, `2 = Domain`), `reserved: u8` (`== 0`), `ring_slots_per_cpu: u64` (`1024 | 2048 | 4096`), `active_unit_blake3: [u8; 32]` (`56` B exact).
 - **`0x02` (`ProbeEventBatch`):** `N × 64`-byte `ProbeEvent` records (`payload_len % 64 == 0`).
-- **`0x03` (`AggSnapshotBatch`):** `window_start_tsc: u64`, `window_end_tsc: u64`, `dropped_keys: u64`, `scratch_drops: u64` (`32` B) + `M` encoded `AggEntryV2` records (`80` B summary or `592` B full).
+- **`0x03` (`AggSnapshotBatch`):** `window_start_tsc: u64`, `window_end_tsc: u64` (`>= window_start_tsc`), `dropped_keys: u64`, `scratch_drops: u64` (`32` B) + `M` (`0..=128`) self-describing `AggEntryV2` records (`Count = 1` and `ScalarStats = 2` encoded as `80` B summary records; `QuantizeLog2 = 3` and `LquantizeLinear = 4` encoded as `592` B full histogram records, dispatched unambiguously via `agg_kind` at byte `+0x02` with `header.flags == 0`).
 - **`0x04` (`DropAudit`):** `ring_overwritten_missed: u64`, `agg_dropped_keys: u64`, `vm_trap_drops: u64` (`24` B).
 - **`0x05` (`TopologySymbolBatch`):** `K × SymbolRecord` (`pid: u64, epoch: u64, domain: u64, name_len: u8, name_utf8: [u8; 39], image_blake3: [u8; 32]` = `96` B each), exported from `SystemBootManifest` / `Sentinel-Core` lifecycle updates.
 - **`0x06` (`UnitHotSwap`):** `old_unit_blake3: [u8; 32]`, `new_unit_blake3: [u8; 32]`, `swap_tsc: u64` (`72` B).
@@ -313,11 +316,11 @@ Every `HTRACE02` frame begins with a **64-byte cache-line-aligned header** (`Htr
 `tools/halos-trace-replay` is completely decoupled from test-harness constants and UART text logs:
 
 1. **Deleted Legacy Couplings:** Hardcoded `CORE_PID = 1`, `TRACE_SVC_PID = 12`, `[R3-TRACE]` / `[INIT]` line parsers, and magic event IDs `0x8100..=0x8105` / `0x6010` are **removed**.
-2. **Inputs:** Accepts `--stream <htrace02.bin>` (captured from `virtio-console` chardev socket/file) plus optional `--manifest <system-topology.manifest>` and `--unit <probe.hrneunit>`.
+2. **Inputs (`ARCH-QA-LOG QA-033 §3b`):** Accepts `--stream <htrace02.bin|->` (captured from `virtio-console` `"halos.htrace.v2"` chardev) plus optional `--manifest <system.topology|bundle.img>` (auto-extracting `"system.topology"` from `HALOS_BUNDLE` v2 images), repeatable `--unit <probe.unit>` (matched by 32-byte `unit_blake3` across `SessionStart` and `UnitHotSwap`), `--expect-profile <production|qual>`, repeatable `--expect-usdt <u32-hex>`, and `--format <text|json>`.
 3. **Deterministic Verification & Symbol Resolution:**
    - Validates every `Htrace02FrameHeader`'s `frame_blake3`, gap-free monotonic `frame_seq`, and `AggEntryV2` bucket invariants.
    - Resolves `(pid, epoch, domain)` dynamically through `TopologySymbolBatch` (`0x05`) and `--manifest` symbol tables.
-   - When `--unit` and `ProbeEventBatch` frames are present, re-executes the exact `#![forbid(unsafe_code)]` `halos-rune-vm` `TraceProbe` engine on the host and asserts **bit-for-bit equality** between offline-recomputed `AggregationTableV2` histograms and live-streamed `AggSnapshotBatch` frames!
+   - When `--unit` and `ProbeEventBatch` frames are present, re-executes the exact `#![forbid(unsafe_code)]` `halos_rune_host::TraceProbeEngine` on the host across unit epochs and asserts **bit-for-bit equality** between offline-recomputed `AggregationTableV2` histograms (+ `vm_trap_drops`) and live-streamed `AggSnapshotBatch` / `DropAudit` frames!
 
 ---
 

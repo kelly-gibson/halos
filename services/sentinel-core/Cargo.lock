@@ -41,6 +41,7 @@ name = "halos-sentinel-core-svc"
 version = "0.6.0"
 dependencies = [
  "halos-abi",
+ "halos-hash",
  "halos-rt",
  "halos-sentinel-core",
 ]

@@ -380,6 +380,22 @@ legacy_symbols = [
     r"\bCORE_M5_ALL_GATES_PASSED\b",
     r"\bCORE_M7_ALL_GATES_PASSED\b",
     r"\bwatch_completion_traces_for\b",
+    # M6 retired COM1 [R3-TRACE], legacy 64 B toy VFS, v1 AggEntry/AggregationTable, & passive 0x7A01 trace-svc (`QA-033 §3a`):
+    r"\[R3-TRACE\]",
+    r"\bVfsClientCmd\b",
+    r"\bVfsReply\b",
+    r"\bVFS_FILE_BLOCK_SIZE\b",
+    r"\bDomainVolume\b",
+    r"\bRebindBlockDriver\b",
+    r"\bTORN_TAIL_GARBAGE\b",
+    r"\bAggEntry\b",
+    r"\bAggregationTable\b",
+    r"\bHTRACE01\b",
+    r"\bCAP_REBIND\b",
+    r"0x7A01",
+    r"\bHTRACE_RINGS\b",
+    r"\bCONSUMER_CURSORS\b",
+    r"\bis_trace_meta_op\b",
 ]
 legacy_pat = re.compile("|".join(legacy_symbols))
 for f in iter_rs(all_rust_roots):
@@ -422,6 +438,7 @@ for svc_dir in (
     "services/sentinel-core/src",
     "services/sentinel-logic/src",
     "services/trace-svc/src",
+    "services/vfs-svc/src",
     "services/virtio-blk/src",
     "services/virtio-console/src",
     "services/virtio-rng/src",
@@ -486,6 +503,10 @@ required_kernel_live = [
     ("DetachedIommuDomain", re.compile(r"\bDetachedIommuDomain\b")),
     ("SlptTree", re.compile(r"\bSlptTree\b")),
     ("attach_device_domain", re.compile(r"\battach_device_domain\b")),
+    ("VfsMountRegistry", re.compile(r"\bVfsMountRegistry\b")),
+    ("TRACE_SESSION_CONFIGURE", re.compile(r"\bTRACE_SESSION_CONFIGURE\b")),
+    ("TRACE_SESSION_DRAIN", re.compile(r"\bTRACE_SESSION_DRAIN\b")),
+    ("VFS_VERIFY_CLIENT_MOUNT", re.compile(r"\bVFS_VERIFY_CLIENT_MOUNT\b")),
 ]
 for label, pat in required_kernel_live:
     if not pat.search(nontest_src_code):
@@ -540,6 +561,10 @@ required_m3_live = [
     ("TraceProbeEngine", re.compile(r"\bTraceProbeEngine\b")),
     ("SignedBundleTrailerV2", re.compile(r"\bSignedBundleTrailerV2\b")),
     ("CoreController", re.compile(r"\bCoreController\b")),
+    ("VfsService", re.compile(r"\bVfsService\b")),
+    ("MountGrantTable", re.compile(r"\bMountGrantTable\b")),
+    ("VfsEngine", re.compile(r"\bVfsEngine\b")),
+    ("Htrace02FrameHeader", re.compile(r"\bHtrace02FrameHeader\b")),
 ]
 for label, pat in required_m3_live:
     if not pat.search(ring3_and_crates_code):

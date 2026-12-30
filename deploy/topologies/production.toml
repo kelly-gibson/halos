@@ -121,7 +121,7 @@ parent = 1
 allowed_cap_classes = ["ENDPOINT_SEND", "ENDPOINT_RECV", "IMAGE_READ"]
 allowed_io_classes = []
 allow_io_queue = false
-allowed_trace_classes = ["READ_RING"]
+allowed_trace_classes = ["READ_RING", "CONFIGURE"]
 max_trace_scope = "OwnDomain"
 allow_vfs_mount = false
 allow_shutdown = false
@@ -190,12 +190,12 @@ bulk_quota = 4
 [[endpoints]]
 id = 100
 owner_domain = 13
-peer_domain = 1
-bulk_quota = 16
+peer_domain = 12
+bulk_quota = 32
 
 [[endpoints]]
 id = 101
-owner_domain = 1
+owner_domain = 12
 peer_domain = 13
 bulk_quota = 4
 
@@ -251,6 +251,11 @@ peer_domain = 12
 bulk_quota = 8
 
 [[endpoints]]
+id = 82
+owner_domain = 12
+bulk_quota = 4
+
+[[endpoints]]
 id = 70
 owner_domain = 11
 peer_domain = 1
@@ -261,6 +266,18 @@ id = 71
 owner_domain = 1
 peer_domain = 11
 bulk_quota = 8
+
+[[endpoints]]
+id = 77
+owner_domain = 11
+peer_domain = 3
+bulk_quota = 32
+
+[[endpoints]]
+id = 78
+owner_domain = 3
+peer_domain = 11
+bulk_quota = 32
 
 [[endpoints]]
 id = 30
@@ -453,27 +470,30 @@ slots = [
     { slot = 5, kind = "EndpointRecv", endpoint = 122 },
 ]
 
-# Wave 1: Capability-scoped HTrace aggregation & probe service
+# Wave 2: Autonomous binary HTRACE02 observability & probe daemon (depends on virtio-console)
 [[services]]
 name = "trace-svc"
 elf = "trace-svc.elf"
 domain = 12
 entry_endpoint = 80
-boot_wave = 1
+boot_wave = 2
 priority = 24
 arena_bytes = 524288
 stack_bytes = 65536
 max_regions = 16
 poll_quota_tsc = 0
 slots = [
-    { slot = 1, kind = "EndpointRecv", endpoint = 80 },
-    { slot = 2, kind = "EndpointSend", endpoint = 81 },
-    { slot = 3, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 2, exclude_owner_domain = true },
-    { slot = 4, kind = "ImageRead", module = "trace_syscall_latency.unit" },
-    { slot = 5, kind = "ImageRead", module = "trace_ipc_audit.unit" },
+    { slot = 1, kind = "TraceSession", scope = "System", rights = ["READ_RING", "CONFIGURE"], ring_pages_per_cpu = 16, exclude_owner_domain = true },
+    { slot = 2, kind = "EndpointRecv", endpoint = 82 },
+    { slot = 3, kind = "EndpointSend", endpoint = 100 },
+    { slot = 4, kind = "EndpointRecv", endpoint = 80 },
+    { slot = 5, kind = "ImageRead", module = "trace_syscall_latency.unit" },
+    { slot = 6, kind = "EndpointRecv", endpoint = 101 },
+    { slot = 7, kind = "EndpointSend", endpoint = 81 },
+    { slot = 8, kind = "ImageRead", module = "trace_ipc_audit.unit" },
 ]
 
-# Wave 2: Persistent journaled VFS daemon (depends on virtio-blk)
+# Wave 2: Persistent 4 KiB CoW Merkle VFS daemon (depends on virtio-blk)
 [[services]]
 name = "vfs-svc"
 elf = "vfs-svc.elf"
@@ -482,14 +502,16 @@ entry_endpoint = 70
 boot_wave = 2
 priority = 24
 arena_bytes = 524288
-stack_bytes = 65536
+stack_bytes = 131072
 max_regions = 16
 poll_quota_tsc = 0
 slots = [
     { slot = 1, kind = "EndpointRecv", endpoint = 70 },
-    { slot = 2, kind = "EndpointSend", endpoint = 71 },
+    { slot = 2, kind = "EndpointRecv", endpoint = 77 },
     { slot = 3, kind = "EndpointSend", endpoint = 72 },
     { slot = 4, kind = "EndpointRecv", endpoint = 73 },
+    { slot = 5, kind = "EndpointSend", endpoint = 71 },
+    { slot = 6, kind = "EndpointSend", endpoint = 78 },
 ]
 
 # Wave 2: Native stackless worker (OTP GroupId(1) one_for_one)

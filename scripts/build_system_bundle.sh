@@ -151,6 +151,7 @@ echo "=== AOT-compiling HRNEUNIT v2 bytecode units (profile=${PROFILE}) ==="
 "$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_ipc_audit.rn"       --out "$WORK_DIR/trace_ipc_audit.unit"
 if [ "$PROFILE" = "qual" ]; then
   "$RUNEC_BIN" --in "$REPO_ROOT/policy/policy_v2.rn" --out "$WORK_DIR/policy_v2.unit"
+  "$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_trap_rollback.rn" --out "$WORK_DIR/trace_trap_rollback.unit"
 fi
 
 # Deterministic, reproducible Rust compiler flags remapping workspace & target paths.
@@ -194,7 +195,7 @@ build_user_bin "$REPO_ROOT/services/virtio-blk/Cargo.toml"     "virtio-blk"     
 build_user_bin "$REPO_ROOT/services/virtio-console/Cargo.toml" "virtio-console" "no"
 build_user_bin "$REPO_ROOT/services/virtio-rng/Cargo.toml"     "virtio-rng"     "no"
 build_user_bin "$REPO_ROOT/services/virtio-net/Cargo.toml"     "virtio-net"     "no"
-build_user_bin "$REPO_ROOT/services/vfs-svc/Cargo.toml"        "vfs-svc"        "yes"
+build_user_bin "$REPO_ROOT/services/vfs-svc/Cargo.toml"        "vfs-svc"        "no"
 build_user_bin "$REPO_ROOT/services/trace-svc/Cargo.toml"      "trace-svc"      "no"
 build_user_bin "$REPO_ROOT/apps/echo-stackless/Cargo.toml"     "echo-stackless" "yes"
 build_user_bin "$REPO_ROOT/apps/rune-stackless/Cargo.toml"     "rune-stackless" "no"
@@ -236,7 +237,10 @@ MKINITRD_ARGS+=(
   --unit "trace_ipc_audit.unit=${WORK_DIR}/trace_ipc_audit.unit"
 )
 if [ "$PROFILE" = "qual" ]; then
-  MKINITRD_ARGS+=(--unit "policy_v2.unit=${WORK_DIR}/policy_v2.unit")
+  MKINITRD_ARGS+=(
+    --unit "policy_v2.unit=${WORK_DIR}/policy_v2.unit"
+    --unit "trace_trap_rollback.unit=${WORK_DIR}/trace_trap_rollback.unit"
+  )
 fi
 MKINITRD_ARGS+=(
   --manifest-from "sentinel-core.elf" "sentinel-core.manifest"

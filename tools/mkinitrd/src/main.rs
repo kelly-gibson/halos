@@ -630,8 +630,29 @@ mod tests {
             ],
         );
 
-        // 4b–4d. virtio-console.elf, virtio-rng.elf, virtio-net.elf (M5 dual-transport + CAP_IRQ)
-        for v_elf in ["virtio-console.elf", "virtio-rng.elf", "virtio-net.elf"] {
+        // 4b. virtio-console.elf (M6 dual-client: primary trace-svc + optional qual-runner)
+        add_elf(
+            "virtio-console.elf",
+            stackful_abi(RuntimeSubstrate::HalosNative),
+            &[
+                CSpaceSlotSpec::SELF_HEAP,
+                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(
+                    3,
+                    ExpectedCapKind::DeviceIo,
+                    IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
+                    SLOT_FLAG_OPTIONAL,
+                ),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
+            ],
+        );
+
+        // 4c–4d. virtio-rng.elf, virtio-net.elf (M5 dual-transport + CAP_IRQ)
+        for v_elf in ["virtio-rng.elf", "virtio-net.elf"] {
             add_elf(
                 v_elf,
                 stackful_abi(RuntimeSubstrate::HalosNative),
@@ -651,39 +672,47 @@ mod tests {
             );
         }
 
-        // 5. trace-svc.elf
+        // 5. trace-svc.elf (QA-033 §2a autonomous binary HTRACE02 daemon)
         add_elf(
             "trace-svc.elf",
             stackful_abi(RuntimeSubstrate::HalosNative),
             &[
                 CSpaceSlotSpec::SELF_HEAP,
-                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
                 CSpaceSlotSpec::new(
-                    3,
+                    1,
                     ExpectedCapKind::TraceSession,
                     TraceClass::READ_RING.0 | TraceClass::CONFIGURE.0,
                     SLOT_FLAG_OPTIONAL,
                 ),
-                CSpaceSlotSpec::new(4, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
-                CSpaceSlotSpec::new(5, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::ImageRead, 0, 0),
+                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(8, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(9, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
 
-        // 6. vfs-svc.elf
+        // 6. vfs-svc.elf (QA-033 §1a production 4 KiB CoW Merkle VFS daemon)
         add_elf(
             "vfs-svc.elf",
             stackful_abi(RuntimeSubstrate::HalosNative),
             &[
                 CSpaceSlotSpec::SELF_HEAP,
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointRecv, 0, 0),
                 CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSend, 0, 0),
                 CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointRecv, 0, 0),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointSend, 0, 0),
+                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(8, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
 
-        // 7. echo-stackless.elf
+        // 7. echo-stackless.elf (QA-033 §1a, §2a: READ_RING | CONFIGURE + optional alt VFS client)
         add_elf(
             "echo-stackless.elf",
             stackless_abi(RuntimeSubstrate::HalosNative),
@@ -694,9 +723,11 @@ mod tests {
                 CSpaceSlotSpec::new(
                     3,
                     ExpectedCapKind::TraceSession,
-                    TraceClass::READ_RING.0,
+                    TraceClass::READ_RING.0 | TraceClass::CONFIGURE.0,
                     SLOT_FLAG_OPTIONAL,
                 ),
+                CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
+                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
 
@@ -740,8 +771,18 @@ mod tests {
                     CSpaceSlotSpec::new(8, ExpectedCapKind::EndpointRecv, 0, 0),
                     CSpaceSlotSpec::new(9, ExpectedCapKind::EndpointSend, 0, 0),
                     CSpaceSlotSpec::new(10, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(11, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(12, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(
+                        11,
+                        ExpectedCapKind::VfsMount,
+                        halos_abi::MountRights::SnapshotAdmin as u8,
+                        0,
+                    ),
+                    CSpaceSlotSpec::new(
+                        12,
+                        ExpectedCapKind::VfsMount,
+                        halos_abi::MountRights::ReadOnly as u8,
+                        SLOT_FLAG_OPTIONAL,
+                    ),
                     CSpaceSlotSpec::new(13, ExpectedCapKind::EndpointSend, 0, 0),
                     CSpaceSlotSpec::new(14, ExpectedCapKind::EndpointSend, 0, 0),
                     CSpaceSlotSpec::new(15, ExpectedCapKind::EndpointRecv, 0, 0),
@@ -796,6 +837,7 @@ mod tests {
         add_unit("trace_ipc_audit.unit", UnitKind::TraceProbe);
         if include_qual {
             add_unit("policy_v2.unit", UnitKind::Policy);
+            add_unit("trace_trap_rollback.unit", UnitKind::TraceProbe);
         }
 
         (prepared, parsed)
@@ -969,7 +1011,7 @@ mod tests {
                     .is_some()
             );
         }
-        assert_eq!(manifest.edge_count, 3);
+        assert_eq!(manifest.edge_count, 2);
 
         entries.push(PreparedEntry {
             name: SYSTEM_TOPOLOGY_ENTRY_NAME.to_owned(),
@@ -1037,8 +1079,8 @@ mod tests {
         let (qual_entries, qual_parsed) = build_canonical_os_fixtures(true);
         let qual_toml = include_str!("../../../deploy/topologies/qual.toml");
         let bad_shutdown = qual_toml.replacen(
-            "name = \"qual-runner\"\nparent = 1\nallowed_cap_classes = [\"ENDPOINT_SEND\", \"ENDPOINT_RECV\"]\nallowed_io_classes = []\nallow_io_queue = false\nallowed_trace_classes = []\nmax_trace_scope = \"None\"\nallow_vfs_mount = false\nallow_shutdown = true",
-            "name = \"qual-runner\"\nparent = 1\nallowed_cap_classes = [\"ENDPOINT_SEND\", \"ENDPOINT_RECV\"]\nallowed_io_classes = []\nallow_io_queue = false\nallowed_trace_classes = []\nmax_trace_scope = \"None\"\nallow_vfs_mount = false\nallow_shutdown = false",
+            "name = \"qual-runner\"\nparent = 1\nallowed_cap_classes = [\"ENDPOINT_SEND\", \"ENDPOINT_RECV\"]\nallowed_io_classes = []\nallow_io_queue = false\nallowed_trace_classes = []\nmax_trace_scope = \"None\"\nallow_vfs_mount = true\nallow_shutdown = true",
+            "name = \"qual-runner\"\nparent = 1\nallowed_cap_classes = [\"ENDPOINT_SEND\", \"ENDPOINT_RECV\"]\nallowed_io_classes = []\nallow_io_queue = false\nallowed_trace_classes = []\nmax_trace_scope = \"None\"\nallow_vfs_mount = true\nallow_shutdown = false",
             1,
         );
         let err = compile_topology_toml(&bad_shutdown, &qual_entries, &qual_parsed).unwrap_err();

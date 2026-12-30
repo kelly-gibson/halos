@@ -15,14 +15,18 @@ use halos_abi::{
     DomainId, EndpointId, Epoch, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN,
     IO_QUEUE_CHAIN_WIRE_MAX_SIZE, IO_QUEUE_CQE_WIRE_SIZE, IO_QUEUE_SETUP_INFO_WIRE_SIZE,
     IO_QUEUE_SETUP_REQ_WIRE_SIZE, IoQueueChainWire, IoQueueCqe, IoQueueSetupInfo, IoQueueSetupReq,
-    MAX_DMA_PAGES_PER_GRANT, MAX_IO_QUEUE_CQE_BATCH, MAX_IO_QUEUE_SUBMIT_CHAINS, OpSelector,
-    PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, PciBdf, ProcessId, RECV_META_WIRE_SIZE, RecvMeta,
-    RecvMode, SyscallStatus, TraceRecord, WireCodec, WireReader, WireWriter,
+    MAX_DMA_PAGES_PER_GRANT, MAX_IO_QUEUE_CQE_BATCH, MAX_IO_QUEUE_SUBMIT_CHAINS, MountRights,
+    OpSelector, PCI_BAR_MAP_INFO_WIRE_SIZE, PciBarMapInfo, PciBdf, ProcessId, RECV_META_WIRE_SIZE,
+    RecvMeta, RecvMode, SyscallStatus, TRACE_SESSION_STATUS_WIRE_SIZE, TraceNotifyBindOp,
+    TraceRecord, TraceSessionStatus, VolumeId, WireCodec, WireReader, WireWriter,
+    pack_trace_notify_bind,
 };
 
 use crate::io_mem::{DmaRegion, MmioRegion};
 use crate::reactor::{EndpointPoller, RecvOutcome};
-use crate::typed_slot::{DeviceIoRole, IoQueueRole, SystemShutdownRole, TypedSlot};
+use crate::typed_slot::{
+    DeviceIoRole, IoQueueRole, SystemShutdownRole, TraceSessionRole, TypedSlot,
+};
 
 /// Execute a raw HALOS `SYSCALL` instruction with up to 6 arguments (`SENTINEL §5.1`).
 ///
@@ -641,6 +645,106 @@ pub fn syscall_trace_drain(
         missed_ptr,
     )?;
     Ok(cap_invoke::unpack_trace_drain_rax(rax))
+}
+
+/// Configure or query a capability-owned HTrace session (`cap_invoke::TRACE_SESSION_CONFIGURE = 0x20`)
+/// with optional watermark wakeup binding (`R9 = pack_trace_notify_bind(...)`), decoding
+/// the canonical 40-byte LE [`TraceSessionStatus`] (`HTRACE-SPEC §4.2`, `QA-031 §3b`).
+///
+/// Pass `cap_invoke::TRACE_CONFIGURE_QUERY` in `provider_mask_or_query` to query
+/// without modifying the active provider mask.
+#[inline]
+pub fn syscall_trace_session_configure(
+    trace_slot: TypedSlot<TraceSessionRole>,
+    provider_mask_or_query: u64,
+    notify_bind: TraceNotifyBindOp,
+) -> Result<TraceSessionStatus, SyscallStatus> {
+    let r9 = pack_trace_notify_bind(notify_bind).ok_or(SyscallStatus::InvalidArgument)?;
+    let mut out_buf = [0u8; TRACE_SESSION_STATUS_WIRE_SIZE];
+    let active_mask = syscall_cap_invoke5(
+        trace_slot.slot(),
+        cap_invoke::TRACE_SESSION_CONFIGURE,
+        provider_mask_or_query,
+        out_buf.as_mut_ptr().expose_provenance() as u64,
+        out_buf.len() as u64,
+        r9,
+    )?;
+    let _ = core::hint::black_box(&out_buf);
+    let status =
+        TraceSessionStatus::decode_exact(&out_buf).map_err(|_| SyscallStatus::IntegrityError)?;
+    if active_mask != u64::from(status.session_provider_mask) {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok(status)
+}
+
+/// Drain scope-confined 64-byte `ProbeEvent` records from a `TraceSession` into `dst`
+/// (`cap_invoke::TRACE_SESSION_DRAIN = 0x21`; `HTRACE-SPEC §4.3`), returning
+/// `Ok((events_written, full_64bit_missed_delta))`.
+///
+/// Fails closed with `SyscallStatus::InvalidArgument` if `dst.len() < 64`.
+#[inline]
+pub fn syscall_trace_session_drain(
+    trace_slot: TypedSlot<TraceSessionRole>,
+    dst: &mut [u8],
+    max_events: usize,
+) -> Result<(usize, u64), SyscallStatus> {
+    const PROBE_EVENT_BYTES: usize = 64;
+    if dst.len() < PROBE_EVENT_BYTES {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let mut missed_delta = 0u64;
+    let rax = syscall_cap_invoke5(
+        trace_slot.slot(),
+        cap_invoke::TRACE_SESSION_DRAIN,
+        dst.as_mut_ptr().expose_provenance() as u64,
+        dst.len() as u64,
+        max_events as u64,
+        core::ptr::from_mut(&mut missed_delta).expose_provenance() as u64,
+    )?;
+    let _ = core::hint::black_box(&missed_delta);
+    let _ = core::hint::black_box(&*dst);
+    let (events_written, _missed_clamped) = cap_invoke::unpack_trace_drain_rax(rax);
+    let written_usize = events_written as usize;
+    if written_usize
+        .checked_mul(PROBE_EVENT_BYTES)
+        .is_none_or(|b| b > dst.len())
+    {
+        return Err(SyscallStatus::IntegrityError);
+    }
+    Ok((written_usize, missed_delta))
+}
+
+/// Verify in Ring 0 that `(sender_pid, sender_epoch, client_mount_slot)` currently
+/// holds an unrevoked `KernelCap::VfsMount` matching full 64-bit `volume_id` and
+/// `>= required_rights`, returning the mount's authoritative `volume_epoch`
+/// (`cap_invoke::VFS_VERIFY_CLIENT_MOUNT = 0x25`, `VFS-SPEC §5.1`, `QA-031 §1`).
+///
+/// Register layout (`QA-031 §1`):
+/// `RDI = client_ep_slot, RSI = 0x25, RDX = sender_pid, R10 = sender_epoch,
+///  R8 = pack_vfs_verify_r8(client_mount_slot, required_rights), R9 = volume_id`.
+#[inline]
+pub fn syscall_vfs_verify_client_mount(
+    client_ep_slot: CapSlot,
+    sender_pid: ProcessId,
+    sender_epoch: Epoch,
+    client_mount_slot: CapSlot,
+    volume_id: VolumeId,
+    required_rights: MountRights,
+) -> Result<Epoch, SyscallStatus> {
+    if !client_ep_slot.is_valid() || !client_mount_slot.is_valid() {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let r8 = cap_invoke::pack_vfs_verify_r8(client_mount_slot, required_rights);
+    let raw_vol_epoch = syscall_cap_invoke5(
+        client_ep_slot,
+        cap_invoke::VFS_VERIFY_CLIENT_MOUNT,
+        sender_pid.get(),
+        sender_epoch.get(),
+        r8,
+        volume_id.get(),
+    )?;
+    Epoch::new(raw_vol_epoch).ok_or(SyscallStatus::IntegrityError)
 }
 
 /// Emit a structured ambient USDT trace record (`OpSelector::Trace`, Table 5.2a).

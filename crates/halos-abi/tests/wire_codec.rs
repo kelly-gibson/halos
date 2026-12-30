@@ -371,6 +371,12 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
         CapGrantSpec::MintTraceSession {
             scope: TraceScope::System,
             rights: TraceClass::NONE,
+            ring_pages_per_cpu: 16,
+            exclude_owner_domain: false,
+        },
+        CapGrantSpec::MintTraceSession {
+            scope: TraceScope::System,
+            rights: TraceClass::ALL,
             ring_pages_per_cpu: 4,
             exclude_owner_domain: false,
         },
@@ -1245,4 +1251,450 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         NetReqHeader::decode_exact(&bad_net),
         Err(WireError::InvalidDiscriminant(42))
     ));
+}
+
+#[test]
+fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
+    use halos_abi::{
+        FileId, HTRACE_SYMBOL_RECORD_WIRE_SIZE, HtraceSymbolRecord, MAX_VFS_VOLUMES, SnapshotId,
+        StorageError, TRACE_CTRL_REPLY_WIRE_SIZE, TRACE_RING_DEFAULT_PAGES_PER_CPU,
+        TRACE_RING_MAX_PAGES_PER_CPU, TRACE_RING_MIN_PAGES_PER_CPU,
+        TRACE_SESSION_STATUS_WIRE_SIZE, TraceCtrlCmd, TraceCtrlReply, TraceNotifyBindOp,
+        TraceSessionStatus, VFS_MAX_INLINE_DATA, VFS_WRITE_TRUNCATE, VfsAdminCmd, VfsAdminReply,
+        VfsBootMode, VfsFileStat, VfsProofStep, VfsRequest, VfsRequestHeader, VfsResponse,
+        VfsResponseHeader, VfsScrubReport, cap_invoke, decode_vfs_request, decode_vfs_response,
+        encode_vfs_request, encode_vfs_response, pack_trace_notify_bind, unpack_trace_notify_bind,
+        validate_trace_ring_pages,
+    };
+
+    assert_eq!(MAX_VFS_VOLUMES, 28);
+    assert_eq!(VFS_MAX_INLINE_DATA, 61_440);
+    assert_eq!(TRACE_RING_MIN_PAGES_PER_CPU, 16);
+    assert_eq!(TRACE_RING_MAX_PAGES_PER_CPU, 64);
+    assert_eq!(TRACE_RING_DEFAULT_PAGES_PER_CPU, 16);
+    assert_eq!(cap_invoke::TRACE_CONFIGURE_QUERY, u64::MAX);
+
+    // 1. validate_trace_ring_pages (`QA-031 §4b`)
+    assert_eq!(validate_trace_ring_pages(0), Some(16));
+    assert_eq!(validate_trace_ring_pages(16), Some(16));
+    assert_eq!(validate_trace_ring_pages(32), Some(32));
+    assert_eq!(validate_trace_ring_pages(64), Some(64));
+    for bad in [1u16, 2, 4, 8, 15, 17, 24, 48, 65, 128, u16::MAX] {
+        assert_eq!(validate_trace_ring_pages(bad), None);
+    }
+
+    // 2. VFS_VERIFY_CLIENT_MOUNT (0x25) R8 packer (`QA-031 §1`)
+    for rights in [
+        MountRights::ReadOnly,
+        MountRights::ReadWrite,
+        MountRights::SnapshotAdmin,
+    ] {
+        let r8 = cap_invoke::pack_vfs_verify_r8(CapSlot(7), rights);
+        assert_eq!(cap_invoke::unpack_vfs_verify_r8(r8), Some((CapSlot(7), rights)));
+    }
+    // Reject non-zero reserved bits (> bit 39) and invalid MountRights discriminant.
+    assert_eq!(cap_invoke::unpack_vfs_verify_r8(1u64 << 40), None);
+    assert_eq!(cap_invoke::unpack_vfs_verify_r8(3u64 << 32), None);
+
+    // 3. TRACE_SESSION_CONFIGURE (0x20) R9 TraceNotifyBindOp packer (`QA-031 §3b`)
+    assert_eq!(pack_trace_notify_bind(TraceNotifyBindOp::Keep), Some(0));
+    assert_eq!(unpack_trace_notify_bind(0), Some(TraceNotifyBindOp::Keep));
+    assert_eq!(unpack_trace_notify_bind(1), None); // bit 63 == 0 with non-zero payload!
+
+    let unbind_raw = pack_trace_notify_bind(TraceNotifyBindOp::Unbind).unwrap();
+    assert_eq!(unpack_trace_notify_bind(unbind_raw), Some(TraceNotifyBindOp::Unbind));
+    assert_eq!(unpack_trace_notify_bind(unbind_raw | (1u64 << 16)), None); // non-zero signal_bit
+    assert_eq!(unpack_trace_notify_bind(unbind_raw | (1u64 << 32)), None); // non-zero watermark
+
+    let bind_op = TraceNotifyBindOp::Bind {
+        ep_slot: CapSlot(2),
+        signal_bit: 5,
+        watermark: 256,
+    };
+    let bind_raw = pack_trace_notify_bind(bind_op).unwrap();
+    assert_eq!(unpack_trace_notify_bind(bind_raw), Some(bind_op));
+    // Reject slot 0 (HEAP), slot >= 64, signal_bit >= 64, watermark 0 or > 4096, reserved bits.
+    assert_eq!(
+        pack_trace_notify_bind(TraceNotifyBindOp::Bind {
+            ep_slot: CapSlot(0),
+            signal_bit: 0,
+            watermark: 1,
+        }),
+        None
+    );
+    assert_eq!(
+        pack_trace_notify_bind(TraceNotifyBindOp::Bind {
+            ep_slot: CapSlot(64),
+            signal_bit: 0,
+            watermark: 1,
+        }),
+        None
+    );
+    assert_eq!(
+        pack_trace_notify_bind(TraceNotifyBindOp::Bind {
+            ep_slot: CapSlot(2),
+            signal_bit: 64,
+            watermark: 1,
+        }),
+        None
+    );
+    assert_eq!(
+        pack_trace_notify_bind(TraceNotifyBindOp::Bind {
+            ep_slot: CapSlot(2),
+            signal_bit: 0,
+            watermark: 0,
+        }),
+        None
+    );
+    assert_eq!(
+        pack_trace_notify_bind(TraceNotifyBindOp::Bind {
+            ep_slot: CapSlot(2),
+            signal_bit: 0,
+            watermark: 4097,
+        }),
+        None
+    );
+    assert_eq!(unpack_trace_notify_bind(bind_raw | (1u64 << 24)), None); // reserved byte non-zero
+
+    // 4. TraceSessionStatus (40 B), HtraceSymbolRecord (96 B), TraceCtrlCmd & TraceCtrlReply (48 B)
+    let mut buf = [0u8; 1024];
+    let st = TraceSessionStatus {
+        session_provider_mask: 0x00FF,
+        online_cpus: 4,
+        session_epoch: 0x0001_0000_0005,
+        ring_slots_per_cpu: 1024,
+        total_emitted_session: 99_999,
+        total_missed_session: 7,
+    };
+    assert_eq!(st.encode_to_slice(&mut buf).unwrap(), TRACE_SESSION_STATUS_WIRE_SIZE);
+    assert_round_trip_and_truncation(&st, &mut buf);
+    let mut bad_st = [0u8; TRACE_SESSION_STATUS_WIRE_SIZE];
+    st.encode_bytes(&mut bad_st).unwrap();
+    bad_st[0..4].copy_from_slice(&0x0100u32.to_le_bytes());
+    assert!(TraceSessionStatus::decode_bytes(&bad_st).is_none());
+    assert!(TraceSessionStatus::decode_exact(&bad_st).is_err());
+
+    let sym = HtraceSymbolRecord::new(
+        ProcessId::new(12).unwrap(),
+        Epoch::new(3).unwrap(),
+        DomainId::new(4).unwrap(),
+        "vfs-svc",
+        [0xAB; 32],
+    )
+    .unwrap();
+    assert_eq!(sym.name_str(), Some("vfs-svc"));
+    assert_eq!(sym.encode_to_slice(&mut buf).unwrap(), HTRACE_SYMBOL_RECORD_WIRE_SIZE);
+    assert_round_trip_and_truncation(&sym, &mut buf);
+    // Reject non-zero padding in symbol name tail.
+    let mut bad_sym = [0u8; HTRACE_SYMBOL_RECORD_WIRE_SIZE];
+    sym.encode_to_slice(&mut bad_sym).unwrap();
+    bad_sym[25 + 10] = 0x55;
+    assert!(HtraceSymbolRecord::decode_exact(&bad_sym).is_err());
+
+    for cmd in [
+        TraceCtrlCmd::HotSwapUnit {
+            unit_cap_slot: CapSlot(5),
+        },
+        TraceCtrlCmd::FlushNow,
+        TraceCtrlCmd::SetProviderMask {
+            provider_mask: 0x0083,
+        },
+        TraceCtrlCmd::RegisterSymbol(sym),
+    ] {
+        assert_round_trip_and_truncation(&cmd, &mut buf);
+    }
+    assert!(
+        TraceCtrlCmd::SetProviderMask {
+            provider_mask: 0x0100,
+        }
+        .encode_to_slice(&mut buf)
+        .is_err()
+    );
+    // `N-3`: `TraceCtrlCmd::HotSwapUnit` MUST reject `CapSlot(0)` (`CAP_SLOT_HEAP`) on encode & decode!
+    assert_eq!(
+        TraceCtrlCmd::HotSwapUnit {
+            unit_cap_slot: CapSlot(0),
+        }
+        .encode_to_slice(&mut buf),
+        Err(WireError::InvalidFlags(0))
+    );
+    {
+        let mut raw_hotswap = [0u8; 8];
+        raw_hotswap[0..4].copy_from_slice(&1u32.to_le_bytes()); // disc 1 = HotSwapUnit
+        raw_hotswap[4..8].copy_from_slice(&0u32.to_le_bytes()); // CapSlot(0)
+        assert_eq!(
+            TraceCtrlCmd::decode_exact(&raw_hotswap),
+            Err(WireError::InvalidFlags(0))
+        );
+    }
+    let reply = TraceCtrlReply {
+        status: 0,
+        active_provider_mask: 0x00FF,
+        frames_flushed: 42,
+        active_unit_blake3: [0xCD; 32],
+    };
+    assert_eq!(reply.encode_to_slice(&mut buf).unwrap(), TRACE_CTRL_REPLY_WIRE_SIZE);
+    assert_round_trip_and_truncation(&reply, &mut buf);
+
+    // 5. All 13 de-spoofed VfsRequest variants + VfsResponse + VfsAdminCmd + VfsAdminReply
+    let req_headers = [
+        VfsRequestHeader::ReadFileRange {
+            cap_slot: CapSlot(3),
+            file_id: FileId(101),
+            offset: 4096,
+            max_len: 8192,
+        },
+        VfsRequestHeader::WriteFileRange {
+            cap_slot: CapSlot(3),
+            file_id: FileId(101),
+            offset: 0,
+            flags: VFS_WRITE_TRUNCATE,
+            data_len: 16,
+        },
+        VfsRequestHeader::WriteFileRange {
+            cap_slot: CapSlot(3),
+            file_id: FileId(102),
+            offset: 0,
+            flags: 0,
+            data_len: 0,
+        },
+        VfsRequestHeader::StatFile {
+            cap_slot: CapSlot(3),
+            file_id: FileId(101),
+        },
+        VfsRequestHeader::DeleteFile {
+            cap_slot: CapSlot(3),
+            file_id: FileId(101),
+        },
+        VfsRequestHeader::CreateSnapshot {
+            cap_slot: CapSlot(3),
+            snap_id: SnapshotId(7),
+        },
+        VfsRequestHeader::ReadSnapshotRange {
+            cap_slot: CapSlot(3),
+            snap_id: SnapshotId(7),
+            file_id: FileId(101),
+            offset: 128,
+            max_len: 512,
+        },
+        VfsRequestHeader::RestoreSnapshot {
+            cap_slot: CapSlot(3),
+            snap_id: SnapshotId(7),
+        },
+        VfsRequestHeader::DeleteSnapshot {
+            cap_slot: CapSlot(3),
+            snap_id: SnapshotId(7),
+        },
+        VfsRequestHeader::MerkleRoot {
+            cap_slot: CapSlot(3),
+        },
+        VfsRequestHeader::ProveFile {
+            cap_slot: CapSlot(3),
+            file_id: FileId(101),
+        },
+        VfsRequestHeader::Scrub {
+            cap_slot: CapSlot(3),
+        },
+        VfsRequestHeader::Checkpoint {
+            cap_slot: CapSlot(3),
+        },
+        VfsRequestHeader::ExpireDomain {
+            cap_slot: CapSlot(3),
+        },
+    ];
+    for hdr in req_headers {
+        assert_round_trip_and_truncation(&hdr, &mut buf);
+        let payload: &[u8] = if let VfsRequestHeader::WriteFileRange { data_len: 16, .. } = hdr {
+            b"0123456789abcdef"
+        } else {
+            &[]
+        };
+        let req = VfsRequest {
+            header: hdr,
+            data: payload,
+        };
+        let n = encode_vfs_request(&req, &mut buf).unwrap();
+        let dec = decode_vfs_request(&buf[..n]).unwrap();
+        assert_eq!(dec, req);
+        buf[n] = 0xFF;
+        assert_eq!(decode_vfs_request(&buf[..=n]), Err(WireError::TrailingBytes(1)));
+    }
+    // Fail-closed unknown WriteFileRange flags & invalid max_len == 0 / > 61_440.
+    assert!(
+        VfsRequestHeader::WriteFileRange {
+            cap_slot: CapSlot(3),
+            file_id: FileId(1),
+            offset: 0,
+            flags: 2,
+            data_len: 0,
+        }
+        .encode_to_slice(&mut buf)
+        .is_err()
+    );
+    assert!(
+        VfsRequestHeader::ReadFileRange {
+            cap_slot: CapSlot(3),
+            file_id: FileId(1),
+            offset: 0,
+            max_len: 0,
+        }
+        .encode_to_slice(&mut buf)
+        .is_err()
+    );
+
+    let step = VfsProofStep {
+        sibling: [0x5A; 32],
+        is_right: true,
+    };
+    let mut step_bytes = [0u8; 33];
+    step.encode_to_slice(&mut step_bytes).unwrap();
+    let resps = [
+        VfsResponse {
+            header: VfsResponseHeader::Ok {
+                tx_seq: 99,
+                merkle_root: [0x11; 32],
+            },
+            data: &[],
+        },
+        VfsResponse {
+            header: VfsResponseHeader::ReadData {
+                tx_seq: 99,
+                total_byte_len: 4096,
+                data_len: 8,
+            },
+            data: b"halosvfs",
+        },
+        VfsResponse {
+            header: VfsResponseHeader::FileStat(VfsFileStat {
+                file_id: FileId(5),
+                byte_len: 8192,
+                extent_count: 2,
+                flags: 0,
+                file_merkle_root: [0x22; 32],
+            }),
+            data: &[],
+        },
+        VfsResponse {
+            header: VfsResponseHeader::MerkleRoot {
+                tx_seq: 99,
+                merkle_root: [0x33; 32],
+            },
+            data: &[],
+        },
+        VfsResponse {
+            header: VfsResponseHeader::FileProof {
+                file_id: FileId(5),
+                byte_len: 8192,
+                file_merkle_root: [0x22; 32],
+                domain_merkle_root: [0x33; 32],
+                proof_depth: 1,
+                leaf_count: 2,
+            },
+            data: &step_bytes,
+        },
+        VfsResponse {
+            header: VfsResponseHeader::ScrubReport(VfsScrubReport {
+                blocks_checked: 120,
+                corrupted_blocks: 0,
+                orphan_blocks: 0,
+                live_files: 4,
+                snapshots: 1,
+            }),
+            data: &[],
+        },
+        VfsResponse {
+            header: VfsResponseHeader::Err(StorageError::InvalidCapability),
+            data: &[],
+        },
+    ];
+    for resp in resps {
+        let n = encode_vfs_response(&resp, &mut buf).unwrap();
+        let dec = decode_vfs_response(&buf[..n]).unwrap();
+        assert_eq!(dec, resp);
+    }
+
+    let admin_cmds = [
+        VfsAdminCmd::CreateVolume {
+            volume_id: VolumeId::new((1u64 << 33) + 7).unwrap(),
+            owner_domain: DomainId::new(4).unwrap(),
+            initial_epoch: Epoch::INITIAL,
+        },
+        VfsAdminCmd::RegisterMountGrant {
+            client_pid: ProcessId::new(9).unwrap(),
+            client_domain: DomainId::new(4).unwrap(),
+            client_epoch: Epoch::new(2).unwrap(),
+            cap_slot: CapSlot(6),
+            volume_id: VolumeId::new((1u64 << 33) + 7).unwrap(),
+            volume_epoch: Epoch::INITIAL,
+            rights: MountRights::SnapshotAdmin,
+        },
+        VfsAdminCmd::RevokeProcessGrants {
+            client_pid: ProcessId::new(9).unwrap(),
+            client_epoch: Epoch::new(2).unwrap(),
+        },
+        VfsAdminCmd::RebindDomainEpoch {
+            volume_id: VolumeId::new((1u64 << 33) + 7).unwrap(),
+            new_epoch: Epoch::new(3).unwrap(),
+        },
+        VfsAdminCmd::ExpireVolume {
+            volume_id: VolumeId::new((1u64 << 33) + 7).unwrap(),
+        },
+        VfsAdminCmd::QueryStatus,
+    ];
+    for cmd in admin_cmds {
+        assert_round_trip_and_truncation(&cmd, &mut buf);
+    }
+    // `N-3`: `VfsAdminCmd::RegisterMountGrant` MUST reject `CapSlot(0)` (`CAP_SLOT_HEAP`) on encode & decode!
+    {
+        let bad_reg = VfsAdminCmd::RegisterMountGrant {
+            client_pid: ProcessId::new(9).unwrap(),
+            client_domain: DomainId::new(4).unwrap(),
+            client_epoch: Epoch::new(2).unwrap(),
+            cap_slot: CapSlot(0),
+            volume_id: VolumeId::new(7).unwrap(),
+            volume_epoch: Epoch::INITIAL,
+            rights: MountRights::ReadWrite,
+        };
+        assert_eq!(bad_reg.encode_to_slice(&mut buf), Err(WireError::InvalidFlags(0)));
+
+        // Encode a valid RegisterMountGrant and patch its `cap_slot` field (bytes 28..32) to `0`!
+        let good_reg = VfsAdminCmd::RegisterMountGrant {
+            client_pid: ProcessId::new(9).unwrap(),
+            client_domain: DomainId::new(4).unwrap(),
+            client_epoch: Epoch::new(2).unwrap(),
+            cap_slot: CapSlot(6),
+            volume_id: VolumeId::new(7).unwrap(),
+            volume_epoch: Epoch::INITIAL,
+            rights: MountRights::ReadWrite,
+        };
+        let n = good_reg.encode_to_slice(&mut buf).unwrap();
+        let mut raw_reg = [0u8; 64];
+        raw_reg[..n].copy_from_slice(&buf[..n]);
+        // Layout: 4B disc(2) + 8B pid + 8B dom + 8B client_epoch + 4B cap_slot (offset 28..32)
+        raw_reg[28..32].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            VfsAdminCmd::decode_exact(&raw_reg[..n]),
+            Err(WireError::InvalidFlags(0))
+        );
+    }
+    for rep in [
+        VfsAdminReply::Ok {
+            tx_seq: 12,
+            volume_epoch: Some(Epoch::new(3).unwrap()),
+            merkle_root: [0x44; 32],
+        },
+        VfsAdminReply::Status {
+            boot_mode: VfsBootMode::Recovered,
+            tx_seq: 12,
+            checkpoint_lsn: 8,
+            head_lsn: 12,
+            sb_gen: 2,
+            total_blocks: 16_384,
+            allocated_blocks: 128,
+            volume_count: 2,
+        },
+        VfsAdminReply::Err(StorageError::UnformattedOrCorrupt),
+    ] {
+        assert_round_trip_and_truncation(&rep, &mut buf);
+    }
 }

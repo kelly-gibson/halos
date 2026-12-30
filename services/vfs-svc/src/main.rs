@@ -1,1091 +1,635 @@
-//! Unprivileged Ring-3 HALOS **Persistent CoW Merkle VFS Service** (`services/vfs-svc`).
+//! Unprivileged Ring-3 HALOS **Production 4 KiB CoW Merkle VFS Service**
+//! (`services/vfs-svc`, `VFS-SPEC-v0_6_0.md`, `ARCH-QA-LOG QA-031, QA-033 §1`).
 //!
-//! Runs strictly in Ring 3 inside its own isolated `CR3` and `DomainId` with
-//! ZERO hardware I/O capabilities (`CAP_MMIO`/`CAP_DMA`) — all disk persistence
-//! goes exclusively over copy-only Tier-A/Tier-B IPC to the unprivileged Ring-3
-//! `services/virtio-blk` driver!
-//!
-//! # On-Disk Layout (4 KiB blocks on QEMU `disk.img`)
-//! - **Block 0 (Superblock, 60 bytes + zero padding):**
-//!   - `magic = *b"HALOSVFS"` (8 B)
-//!   - `version = 1u32` (4 B)
-//!   - `wal_start_block: u32` (4 B: `1` = Slot A blocks `1..=4`, `5` = Slot B blocks `5..=8`)
-//!   - `wal_bytes_len: u32` (4 B)
-//!   - `wal_blocks: u32` (4 B)
-//!   - `expected_merkle_root: [u8; 32]` (32 B)
-//!   - `superblock_crc32c: u32` (4 B, Castagnoli CRC-32C over bytes `0..56`)
-//! - **Ping-Pong WAL Slots (`1..=4` and `5..=8`, CRC-32C Framed WAL):**
-//!   - Every WAL write/compaction targets the **inactive** slot + `BlkOp::Flush`
-//!     (`VIRTIO_BLK_T_FLUSH`) BEFORE flipping Block 0 Superblock + `Flush`.
+//! - Runs strictly in Ring 3 inside its own isolated `CR3` and `DomainId` with
+//!   ZERO hardware I/O capabilities (`CAP_MMIO`/`CAP_DMA`) — all disk I/O flows
+//!   exclusively over copy-only IPC to `services/virtio-blk`.
+//! - Hosts `.bss`-resident [`VfsService<3072, 64, 64>`] (`VfsEngine` +
+//!   `MountGrantTable`) via [`ClaimOnceStatic`] (zero large stack frames).
+//! - Dual-endpoint capability authentication:
+//!   - `CapSlot(1)` `admin_ep`: restricted to `CORE_DOMAIN` via Ring-0-stamped
+//!     40-byte `RecvMeta.sender_domain`, drained with strict priority over clients.
+//!   - `CapSlot(2)` `client_ep` & optional `CapSlot(7)` `alt_client_ep`:
+//!     authenticated on EVERY request via `RecvMeta (sender_pid, sender_domain,
+//!     sender_epoch)` + `MountGrantTable` + Ring-0 `VFS_VERIFY_CLIENT_MOUNT (0x25)`.
+//! - Transparent mid-transaction `virtio-blk` crash & `epoch + 1` recovery over
+//!   immutable `CapSlot(3)`/`CapSlot(4)` (`QA-033 §1b`, Case A + Case B).
+//! - Strictly event-driven on `OpSelector::EndpointWait (0x006)`: **ZERO**
+//!   `syscall_yield` spins, **ZERO** `RebindBlockDriver`, **ZERO** legacy 64 B VFS.
 
 #![no_std]
 #![no_main]
 
-use core::arch::asm;
 use core::panic::PanicInfo;
 
 use halos_abi::{
     BLK_BLOCK_SIZE, BLK_REQ_HEADER_WIRE_SIZE, BLK_REQ_TAG, BLK_RESP_HEADER_WIRE_SIZE, BLK_RESP_TAG,
-    BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, Epoch, HandleKind, RecvMode, RegionId,
-    SLOT_FLAG_OPTIONAL, SyscallStatus, TraceLevel, TraceRecord, VFS_CMD_TAG, VFS_FILE_BLOCK_SIZE,
-    VFS_REPLY_TAG, VFS_REPLY_WIRE_SIZE, VfsBootMode, VfsClientCmd, VfsReply, WireCodec,
+    BlkOp, BlkReqHeader, BlkRespHeader, CapSlot, DomainId, Epoch, HandleKind, MountRights,
+    ProcessId, RecvMode, SLOT_FLAG_OPTIONAL, StorageError, SyscallStatus, VFS_ADMIN_REPLY_TAG,
+    VFS_ADMIN_TAG, VFS_CMD_TAG, VFS_MAX_INLINE_DATA, VFS_REPLY_TAG, VfsAdminCmd, VfsAdminReply,
+    VfsResponse, VfsResponseHeader, VolumeId, WireCodec, decode_vfs_request, encode_vfs_response,
 };
 use halos_rt::{
-    ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, TYPED_SLOT_HEAP, TypedSlot,
-    find_handle_nth, parse_stackful_auxv, syscall_exit, syscall_recv, syscall_send, syscall_trace,
-    syscall_yield,
+    ClaimOnceStatic, EndpointRecvRole, EndpointSendRole, StackfulStartInfo, TYPED_SLOT_HEAP,
+    TypedSlot, syscall_endpoint_wait, syscall_exit, syscall_recv, syscall_send,
+    syscall_vfs_verify_client_mount, trap_invalid_poll,
 };
-use halos_vfs_svc::wal::{WalRecord, decode_frame};
-use halos_vfs_svc::{
-    DomainVolume, FileId, SnapshotId, WalLog, WalOp, crc32c, recover_domain,
-};
+use halos_vfs_svc::{BlockDevice, MountCapVerifier, VfsService};
 
-/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`) & typed capability slots:
-/// - Slot 0: `HeapGrant` (`ReadWrite`)
-/// - Slot 1: `VFS_CMD_EP` (`EndpointRecv`)
-/// - Slot 2: `VFS_REPLY_EP` (`EndpointSend`)
-/// - Slot 3: Initial `BLK_REQ_EP` (`EndpointSend`)
-/// - Slot 4: Initial `BLK_REPLY_EP` (`EndpointRecv`)
-/// - Slot 5: Rebound `BLK_REQ_EP` (`EndpointSend`, optional for M4 driver recovery)
-/// - Slot 6: Rebound `BLK_REPLY_EP` (`EndpointRecv`, optional for M4 driver recovery)
-const SLOT_VFS_CMD: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
-const SLOT_VFS_REPLY: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(2));
-const SLOT_BLK_REQ_INIT: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(3));
-const SLOT_BLK_REPLY_INIT: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(4));
-const SLOT_BLK_REQ_REBOUND: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(5));
-const SLOT_BLK_REPLY_REBOUND: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(6));
+/// Declarative `.note.halos` v2 `CSpaceLayout` (`0x4841_0003`, `QA-033 §1a`):
+/// - Slot 0: `HeapGrant` (`ReadWrite`, mandatory)
+/// - Slot 1: `admin_ep` (`EndpointRecv`, mandatory, `entry_endpoint`, `CORE_DOMAIN`, `0x7103`)
+/// - Slot 2: `client_ep` (`EndpointRecv`, mandatory, primary client, `0x7101`)
+/// - Slot 3: `blk_req_ep` (`EndpointSend`, mandatory, immutable across `virtio-blk` restarts)
+/// - Slot 4: `blk_reply_ep` (`EndpointRecv`, mandatory, immutable across `virtio-blk` restarts)
+/// - Slot 5: `admin_reply_ep` (`EndpointSend`, mandatory, `CORE_DOMAIN`, `0x7104`)
+/// - Slot 6: `client_reply_ep` (`EndpointSend`, mandatory, primary client, `0x7102`)
+/// - Slot 7: `alt_client_ep` (`EndpointRecv`, optional secondary cross-domain client)
+/// - Slot 8: `alt_client_reply_ep` (`EndpointSend`, optional secondary cross-domain client)
+const SLOT_ADMIN_EP: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(1));
+const SLOT_CLIENT_EP: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(2));
+const SLOT_BLK_REQ: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(3));
+const SLOT_BLK_REPLY: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(4));
+const SLOT_ADMIN_REPLY_EP: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(5));
+const SLOT_CLIENT_REPLY_EP: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(6));
+const SLOT_ALT_CLIENT_EP: TypedSlot<EndpointRecvRole> = TypedSlot::new(CapSlot(7));
+const SLOT_ALT_CLIENT_REPLY_EP: TypedSlot<EndpointSendRole> = TypedSlot::new(CapSlot(8));
 
-halos_rt::halos_note_stackful!(16);
+halos_rt::halos_note_stackful!(32);
 halos_rt::halos_note_cspace_schema!([
     TYPED_SLOT_HEAP.default_spec(),
-    SLOT_VFS_CMD.default_spec(),
-    SLOT_VFS_REPLY.default_spec(),
-    SLOT_BLK_REQ_INIT.default_spec(),
-    SLOT_BLK_REPLY_INIT.default_spec(),
-    SLOT_BLK_REQ_REBOUND.spec(0, SLOT_FLAG_OPTIONAL),
-    SLOT_BLK_REPLY_REBOUND.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_ADMIN_EP.default_spec(),
+    SLOT_CLIENT_EP.default_spec(),
+    SLOT_BLK_REQ.default_spec(),
+    SLOT_BLK_REPLY.default_spec(),
+    SLOT_ADMIN_REPLY_EP.default_spec(),
+    SLOT_CLIENT_REPLY_EP.default_spec(),
+    SLOT_ALT_CLIENT_EP.spec(0, SLOT_FLAG_OPTIONAL),
+    SLOT_ALT_CLIENT_REPLY_EP.spec(0, SLOT_FLAG_OPTIONAL),
 ]);
-halos_rt::halos_entry_stackful!(vfs_svc_main);
+halos_rt::halos_entry_stackful_safe!(vfs_svc_main);
 
-const SUPERBLOCK_MAGIC: [u8; 8] = *b"HALOSVFS";
-const SUPERBLOCK_VERSION: u32 = 1;
-const SUPERBLOCK_LEN: usize = 60;
-const WAL_REGION: RegionId = RegionId(1);
-const WAL_SLOT_A_START: u32 = 1;
-const WAL_SLOT_B_START: u32 = 5;
-const MAX_WAL_BLOCKS: usize = 4;
-const MAX_WAL_BYTES: usize = MAX_WAL_BLOCKS * BLK_BLOCK_SIZE; // 16 KiB
+/// Partitioned VFS block ceiling (`blocks 0..3072` = `12 MiB` of the `16 MiB` disk;
+/// blocks `3584..3684` remain disjoint for M5 raw `virtio-blk` qualification; `QA-033 §1c`).
+const VFS_MAX_BLOCKS: usize = 3072;
+const VFS_MAX_FILES_PER_VOL: usize = 64;
+const VFS_MAX_GRANTS: usize = 64;
 
-const TORN_TAIL_GARBAGE: [u8; 24] = *b"HWAL\xff\x00\x00\x00\xde\xad\xbe\xefHALOS_TORN12";
+const VOLUME_UUID: [u8; 16] = *b"HALOS-VFS-V06001";
+const CORE_DOMAIN: DomainId = match DomainId::new(1) {
+    Some(d) => d,
+    None => unreachable!(),
+};
 
-const TRACE_VFS_READY: u32 = 0x7101;
-const TRACE_VFS_FORMATTED: u32 = 0x7110;
-const TRACE_VFS_RECOVERED: u32 = 0x7120;
-const TRACE_VFS_REBOUND_BLK: u32 = 0x7130;
-const TRACE_VFS_VERIFIED_RELOAD: u32 = 0x7140;
-const TRACE_VFS_CHECKPOINTED: u32 = 0x7150;
-
+const IPC_REQ_BUF_SIZE: usize = 65_536;
+const IPC_RESP_BUF_SIZE: usize = 65_536;
+const ADMIN_WIRE_BUF_SIZE: usize = 128;
 const BLK_IPC_BUF_SIZE: usize = BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE;
 
-// Static `.bss` storage keeping Ring-3 stack usage tiny (claimed once in `vfs_svc_main`).
-static VOLUME: ClaimOnceStatic<DomainVolume<64, 64, 16, 4>> =
-    ClaimOnceStatic::new(DomainVolume::new(WAL_REGION, Epoch::INITIAL));
-static VERIFY_VOLUME: ClaimOnceStatic<DomainVolume<64, 64, 16, 4>> =
-    ClaimOnceStatic::new(DomainVolume::new(WAL_REGION, Epoch::INITIAL));
-static WAL_BUF: ClaimOnceStatic<[u8; MAX_WAL_BYTES]> =
-    ClaimOnceStatic::new([0u8; MAX_WAL_BYTES]);
-static VERIFY_WAL_BUF: ClaimOnceStatic<[u8; MAX_WAL_BYTES]> =
-    ClaimOnceStatic::new([0u8; MAX_WAL_BYTES]);
+const PROBE_REQ_ID: u64 = u64::MAX;
+const CASE_A_PARK_NS: u64 = 2_000_000;
+const CASE_A_MAX_SLICES: usize = 256;
+const BLK_WAIT_SLICE_NS: u64 = 5_000_000;
+const BLK_MAX_WAIT_SLICES: usize = 400;
+const BLK_PROBE_REARM_SLICES: usize = 20;
+const BLK_MAX_RECOVERY_ATTEMPTS: usize = 16;
+
+// `.bss`-resident storage claimed once at startup (zero large stack frames).
+static VFS_SERVICE: ClaimOnceStatic<VfsService<VFS_MAX_BLOCKS, VFS_MAX_FILES_PER_VOL, VFS_MAX_GRANTS>> =
+    ClaimOnceStatic::new(VfsService::new());
+static REQ_BUF: ClaimOnceStatic<[u8; IPC_REQ_BUF_SIZE]> =
+    ClaimOnceStatic::new([0u8; IPC_REQ_BUF_SIZE]);
+static RESP_BUF: ClaimOnceStatic<[u8; IPC_RESP_BUF_SIZE]> =
+    ClaimOnceStatic::new([0u8; IPC_RESP_BUF_SIZE]);
+static PAYLOAD_BUF: ClaimOnceStatic<[u8; VFS_MAX_INLINE_DATA]> =
+    ClaimOnceStatic::new([0u8; VFS_MAX_INLINE_DATA]);
 static BLK_TX_BUF: ClaimOnceStatic<[u8; BLK_IPC_BUF_SIZE]> =
     ClaimOnceStatic::new([0u8; BLK_IPC_BUF_SIZE]);
 static BLK_RX_BUF: ClaimOnceStatic<[u8; BLK_IPC_BUF_SIZE]> =
     ClaimOnceStatic::new([0u8; BLK_IPC_BUF_SIZE]);
-static BLOCK0_BUF: ClaimOnceStatic<[u8; BLK_BLOCK_SIZE]> =
-    ClaimOnceStatic::new([0u8; BLK_BLOCK_SIZE]);
-
-struct VfsBuffers<'a> {
-    volume: &'a mut DomainVolume<64, 64, 16, 4>,
-    verify_volume: &'a mut DomainVolume<64, 64, 16, 4>,
-    wal_buf: &'a mut [u8; MAX_WAL_BYTES],
-    verify_wal_buf: &'a mut [u8; MAX_WAL_BYTES],
-    block0_buf: &'a mut [u8; BLK_BLOCK_SIZE],
-}
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
-    unsafe { asm!("ud2", options(noreturn)) }
+    trap_invalid_poll()
 }
 
-fn make_tagged_block(prefix: &[u8], fill: u8) -> [u8; VFS_FILE_BLOCK_SIZE] {
-    let mut out = [fill; VFS_FILE_BLOCK_SIZE];
-    let n = prefix.len().min(VFS_FILE_BLOCK_SIZE);
-    out[..n].copy_from_slice(&prefix[..n]);
-    out
+/// Ring-0 `KernelCap::VfsMount` verifier (`cap_invoke::VFS_VERIFY_CLIENT_MOUNT = 0x25`)
+/// parameterized by the receiving client endpoint slot (`CapSlot(2)` or `CapSlot(7)`).
+struct Ring0MountVerifier {
+    client_ep_slot: CapSlot,
 }
 
-fn expected_file1() -> [u8; VFS_FILE_BLOCK_SIZE] {
-    make_tagged_block(b"HALOS-M4-FILE1-PERSISTENT-MERKLE-LEAF-V1", 0x11)
-}
-
-fn expected_file2_v1() -> [u8; VFS_FILE_BLOCK_SIZE] {
-    make_tagged_block(b"HALOS-M4-FILE2-SNAPSHOT-ORIGIN-V1", 0x21)
-}
-
-fn expected_file2_v2() -> [u8; VFS_FILE_BLOCK_SIZE] {
-    make_tagged_block(b"HALOS-M4-FILE2-COW-OVERWRITTEN-V2", 0x22)
-}
-
-fn expected_file3() -> [u8; VFS_FILE_BLOCK_SIZE] {
-    make_tagged_block(b"HALOS-M4-FILE3-EPHEMERAL-DELETED", 0x33)
-}
-
-#[derive(Copy, Clone)]
-struct Superblock {
-    wal_start_block: u32,
-    wal_bytes_len: u32,
-    wal_blocks: u32,
-    expected_merkle_root: [u8; 32],
+impl MountCapVerifier for Ring0MountVerifier {
+    fn verify_client_mount(
+        &mut self,
+        sender_pid: ProcessId,
+        sender_epoch: Epoch,
+        cap_slot: CapSlot,
+        volume_id: VolumeId,
+        required_rights: MountRights,
+    ) -> Result<Epoch, StorageError> {
+        match syscall_vfs_verify_client_mount(
+            self.client_ep_slot,
+            sender_pid,
+            sender_epoch,
+            cap_slot,
+            volume_id,
+            required_rights,
+        ) {
+            Ok(vol_epoch) => Ok(vol_epoch),
+            Err(SyscallStatus::PermissionDenied) => Err(StorageError::InsufficientRights),
+            Err(SyscallStatus::StaleEpoch) => Err(StorageError::StaleEpoch),
+            Err(SyscallStatus::InvalidArgument) => Err(StorageError::InvalidSlot),
+            Err(_) => Err(StorageError::InvalidCapability),
+        }
+    }
 }
 
 #[inline]
-const fn inactive_wal_slot(active: u32) -> u32 {
-    if active == WAL_SLOT_A_START {
-        WAL_SLOT_B_START
-    } else {
-        WAL_SLOT_A_START
-    }
+const fn is_stale_ep_error(st: SyscallStatus) -> bool {
+    matches!(
+        st,
+        SyscallStatus::NotFound | SyscallStatus::StaleEpoch | SyscallStatus::InvalidCapability
+    )
 }
 
-fn encode_superblock(sb: &Superblock, block0: &mut [u8; BLK_BLOCK_SIZE]) {
-    block0.fill(0);
-    block0[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
-    block0[8..12].copy_from_slice(&SUPERBLOCK_VERSION.to_le_bytes());
-    block0[12..16].copy_from_slice(&sb.wal_start_block.to_le_bytes());
-    block0[16..20].copy_from_slice(&sb.wal_bytes_len.to_le_bytes());
-    block0[20..24].copy_from_slice(&sb.wal_blocks.to_le_bytes());
-    block0[24..56].copy_from_slice(&sb.expected_merkle_root);
-    let crc = crc32c(&block0[0..56]);
-    block0[56..SUPERBLOCK_LEN].copy_from_slice(&crc.to_le_bytes());
-}
-
-fn decode_superblock(block0: &[u8; BLK_BLOCK_SIZE]) -> Option<Superblock> {
-    if block0[0..8] != SUPERBLOCK_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes([block0[8], block0[9], block0[10], block0[11]]);
-    if version != SUPERBLOCK_VERSION {
-        return None;
-    }
-    let stored_crc = u32::from_le_bytes([block0[56], block0[57], block0[58], block0[59]]);
-    if crc32c(&block0[0..56]) != stored_crc {
-        return None;
-    }
-    let wal_start_block = u32::from_le_bytes([block0[12], block0[13], block0[14], block0[15]]);
-    if wal_start_block != WAL_SLOT_A_START && wal_start_block != WAL_SLOT_B_START {
-        return None;
-    }
-    let wal_bytes_len = u32::from_le_bytes([block0[16], block0[17], block0[18], block0[19]]);
-    let wal_blocks = u32::from_le_bytes([block0[20], block0[21], block0[22], block0[23]]);
-    if wal_bytes_len == 0 || (wal_bytes_len as usize) > MAX_WAL_BYTES {
-        return None;
-    }
-    let expected_blocks = wal_bytes_len.div_ceil(BLK_BLOCK_SIZE as u32);
-    if wal_blocks != expected_blocks || (wal_blocks as usize) > MAX_WAL_BLOCKS {
-        return None;
-    }
-    let mut expected_merkle_root = [0u8; 32];
-    expected_merkle_root.copy_from_slice(&block0[24..56]);
-    Some(Superblock {
-        wal_start_block,
-        wal_bytes_len,
-        wal_blocks,
-        expected_merkle_root,
-    })
-}
-
-struct BlkClient<'a> {
+/// Synchronous IPC [`BlockDevice`] adapter over immutable `CapSlot(3)`/`CapSlot(4)`
+/// implementing race-free Case A + Case B transparent mid-transaction retry across
+/// `services/virtio-blk` crashes and `epoch + 1` in-place rebinds (`QA-033 §1b`).
+struct BlkIpcDevice<'a> {
     req_slot: TypedSlot<EndpointSendRole>,
     reply_slot: TypedSlot<EndpointRecvRole>,
+    park_ep_slot: TypedSlot<EndpointRecvRole>,
+    capacity_blocks: u64,
+    known_blk_epoch: Option<Epoch>,
     next_req_id: u64,
     tx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
     rx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
 }
 
-impl BlkClient<'_> {
+impl<'a> BlkIpcDevice<'a> {
+    fn new(
+        req_slot: TypedSlot<EndpointSendRole>,
+        reply_slot: TypedSlot<EndpointRecvRole>,
+        park_ep_slot: TypedSlot<EndpointRecvRole>,
+        tx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
+        rx_buf: &'a mut [u8; BLK_IPC_BUF_SIZE],
+    ) -> Self {
+        Self {
+            req_slot,
+            reply_slot,
+            park_ep_slot,
+            capacity_blocks: 0,
+            known_blk_epoch: None,
+            next_req_id: 1,
+            tx_buf,
+            rx_buf,
+        }
+    }
+
     #[inline]
     fn alloc_req_id(&mut self) -> u64 {
         let id = self.next_req_id;
-        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        let next = id.wrapping_add(1);
+        self.next_req_id = if next == 0 || next == PROBE_REQ_ID {
+            1
+        } else {
+            next
+        };
         id
     }
 
-    fn recv_ack(&self, expected_req_id: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
-        let mut resp_buf = [0u8; BLK_RESP_HEADER_WIRE_SIZE];
-        let meta = syscall_recv(self.reply_slot.slot(), RecvMode::Blocking, &mut resp_buf)
-            .map_err(|_| err_base + 2)?;
-        if meta.tag != BLK_RESP_TAG || (meta.len as usize) != BLK_RESP_HEADER_WIRE_SIZE {
-            return Err(err_base + 3);
-        }
-        let resp = BlkRespHeader::decode_exact(&resp_buf).map_err(|_| err_base + 4)?;
-        if resp.req_id != expected_req_id || resp.status != 0 {
-            return Err(err_base + 5);
-        }
-        Ok(resp)
+    /// Case A backoff park (`QA-033 §1b`): waits on `SLOT_ADMIN_EP` for 2 ms
+    /// (NEVER watching stale `SLOT_BLK_REPLY`, ZERO `syscall_yield`).
+    #[inline]
+    fn park_for_rebind(&self) {
+        let _ = syscall_endpoint_wait(self.park_ep_slot.slot_bit(), CASE_A_PARK_NS);
     }
 
-    fn call_nodata(&mut self, op: BlkOp, block_idx: u64, err_base: u32) -> Result<BlkRespHeader, u32> {
-        let req_id = self.alloc_req_id();
-        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-        let req = BlkReqHeader {
-            req_id,
-            op,
-            block_idx,
-        };
-        req.encode_to_slice(&mut req_buf).map_err(|_| err_base)?;
-        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0)
-            .map_err(|_| err_base + 1)?;
-        self.recv_ack(req_id, err_base)
+    fn init_capacity(&mut self) -> Result<u64, StorageError> {
+        let cap = self.execute_op(BlkOp::Capacity, 0, None, None)?;
+        self.capacity_blocks = cap;
+        Ok(cap)
     }
 
-    fn capacity(&mut self) -> Result<u64, u32> {
-        Ok(self.call_nodata(BlkOp::Capacity, 0, 101)?.capacity_blocks)
-    }
+    fn execute_op(
+        &mut self,
+        op: BlkOp,
+        block_idx: u64,
+        write_src: Option<&[u8; BLK_BLOCK_SIZE]>,
+        mut read_dst: Option<&mut [u8; BLK_BLOCK_SIZE]>,
+    ) -> Result<u64, StorageError> {
+        for _attempt in 0..BLK_MAX_RECOVERY_ATTEMPTS {
+            let req_id = self.alloc_req_id();
+            let req = BlkReqHeader {
+                req_id,
+                op,
+                block_idx,
+            };
+            req.encode_to_slice(&mut self.tx_buf[..BLK_REQ_HEADER_WIRE_SIZE])
+                .map_err(|_| StorageError::BlockIoError)?;
+            let tx_len = if let Some(src) = write_src {
+                self.tx_buf[BLK_REQ_HEADER_WIRE_SIZE..BLK_IPC_BUF_SIZE].copy_from_slice(src);
+                BLK_IPC_BUF_SIZE
+            } else {
+                BLK_REQ_HEADER_WIRE_SIZE
+            };
 
-    fn read_block(&mut self, block_idx: u64, dst: &mut [u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
-        let req_id = self.alloc_req_id();
-        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-        let req = BlkReqHeader {
-            req_id,
-            op: BlkOp::Read,
-            block_idx,
-        };
-        req.encode_to_slice(&mut req_buf).map_err(|_| 110u32)?;
-        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 111u32)?;
-
-        let meta = syscall_recv(self.reply_slot.slot(), RecvMode::Blocking, self.rx_buf)
-            .map_err(|_| 112u32)?;
-        if meta.tag != BLK_RESP_TAG
-            || (meta.len as usize) != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE
-        {
-            return Err(113);
-        }
-        let resp = BlkRespHeader::decode_exact(&self.rx_buf[..BLK_RESP_HEADER_WIRE_SIZE])
-            .map_err(|_| 114u32)?;
-        if resp.req_id != req_id || resp.status != 0 {
-            return Err(115);
-        }
-        dst.copy_from_slice(
-            &self.rx_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE],
-        );
-        Ok(())
-    }
-
-    fn write_block(&mut self, block_idx: u64, src: &[u8; BLK_BLOCK_SIZE]) -> Result<(), u32> {
-        let req_id = self.alloc_req_id();
-        let req = BlkReqHeader {
-            req_id,
-            op: BlkOp::Write,
-            block_idx,
-        };
-        req.encode_to_slice(&mut self.tx_buf[..BLK_REQ_HEADER_WIRE_SIZE])
-            .map_err(|_| 120u32)?;
-        self.tx_buf[BLK_REQ_HEADER_WIRE_SIZE..BLK_REQ_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE]
-            .copy_from_slice(src);
-        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, self.tx_buf, None, 0)
-            .map_err(|_| 121u32)?;
-        let _ = self.recv_ack(req_id, 120)?;
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<(), u32> {
-        let _ = self.call_nodata(BlkOp::Flush, 0, 130)?;
-        Ok(())
-    }
-
-    #[cfg(feature = "fault-injection")]
-    fn send_fault_trigger(&mut self) -> Result<(), u32> {
-        let req_id = self.alloc_req_id();
-        let mut req_buf = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-        let req = BlkReqHeader {
-            req_id,
-            op: BlkOp::FaultTrigger,
-            block_idx: 0,
-        };
-        req.encode_to_slice(&mut req_buf).map_err(|_| 140u32)?;
-        syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &req_buf, None, 0).map_err(|_| 141u32)?;
-        Ok(())
-    }
-}
-
-fn read_wal_blocks(
-    blk: &mut BlkClient<'_>,
-    start_block: u32,
-    wal_blocks: u32,
-    dst: &mut [u8; MAX_WAL_BYTES],
-) -> Result<(), u32> {
-    dst.fill(0);
-    let mut page = [0u8; BLK_BLOCK_SIZE];
-    for b in 0..(wal_blocks as usize) {
-        blk.read_block((start_block as u64) + (b as u64), &mut page)?;
-        let off = b * BLK_BLOCK_SIZE;
-        dst[off..off + BLK_BLOCK_SIZE].copy_from_slice(&page);
-    }
-    Ok(())
-}
-
-/// Persist `wal_bytes` into the **inactive** ping-pong WAL slot (`1..=4` or
-/// `5..=8`), flush to disk, then flip Block 0 Superblock to point at the newly
-/// flushed slot and flush again (`[MF-6]`). Returns the newly active `wal_start_block`.
-fn persist_wal_and_superblock(
-    blk: &mut BlkClient<'_>,
-    block0: &mut [u8; BLK_BLOCK_SIZE],
-    active_slot: u32,
-    wal_bytes: &[u8],
-    merkle_root: [u8; 32],
-) -> Result<u32, u32> {
-    let wal_len = wal_bytes.len();
-    if wal_len == 0 || wal_len > MAX_WAL_BYTES {
-        return Err(200);
-    }
-    let wal_blocks = wal_len.div_ceil(BLK_BLOCK_SIZE);
-    let target_slot = inactive_wal_slot(active_slot);
-
-    let mut page = [0u8; BLK_BLOCK_SIZE];
-    for b in 0..wal_blocks {
-        page.fill(0);
-        let start = b * BLK_BLOCK_SIZE;
-        let end = (start + BLK_BLOCK_SIZE).min(wal_len);
-        page[..end - start].copy_from_slice(&wal_bytes[start..end]);
-        blk.write_block((target_slot as u64) + (b as u64), &page)?;
-    }
-    // Durability barrier #1: inactive WAL slot MUST hit disk before updating Block 0!
-    blk.flush()?;
-
-    let sb = Superblock {
-        wal_start_block: target_slot,
-        wal_bytes_len: wal_len as u32,
-        wal_blocks: wal_blocks as u32,
-        expected_merkle_root: merkle_root,
-    };
-    encode_superblock(&sb, block0);
-    blk.write_block(0, block0)?;
-    // Durability barrier #2: Superblock flip commit flush (`VIRTIO_BLK_T_FLUSH`).
-    blk.flush()?;
-
-    Ok(target_slot)
-}
-
-fn send_reply(reply_ep: TypedSlot<EndpointSendRole>, reply: &VfsReply) {
-    let mut wire = [0u8; VFS_REPLY_WIRE_SIZE];
-    if reply.encode_to_slice(&mut wire).is_ok() {
-        let _ = syscall_send(reply_ep.slot(), VFS_REPLY_TAG, &wire, None, 0);
-    }
-}
-
-fn root_u64_pair(root: &[u8; 32]) -> (u64, u64) {
-    let lo = u64::from_le_bytes([
-        root[0], root[1], root[2], root[3], root[4], root[5], root[6], root[7],
-    ]);
-    let hi = u64::from_le_bytes([
-        root[8], root[9], root[10], root[11], root[12], root[13], root[14], root[15],
-    ]);
-    (lo, hi)
-}
-
-struct VfsState {
-    mounted: bool,
-    active_wal_slot: u32,
-    wal_valid_len: usize,
-    next_tx_id: u64,
-}
-
-/// Copy only complete committed `BeginTx..CommitTx` spans from `src` into `dst`,
-/// stripping any uncommitted transactions or torn tail bytes while preserving
-/// every live file AND every CoW snapshot (`[MF-6]`).
-fn compact_committed_wal(
-    src: &[u8],
-    dst: &mut [u8; MAX_WAL_BYTES],
-) -> Result<(usize, u64), u32> {
-    dst.fill(0);
-    let mut out_len = 0usize;
-    let mut last_tx_id = 0u64;
-    let mut offset = 0usize;
-
-    while offset < src.len() {
-        let Ok((record, next_offset)) = decode_frame::<VFS_FILE_BLOCK_SIZE>(src, offset) else {
-            break;
-        };
-        match record {
-            WalRecord::BeginTx { tx_id, region } => {
-                let tx_start = offset;
-                let mut scan = next_offset;
-                let mut committed_end = None;
-                let mut restarted_at = None;
-
-                while scan < src.len() {
-                    let Ok((inner, inner_next)) = decode_frame::<VFS_FILE_BLOCK_SIZE>(src, scan)
-                    else {
+            // 1. Transmit request, handling Case A stale-endpoint rebind park cleanly.
+            let mut sent = false;
+            let mut case_a_slices = 0usize;
+            while case_a_slices < CASE_A_MAX_SLICES {
+                match syscall_send(
+                    self.req_slot.slot(),
+                    BLK_REQ_TAG,
+                    &self.tx_buf[..tx_len],
+                    None,
+                    0,
+                ) {
+                    Ok(_) => {
+                        sent = true;
                         break;
-                    };
-                    match inner {
-                        WalRecord::CommitTx {
-                            tx_id: c_id,
-                            region: c_reg,
-                        } if c_id == tx_id && c_reg == region => {
-                            committed_end = Some(inner_next);
-                            break;
-                        }
-                        WalRecord::BeginTx { .. } => {
-                            restarted_at = Some(scan);
-                            break;
-                        }
-                        _ => {
-                            scan = inner_next;
-                        }
                     }
-                }
-
-                if let Some(after_commit) = committed_end {
-                    let span = &src[tx_start..after_commit];
-                    if out_len + span.len() > dst.len() {
-                        return Err(503);
+                    Err(st) if is_stale_ep_error(st) => {
+                        case_a_slices += 1;
+                        self.park_for_rebind();
                     }
-                    dst[out_len..out_len + span.len()].copy_from_slice(span);
-                    out_len += span.len();
-                    last_tx_id = tx_id;
-                    offset = after_commit;
-                } else if let Some(new_begin) = restarted_at {
-                    offset = new_begin;
-                } else {
-                    break;
+                    Err(SyscallStatus::WouldBlock) => {
+                        case_a_slices += 1;
+                        let _ = syscall_endpoint_wait(self.reply_slot.slot_bit(), 1_000_000);
+                    }
+                    Err(_) => return Err(StorageError::BlockIoError),
                 }
             }
-            _ => {
-                offset = next_offset;
+            if !sent {
+                return Err(StorageError::BlockIoError);
             }
-        }
-    }
 
-    if out_len == 0 {
-        return Err(504);
-    }
-    Ok((out_len, last_tx_id))
-}
+            // 2. Await matching reply via bounded 5 ms `EndpointWait` + Case A/Case B detection.
+            let mut retransmit = false;
+            let mut probe_in_flight = false;
+            let mut probe_wait_slices = 0usize;
 
-fn restore_volume_from_durable_wal(bufs: &mut VfsBuffers<'_>, state: &VfsState) {
-    *bufs.volume = DomainVolume::new(WAL_REGION, Epoch::INITIAL);
-    let _ = recover_domain(bufs.volume, &bufs.wal_buf[..state.wal_valid_len]);
-}
+            for _slice in 0..BLK_MAX_WAIT_SLICES {
+                // Drain any immediately queued reply messages before waiting.
+                loop {
+                    match syscall_recv(self.reply_slot.slot(), RecvMode::NonBlocking, self.rx_buf) {
+                        Ok(meta) => {
+                            let rlen = meta.len as usize;
+                            if meta.tag != BLK_RESP_TAG || rlen < BLK_RESP_HEADER_WIRE_SIZE {
+                                continue;
+                            }
+                            let Ok(resp) = BlkRespHeader::decode_exact(
+                                &self.rx_buf[..BLK_RESP_HEADER_WIRE_SIZE],
+                            ) else {
+                                continue;
+                            };
 
-/// Stage a single-op WAL transaction into `VERIFY_WAL_BUF`, flush to the
-/// inactive ping-pong disk slot + Superblock, and swap into `WAL_BUF` ONLY
-/// after Block 0 `Flush` succeeds. On failure, restores `VOLUME` from durable
-/// `WAL_BUF[..state.wal_valid_len]` so memory never diverges from disk (`[MF-6]`).
-fn persist_staged_tx(
-    blk: &mut BlkClient<'_>,
-    bufs: &mut VfsBuffers<'_>,
-    state: &mut VfsState,
-    op: WalOp<VFS_FILE_BLOCK_SIZE>,
-) -> Result<(usize, [u8; 32]), u32> {
-    bufs.verify_wal_buf.fill(0);
-    bufs.verify_wal_buf[..state.wal_valid_len]
-        .copy_from_slice(&bufs.wal_buf[..state.wal_valid_len]);
+                            if resp.req_id == PROBE_REQ_ID {
+                                probe_in_flight = false;
+                                probe_wait_slices = 0;
+                                let prev = self.known_blk_epoch;
+                                self.known_blk_epoch = Some(meta.sender_epoch);
+                                if prev.is_some_and(|e| e != meta.sender_epoch) {
+                                    // Case B confirmed: `virtio-blk` restarted & rebound in-place
+                                    // before we polled! Immediately re-transmit idempotent op.
+                                    retransmit = true;
+                                    break;
+                                }
+                                continue;
+                            }
 
-    let append_res =
-        WalLog::from_existing(bufs.verify_wal_buf, state.wal_valid_len, state.next_tx_id).and_then(
-            |mut w| {
-                w.append_tx(WAL_REGION, &[op])?;
-                Ok((w.len(), w.next_tx_id()))
-            },
-        );
-    let (new_len, new_tx) = match append_res {
-        Ok(pair) => pair,
-        Err(_) => {
-            restore_volume_from_durable_wal(bufs, state);
-            return Err(602);
-        }
-    };
+                            if resp.req_id == req_id {
+                                self.known_blk_epoch = Some(meta.sender_epoch);
+                                if resp.status != 0 {
+                                    return Err(StorageError::BlockIoError);
+                                }
+                                if let Some(dst) = read_dst.as_mut() {
+                                    if rlen != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE {
+                                        return Err(StorageError::BlockIoError);
+                                    }
+                                    dst.copy_from_slice(
+                                        &self.rx_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_IPC_BUF_SIZE],
+                                    );
+                                }
+                                return Ok(resp.capacity_blocks);
+                            }
 
-    let root = bufs.volume.merkle_root();
-    match persist_wal_and_superblock(
-        blk,
-        bufs.block0_buf,
-        state.active_wal_slot,
-        &bufs.verify_wal_buf[..new_len],
-        root,
-    ) {
-        Ok(new_slot) => {
-            bufs.wal_buf[..new_len].copy_from_slice(&bufs.verify_wal_buf[..new_len]);
-            bufs.wal_buf[new_len..].fill(0);
-            state.active_wal_slot = new_slot;
-            state.wal_valid_len = new_len;
-            state.next_tx_id = new_tx;
-            Ok((new_len, root))
-        }
-        Err(e) => {
-            restore_volume_from_durable_wal(bufs, state);
-            Err(e)
-        }
-    }
-}
-
-fn handle_init_or_recover(
-    blk: &mut BlkClient<'_>,
-    bufs: &mut VfsBuffers<'_>,
-    state: &mut VfsState,
-) -> VfsReply {
-    let cap_blocks = match blk.capacity() {
-        Ok(c) if c >= 16 => c,
-        Ok(_) => return VfsReply { status: 301, ..Default::default() },
-        Err(e) => return VfsReply { status: e, ..Default::default() },
-    };
-
-    if let Err(e) = blk.read_block(0, bufs.block0_buf) {
-        return VfsReply { status: e, ..Default::default() };
-    }
-
-    if let Some(sb) = decode_superblock(bufs.block0_buf) {
-        // ── Boot 2+: Generic Cold-Reboot WAL Replay + Torn-Tail Recovery ──
-        *bufs.volume = DomainVolume::new(WAL_REGION, Epoch::INITIAL);
-        if let Err(e) = read_wal_blocks(blk, sb.wal_start_block, sb.wal_blocks, bufs.wal_buf) {
-            return VfsReply { status: e, ..Default::default() };
-        }
-
-        let report = match recover_domain(bufs.volume, &bufs.wal_buf[..sb.wal_bytes_len as usize]) {
-            Ok(r) => r,
-            Err(_) => return VfsReply { status: 310, ..Default::default() },
-        };
-        let recovered_root = bufs.volume.merkle_root();
-        if recovered_root != sb.expected_merkle_root {
-            return VfsReply { status: 311, ..Default::default() };
-        }
-        if !bufs.volume.scrub().is_clean() || bufs.volume.verify_invariants().is_err() {
-            return VfsReply { status: 312, ..Default::default() };
-        }
-
-        state.mounted = true;
-        state.active_wal_slot = sb.wal_start_block;
-        state.wal_valid_len = report.valid_bytes;
-        state.next_tx_id = report.last_tx_id.saturating_add(1);
-
-        let (r0, r1) = root_u64_pair(&recovered_root);
-        let _ = syscall_trace(&TraceRecord::new(
-            TRACE_VFS_RECOVERED,
-            TraceLevel::Info,
-            0,
-            &[
-                report.committed_txs as u64,
-                ((report.discarded_uncommitted as u64) << 32) | (report.truncated_tail_bytes as u64),
-                r0,
-                r1,
-            ],
-        ));
-
-        return VfsReply {
-            status: 0,
-            boot_mode: VfsBootMode::Recovered as u32,
-            merkle_root: recovered_root,
-            aux0: report.committed_txs as u64,
-            aux1: ((report.discarded_uncommitted as u64) << 32)
-                | (report.truncated_tail_bytes as u64),
-            file_data: [0u8; VFS_FILE_BLOCK_SIZE],
-        };
-    }
-
-    // Fail closed if Block 0 is non-zero yet fails Superblock validation (`[MF-6]`):
-    // NEVER wipe a potentially corrupt disk!
-    if !bufs.block0_buf.iter().all(|&b| b == 0) {
-        return VfsReply { status: 302, ..Default::default() };
-    }
-
-    // ── Boot 1: Blank Disk Format, CoW Transactions, Torn-Tail Injection, & Flush ──
-    *bufs.volume = DomainVolume::new(WAL_REGION, Epoch::INITIAL);
-    bufs.wal_buf.fill(0);
-
-    let f1 = expected_file1();
-    let f2_v1 = expected_file2_v1();
-    let f2_v2 = expected_file2_v2();
-    let f3 = expected_file3();
-
-    let (valid_len, total_len, next_tx) = {
-        let mut wal = WalLog::new(bufs.wal_buf);
-
-        // Tx 1: Write File 1 + File 2 (v1).
-        if bufs.volume.write_file(FileId(1), &f1).is_err()
-            || bufs.volume.write_file(FileId(2), &f2_v1).is_err()
-            || wal
-                .append_tx(
-                    WAL_REGION,
-                    &[
-                        WalOp::WriteFile {
-                            file_id: FileId(1),
-                            data: f1,
-                        },
-                        WalOp::WriteFile {
-                            file_id: FileId(2),
-                            data: f2_v1,
-                        },
-                    ],
-                )
-                .is_err()
-        {
-            return VfsReply { status: 320, ..Default::default() };
-        }
-
-        // Tx 2: CoW Snapshot 1.
-        if bufs.volume.create_snapshot(SnapshotId(1)).is_err()
-            || wal
-                .append_tx::<VFS_FILE_BLOCK_SIZE>(
-                    WAL_REGION,
-                    &[WalOp::CreateSnapshot {
-                        snap_id: SnapshotId(1),
-                    }],
-                )
-                .is_err()
-        {
-            return VfsReply { status: 321, ..Default::default() };
-        }
-
-        // Tx 3: CoW overwrite File 2 -> v2 + write ephemeral File 3.
-        if bufs.volume.write_file(FileId(2), &f2_v2).is_err()
-            || bufs.volume.write_file(FileId(3), &f3).is_err()
-            || wal
-                .append_tx(
-                    WAL_REGION,
-                    &[
-                        WalOp::WriteFile {
-                            file_id: FileId(2),
-                            data: f2_v2,
-                        },
-                        WalOp::WriteFile {
-                            file_id: FileId(3),
-                            data: f3,
-                        },
-                    ],
-                )
-                .is_err()
-        {
-            return VfsReply { status: 322, ..Default::default() };
-        }
-
-        // Tx 4: Delete File 3.
-        if bufs.volume.delete_file(FileId(3)).is_err()
-            || wal
-                .append_tx::<VFS_FILE_BLOCK_SIZE>(
-                    WAL_REGION,
-                    &[WalOp::DeleteFile { file_id: FileId(3) }],
-                )
-                .is_err()
-        {
-            return VfsReply { status: 323, ..Default::default() };
-        }
-
-        let clean_len = wal.len();
-        let next_tx_id = wal.next_tx_id();
-
-        // Append simulated uncommitted crash transaction + torn-tail garbage
-        // (proving two-pass torn-tail recovery on Boot 2 cold reboot!).
-        if wal
-            .append_uncommitted_tx(
-                WAL_REGION,
-                &[WalOp::WriteFile {
-                    file_id: FileId(99),
-                    data: [0xEE; VFS_FILE_BLOCK_SIZE],
-                }],
-            )
-            .is_err()
-        {
-            return VfsReply { status: 324, ..Default::default() };
-        }
-        let after_uncommitted = wal.len();
-        (clean_len, after_uncommitted, next_tx_id)
-    };
-
-    if total_len + TORN_TAIL_GARBAGE.len() > MAX_WAL_BYTES {
-        return VfsReply { status: 325, ..Default::default() };
-    }
-    bufs.wal_buf[total_len..total_len + TORN_TAIL_GARBAGE.len()]
-        .copy_from_slice(&TORN_TAIL_GARBAGE);
-    let wal_disk_len = total_len + TORN_TAIL_GARBAGE.len();
-
-    if !bufs.volume.scrub().is_clean() || bufs.volume.verify_invariants().is_err() {
-        return VfsReply { status: 326, ..Default::default() };
-    }
-    let merkle_root = bufs.volume.merkle_root();
-
-    let new_slot = match persist_wal_and_superblock(
-        blk,
-        bufs.block0_buf,
-        0,
-        &bufs.wal_buf[..wal_disk_len],
-        merkle_root,
-    ) {
-        Ok(slot) => slot,
-        Err(e) => return VfsReply { status: e, ..Default::default() },
-    };
-
-    state.mounted = true;
-    state.active_wal_slot = new_slot;
-    state.wal_valid_len = valid_len;
-    state.next_tx_id = next_tx;
-
-    let (r0, r1) = root_u64_pair(&merkle_root);
-    let _ = syscall_trace(&TraceRecord::new(
-        TRACE_VFS_FORMATTED,
-        TraceLevel::Info,
-        0,
-        &[cap_blocks, wal_disk_len as u64, r0, r1],
-    ));
-
-    VfsReply {
-        status: 0,
-        boot_mode: VfsBootMode::Formatted as u32,
-        merkle_root,
-        aux0: 4,
-        aux1: wal_disk_len as u64,
-        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
-    }
-}
-
-fn handle_verify_disk_reload(blk: &mut BlkClient<'_>, bufs: &mut VfsBuffers<'_>) -> VfsReply {
-    if let Err(e) = blk.read_block(0, bufs.block0_buf) {
-        return VfsReply { status: e, ..Default::default() };
-    }
-    let Some(sb) = decode_superblock(bufs.block0_buf) else {
-        return VfsReply { status: 401, ..Default::default() };
-    };
-
-    if let Err(e) = read_wal_blocks(blk, sb.wal_start_block, sb.wal_blocks, bufs.verify_wal_buf) {
-        return VfsReply { status: e, ..Default::default() };
-    }
-
-    *bufs.verify_volume = DomainVolume::new(WAL_REGION, Epoch::INITIAL);
-    let report = match recover_domain(
-        bufs.verify_volume,
-        &bufs.verify_wal_buf[..sb.wal_bytes_len as usize],
-    ) {
-        Ok(r) => r,
-        Err(_) => return VfsReply { status: 402, ..Default::default() },
-    };
-
-    let reloaded_root = bufs.verify_volume.merkle_root();
-    if reloaded_root != sb.expected_merkle_root || reloaded_root != bufs.volume.merkle_root() {
-        return VfsReply { status: 403, ..Default::default() };
-    }
-    if !bufs.verify_volume.scrub().is_clean() || bufs.verify_volume.verify_invariants().is_err() {
-        return VfsReply { status: 404, ..Default::default() };
-    }
-
-    let (r0, r1) = root_u64_pair(&reloaded_root);
-    let _ = syscall_trace(&TraceRecord::new(
-        TRACE_VFS_VERIFIED_RELOAD,
-        TraceLevel::Info,
-        0,
-        &[report.committed_txs as u64, report.truncated_tail_bytes as u64, r0, r1],
-    ));
-
-    VfsReply {
-        status: 0,
-        boot_mode: VfsBootMode::None as u32,
-        merkle_root: reloaded_root,
-        aux0: report.committed_txs as u64,
-        aux1: report.truncated_tail_bytes as u64,
-        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
-    }
-}
-
-fn handle_checkpoint(
-    blk: &mut BlkClient<'_>,
-    bufs: &mut VfsBuffers<'_>,
-    state: &mut VfsState,
-) -> VfsReply {
-    if !state.mounted {
-        return VfsReply { status: 500, ..Default::default() };
-    }
-
-    // Stage compacted WAL in `VERIFY_WAL_BUF` (NEVER wiping `WAL_BUF` in place!),
-    // stripping any uncommitted/torn tail while preserving ALL live files & snapshots.
-    let (compact_len, last_tx_id) =
-        match compact_committed_wal(&bufs.wal_buf[..state.wal_valid_len], bufs.verify_wal_buf) {
-            Ok(pair) => pair,
-            Err(e) => return VfsReply { status: e, ..Default::default() },
-        };
-    let next_tx = last_tx_id.saturating_add(1);
-
-    // Self-verify staged WAL reproduces the exact live Merkle root AND snapshot count.
-    *bufs.verify_volume = DomainVolume::new(WAL_REGION, Epoch::INITIAL);
-    let Ok(verify_rep) = recover_domain(bufs.verify_volume, &bufs.verify_wal_buf[..compact_len])
-    else {
-        return VfsReply { status: 505, ..Default::default() };
-    };
-    let live_root = bufs.volume.merkle_root();
-    if bufs.verify_volume.merkle_root() != live_root
-        || bufs.verify_volume.snapshot_count() != bufs.volume.snapshot_count()
-        || verify_rep.discarded_uncommitted != 0
-        || verify_rep.truncated_tail_bytes != 0
-    {
-        return VfsReply { status: 506, ..Default::default() };
-    }
-
-    // Ping-pong flush to inactive slot + Block 0 Superblock flip + Flush!
-    let new_slot = match persist_wal_and_superblock(
-        blk,
-        bufs.block0_buf,
-        state.active_wal_slot,
-        &bufs.verify_wal_buf[..compact_len],
-        live_root,
-    ) {
-        Ok(slot) => slot,
-        Err(e) => return VfsReply { status: e, ..Default::default() },
-    };
-
-    // Swap staged compacted WAL into `WAL_BUF` ONLY AFTER Block 0 `Flush` succeeds.
-    bufs.wal_buf[..compact_len].copy_from_slice(&bufs.verify_wal_buf[..compact_len]);
-    bufs.wal_buf[compact_len..].fill(0);
-    state.active_wal_slot = new_slot;
-    state.wal_valid_len = compact_len;
-    state.next_tx_id = next_tx;
-
-    let (r0, r1) = root_u64_pair(&live_root);
-    let _ = syscall_trace(&TraceRecord::new(
-        TRACE_VFS_CHECKPOINTED,
-        TraceLevel::Info,
-        0,
-        &[compact_len as u64, next_tx, r0, r1],
-    ));
-
-    VfsReply {
-        status: 0,
-        boot_mode: VfsBootMode::None as u32,
-        merkle_root: live_root,
-        aux0: compact_len as u64,
-        aux1: next_tx,
-        file_data: [0u8; VFS_FILE_BLOCK_SIZE],
-    }
-}
-
-extern "C" fn vfs_svc_main(initial_sp: *const u64) -> ! {
-    let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
-        unsafe { asm!("ud2", options(noreturn)) }
-    };
-
-    let Some(cmd_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
-        unsafe { asm!("ud2", options(noreturn)) }
-    };
-    let Some(reply_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
-        unsafe { asm!("ud2", options(noreturn)) }
-    };
-    if cmd_ep_raw != SLOT_VFS_CMD.slot() || reply_ep_raw != SLOT_VFS_REPLY.slot() {
-        unsafe { asm!("ud2", options(noreturn)) }
-    }
-    let cmd_ep = SLOT_VFS_CMD;
-    let reply_ep = SLOT_VFS_REPLY;
-
-    let mut blk = BlkClient {
-        req_slot: SLOT_BLK_REQ_INIT,
-        reply_slot: SLOT_BLK_REPLY_INIT,
-        next_req_id: 1,
-        tx_buf: BLK_TX_BUF.claim_or_abort().into_mut(),
-        rx_buf: BLK_RX_BUF.claim_or_abort().into_mut(),
-    };
-    let mut bufs = VfsBuffers {
-        volume: VOLUME.claim_or_abort().into_mut(),
-        verify_volume: VERIFY_VOLUME.claim_or_abort().into_mut(),
-        wal_buf: WAL_BUF.claim_or_abort().into_mut(),
-        verify_wal_buf: VERIFY_WAL_BUF.claim_or_abort().into_mut(),
-        block0_buf: BLOCK0_BUF.claim_or_abort().into_mut(),
-    };
-    let mut state = VfsState {
-        mounted: false,
-        active_wal_slot: 0,
-        wal_valid_len: 0,
-        next_tx_id: 1,
-    };
-
-    let _ = syscall_trace(&TraceRecord::new(
-        TRACE_VFS_READY,
-        TraceLevel::Info,
-        0,
-        &[
-            cmd_ep.raw() as u64,
-            reply_ep.raw() as u64,
-            blk.req_slot.raw() as u64,
-            blk.reply_slot.raw() as u64,
-        ],
-    ));
-
-    let mut cmd_buf = [0u8; 256];
-    loop {
-        let meta = match syscall_recv(cmd_ep.slot(), RecvMode::Blocking, &mut cmd_buf) {
-            Ok(m) => m,
-            Err(
-                SyscallStatus::NotFound
-                | SyscallStatus::StaleEpoch
-                | SyscallStatus::InvalidCapability,
-            ) => syscall_exit(0),
-            Err(_) => {
-                let _ = syscall_yield();
-                continue;
-            }
-        };
-        let tag = meta.tag;
-        let len = meta.len as usize;
-        if tag != VFS_CMD_TAG {
-            continue;
-        }
-        let Ok(cmd) = VfsClientCmd::decode_exact(&cmd_buf[..len]) else {
-            send_reply(reply_ep, &VfsReply { status: 1, ..Default::default() });
-            continue;
-        };
-
-        let reply = match cmd {
-            VfsClientCmd::InitOrRecover => handle_init_or_recover(&mut blk, &mut bufs, &mut state),
-            VfsClientCmd::WriteFile { file_id, data } => {
-                if !state.mounted || bufs.volume.write_file(FileId(file_id), &data).is_err() {
-                    VfsReply { status: 601, ..Default::default() }
-                } else {
-                    match persist_staged_tx(
-                        &mut blk,
-                        &mut bufs,
-                        &mut state,
-                        WalOp::WriteFile {
-                            file_id: FileId(file_id),
-                            data,
-                        },
-                    ) {
-                        Ok((new_len, root)) => VfsReply {
-                            status: 0,
-                            merkle_root: root,
-                            aux0: new_len as u64,
-                            ..Default::default()
-                        },
-                        Err(e) => VfsReply { status: e, ..Default::default() },
-                    }
-                }
-            }
-            VfsClientCmd::ReadFile { file_id } => match bufs.volume.read_file(FileId(file_id)) {
-                Ok(bytes) => VfsReply {
-                    status: 0,
-                    merkle_root: bufs.volume.merkle_root(),
-                    aux0: file_id as u64,
-                    file_data: bytes,
-                    ..Default::default()
-                },
-                Err(_) => VfsReply { status: 603, ..Default::default() },
-            },
-            VfsClientCmd::CreateSnapshot { snap_id } => {
-                if !state.mounted || bufs.volume.create_snapshot(SnapshotId(snap_id)).is_err() {
-                    VfsReply { status: 604, ..Default::default() }
-                } else {
-                    match persist_staged_tx(
-                        &mut blk,
-                        &mut bufs,
-                        &mut state,
-                        WalOp::CreateSnapshot {
-                            snap_id: SnapshotId(snap_id),
-                        },
-                    ) {
-                        Ok((new_len, root)) => VfsReply {
-                            status: 0,
-                            merkle_root: root,
-                            aux0: snap_id as u64,
-                            aux1: new_len as u64,
-                            ..Default::default()
-                        },
-                        Err(e) => VfsReply { status: e, ..Default::default() },
-                    }
-                }
-            }
-            VfsClientCmd::ScrubAndAudit => {
-                let scrub = bufs.volume.scrub();
-                let inv_ok = bufs.volume.verify_invariants().is_ok();
-                if scrub.is_clean() && inv_ok {
-                    VfsReply {
-                        status: 0,
-                        merkle_root: bufs.volume.merkle_root(),
-                        aux0: scrub.checked_extents as u64,
-                        aux1: bufs.volume.file_count() as u64,
-                        ..Default::default()
-                    }
-                } else {
-                    VfsReply { status: 605, ..Default::default() }
-                }
-            }
-            VfsClientCmd::Checkpoint => handle_checkpoint(&mut blk, &mut bufs, &mut state),
-            #[cfg(feature = "fault-injection")]
-            VfsClientCmd::TriggerBlkFault => {
-                halos_abi::mark_fault_injection_active();
-                match blk.send_fault_trigger() {
-                    Ok(()) => VfsReply {
-                        status: 0,
-                        merkle_root: bufs.volume.merkle_root(),
-                        ..Default::default()
-                    },
-                    Err(e) => VfsReply { status: e, ..Default::default() },
-                }
-            }
-            VfsClientCmd::RebindBlockDriver {
-                blk_req_slot,
-                blk_reply_slot,
-            } => {
-                // First prove old Epoch(1) endpoint cap is strictly rejected with StaleEpoch!
-                let mut probe = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-                let _ = (BlkReqHeader {
-                    req_id: 0,
-                    op: BlkOp::Capacity,
-                    block_idx: 0,
-                })
-                .encode_to_slice(&mut probe);
-                let stale_status =
-                    match syscall_send(blk.req_slot.slot(), BLK_REQ_TAG, &probe, None, 0) {
-                        Err(SyscallStatus::StaleEpoch) => SyscallStatus::StaleEpoch as u64,
-                        Ok(_) => 0xFFFF,
-                        Err(other) => other as u64,
-                    };
-                if stale_status != SyscallStatus::StaleEpoch as u64 {
-                    VfsReply {
-                        status: 610,
-                        aux1: stale_status,
-                        ..Default::default()
-                    }
-                } else if blk_req_slot != SLOT_BLK_REQ_REBOUND.slot()
-                    || blk_reply_slot != SLOT_BLK_REPLY_REBOUND.slot()
-                {
-                    VfsReply {
-                        status: 611,
-                        ..Default::default()
-                    }
-                } else {
-                    blk.req_slot = SLOT_BLK_REQ_REBOUND;
-                    blk.reply_slot = SLOT_BLK_REPLY_REBOUND;
-                    match blk.capacity() {
-                        Ok(cap) => {
-                            let _ = syscall_trace(&TraceRecord::new(
-                                TRACE_VFS_REBOUND_BLK,
-                                TraceLevel::Info,
-                                0,
-                                &[
-                                    blk_req_slot.0 as u64,
-                                    blk_reply_slot.0 as u64,
-                                    stale_status,
-                                    cap,
-                                ],
-                            ));
-                            VfsReply {
-                                status: 0,
-                                merkle_root: bufs.volume.merkle_root(),
-                                aux0: cap,
-                                aux1: stale_status,
-                                ..Default::default()
+                            // Stale reply from an earlier aborted attempt: still check epoch jump.
+                            if self.known_blk_epoch.is_some_and(|e| e != meta.sender_epoch) {
+                                self.known_blk_epoch = Some(meta.sender_epoch);
+                                retransmit = true;
+                                break;
                             }
                         }
-                        Err(e) => VfsReply { status: e, ..Default::default() },
+                        Err(SyscallStatus::WouldBlock) => break,
+                        Err(st) if is_stale_ep_error(st) => {
+                            // Case A: `virtio-blk` crashed before rebind completed.
+                            self.park_for_rebind();
+                            retransmit = true;
+                            break;
+                        }
+                        Err(_) => return Err(StorageError::BlockIoError),
                     }
                 }
-            }
-            VfsClientCmd::VerifyDiskReload => handle_verify_disk_reload(&mut blk, &mut bufs),
-        };
+                if retransmit {
+                    break;
+                }
 
-        send_reply(reply_ep, &reply);
+                match syscall_endpoint_wait(self.reply_slot.slot_bit(), BLK_WAIT_SLICE_NS) {
+                    Ok(_) => continue,
+                    Err(st) if is_stale_ep_error(st) => {
+                        // Case A wakeup while waiting.
+                        self.park_for_rebind();
+                        retransmit = true;
+                        break;
+                    }
+                    Err(SyscallStatus::WouldBlock) => {
+                        // 5 ms elapsed with no reply: run Case B zero-side-effect Capacity probe
+                        // once we have an established `known_blk_epoch`. During cold-start
+                        // `init_capacity()` (`known_blk_epoch.is_none()`), allow re-transmitting
+                        // idempotent `BlkOp::Capacity` after `BLK_PROBE_REARM_SLICES` slices.
+                        if self.known_blk_epoch.is_none() {
+                            if op == BlkOp::Capacity {
+                                probe_wait_slices += 1;
+                                if probe_wait_slices >= BLK_PROBE_REARM_SLICES {
+                                    retransmit = true;
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if probe_in_flight {
+                            probe_wait_slices += 1;
+                            if probe_wait_slices < BLK_PROBE_REARM_SLICES {
+                                continue;
+                            }
+                            probe_in_flight = false;
+                            probe_wait_slices = 0;
+                        }
+
+                        let probe = BlkReqHeader {
+                            req_id: PROBE_REQ_ID,
+                            op: BlkOp::Capacity,
+                            block_idx: 0,
+                        };
+                        let mut probe_wire = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+                        if probe.encode_to_slice(&mut probe_wire).is_ok() {
+                            match syscall_send(
+                                self.req_slot.slot(),
+                                BLK_REQ_TAG,
+                                &probe_wire,
+                                None,
+                                0,
+                            ) {
+                                Ok(_) => {
+                                    probe_in_flight = true;
+                                    probe_wait_slices = 0;
+                                }
+                                Err(st) if is_stale_ep_error(st) => {
+                                    self.park_for_rebind();
+                                    retransmit = true;
+                                    break;
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Err(_) => return Err(StorageError::BlockIoError),
+                }
+            }
+
+            if !retransmit {
+                return Err(StorageError::BlockIoError);
+            }
+        }
+        Err(StorageError::BlockIoError)
+    }
+}
+
+impl BlockDevice for BlkIpcDevice<'_> {
+    #[inline]
+    fn capacity_blocks(&self) -> u64 {
+        self.capacity_blocks
+    }
+
+    fn read_block(
+        &mut self,
+        block_idx: u64,
+        dst: &mut [u8; BLK_BLOCK_SIZE],
+    ) -> Result<(), StorageError> {
+        let _ = self.execute_op(BlkOp::Read, block_idx, None, Some(dst))?;
+        Ok(())
+    }
+
+    fn write_block(
+        &mut self,
+        block_idx: u64,
+        src: &[u8; BLK_BLOCK_SIZE],
+    ) -> Result<(), StorageError> {
+        let _ = self.execute_op(BlkOp::Write, block_idx, Some(src), None)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        let _ = self.execute_op(BlkOp::Flush, 0, None, None)?;
+        Ok(())
+    }
+}
+
+fn send_admin_reply(reply: &VfsAdminReply) {
+    let mut wire = [0u8; ADMIN_WIRE_BUF_SIZE];
+    if let Ok(len) = reply.encode_to_slice(&mut wire) {
+        let _ = syscall_send(
+            SLOT_ADMIN_REPLY_EP.slot(),
+            VFS_ADMIN_REPLY_TAG,
+            &wire[..len],
+            None,
+            0,
+        );
+    }
+}
+
+fn send_client_reply(
+    reply_slot: TypedSlot<EndpointSendRole>,
+    header: VfsResponseHeader,
+    payload: &[u8],
+    resp_buf: &mut [u8; IPC_RESP_BUF_SIZE],
+) {
+    let env = VfsResponse {
+        header,
+        data: payload,
+    };
+    if let Ok(len) = encode_vfs_response(&env, resp_buf) {
+        let _ = syscall_send(reply_slot.slot(), VFS_REPLY_TAG, &resp_buf[..len], None, 0);
+    }
+}
+
+fn drain_admin_queue(
+    svc: &mut VfsService<VFS_MAX_BLOCKS, VFS_MAX_FILES_PER_VOL, VFS_MAX_GRANTS>,
+    blk: &mut BlkIpcDevice<'_>,
+) -> bool {
+    let mut admin_buf = [0u8; ADMIN_WIRE_BUF_SIZE];
+    let mut handled_any = false;
+    loop {
+        match syscall_recv(SLOT_ADMIN_EP.slot(), RecvMode::NonBlocking, &mut admin_buf) {
+            Ok(meta) => {
+                handled_any = true;
+                let len = meta.len as usize;
+                let reply = if meta.sender_domain != CORE_DOMAIN {
+                    VfsAdminReply::Err(StorageError::InvalidCapability)
+                } else if meta.tag != VFS_ADMIN_TAG || len > admin_buf.len() {
+                    VfsAdminReply::Err(StorageError::InvalidArgument)
+                } else {
+                    match VfsAdminCmd::decode_exact(&admin_buf[..len]) {
+                        Ok(cmd) => svc.dispatch_admin(blk, meta, CORE_DOMAIN, cmd),
+                        Err(_) => VfsAdminReply::Err(StorageError::InvalidArgument),
+                    }
+                };
+                send_admin_reply(&reply);
+            }
+            Err(SyscallStatus::WouldBlock) => return handled_any,
+            Err(st) if is_stale_ep_error(st) => syscall_exit(0),
+            Err(_) => return handled_any,
+        }
+    }
+}
+
+enum ClientPollResult {
+    Handled,
+    Empty,
+    EndpointClosed,
+}
+
+fn poll_one_client(
+    svc: &mut VfsService<VFS_MAX_BLOCKS, VFS_MAX_FILES_PER_VOL, VFS_MAX_GRANTS>,
+    blk: &mut BlkIpcDevice<'_>,
+    req_slot: TypedSlot<EndpointRecvRole>,
+    reply_slot: TypedSlot<EndpointSendRole>,
+    req_buf: &mut [u8; IPC_REQ_BUF_SIZE],
+    resp_buf: &mut [u8; IPC_RESP_BUF_SIZE],
+    payload_buf: &mut [u8; VFS_MAX_INLINE_DATA],
+) -> ClientPollResult {
+    match syscall_recv(req_slot.slot(), RecvMode::NonBlocking, req_buf) {
+        Ok(meta) => {
+            let len = meta.len as usize;
+            if meta.tag != VFS_CMD_TAG || len > req_buf.len() {
+                send_client_reply(
+                    reply_slot,
+                    VfsResponseHeader::Err(StorageError::InvalidArgument),
+                    &[],
+                    resp_buf,
+                );
+                return ClientPollResult::Handled;
+            }
+            let Ok(req) = decode_vfs_request(&req_buf[..len]) else {
+                send_client_reply(
+                    reply_slot,
+                    VfsResponseHeader::Err(StorageError::InvalidArgument),
+                    &[],
+                    resp_buf,
+                );
+                return ClientPollResult::Handled;
+            };
+            let mut verifier = Ring0MountVerifier {
+                client_ep_slot: req_slot.slot(),
+            };
+            let (hdr, plen) = svc.dispatch_client(blk, &mut verifier, meta, req, payload_buf);
+            send_client_reply(reply_slot, hdr, &payload_buf[..plen], resp_buf);
+            ClientPollResult::Handled
+        }
+        Err(SyscallStatus::WouldBlock) => ClientPollResult::Empty,
+        Err(st) if is_stale_ep_error(st) => ClientPollResult::EndpointClosed,
+        Err(_) => ClientPollResult::Empty,
+    }
+}
+
+fn vfs_svc_main(start_info: StackfulStartInfo) -> ! {
+    let mut has_alt_client = start_info.handles().iter().any(|h| {
+        h.kind == HandleKind::Endpoint && CapSlot(h.slot) == SLOT_ALT_CLIENT_EP.slot()
+    }) && start_info.handles().iter().any(|h| {
+        h.kind == HandleKind::Endpoint && CapSlot(h.slot) == SLOT_ALT_CLIENT_REPLY_EP.slot()
+    });
+
+    let svc = VFS_SERVICE.claim_or_abort().into_mut();
+    let req_buf = REQ_BUF.claim_or_abort().into_mut();
+    let resp_buf = RESP_BUF.claim_or_abort().into_mut();
+    let payload_buf = PAYLOAD_BUF.claim_or_abort().into_mut();
+    let blk_tx = BLK_TX_BUF.claim_or_abort().into_mut();
+    let blk_rx = BLK_RX_BUF.claim_or_abort().into_mut();
+
+    let mut blk = BlkIpcDevice::new(SLOT_BLK_REQ, SLOT_BLK_REPLY, SLOT_ADMIN_EP, blk_tx, blk_rx);
+
+    // Discover disk capacity and mount or format blank volume (fail-closed on any corrupt disk).
+    if blk.init_capacity().is_err() {
+        trap_invalid_poll();
+    }
+    if svc.mount_or_format(&mut blk, true, VOLUME_UUID).is_err() {
+        trap_invalid_poll();
+    }
+
+    let mut primary_client_alive = true;
+
+    loop {
+        // Strict priority: always drain `admin_ep` (`CapSlot(1)`) before any client traffic.
+        if drain_admin_queue(svc, &mut blk) {
+            continue;
+        }
+
+        if primary_client_alive {
+            match poll_one_client(
+                svc,
+                &mut blk,
+                SLOT_CLIENT_EP,
+                SLOT_CLIENT_REPLY_EP,
+                req_buf,
+                resp_buf,
+                payload_buf,
+            ) {
+                ClientPollResult::Handled => continue,
+                ClientPollResult::Empty => {}
+                ClientPollResult::EndpointClosed => {
+                    primary_client_alive = false;
+                }
+            }
+        }
+
+        if has_alt_client {
+            match poll_one_client(
+                svc,
+                &mut blk,
+                SLOT_ALT_CLIENT_EP,
+                SLOT_ALT_CLIENT_REPLY_EP,
+                req_buf,
+                resp_buf,
+                payload_buf,
+            ) {
+                ClientPollResult::Handled => continue,
+                ClientPollResult::Empty => {}
+                ClientPollResult::EndpointClosed => {
+                    has_alt_client = false;
+                }
+            }
+        }
+
+        let mut wait_mask = SLOT_ADMIN_EP.slot_bit();
+        if primary_client_alive {
+            wait_mask |= SLOT_CLIENT_EP.slot_bit();
+        }
+        if has_alt_client {
+            wait_mask |= SLOT_ALT_CLIENT_EP.slot_bit();
+        }
+
+        match syscall_endpoint_wait(wait_mask, u64::MAX) {
+            Ok(_) => {}
+            Err(st) if is_stale_ep_error(st) => {
+                // Re-probe non-blocking at top of loop to identify whether an optional
+                // client slot closed vs. `admin_ep` itself.
+                if drain_admin_queue(svc, &mut blk) {
+                    continue;
+                }
+            }
+            Err(_) => {}
+        }
     }
 }

@@ -68,8 +68,14 @@ pub use halos_abi::{
     RECV_NO_LEASED_SLOT, RecvFlags, RecvMeta, RecvMode, RegionAttrs, RegionId, RightsAttenuation,
     RuntimeSubstrate, SELF_WAKE_IMMEDIATE, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
     SLOT_SELF_HEAP, START_RECORD_MAGIC, START_RECORD_VERSION, SlotMutation, SlotOp, StartHandle,
-    StartRecord, SyscallStatus, TraceClass, TraceScope, TraceScopeCeiling, TriggerMode, VirtAddr,
-    VolumeId, ct_eq_32,
+    StartRecord, SyscallStatus, TRACE_CTRL_REPLY_TAG, TRACE_CTRL_REPLY_WIRE_SIZE, TRACE_CTRL_TAG,
+    TRACE_RING_DEFAULT_PAGES_PER_CPU, TRACE_RING_MAX_PAGES_PER_CPU, TRACE_RING_MIN_PAGES_PER_CPU,
+    TRACE_SESSION_STATUS_WIRE_SIZE, TraceClass, TraceCtrlCmd, TraceCtrlReply, TraceNotifyBindOp,
+    TraceScope, TraceScopeCeiling, TraceSessionStatus, TriggerMode, VFS_ADMIN_REPLY_TAG,
+    VFS_ADMIN_TAG, VFS_CMD_TAG, VFS_MAX_INLINE_DATA, VFS_REPLY_TAG, VFS_WRITE_TRUNCATE,
+    VfsAdminCmd, VfsAdminReply, VfsBootMode, VfsFileStat, VfsProofStep, VfsRequest,
+    VfsRequestHeader, VfsResponse, VfsResponseHeader, VfsScrubReport, VirtAddr, VolumeId,
+    ct_eq_32, pack_trace_notify_bind, unpack_trace_notify_bind, validate_trace_ring_pages,
 };
 
 // Re-export shared no_std synchronization & alignment primitives from `halos-kmem`.
@@ -118,7 +124,8 @@ pub use crate::syscall::{
     syscall_io_reset_device,
     syscall_poll_park, syscall_privileged, syscall_query_process_table, syscall_raw, syscall_recv,
     syscall_recv_with_meta, syscall_send, syscall_suspend_process, syscall_system_shutdown,
-    syscall_trace, syscall_trace_configure, syscall_trace_drain, syscall_yield, trap_invalid_poll,
+    syscall_trace, syscall_trace_configure, syscall_trace_drain, syscall_trace_session_configure,
+    syscall_trace_session_drain, syscall_vfs_verify_client_mount, syscall_yield, trap_invalid_poll,
 };
 pub use crate::typed_slot::{
     CapRole, DeviceIoRole, EndpointRecvRole, EndpointSendRecvRole, EndpointSendRole, HeapGrantRole,
