@@ -4,7 +4,7 @@
 #
 # Usage:
 #   scripts/build_system_bundle.sh \
-#     [--profile production|qual] \
+#     [--profile production|cloud-hypervisor|firecracker|qual] \
 #     [--release|--dev] \
 #     [--fault-injection] \
 #     [--sign-seed <64-hex|file> | --sign-key <sec-path>] \
@@ -90,12 +90,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ "$PROFILE" != "production" ] && [ "$PROFILE" != "qual" ]; then
-  echo "ERROR: --profile must be 'production' or 'qual' (got '$PROFILE')" >&2
-  exit 1
-fi
-if [ "$PROFILE" = "production" ] && [ "$FAULT_INJECTION" -eq 1 ]; then
-  echo "ERROR: --fault-injection is strictly forbidden with --profile production!" >&2
+case "$PROFILE" in
+  production|cloud-hypervisor|firecracker|qual) ;;
+  *)
+    echo "ERROR: --profile must be 'production', 'cloud-hypervisor', 'firecracker', or 'qual' (got '$PROFILE')" >&2
+    exit 1
+    ;;
+esac
+if [ "$PROFILE" != "qual" ] && [ "$FAULT_INJECTION" -eq 1 ]; then
+  echo "ERROR: --fault-injection is strictly forbidden with --profile ${PROFILE}!" >&2
   exit 1
 fi
 if [ -n "$SIGN_SEED" ] && [ -n "$SIGN_KEY" ]; then
@@ -104,8 +107,8 @@ if [ -n "$SIGN_SEED" ] && [ -n "$SIGN_KEY" ]; then
 fi
 
 HOST_TRIPLE="${HALOS_HOST_TRIPLE:-$(rustc -vV | awk '/host:/ {print $2}')}"
-USER_TARGET="$REPO_ROOT/targets/x86_64-unknown-halos-user.json"
-USER_LINKER="$REPO_ROOT/linker/user.ld"
+USER_TARGET="targets/x86_64-unknown-halos-user.json"
+USER_LINKER="../../linker/user.ld"
 TOPO_TOML="$REPO_ROOT/deploy/topologies/${PROFILE}.toml"
 
 if [ ! -f "$TOPO_TOML" ]; then
@@ -129,10 +132,11 @@ CARGO_TARGET_DIR="${WORK_DIR}/cargo-target"
 
 export LC_ALL=C
 export TZ=UTC
+export CARGO_INCREMENTAL=0
 
 echo "=== Building host tools (halos-runec, mkinitrd, halos-sign) [--locked] ==="
 for tool in halos-runec mkinitrd halos-sign; do
-  cargo +nightly build \
+  cargo build \
     --locked \
     --manifest-path "$REPO_ROOT/tools/${tool}/Cargo.toml" \
     --release \
@@ -147,15 +151,17 @@ echo "=== AOT-compiling HRNEUNIT v2 bytecode units (profile=${PROFILE}) ==="
 "$RUNEC_BIN" --in "$REPO_ROOT/policy/default_policy.rn"       --out "$WORK_DIR/default_policy.unit"
 "$RUNEC_BIN" --in "$REPO_ROOT/apps/rune-stackless/counter.rn" --out "$WORK_DIR/counter.unit"
 "$RUNEC_BIN" --in "$REPO_ROOT/apps/rune-stackful/worker.rn"   --out "$WORK_DIR/stackful_worker.unit"
-"$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_syscall_latency.rn" --out "$WORK_DIR/trace_syscall_latency.unit"
-"$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_ipc_audit.rn"       --out "$WORK_DIR/trace_ipc_audit.unit"
+if [ "$PROFILE" != "firecracker" ]; then
+  "$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_syscall_latency.rn" --out "$WORK_DIR/trace_syscall_latency.unit"
+  "$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_ipc_audit.rn"       --out "$WORK_DIR/trace_ipc_audit.unit"
+fi
 if [ "$PROFILE" = "qual" ]; then
   "$RUNEC_BIN" --in "$REPO_ROOT/policy/policy_v2.rn" --out "$WORK_DIR/policy_v2.unit"
   "$RUNEC_BIN" --in "$REPO_ROOT/policy/trace_trap_rollback.rn" --out "$WORK_DIR/trace_trap_rollback.unit"
 fi
 
-# Deterministic, reproducible Rust compiler flags remapping workspace & target paths.
-RFLAGS="-C link-arg=-T${USER_LINKER} -C link-arg=--build-id=none --remap-path-prefix=${REPO_ROOT}=/halos --remap-path-prefix=${CARGO_TARGET_DIR}=/halos-target --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup -C debuginfo=0 -C strip=debuginfo -C codegen-units=1"
+# Deterministic, reproducible Rust compiler flags remapping workspace, target, & home paths.
+RFLAGS="-C link-arg=-T${USER_LINKER} -C link-arg=--build-id=none --remap-path-prefix=${REPO_ROOT}=/halos --remap-path-prefix=${CARGO_TARGET_DIR}=/halos-target --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup --remap-path-prefix=${HOME}=/home/builder -C debuginfo=0 -C strip=debuginfo -C codegen-units=1"
 
 PROFILE_FLAGS=()
 BIN_SUBDIR="debug"
@@ -174,13 +180,14 @@ build_user_bin() {
   fi
   echo "  [ELF] ${bin_name} (${BUILD_MODE}, fi=${supports_fi}/${FAULT_INJECTION})"
   RUSTFLAGS="$RFLAGS" \
-    cargo +nightly build \
+    cargo build \
       --locked \
       --manifest-path "$manifest_path" \
       "${PROFILE_FLAGS[@]}" \
       "${feat_args[@]}" \
       --target "$USER_TARGET" \
       --target-dir "$CARGO_TARGET_DIR" \
+      --config "profile.${BUILD_MODE}.trim-paths=\"all\"" \
       -Z build-std=core,compiler_builtins \
       -Z build-std-features=compiler-builtins-mem >/dev/null
   cp "${CARGO_TARGET_DIR}/x86_64-unknown-halos-user/${BIN_SUBDIR}/${bin_name}" \
@@ -188,20 +195,24 @@ build_user_bin() {
 }
 
 echo "=== Building Ring-3 ELF64 binaries (profile=${PROFILE}, mode=${BUILD_MODE}, fault-injection=${FAULT_INJECTION}) ==="
-build_user_bin "$REPO_ROOT/services/sentinel-core/Cargo.toml"  "sentinel-core"  "yes"
-build_user_bin "$REPO_ROOT/services/berth/Cargo.toml"          "berth"          "yes"
-build_user_bin "$REPO_ROOT/services/sentinel-logic/Cargo.toml" "sentinel-logic" "yes"
-build_user_bin "$REPO_ROOT/services/virtio-blk/Cargo.toml"     "virtio-blk"     "yes"
-build_user_bin "$REPO_ROOT/services/virtio-console/Cargo.toml" "virtio-console" "no"
-build_user_bin "$REPO_ROOT/services/virtio-rng/Cargo.toml"     "virtio-rng"     "no"
-build_user_bin "$REPO_ROOT/services/virtio-net/Cargo.toml"     "virtio-net"     "no"
-build_user_bin "$REPO_ROOT/services/vfs-svc/Cargo.toml"        "vfs-svc"        "no"
-build_user_bin "$REPO_ROOT/services/trace-svc/Cargo.toml"      "trace-svc"      "no"
-build_user_bin "$REPO_ROOT/apps/echo-stackless/Cargo.toml"     "echo-stackless" "yes"
-build_user_bin "$REPO_ROOT/apps/rune-stackless/Cargo.toml"     "rune-stackless" "no"
-build_user_bin "$REPO_ROOT/apps/rune-stackful/Cargo.toml"      "rune-stackful"  "no"
+build_user_bin "services/sentinel-core/Cargo.toml"  "sentinel-core"  "yes"
+build_user_bin "services/berth/Cargo.toml"          "berth"          "yes"
+build_user_bin "services/sentinel-logic/Cargo.toml" "sentinel-logic" "yes"
+build_user_bin "services/virtio-blk/Cargo.toml"     "virtio-blk"     "yes"
+build_user_bin "services/virtio-rng/Cargo.toml"     "virtio-rng"     "no"
+build_user_bin "services/vfs-svc/Cargo.toml"        "vfs-svc"        "no"
+build_user_bin "apps/echo-stackless/Cargo.toml"     "echo-stackless" "yes"
+build_user_bin "apps/rune-stackless/Cargo.toml"     "rune-stackless" "no"
+build_user_bin "apps/rune-stackful/Cargo.toml"      "rune-stackful"  "no"
+if [ "$PROFILE" != "firecracker" ]; then
+  build_user_bin "services/virtio-console/Cargo.toml" "virtio-console" "yes"
+  build_user_bin "services/trace-svc/Cargo.toml"      "trace-svc"      "no"
+fi
+if [ "$PROFILE" = "production" ] || [ "$PROFILE" = "qual" ]; then
+  build_user_bin "services/virtio-net/Cargo.toml"     "virtio-net"     "no"
+fi
 if [ "$PROFILE" = "qual" ]; then
-  build_user_bin "$REPO_ROOT/apps/qual-runner/Cargo.toml"      "qual-runner"    "yes"
+  build_user_bin "apps/qual-runner/Cargo.toml"      "qual-runner"    "yes"
 fi
 
 UNSIGNED_OUT="$OUT_PATH"
@@ -217,15 +228,21 @@ MKINITRD_ARGS=(
   --elf "berth.elf=${WORK_DIR}/berth.elf"
   --elf "sentinel-logic.elf=${WORK_DIR}/sentinel-logic.elf"
   --elf "virtio-blk.elf=${WORK_DIR}/virtio-blk.elf"
-  --elf "virtio-console.elf=${WORK_DIR}/virtio-console.elf"
   --elf "virtio-rng.elf=${WORK_DIR}/virtio-rng.elf"
-  --elf "virtio-net.elf=${WORK_DIR}/virtio-net.elf"
   --elf "vfs-svc.elf=${WORK_DIR}/vfs-svc.elf"
-  --elf "trace-svc.elf=${WORK_DIR}/trace-svc.elf"
   --elf "echo-stackless.elf=${WORK_DIR}/echo-stackless.elf"
   --elf "rune-stackless.elf=${WORK_DIR}/rune-stackless.elf"
   --elf "rune-stackful.elf=${WORK_DIR}/rune-stackful.elf"
 )
+if [ "$PROFILE" != "firecracker" ]; then
+  MKINITRD_ARGS+=(
+    --elf "virtio-console.elf=${WORK_DIR}/virtio-console.elf"
+    --elf "trace-svc.elf=${WORK_DIR}/trace-svc.elf"
+  )
+fi
+if [ "$PROFILE" = "production" ] || [ "$PROFILE" = "qual" ]; then
+  MKINITRD_ARGS+=(--elf "virtio-net.elf=${WORK_DIR}/virtio-net.elf")
+fi
 if [ "$PROFILE" = "qual" ]; then
   MKINITRD_ARGS+=(--elf "qual-runner.elf=${WORK_DIR}/qual-runner.elf")
 fi
@@ -233,9 +250,13 @@ MKINITRD_ARGS+=(
   --unit "default_policy.unit=${WORK_DIR}/default_policy.unit"
   --unit "counter.unit=${WORK_DIR}/counter.unit"
   --unit "stackful_worker.unit=${WORK_DIR}/stackful_worker.unit"
-  --unit "trace_syscall_latency.unit=${WORK_DIR}/trace_syscall_latency.unit"
-  --unit "trace_ipc_audit.unit=${WORK_DIR}/trace_ipc_audit.unit"
 )
+if [ "$PROFILE" != "firecracker" ]; then
+  MKINITRD_ARGS+=(
+    --unit "trace_syscall_latency.unit=${WORK_DIR}/trace_syscall_latency.unit"
+    --unit "trace_ipc_audit.unit=${WORK_DIR}/trace_ipc_audit.unit"
+  )
+fi
 if [ "$PROFILE" = "qual" ]; then
   MKINITRD_ARGS+=(
     --unit "policy_v2.unit=${WORK_DIR}/policy_v2.unit"
@@ -276,9 +297,17 @@ if [ -n "$SIGN_SEED" ] || [ -n "$SIGN_KEY" ]; then
     --svn "$SVN"
     --build-epoch "$BUILD_EPOCH"
   )
-  if [ "$PROFILE" = "qual" ]; then
-    SIGN_ARGS+=(--qual)
-  fi
+  case "$PROFILE" in
+    production|cloud-hypervisor)
+      SIGN_ARGS+=(--req-iommu)
+      ;;
+    firecracker)
+      SIGN_ARGS+=(--allow-paravirt-ioqueue)
+      ;;
+    qual)
+      SIGN_ARGS+=(--req-iommu --qual)
+      ;;
+  esac
 
   echo "=== Signing HALOS_BUNDLE v2 with 136-byte HLOSSIG2 (profile=${PROFILE}, svn=${SVN}) ==="
   "$SIGN_BIN" "${SIGN_ARGS[@]}"
@@ -288,5 +317,47 @@ if [ -n "$SIGN_SEED" ] || [ -n "$SIGN_KEY" ]; then
   fi
 fi
 
-echo "=== Unified system bundle ready: ${OUT_PATH} ==="
-ls -lh "$OUT_PATH"
+# Build reproducible PE32+ `boot/halos-uefi-loader.efi` alongside production/qual bundles (`QA-036 §1 & §3(6)`).
+if [ "$PROFILE" = "production" ] || [ "$PROFILE" = "qual" ]; then
+  UEFI_TARGET_DIR="${WORK_DIR}/uefi-target"
+  UEFI_RFLAGS="-C link-arg=/BREPRO -C link-arg=/DEBUG:NONE --remap-path-prefix=${REPO_ROOT}=/halos --remap-path-prefix=${UEFI_TARGET_DIR}=/halos-uefi-target --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUSTUP_HOME:-$HOME/.rustup}=/rustup --remap-path-prefix=${HOME}=/home/builder -C debuginfo=0 -C strip=debuginfo -C codegen-units=1"
+  UEFI_FEAT_ARGS=()
+  UEFI_PUB_HEX=""
+  if [ -n "${PUB_FILE:-}" ] && [ -f "${PUB_FILE:-}" ]; then
+    UEFI_PUB_HEX="$(tr -d '[:space:]' < "$PUB_FILE")"
+    UEFI_FEAT_ARGS=(--features require-signed-boot)
+  elif [ -n "${HALOS_BOOT_PUBKEY_HEX:-}" ]; then
+    UEFI_PUB_HEX="$HALOS_BOOT_PUBKEY_HEX"
+    UEFI_FEAT_ARGS=(--features require-signed-boot)
+  fi
+  echo "=== Building zero-crate UEFI loader PE32+ image (mode=${BUILD_MODE}, signed=${UEFI_PUB_HEX:+yes}) ==="
+  if [ -n "$UEFI_PUB_HEX" ]; then
+    RUSTFLAGS="$UEFI_RFLAGS" \
+    HALOS_BOOT_PUBKEY_HEX="$UEFI_PUB_HEX" \
+    HALOS_MIN_ROLLBACK_SVN="${HALOS_UEFI_MIN_ROLLBACK_SVN:-$SVN}" \
+      cargo build \
+        --locked \
+        --manifest-path "boot/halos-uefi-loader/Cargo.toml" \
+        "${PROFILE_FLAGS[@]}" \
+        "${UEFI_FEAT_ARGS[@]}" \
+        --target x86_64-unknown-uefi \
+        --target-dir "$UEFI_TARGET_DIR" \
+        --config "profile.${BUILD_MODE}.trim-paths=\"all\"" >/dev/null
+  else
+    RUSTFLAGS="$UEFI_RFLAGS" \
+      cargo build \
+        --locked \
+        --manifest-path "boot/halos-uefi-loader/Cargo.toml" \
+        "${PROFILE_FLAGS[@]}" \
+        --target x86_64-unknown-uefi \
+        --target-dir "$UEFI_TARGET_DIR" \
+        --config "profile.${BUILD_MODE}.trim-paths=\"all\"" >/dev/null
+  fi
+  cp "${UEFI_TARGET_DIR}/x86_64-unknown-uefi/${BIN_SUBDIR}/halos-uefi-loader.efi" \
+     "${WORK_DIR}/halos-uefi-loader.efi"
+  echo "=== Unified system bundle ready: ${OUT_PATH} ==="
+  ls -lh "$OUT_PATH" "${WORK_DIR}/halos-uefi-loader.efi"
+else
+  echo "=== Unified system bundle ready: ${OUT_PATH} ==="
+  ls -lh "$OUT_PATH"
+fi

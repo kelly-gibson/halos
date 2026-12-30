@@ -32,9 +32,10 @@ struct ParsedStruct {
 
 fn compile_error(msg: &str) -> TokenStream {
     let escaped = format!("{msg:?}");
-    format!("compile_error!({escaped});")
-        .parse()
-        .expect("valid compile_error! token stream")
+    match format!("compile_error!({escaped});").parse() {
+        Ok(ts) => ts,
+        Err(err) => panic!("valid compile_error! token stream: {err}"),
+    }
 }
 
 /// Derive `halos_rt::PodContinuation` for a flat, zero-padding `#[repr(C)]`
@@ -54,23 +55,22 @@ fn parse_and_expand(input: TokenStream) -> Result<TokenStream, String> {
         .map_err(|e| format!("PodContinuation macro failed to emit valid tokens: {e}"))
 }
 
-fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
-    let tokens: Vec<TokenTree> = input.into_iter().collect();
-    let mut pos = 0usize;
-    let mut has_repr_c = false;
-
-    // 1. Parse outer attributes (`#[...]`).
-    while pos < tokens.len() {
-        match &tokens[pos] {
+fn skip_outer_attrs(
+    tokens: &[TokenTree],
+    pos: &mut usize,
+    has_repr_c: &mut bool,
+) -> Result<(), String> {
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
             TokenTree::Punct(p) if p.as_char() == '#' => {
-                pos += 1;
-                if pos >= tokens.len() {
+                *pos += 1;
+                if *pos >= tokens.len() {
                     return Err("unexpected end of input after `#`".into());
                 }
-                match &tokens[pos] {
+                match &tokens[*pos] {
                     TokenTree::Group(g) if g.delimiter() == Delimiter::Bracket => {
-                        check_outer_attr(g.stream(), &mut has_repr_c)?;
-                        pos += 1;
+                        check_outer_attr(g.stream(), has_repr_c)?;
+                        *pos += 1;
                     }
                     _ => {
                         return Err("expected `[...]` attribute group after `#`".into());
@@ -80,20 +80,49 @@ fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
             _ => break,
         }
     }
+    Ok(())
+}
 
-    // 2. Skip optional visibility (`pub` or `pub(...)`).
-    if let Some(TokenTree::Ident(id)) = tokens.get(pos)
+fn skip_visibility(tokens: &[TokenTree], pos: &mut usize) {
+    if let Some(TokenTree::Ident(id)) = tokens.get(*pos)
         && id.to_string() == "pub"
     {
-        pos += 1;
-        if let Some(TokenTree::Group(g)) = tokens.get(pos)
+        *pos += 1;
+        if let Some(TokenTree::Group(g)) = tokens.get(*pos)
             && g.delimiter() == Delimiter::Parenthesis
         {
-            pos += 1;
+            *pos += 1;
         }
     }
+}
 
-    // 3. Expect `struct` keyword (reject `enum`, `union`, etc.).
+fn reject_non_braced_struct_modifiers(tokens: &[TokenTree], pos: usize) -> Result<(), String> {
+    match tokens.get(pos) {
+        Some(TokenTree::Punct(p)) if p.as_char() == '<' => Err(
+            "PodContinuation does not allow generic type or lifetime parameters".into(),
+        ),
+        Some(TokenTree::Ident(id)) if id.to_string() == "where" => {
+            Err("PodContinuation does not allow `where` clauses".into())
+        }
+        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => Err(
+            "PodContinuation does not allow tuple structs; declare named fields".into(),
+        ),
+        Some(TokenTree::Punct(p)) if p.as_char() == ';' => Err(
+            "PodContinuation does not allow unit structs; at least one field is required".into(),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
+    let tokens: Vec<TokenTree> = input.into_iter().collect();
+    let mut pos = 0usize;
+    let mut has_repr_c = false;
+
+    skip_outer_attrs(&tokens, &mut pos, &mut has_repr_c)?;
+    skip_visibility(&tokens, &mut pos);
+
+    // Expect `struct` keyword (reject `enum`, `union`, etc.).
     match tokens.get(pos) {
         Some(TokenTree::Ident(id)) if id.to_string() == "struct" => {
             pos += 1;
@@ -108,7 +137,6 @@ fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
         }
     }
 
-    // 4. Struct identifier.
     let (ident_raw, name_str) = match tokens.get(pos) {
         Some(TokenTree::Ident(id)) => {
             pos += 1;
@@ -119,31 +147,8 @@ fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
         _ => return Err("PodContinuation expected struct identifier".into()),
     };
 
-    // 5. Reject generics, `where` clauses, tuple structs, and unit structs.
-    match tokens.get(pos) {
-        Some(TokenTree::Punct(p)) if p.as_char() == '<' => {
-            return Err(
-                "PodContinuation does not allow generic type or lifetime parameters".into(),
-            );
-        }
-        Some(TokenTree::Ident(id)) if id.to_string() == "where" => {
-            return Err("PodContinuation does not allow `where` clauses".into());
-        }
-        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
-            return Err(
-                "PodContinuation does not allow tuple structs; declare named fields".into(),
-            );
-        }
-        Some(TokenTree::Punct(p)) if p.as_char() == ';' => {
-            return Err(
-                "PodContinuation does not allow unit structs; at least one field is required"
-                    .into(),
-            );
-        }
-        _ => {}
-    }
+    reject_non_braced_struct_modifiers(&tokens, pos)?;
 
-    // 6. Enforce `#[repr(C)]`.
     if !has_repr_c {
         return Err(
             "PodContinuation requires `#[repr(C)]` on the struct (optionally with `align(N)`)"
@@ -151,7 +156,6 @@ fn parse_struct(input: TokenStream) -> Result<ParsedStruct, String> {
         );
     }
 
-    // 7. Parse braced named fields `{ ... }`.
     let fields_stream = match tokens.get(pos) {
         Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace => {
             pos += 1;
@@ -248,48 +252,67 @@ fn check_outer_attr(stream: TokenStream, has_repr_c: &mut bool) -> Result<(), St
     Ok(())
 }
 
+fn skip_field_attrs(tokens: &[TokenTree], pos: &mut usize) -> Result<(), String> {
+    while *pos < tokens.len() {
+        if let TokenTree::Punct(p) = &tokens[*pos]
+            && p.as_char() == '#'
+        {
+            *pos += 1;
+            match tokens.get(*pos) {
+                Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {
+                    *pos += 1;
+                }
+                _ => {
+                    return Err("expected `[...]` attribute group on struct field".into());
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn scan_field_type_end(tokens: &[TokenTree], ty_start: usize) -> usize {
+    let mut pos = ty_start;
+    let mut angle_depth = 0usize;
+    while pos < tokens.len() {
+        match &tokens[pos] {
+            TokenTree::Punct(p) if p.as_char() == ',' && angle_depth == 0 => break,
+            TokenTree::Punct(p) if p.as_char() == '<' => {
+                angle_depth += 1;
+                pos += 1;
+            }
+            TokenTree::Punct(p) if p.as_char() == '>' => {
+                let is_arrow = pos > ty_start
+                    && matches!(
+                        &tokens[pos - 1],
+                        TokenTree::Punct(prev)
+                            if prev.as_char() == '-' && prev.spacing() == Spacing::Joint
+                    );
+                if !is_arrow {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+    pos
+}
+
 fn parse_named_fields(stream: TokenStream) -> Result<Vec<ParsedField>, String> {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut pos = 0usize;
     let mut fields = Vec::new();
 
     while pos < tokens.len() {
-        // Skip field attributes (`#[...]`, e.g., doc comments).
-        while pos < tokens.len() {
-            if let TokenTree::Punct(p) = &tokens[pos]
-                && p.as_char() == '#'
-            {
-                pos += 1;
-                match tokens.get(pos) {
-                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket => {
-                        pos += 1;
-                    }
-                    _ => {
-                        return Err("expected `[...]` attribute group on struct field".into());
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
+        skip_field_attrs(&tokens, &mut pos)?;
         if pos >= tokens.len() {
             break;
         }
+        skip_visibility(&tokens, &mut pos);
 
-        // Skip optional field visibility (`pub` / `pub(...)`).
-        if let Some(TokenTree::Ident(id)) = tokens.get(pos)
-            && id.to_string() == "pub"
-        {
-            pos += 1;
-            if let Some(TokenTree::Group(g)) = tokens.get(pos)
-                && g.delimiter() == Delimiter::Parenthesis
-            {
-                pos += 1;
-            }
-        }
-
-        // Field name.
         let (ident_raw, name_str) = match tokens.get(pos) {
             Some(TokenTree::Ident(id)) => {
                 pos += 1;
@@ -300,7 +323,6 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<ParsedField>, String> {
             _ => return Err("expected named field identifier in PodContinuation struct".into()),
         };
 
-        // Expect `:`.
         match tokens.get(pos) {
             Some(TokenTree::Punct(p)) if p.as_char() == ':' => {
                 pos += 1;
@@ -312,36 +334,8 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<ParsedField>, String> {
             }
         }
 
-        // Collect field type tokens up to top-level `,` or end of brace.
         let ty_start = pos;
-        let mut angle_depth = 0usize;
-        while pos < tokens.len() {
-            match &tokens[pos] {
-                TokenTree::Punct(p) if p.as_char() == ',' && angle_depth == 0 => {
-                    break;
-                }
-                TokenTree::Punct(p) if p.as_char() == '<' => {
-                    angle_depth += 1;
-                    pos += 1;
-                }
-                TokenTree::Punct(p) if p.as_char() == '>' => {
-                    let is_arrow = pos > ty_start
-                        && matches!(
-                            &tokens[pos - 1],
-                            TokenTree::Punct(prev)
-                                if prev.as_char() == '-' && prev.spacing() == Spacing::Joint
-                        );
-                    if !is_arrow {
-                        angle_depth = angle_depth.saturating_sub(1);
-                    }
-                    pos += 1;
-                }
-                _ => {
-                    pos += 1;
-                }
-            }
-        }
-
+        pos = scan_field_type_end(&tokens, ty_start);
         if pos == ty_start {
             return Err(format!(
                 "missing type for field `{name_str}` in PodContinuation struct"
@@ -352,7 +346,6 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<ParsedField>, String> {
         format_tokens(&tokens[ty_start..pos], &mut ty_tokens);
         let ty_tokens = ty_tokens.trim().to_string();
 
-        // Consume optional comma.
         if let Some(TokenTree::Punct(p)) = tokens.get(pos)
             && p.as_char() == ','
         {
@@ -367,6 +360,17 @@ fn parse_named_fields(stream: TokenStream) -> Result<Vec<ParsedField>, String> {
     }
 
     Ok(fields)
+}
+
+fn push_fmt(out: &mut String, args: core::fmt::Arguments<'_>) {
+    assert!(out.write_fmt(args).is_ok(), "String formatting is infallible");
+}
+
+fn usize_to_u32_checked(val: usize, label: &str) -> u32 {
+    match u32::try_from(val) {
+        Ok(n) => n,
+        Err(err) => panic!("{label} length exceeds u32: {err}"),
+    }
 }
 
 fn format_tokens(tokens: &[TokenTree], out: &mut String) {
@@ -390,7 +394,7 @@ fn format_tokens(tokens: &[TokenTree], out: &mut String) {
                 false
             }
             other => {
-                let _ = write!(out, "{other}");
+                push_fmt(out, format_args!("{other}"));
                 false
             }
         };
@@ -403,8 +407,8 @@ fn format_tokens(tokens: &[TokenTree], out: &mut String) {
 fn generate_impl(parsed: &ParsedStruct) -> String {
     let struct_ident = &parsed.ident_raw;
     let struct_name_lit = format!("{:?}", parsed.name_str);
-    let struct_name_len = parsed.name_str.len() as u32;
-    let field_count = parsed.fields.len() as u32;
+    let struct_name_len = usize_to_u32_checked(parsed.name_str.len(), "struct name");
+    let field_count = usize_to_u32_checked(parsed.fields.len(), "field count");
 
     let mut field_bounds = String::new();
     let mut sum_expr = String::new();
@@ -414,34 +418,41 @@ fn generate_impl(parsed: &ParsedStruct) -> String {
     for (idx, field) in parsed.fields.iter().enumerate() {
         let f_ident = &field.ident_raw;
         let f_name_lit = format!("{:?}", field.name_str);
-        let f_name_len = field.name_str.len() as u32;
+        let f_name_len = usize_to_u32_checked(field.name_str.len(), "field name");
         let f_ty = &field.ty_tokens;
 
-        let _ = writeln!(&mut field_bounds, "    __assert_pod_field::<{f_ty}>();");
+        push_fmt(
+            &mut field_bounds,
+            format_args!("    __assert_pod_field::<{f_ty}>();\n"),
+        );
 
         if idx > 0 {
             sum_expr.push_str(" + ");
         }
-        let _ = write!(&mut sum_expr, "::core::mem::size_of::<{f_ty}>()");
+        push_fmt(&mut sum_expr, format_args!("::core::mem::size_of::<{f_ty}>()"));
 
-        let _ = writeln!(
+        push_fmt(
             &mut hash_fields,
-            "        __h.update(&({f_name_len}u32).to_le_bytes());\n\
-             \x20       __h.update(({f_name_lit}).as_bytes());\n\
-             \x20       __h.update(&(::core::mem::offset_of!(Self, {f_ident}) as u32).to_le_bytes());\n\
-             \x20       __h.update(&(::core::mem::size_of::<{f_ty}>() as u32).to_le_bytes());\n\
-             \x20       __h.update(&<{f_ty} as ::halos_rt::PodContinuation>::SCHEMA_HASH);"
+            format_args!(
+                "        __h.update(&({f_name_len}u32).to_le_bytes());\n\
+                 \x20       __h.update(({f_name_lit}).as_bytes());\n\
+                 \x20       __h.update(&__usize_to_u32_le(::core::mem::offset_of!(Self, {f_ident})));\n\
+                 \x20       __h.update(&__usize_to_u32_le(::core::mem::size_of::<{f_ty}>()));\n\
+                 \x20       __h.update(&<{f_ty} as ::halos_rt::PodContinuation>::SCHEMA_HASH);\n"
+            ),
         );
 
-        let _ = writeln!(
+        push_fmt(
             &mut validate_fields,
-            "        {{\n\
-             \x20           let __off = ::core::mem::offset_of!(Self, {f_ident});\n\
-             \x20           let __sz = ::core::mem::size_of::<{f_ty}>();\n\
-             \x20           if !<{f_ty} as ::halos_rt::PodContinuation>::validate_bytes(&bytes[__off..__off + __sz]) {{\n\
-             \x20               return false;\n\
-             \x20           }}\n\
-             \x20       }}"
+            format_args!(
+                "        {{\n\
+                 \x20           let __off = ::core::mem::offset_of!(Self, {f_ident});\n\
+                 \x20           let __sz = ::core::mem::size_of::<{f_ty}>();\n\
+                 \x20           if !<{f_ty} as ::halos_rt::PodContinuation>::validate_bytes(&bytes[__off..__off + __sz]) {{\n\
+                 \x20               return false;\n\
+                 \x20           }}\n\
+                 \x20       }}\n"
+            ),
         );
     }
 
@@ -456,7 +467,7 @@ fn generate_impl(parsed: &ParsedStruct) -> String {
          \x20   );\n\
          \x20   assert!(\n\
          \x20       ::core::mem::size_of::<{struct_ident}>() == __SUM_FIELD_BYTES,\n\
-         \x20       \"PodContinuation struct must have zero implicit padding (add explicit `_pad: [u8; N]` fields)\"\n\
+         \x20       \"PodContinuation struct must have zero implicit padding (add explicit `pad: [u8; N]` fields)\"\n\
          \x20   );\n\
          \x20   assert!(\n\
          \x20       ::core::mem::align_of::<{struct_ident}>() <= 16,\n\
@@ -469,14 +480,19 @@ fn generate_impl(parsed: &ParsedStruct) -> String {
          // deterministic BLAKE3 `SCHEMA_HASH` + field-wise `validate_bytes`.\n\
          unsafe impl ::halos_rt::PodContinuation for {struct_ident} {{\n\
          \x20   const SCHEMA_HASH: [u8; 32] = {{\n\
+         \x20       const fn __usize_to_u32_le(v: usize) -> [u8; 4] {{\n\
+         \x20           assert!(v <= 0xFFFF_FFFFusize, \"PodContinuation layout exceeds u32\");\n\
+         \x20           let b = v.to_le_bytes();\n\
+         \x20           [b[0], b[1], b[2], b[3]]\n\
+         \x20       }}\n\
          \x20       let mut __h = ::halos_rt::__private::Hasher::new_derive_key(\n\
          \x20           ::halos_rt::POD_SCHEMA_HASH_CONTEXT,\n\
          \x20       );\n\
          \x20       __h.update(b\"struct:\");\n\
          \x20       __h.update(&({struct_name_len}u32).to_le_bytes());\n\
          \x20       __h.update(({struct_name_lit}).as_bytes());\n\
-         \x20       __h.update(&(::core::mem::size_of::<Self>() as u32).to_le_bytes());\n\
-         \x20       __h.update(&(::core::mem::align_of::<Self>() as u32).to_le_bytes());\n\
+         \x20       __h.update(&__usize_to_u32_le(::core::mem::size_of::<Self>()));\n\
+         \x20       __h.update(&__usize_to_u32_le(::core::mem::align_of::<Self>()));\n\
          \x20       __h.update(&({field_count}u32).to_le_bytes());\n\
          {hash_fields}\
          \x20       __h.finalize()\n\

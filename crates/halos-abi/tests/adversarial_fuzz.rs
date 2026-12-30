@@ -68,27 +68,29 @@ fn build_seed_bundle() -> Vec<u8> {
         total_size: total as u64,
         bundle_blake3: [0u8; 32],
     };
+    let Ok(name0) = encode_name("seed.elf") else { panic!("name0"); };
+    let Ok(name1) = encode_name("policy.unit") else { panic!("name1"); };
     let e0 = BundleEntry {
-        name: encode_name("seed.elf").unwrap(),
+        name: name0,
         kind: BundleKind::ElfImage,
         offset: off0 as u64,
         len: payload_elf.len() as u64,
         entry_blake3: halos_hash::hash(payload_elf),
     };
     let e1 = BundleEntry {
-        name: encode_name("policy.unit").unwrap(),
+        name: name1,
         kind: BundleKind::RuneUnit,
         offset: off1 as u64,
         len: payload_unit.len() as u64,
         entry_blake3: halos_hash::hash(payload_unit),
     };
-    write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
-    write_entry(
+    assert!(write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).is_ok());
+    assert!(write_entry(
         &mut buf[BUNDLE_HEADER_SIZE..BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE],
         &e0,
     )
-    .unwrap();
-    write_entry(&mut buf[BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE..table_end], &e1).unwrap();
+    .is_ok());
+    assert!(write_entry(&mut buf[BUNDLE_HEADER_SIZE + BUNDLE_ENTRY_SIZE..table_end], &e1).is_ok());
     buf[off0..off1].copy_from_slice(payload_elf);
     buf[off1..total].copy_from_slice(payload_unit);
     reseal_bundle_blake3(&mut buf);
@@ -96,47 +98,56 @@ fn build_seed_bundle() -> Vec<u8> {
 }
 
 fn build_seed_manifest() -> ManifestBuf {
+    let Some(pid3) = ProcessId::new(3) else { panic!("pid"); };
+    let Some(ep1) = Epoch::new(1) else { panic!("ep"); };
     let mut m = ManifestBuf::new(
-        ProcessId::new(3).unwrap(),
-        Epoch::new(1).unwrap(),
+        pid3,
+        ep1,
         ProgramAbi::halos_native_stackless(64, 0, [0x5A; 32]),
         0x0040_1000,
     );
     m.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
     m.load_bias = 0x0010_0000;
-    m.push_segment(Segment {
-        virt_addr: 0x0040_1000,
-        file_size: 0x100,
-        mem_size: 0x100,
-        source_offset: 0x100,
-        perms: SegmentPerms::ReadExecute,
-    })
-    .unwrap();
-    m.push_segment(Segment {
-        virt_addr: 0x0040_2000,
-        file_size: 0x40,
-        mem_size: 0x100,
-        source_offset: 0x200,
-        perms: SegmentPerms::RelRo,
-    })
-    .unwrap();
+    assert!(m
+        .push_segment(Segment {
+            virt_addr: 0x0040_1000,
+            file_size: 0x100,
+            mem_size: 0x100,
+            source_offset: 0x100,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .is_ok());
+    assert!(m
+        .push_segment(Segment {
+            virt_addr: 0x0040_2000,
+            file_size: 0x40,
+            mem_size: 0x100,
+            source_offset: 0x200,
+            perms: SegmentPerms::RelRo,
+        })
+        .is_ok());
     m
 }
 
-#[test]
-fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
-    #[cfg(miri)]
-    const CASES: usize = 64;
-    #[cfg(not(miri))]
-    const CASES: usize = 5_000;
+struct FuzzSeeds {
+    kc: Vec<Vec<u8>>,
+    berth: [Vec<u8>; 2],
+    logic: Vec<u8>,
+    xfer: Vec<u8>,
+    vfs: Vec<Vec<u8>>,
+    vfs_admin: Vec<u8>,
+    trace_ctrl: Vec<u8>,
+    bundle: Vec<u8>,
+}
 
-    let mut rng = XorShift64(0xAB10_C0DE_0600_F022);
-    let mut enc_buf = [0u8; 8192];
-
-    let pid = ProcessId::new(3).unwrap();
-    let epoch1 = Epoch::new(1).unwrap();
-    let epoch2 = Epoch::new(2).unwrap();
-    let dom = DomainId::new(2).unwrap();
+fn build_kc_and_berth_seeds(enc_buf: &mut [u8]) -> (Vec<Vec<u8>>, [Vec<u8>; 2]) {
+    let Some(pid) = ProcessId::new(3) else { panic!("pid"); };
+    let Some(epoch1) = Epoch::new(1) else { panic!("ep1"); };
+    let Some(epoch2) = Epoch::new(2) else { panic!("ep2"); };
+    let Some(dom) = DomainId::new(2) else { panic!("dom"); };
+    let Some(ep30) = EndpointId::new(30) else { panic!("ep30"); };
+    let Some(mod7) = ModuleId::new(7) else { panic!("mod7"); };
+    let Some(pid9) = ProcessId::new(9) else { panic!("pid9"); };
 
     let seed_manifest = build_seed_manifest();
     let mut construct_cmd = ConstructAddressSpaceCmd::new(
@@ -151,34 +162,31 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
             poll_quota_tsc: 2_000_000,
         },
     );
-    construct_cmd
+    assert!(construct_cmd
         .push_mutation(SlotMutation {
             target_slot: CapSlot(1),
             op: SlotOp::Replace(CapGrantSpec::MintEndpoint {
-                endpoint: EndpointId::new(30).unwrap(),
+                endpoint: ep30,
                 rights: EpRights::SendRecv,
             }),
         })
-        .unwrap();
+        .is_ok());
 
     let mut rebind_cmd = RebindCapabilitiesCmd::new(pid, epoch2);
-    rebind_cmd
+    assert!(rebind_cmd
         .push_mutation(SlotMutation {
             target_slot: CapSlot(2),
-            op: SlotOp::Replace(CapGrantSpec::MintImageRead {
-                module_id: ModuleId::new(7).unwrap(),
-            }),
+            op: SlotOp::Replace(CapGrantSpec::MintImageRead { module_id: mod7 }),
         })
-        .unwrap();
+        .is_ok());
 
-    let mut kc_seeds = Vec::new();
-    for cmd in [
+    let cmds = vec![
         KernelCommand::CreateProcess(CreateProcessCmd::new(pid, epoch1, dom, 8)),
         KernelCommand::ConstructAddressSpace(construct_cmd),
         KernelCommand::ActivateProcess(ActivateProcess {
             pid,
             epoch: epoch1,
-            entry_endpoint: Some(EndpointId::new(30).unwrap()),
+            entry_endpoint: Some(ep30),
         }),
         KernelCommand::SuspendProcess(SuspendProcess { pid, epoch: epoch1 }),
         KernelCommand::DestroyProcess(DestroyProcess { pid, epoch: epoch1 }),
@@ -189,67 +197,39 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
                 policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
             },
         }),
-    ] {
-        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+    ];
+    let mut kc_seeds = Vec::new();
+    for cmd in cmds {
+        let Ok(n) = cmd.encode_to_slice(enc_buf) else { panic!("encode cmd"); };
         kc_seeds.push(enc_buf[..n].to_vec());
     }
 
-    let berth_seeds = [
-        {
-            let mut w = WireWriter::new(&mut enc_buf);
-            BerthEvent::encode_parse_failed(
-                &mut w,
-                &ParseFailed {
-                    pid: ProcessId::new(9).unwrap(),
-                    epoch: epoch2,
-                    reason: ParseError::TextRelocationForbidden,
-                },
-            )
-            .unwrap();
-            w.written().to_vec()
-        },
-        {
-            let mut w = WireWriter::new(&mut enc_buf);
-            w.write_u32(0).unwrap();
-            pid.encode(&mut w).unwrap();
-            epoch1.encode(&mut w).unwrap();
-            seed_manifest.encode(&mut w).unwrap();
-            w.written().to_vec()
-        },
-    ];
-
-    let logic_seed = {
-        let mut batch = TopologyActionBatch::empty();
-        batch
-            .push(TopologyAction::RestartProcess {
-                target: ProcessId::new(5).unwrap(),
-                mode: RestartMode::RehydrateIfAvailable,
-                reason_hint: 0x5002,
-            })
-            .unwrap();
-        let reply = LogicActionReply {
-            vm_status: LogicVmStatus::Ok,
-            fuel_remaining: 9_500,
-            batch,
-        };
-        let n = reply.encode_to_slice(&mut enc_buf).unwrap();
-        enc_buf[..n].to_vec()
-    };
-
-    let xfer_seed = {
-        let xfer = CapTransfer {
-            src_slot: CapSlot(2),
-            mode: CapTransferMode::LeaseUntilReply {
-                reply_ep_slot: CapSlot(1),
-                dst_lease_slot: CapSlot(5),
+    let berth_0 = {
+        let mut w = WireWriter::new(enc_buf);
+        assert!(BerthEvent::encode_parse_failed(
+            &mut w,
+            &ParseFailed {
+                pid: pid9,
+                epoch: epoch2,
+                reason: ParseError::TextRelocationForbidden,
             },
-            attenuate_rights: RightsAttenuation::ImageRead,
-        };
-        let n = xfer.encode_to_slice(&mut enc_buf).unwrap();
-        enc_buf[..n].to_vec()
+        )
+        .is_ok());
+        w.written().to_vec()
     };
+    let berth_1 = {
+        let mut w = WireWriter::new(enc_buf);
+        assert!(w.write_u32(0).is_ok());
+        assert!(pid.encode(&mut w).is_ok());
+        assert!(epoch1.encode(&mut w).is_ok());
+        assert!(seed_manifest.encode(&mut w).is_ok());
+        w.written().to_vec()
+    };
+    (kc_seeds, [berth_0, berth_1])
+}
 
-    let vfs_seeds = [
+fn build_vfs_fuzz_seeds(enc_buf: &mut [u8]) -> Vec<Vec<u8>> {
+    [
         VfsRequest {
             header: VfsRequestHeader::WriteFileRange {
                 cap_slot: CapSlot(3),
@@ -285,47 +265,110 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
     ]
     .iter()
     .map(|req| {
-        let n = encode_vfs_request(req, &mut enc_buf).unwrap();
+        let Ok(n) = encode_vfs_request(req, enc_buf) else { panic!("vfs"); };
         enc_buf[..n].to_vec()
     })
-    .collect::<Vec<_>>();
+    .collect()
+}
 
-    let vfs_admin_seed = {
+fn build_all_fuzz_seeds() -> FuzzSeeds {
+    let mut enc_buf = [0u8; 8192];
+    let (kc, berth) = build_kc_and_berth_seeds(&mut enc_buf);
+
+    let Some(pid5) = ProcessId::new(5) else { panic!("pid5"); };
+    let Some(pid7) = ProcessId::new(7) else { panic!("pid7"); };
+    let Some(dom2) = DomainId::new(2) else { panic!("dom2"); };
+    let Some(vol100) = VolumeId::new(100) else { panic!("vol100"); };
+
+    let logic = {
+        let mut batch = TopologyActionBatch::empty();
+        assert!(batch
+            .push(TopologyAction::RestartProcess {
+                target: pid5,
+                mode: RestartMode::RehydrateIfAvailable,
+                reason_hint: 0x5002,
+            })
+            .is_ok());
+        let reply = LogicActionReply {
+            vm_status: LogicVmStatus::Ok,
+            fuel_remaining: 9_500,
+            batch,
+        };
+        let Ok(n) = reply.encode_to_slice(&mut enc_buf) else { panic!("logic"); };
+        enc_buf[..n].to_vec()
+    };
+
+    let xfer = {
+        let x = CapTransfer {
+            src_slot: CapSlot(2),
+            mode: CapTransferMode::LeaseUntilReply {
+                reply_ep_slot: CapSlot(1),
+                dst_lease_slot: CapSlot(5),
+            },
+            attenuate_rights: RightsAttenuation::ImageRead,
+        };
+        let Ok(n) = x.encode_to_slice(&mut enc_buf) else { panic!("xfer"); };
+        enc_buf[..n].to_vec()
+    };
+
+    let vfs = build_vfs_fuzz_seeds(&mut enc_buf);
+
+    let vfs_admin = {
         let cmd = VfsAdminCmd::RegisterMountGrant {
-            client_pid: ProcessId::new(7).unwrap(),
-            client_domain: DomainId::new(2).unwrap(),
+            client_pid: pid7,
+            client_domain: dom2,
             client_epoch: Epoch::INITIAL,
             cap_slot: CapSlot(4),
-            volume_id: VolumeId::new(100).unwrap(),
+            volume_id: vol100,
             volume_epoch: Epoch::INITIAL,
             rights: MountRights::ReadWrite,
         };
-        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+        let Ok(n) = cmd.encode_to_slice(&mut enc_buf) else { panic!("vfs_admin"); };
         enc_buf[..n].to_vec()
     };
 
-    let trace_ctrl_seed = {
+    let trace_ctrl = {
         let cmd = TraceCtrlCmd::SetProviderMask {
             provider_mask: 0x00FF,
         };
-        let n = cmd.encode_to_slice(&mut enc_buf).unwrap();
+        let Ok(n) = cmd.encode_to_slice(&mut enc_buf) else { panic!("trace_ctrl"); };
         enc_buf[..n].to_vec()
     };
 
-    let bundle_seed = build_seed_bundle();
+    FuzzSeeds {
+        kc,
+        berth,
+        logic,
+        xfer,
+        vfs,
+        vfs_admin,
+        trace_ctrl,
+        bundle: build_seed_bundle(),
+    }
+}
+
+#[test]
+fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
+    #[cfg(miri)]
+    const CASES: usize = 64;
+    #[cfg(not(miri))]
+    const CASES: usize = 5_000;
+
+    let mut rng = XorShift64(0xAB10_C0DE_0600_F022);
+    let seeds = build_all_fuzz_seeds();
     let mut reenc = [0u8; 8192];
     let mut manifest_scratch = build_seed_manifest();
 
     for i in 0..CASES {
         let mode = i % 4;
 
-        let kc_in = mutate_bytes(&mut rng, &kc_seeds[i % kc_seeds.len()], mode);
+        let kc_in = mutate_bytes(&mut rng, &seeds.kc[i % seeds.kc.len()], mode);
         if let Ok(decoded) = KernelCommand::decode_exact(&kc_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
             assert_eq!(&reenc[..n], kc_in.as_slice());
         }
 
-        let b_in = mutate_bytes(&mut rng, &berth_seeds[i % berth_seeds.len()], mode);
+        let b_in = mutate_bytes(&mut rng, &seeds.berth[i % seeds.berth.len()], mode);
         if let Ok(ev) = BerthEvent::decode_exact_into(&b_in, &mut manifest_scratch) {
             let mut w = WireWriter::new(&mut reenc);
             match ev {
@@ -342,13 +385,13 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
             assert_eq!(w.written(), b_in.as_slice());
         }
 
-        let l_in = mutate_bytes(&mut rng, &logic_seed, mode);
+        let l_in = mutate_bytes(&mut rng, &seeds.logic, mode);
         if let Ok(decoded) = LogicActionReply::decode_exact(&l_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
             assert_eq!(&reenc[..n], l_in.as_slice());
         }
 
-        let x_in = mutate_bytes(&mut rng, &xfer_seed, mode);
+        let x_in = mutate_bytes(&mut rng, &seeds.xfer, mode);
         if let Ok(decoded) = CapTransfer::decode_exact(&x_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
             assert_eq!(&reenc[..n], x_in.as_slice());
@@ -360,28 +403,28 @@ fn fuzz_abi_wire_codecs_and_bundle_5000_cases() {
             assert_eq!(&reenc[..n], r_in.as_slice());
         }
 
-        let v_in = mutate_bytes(&mut rng, &vfs_seeds[i % vfs_seeds.len()], mode);
-        if let Ok(decoded) = decode_vfs_request(&v_in) {
+        let vfs_in = mutate_bytes(&mut rng, &seeds.vfs[i % seeds.vfs.len()], mode);
+        if let Ok(decoded) = decode_vfs_request(&vfs_in) {
             let n = encode_vfs_request(&decoded, &mut reenc).unwrap();
-            assert_eq!(&reenc[..n], v_in.as_slice());
+            assert_eq!(&reenc[..n], vfs_in.as_slice());
         }
 
-        let va_in = mutate_bytes(&mut rng, &vfs_admin_seed, mode);
-        if let Ok(decoded) = VfsAdminCmd::decode_exact(&va_in) {
+        let admin_in = mutate_bytes(&mut rng, &seeds.vfs_admin, mode);
+        if let Ok(decoded) = VfsAdminCmd::decode_exact(&admin_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
-            assert_eq!(&reenc[..n], va_in.as_slice());
+            assert_eq!(&reenc[..n], admin_in.as_slice());
         }
 
-        let tc_in = mutate_bytes(&mut rng, &trace_ctrl_seed, mode);
+        let tc_in = mutate_bytes(&mut rng, &seeds.trace_ctrl, mode);
         if let Ok(decoded) = TraceCtrlCmd::decode_exact(&tc_in) {
             let n = decoded.encode_to_slice(&mut reenc).unwrap();
             assert_eq!(&reenc[..n], tc_in.as_slice());
         }
 
-        let mut bun_in = mutate_bytes(&mut rng, &bundle_seed, mode);
+        let mut bun_in = mutate_bytes(&mut rng, &seeds.bundle, mode);
         if i % 3 == 0 {
             reseal_bundle_blake3(&mut bun_in);
         }
-        let _ = BundleView::parse(&bun_in);
+        let _parsed = BundleView::parse(&bun_in);
     }
 }

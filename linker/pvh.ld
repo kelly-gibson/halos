@@ -24,7 +24,7 @@ PHDRS
     text     PT_LOAD FLAGS(5); /* R | X  (higher-half kernel code) */
     rodata   PT_LOAD FLAGS(4); /* R      (higher-half kernel read-only data) */
     data     PT_LOAD FLAGS(6); /* R | W  (higher-half kernel data + bss + guarded boot stack) */
-    note     PT_NOTE FLAGS(4); /* R      (XEN_ELFNOTE_PHYS32_ENTRY) */
+    note     PT_NOTE FLAGS(4); /* R      (consolidated Xen PVH + HALOS UEFI ELF notes; QA-037) */
 }
 
 SECTIONS
@@ -37,9 +37,14 @@ SECTIONS
         KEEP(*(.text.boot))
     } :boot
 
+    /* Single PT_NOTE segment carrying XEN_ELFNOTE_PHYS32_ENTRY immediately followed by
+     * HALOS_ELFNOTE_UEFI64_ENTRY & HALOS_ELFNOTE_BOOT_STACK_GUARD (`QA-037 §1`), ensuring
+     * `rust-vmm/linux-loader` (Firecracker + Cloud Hypervisor), QEMU PVH, Xen PVH, and
+     * `boot/halos-uefi-loader` all consume the single byte-identical kernel ELF. */
     .note.Xen : ALIGN(4)
     {
         KEEP(*(.note.Xen))
+        KEEP(*(.note.HalosBoot))
     } :boot :note
 
     . = ALIGN(4096);

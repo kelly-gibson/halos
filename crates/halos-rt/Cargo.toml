@@ -23,3 +23,6 @@ halos-rt-macros = { path = "../halos-rt-macros" }
 [lib]
 name = "halos_rt"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

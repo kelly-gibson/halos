@@ -1,4 +1,4 @@
-//! Unified `#![forbid(unsafe_code)]` VirtIO 1.2 Console Driver (`0x1AF4:0x1043`,
+//! Unified `#![forbid(unsafe_code)]` `VirtIO` 1.2 Console Driver (`0x1AF4:0x1043`,
 //! `VirtIO 1.2 §5.3`, `IOMMU-IO-SPEC-v0_6_0.md §7.2`).
 //!
 //! Supports both single-port mode (`receiveq0 = q0`, `transmitq0 = q1`) and
@@ -38,18 +38,20 @@ pub const CONSOLE_CTRL_RXQ: u16 = 2;
 pub const CONSOLE_CTRL_TXQ: u16 = 3;
 
 /// Maximum tracked multiport console ports (port 0 = `(0,1)`, ctrl = `(2,3)`,
-/// port 1 = `(4,5)`, port 2 = `(6,7)` on an 8-queue PCIe transport).
+/// port 1 = `(4,5)`, port 2 = `(6,7)` on an 8-queue `PCIe` transport).
 pub const MAX_CONSOLE_PORTS: usize = 4;
 
 const CTRL_MSG_SIZE: usize = 8;
+const CTRL_MSG_SIZE_U32: u32 = 8;
 const CTRL_TX_RESERVED: u32 = 64;
 const CTRL_RX_SLOTS: usize = 8;
+const CTRL_RX_SLOTS_U32: u32 = 8;
 const CTRL_RX_SLOT_SIZE: u32 = 128;
-const CTRL_RX_RESERVED: u32 = (CTRL_RX_SLOTS as u32) * CTRL_RX_SLOT_SIZE;
+const CTRL_RX_RESERVED: u32 = CTRL_RX_SLOTS_U32 * CTRL_RX_SLOT_SIZE;
 const MAX_CONSOLE_SLOTS: usize = 16;
 const MAX_PORT_NAME_BYTES: usize = 48;
 
-/// Compute VirtIO 1.2 §5.3.2 `(receiveq, transmitq)` queue indices for `port_id`.
+/// Compute `VirtIO` 1.2 §5.3.2 `(receiveq, transmitq)` queue indices for `port_id`.
 ///
 /// - Port `0`: `(0, 1)` (queues `2` and `3` are `control_rxq` and `control_txq`)
 /// - Port `n >= 1`: `(2 * (n + 1), 2 * (n + 1) + 1)` (e.g. port `1` -> `(4, 5)`)
@@ -58,7 +60,8 @@ pub const fn console_port_queues(port_id: u32) -> (u16, u16) {
     if port_id == 0 {
         (CONSOLE_RXQ, CONSOLE_TXQ)
     } else if port_id <= 0x3FFF {
-        let rx = ((port_id as u16) + 1) * 2;
+        let le = port_id.to_le_bytes();
+        let rx = (u16::from_le_bytes([le[0], le[1]]) + 1) * 2;
         (rx, rx + 1)
     } else {
         (u16::MAX, u16::MAX)
@@ -92,28 +95,56 @@ impl VirtioConsoleControl {
     }
 }
 
-/// Per-port VirtIO 1.2 multiport lifecycle & name state tracked by [`VirtioConsole`].
+const PORT_FLAG_ADDED: u8 = 1 << 0;
+const PORT_FLAG_READY_SENT: u8 = 1 << 1;
+const PORT_FLAG_HOST_OPEN: u8 = 1 << 2;
+const PORT_FLAG_GUEST_OPEN: u8 = 1 << 3;
+const PORT_FLAG_IS_CONSOLE: u8 = 1 << 4;
+
+/// Per-port `VirtIO` 1.2 multiport lifecycle & name state tracked by [`VirtioConsole`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ConsolePortState {
-    pub added: bool,
-    pub ready_sent: bool,
-    pub host_open: bool,
-    pub guest_open: bool,
-    pub is_console: bool,
+    flags: u8,
     pub name_len: u8,
     pub name: [u8; MAX_PORT_NAME_BYTES],
 }
 
 impl ConsolePortState {
     const EMPTY: Self = Self {
-        added: false,
-        ready_sent: false,
-        host_open: false,
-        guest_open: false,
-        is_console: false,
+        flags: 0,
         name_len: 0,
         name: [0; MAX_PORT_NAME_BYTES],
     };
+
+    /// Whether the device has announced this port via `DEVICE_ADD`.
+    #[inline]
+    pub const fn is_added(&self) -> bool {
+        (self.flags & PORT_FLAG_ADDED) != 0
+    }
+
+    /// Whether the driver has replied with `PORT_READY`.
+    #[inline]
+    pub const fn ready_sent(&self) -> bool {
+        (self.flags & PORT_FLAG_READY_SENT) != 0
+    }
+
+    /// Whether the host side currently reports the port open.
+    #[inline]
+    pub const fn host_open(&self) -> bool {
+        (self.flags & PORT_FLAG_HOST_OPEN) != 0
+    }
+
+    /// Whether the guest driver has opened this port.
+    #[inline]
+    pub const fn guest_open(&self) -> bool {
+        (self.flags & PORT_FLAG_GUEST_OPEN) != 0
+    }
+
+    /// Whether this port is marked as a console port.
+    #[inline]
+    pub const fn is_console(&self) -> bool {
+        (self.flags & PORT_FLAG_IS_CONSOLE) != 0
+    }
 
     /// Borrow the discovered port name bytes (without trailing NUL).
     #[inline]
@@ -122,7 +153,7 @@ impl ConsolePortState {
     }
 }
 
-/// Transport-agnostic VirtIO 1.2 Console driver (`DeviceIo` & `IoQueue`).
+/// Transport-agnostic `VirtIO` 1.2 Console driver (`DeviceIo` & `IoQueue`).
 #[derive(Debug)]
 pub struct VirtioConsole<T: VirtqueueTransport> {
     transport: T,
@@ -154,19 +185,19 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
     /// queues (`0..4`, plus `(4,5)` for port 1, etc.) when `VIRTIO_CONSOLE_F_MULTIPORT`
     /// was negotiated.
     pub fn new(transport: T) -> Result<Self, VirtioError> {
-        let rx_sz = transport
+        let recv_qsz = transport
             .queue_size(CONSOLE_RXQ)
             .ok_or(VirtioError::InvalidConfig)?;
-        let tx_sz = transport
+        let send_qsz = transport
             .queue_size(CONSOLE_TXQ)
             .ok_or(VirtioError::InvalidConfig)?;
 
         let features = transport.negotiated_features();
-        let ctrl_rx_sz = transport.queue_size(CONSOLE_CTRL_RXQ);
-        let ctrl_tx_sz = transport.queue_size(CONSOLE_CTRL_TXQ);
+        let ctrl_recv_qsz = transport.queue_size(CONSOLE_CTRL_RXQ);
+        let ctrl_send_qsz = transport.queue_size(CONSOLE_CTRL_TXQ);
         let multiport = (features & VIRTIO_CONSOLE_F_MULTIPORT) != 0
-            && ctrl_rx_sz.is_some()
-            && ctrl_tx_sz.is_some();
+            && ctrl_recv_qsz.is_some()
+            && ctrl_send_qsz.is_some();
 
         let max_nr_ports = if multiport {
             let mut raw = [0u8; 4];
@@ -179,24 +210,26 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
         let tx_data_base = if multiport { CTRL_TX_RESERVED } else { 0 };
         let rx_data_base = if multiport { CTRL_RX_RESERVED } else { 0 };
 
-        let dr_cap = transport.buf_capacity(BufDir::DevRead);
-        let dw_cap = transport.buf_capacity(BufDir::DevWrite);
-        if dr_cap <= tx_data_base || dw_cap <= rx_data_base {
+        let dev_read_cap = transport.buf_capacity(BufDir::DevRead);
+        let dev_write_cap = transport.buf_capacity(BufDir::DevWrite);
+        if dev_read_cap <= tx_data_base || dev_write_cap <= rx_data_base {
             return Err(VirtioError::BufferTooSmall);
         }
 
-        let tx_usable = dr_cap - tx_data_base;
-        let rx_usable = dw_cap - rx_data_base;
-        let tx_slot_count = MAX_CONSOLE_SLOTS.min(usize::from(tx_sz));
-        let rx_slot_count = MAX_CONSOLE_SLOTS.min(usize::from(rx_sz));
-        let tx_slot_stride = tx_usable / (tx_slot_count as u32);
-        let rx_slot_stride = rx_usable / (rx_slot_count as u32);
+        let send_usable = dev_read_cap - tx_data_base;
+        let recv_usable = dev_write_cap - rx_data_base;
+        let tx_slot_count = MAX_CONSOLE_SLOTS.min(usize::from(send_qsz));
+        let rx_slot_count = MAX_CONSOLE_SLOTS.min(usize::from(recv_qsz));
+        let tx_slot_count_u32 = u32::try_from(tx_slot_count).map_err(|_| VirtioError::InvalidConfig)?;
+        let rx_slot_count_u32 = u32::try_from(rx_slot_count).map_err(|_| VirtioError::InvalidConfig)?;
+        let tx_slot_stride = send_usable / tx_slot_count_u32;
+        let rx_slot_stride = recv_usable / rx_slot_count_u32;
         if tx_slot_stride == 0 || rx_slot_stride == 0 {
             return Err(VirtioError::BufferTooSmall);
         }
 
         let ctrl_rx_slot_count = if multiport {
-            CTRL_RX_SLOTS.min(usize::from(ctrl_rx_sz.unwrap_or(0)))
+            CTRL_RX_SLOTS.min(usize::from(ctrl_recv_qsz.unwrap_or(0)))
         } else {
             0
         };
@@ -220,7 +253,11 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             ctrl_rx_in_use: [false; CTRL_RX_SLOTS],
             ctrl_tx_seq: 1,
             ports: [ConsolePortState::EMPTY; MAX_CONSOLE_PORTS],
-            htrace_port_id: None,
+            // Single-port console (`!multiport`, e.g., Cloud Hypervisor `--console file=...,iommu=virtio`)
+            // dedicates port 0 as the HTrace stream sink while keeping `ports[0].is_added() == false`
+            // so `QueryPorts` `aux` bit 29 stays 0. Multiport mode (`QEMU`) still requires explicit
+            // `"halos.htrace.v2"` `PORT_NAME` discovery (`QA-037 §4`).
+            htrace_port_id: if multiport { None } else { Some(0) },
         })
     }
 
@@ -267,17 +304,17 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
 
     #[inline]
     fn tx_offset(&self, slot: usize) -> u32 {
-        self.tx_data_base + (slot as u32) * self.tx_slot_stride
+        self.tx_data_base + u32::try_from(slot).unwrap_or(0) * self.tx_slot_stride
     }
 
     #[inline]
     fn rx_offset(&self, slot: usize) -> u32 {
-        self.rx_data_base + (slot as u32) * self.rx_slot_stride
+        self.rx_data_base + u32::try_from(slot).unwrap_or(0) * self.rx_slot_stride
     }
 
     #[inline]
-    const fn ctrl_rx_offset(slot: usize) -> u32 {
-        (slot as u32) * CTRL_RX_SLOT_SIZE
+    fn ctrl_rx_offset(slot: usize) -> u32 {
+        u32::try_from(slot).unwrap_or(0) * CTRL_RX_SLOT_SIZE
     }
 
     fn require_port_txq(&self, port_id: u32) -> Result<u16, VirtioError> {
@@ -314,6 +351,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             .ok_or(VirtioError::QueueFull)?;
 
         let off = self.tx_offset(slot);
+        let data_len = u32::try_from(data.len()).map_err(|_| VirtioError::InvalidArgument)?;
         self.transport.write_buf(BufDir::DevRead, off, data)?;
         self.transport.submit_chain(
             txq,
@@ -321,13 +359,13 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             &[TransportBuf {
                 dir: BufDir::DevRead,
                 offset: off,
-                len: data.len() as u32,
+                len: data_len,
             }],
         )?;
         self.tx_in_use[slot] = true;
         self.tx_slot_queue[slot] = txq;
         self.tx_cookies[slot] = cookie;
-        Ok(slot as u16)
+        u16::try_from(slot).map_err(|_| VirtioError::InvalidConfig)
     }
 
     /// Reclaim completed TX chunks on `port_id`'s `transmitq` without blocking.
@@ -393,9 +431,10 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
         Ok(())
     }
 
-    /// Event-driven write targeting the discovered `"halos.htrace.v2"` multiport
-    /// (`htrace_port_id()`). Fails closed with [`VirtioError::InvalidConfig`] if
-    /// `"halos.htrace.v2"` has not been discovered or its queue pair is unconfigured.
+    /// Event-driven write targeting the active `HTRACE02` output port (`htrace_port_id()`:
+    /// discovered `"halos.htrace.v2"` port in multiport mode, or dedicated port `0` on a
+    /// single-port console such as Cloud Hypervisor `--console file=...,iommu=virtio`; `QA-037 §4`).
+    /// Fails closed with [`VirtioError::InvalidConfig`] if unconfigured.
     pub fn write_htrace(&mut self, data: &[u8]) -> Result<(), VirtioError> {
         let port_id = self.htrace_port_id.ok_or(VirtioError::InvalidConfig)?;
         self.write_all_port(port_id, data)
@@ -419,7 +458,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
         )?;
         self.rx_in_use[slot] = true;
         self.rx_slot_queue[slot] = rxq;
-        Ok(slot as u16)
+        u16::try_from(slot).map_err(|_| VirtioError::InvalidConfig)
     }
 
     /// Poll one completed RX buffer from `port_id`'s `receiveq` into `dst`,
@@ -510,7 +549,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             &[TransportBuf {
                 dir: BufDir::DevRead,
                 offset: 0,
-                len: CTRL_MSG_SIZE as u32,
+                len: CTRL_MSG_SIZE_U32,
             }],
         )?;
         loop {
@@ -555,7 +594,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             .find(|&i| !self.ctrl_rx_in_use[i])
             .ok_or(VirtioError::QueueFull)?;
         self.post_control_rx_slot(slot)?;
-        Ok(slot as u16)
+        u16::try_from(slot).map_err(|_| VirtioError::InvalidConfig)
     }
 
     /// Pre-post all available disjoint `DevWrite` buffers onto `control_rxq`
@@ -574,14 +613,14 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
         Ok(posted)
     }
 
-    /// Perform QEMU-faithful VirtIO 1.2 §5.3.6.2 multiport initialization:
+    /// Perform QEMU-faithful `VirtIO` 1.2 §5.3.6.2 multiport initialization:
     /// 1. Pre-post all disjoint `control_rxq` (`q2`) buffers BEFORE advertising readiness.
     /// 2. Send `VIRTIO_CONSOLE_DEVICE_READY { id: 0, value: 1 }` on `control_txq` (`q3`).
     pub fn init_multiport(&mut self) -> Result<(), VirtioError> {
         if !self.multiport {
             return Err(VirtioError::UnsupportedFeature);
         }
-        let _ = self.prepost_control_rx()?;
+        let _posted = self.prepost_control_rx()?;
         self.send_control(VirtioConsoleControl {
             id: 0,
             event: VIRTIO_CONSOLE_DEVICE_READY,
@@ -591,7 +630,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
 
     /// Poll and process one multiport control event from `control_rxq`,
     /// immediately re-posting the consumed control RX buffer and executing the
-    /// VirtIO 1.2 §5.3.6.2 state machine:
+    /// `VirtIO` 1.2 §5.3.6.2 state machine:
     /// - `DEVICE_ADD(id)`: responds with `PORT_READY(id, 1)` and `PORT_OPEN(id, 1)`.
     /// - `CONSOLE_PORT(id, val)`: records `is_console`.
     /// - `PORT_NAME(id, bytes)`: stores port name and latches `htrace_port_id`
@@ -646,7 +685,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             VIRTIO_CONSOLE_DEVICE_ADD => {
                 if let Some(p) = self.ports.get_mut(port_idx) {
                     *p = ConsolePortState {
-                        added: true,
+                        flags: PORT_FLAG_ADDED,
                         ..ConsolePortState::EMPTY
                     };
                 }
@@ -661,13 +700,16 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
                     value: 1,
                 })?;
                 if let Some(p) = self.ports.get_mut(port_idx) {
-                    p.ready_sent = true;
-                    p.guest_open = true;
+                    p.flags |= PORT_FLAG_READY_SENT | PORT_FLAG_GUEST_OPEN;
                 }
             }
             VIRTIO_CONSOLE_CONSOLE_PORT => {
                 if let Some(p) = self.ports.get_mut(port_idx) {
-                    p.is_console = ctrl.value != 0;
+                    if ctrl.value != 0 {
+                        p.flags |= PORT_FLAG_IS_CONSOLE;
+                    } else {
+                        p.flags &= !PORT_FLAG_IS_CONSOLE;
+                    }
                 }
             }
             VIRTIO_CONSOLE_PORT_NAME => {
@@ -675,7 +717,7 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
                     let n = trimmed.len().min(MAX_PORT_NAME_BYTES);
                     p.name.fill(0);
                     p.name[..n].copy_from_slice(&trimmed[..n]);
-                    p.name_len = n as u8;
+                    p.name_len = u8::try_from(n).unwrap_or(0);
                 }
                 if trimmed == HTRACE_V2_PORT_NAME {
                     self.htrace_port_id = Some(ctrl.id);
@@ -683,7 +725,11 @@ impl<T: VirtqueueTransport> VirtioConsole<T> {
             }
             VIRTIO_CONSOLE_PORT_OPEN => {
                 if let Some(p) = self.ports.get_mut(port_idx) {
-                    p.host_open = ctrl.value != 0;
+                    if ctrl.value != 0 {
+                        p.flags |= PORT_FLAG_HOST_OPEN;
+                    } else {
+                        p.flags &= !PORT_FLAG_HOST_OPEN;
+                    }
                 }
             }
             VIRTIO_CONSOLE_DEVICE_REMOVE => {

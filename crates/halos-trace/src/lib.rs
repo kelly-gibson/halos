@@ -1,4 +1,4 @@
-//! HALOS v0.6.0 HTrace Observability Core (`halos-trace`).
+//! HALOS v0.6.0 `HTrace` Observability Core (`halos-trace`).
 //!
 //! Zero-dependency (beyond `halos-abi`), `#![no_std]`, `#![forbid(unsafe_code)]`
 //! capability-scoped DTrace-inspired observability primitives shared across

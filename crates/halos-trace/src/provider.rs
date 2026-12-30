@@ -1,11 +1,11 @@
 //! Static SDT/USDT probe providers (`ProbeProvider`) and stable numeric
-//! probe identifiers (`probe_id`) for HALOS HTrace (`HTRACE-SPEC-v0_6_0.md §2`).
+//! probe identifiers (`probe_id`) for HALOS `HTrace` (`HTRACE-SPEC-v0_6_0.md §2`).
 //!
 //! Hardware W^X is strictly preserved: probe sites are compiled statically into
 //! `.text` and gated by a relaxed atomic load against the active
 //! [`ProbeProvider`] bitmask (zero runtime `.text` patching).
 
-/// Hand-rolled `const fn` bitflags identifying HTrace static probe providers.
+/// Hand-rolled `const fn` bitflags identifying `HTrace` static probe providers.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct ProbeProvider(u32);
@@ -29,7 +29,7 @@ impl ProbeProvider {
     pub const USDT: Self = Self(1 << 6);
     /// Hardware IOMMU SLPT map/unmap, `IoQueue` submit, and MSI-X/IOAPIC `CAP_IRQ` probes (`0x0800..`).
     pub const IO: Self = Self(1 << 7);
-    /// All 8 defined HTrace probe providers (`0xFF`).
+    /// All 8 defined `HTrace` probe providers (`0xFF`).
     pub const ALL: Self = Self(0xFF);
 
     /// Returns the raw underlying `u32` bitmask.
@@ -73,18 +73,21 @@ impl ProbeProvider {
     }
 
     /// Bitwise union of two provider masks.
+    #[must_use]
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
     /// Bitwise intersection of two provider masks.
+    #[must_use]
     #[inline]
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
     /// Bitwise set difference (`self \ other`).
+    #[must_use]
     #[inline]
     pub const fn difference(self, other: Self) -> Self {
         Self(self.0 & !other.0)
@@ -146,7 +149,7 @@ pub mod probe_id {
     // ── CAP provider (0x0400..) ──
     /// Capability minted (`arg0 = cap_invoke_sub_sel, arg1 = target_pid, arg2 = target_epoch, arg3 = subject_or_slot`).
     pub const CAP_MINT: u16 = 0x0400;
-    /// Process CSpace atomic slot mutation (`arg0 = target_pid, arg1 = target_epoch, arg2 = mutated_count`).
+    /// Process `CSpace` atomic slot mutation (`arg0 = target_pid, arg1 = target_epoch, arg2 = mutated_count`).
     pub const CAP_SLOT_MUTATE: u16 = 0x0401;
     /// Capability validation/scope/rights denial (`arg0 = slot_raw, arg1 = syscall_status, arg2 = op_or_sub_sel`).
     pub const CAP_DENY: u16 = 0x0402;

@@ -59,7 +59,7 @@ pub(crate) fn extract_static_relocations(
 /// Decode a raw `SHT_RELA` byte slice (24 bytes per `Elf64_Rela` entry) and
 /// append validated entries into `manifest`.
 fn decode_rela64_section(bytes: &[u8], manifest: &mut ManifestBuf) -> Result<(), ParseError> {
-    let entry_size = RELA64_ENTSIZE as usize;
+    let entry_size = usize::try_from(RELA64_ENTSIZE).map_err(|_| ParseError::InvalidElf)?;
     if !bytes.len().is_multiple_of(entry_size) {
         return Err(ParseError::InvalidElf);
     }

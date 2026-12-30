@@ -1,4 +1,4 @@
-//! Unprivileged Ring-3 HALOS **Production 4 KiB CoW Merkle VFS Service**
+//! Unprivileged Ring-3 HALOS **Production 4 KiB `CoW` Merkle VFS Service**
 //! (`services/vfs-svc`, `VFS-SPEC-v0_6_0.md`, `ARCH-QA-LOG QA-031, QA-033 §1`).
 //!
 //! - Runs strictly in Ring 3 inside its own isolated `CR3` and `DomainId` with
@@ -203,13 +203,116 @@ impl<'a> BlkIpcDevice<'a> {
     /// (NEVER watching stale `SLOT_BLK_REPLY`, ZERO `syscall_yield`).
     #[inline]
     fn park_for_rebind(&self) {
-        let _ = syscall_endpoint_wait(self.park_ep_slot.slot_bit(), CASE_A_PARK_NS);
+        let _waited = syscall_endpoint_wait(self.park_ep_slot.slot_bit(), CASE_A_PARK_NS);
     }
 
     fn init_capacity(&mut self) -> Result<u64, StorageError> {
         let cap = self.execute_op(BlkOp::Capacity, 0, None, None)?;
         self.capacity_blocks = cap;
         Ok(cap)
+    }
+
+    fn send_with_case_a_retry(&self, tx_len: usize) -> Result<(), StorageError> {
+        for _ in 0..CASE_A_MAX_SLICES {
+            match syscall_send(
+                self.req_slot.slot(),
+                BLK_REQ_TAG,
+                &self.tx_buf[..tx_len],
+                None,
+                0,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(st) if is_stale_ep_error(st) => self.park_for_rebind(),
+                Err(SyscallStatus::WouldBlock) => {
+                    let _waited = syscall_endpoint_wait(self.reply_slot.slot_bit(), 1_000_000);
+                }
+                Err(_) => return Err(StorageError::BlockIoError),
+            }
+        }
+        Err(StorageError::BlockIoError)
+    }
+
+    fn drain_reply_queue_once(
+        &mut self,
+        req_id: u64,
+        read_dst: &mut Option<&mut [u8; BLK_BLOCK_SIZE]>,
+        probe_in_flight: &mut bool,
+        probe_wait_slices: &mut usize,
+    ) -> Result<Option<Result<u64, ()>>, StorageError> {
+        for _ in 0..64 {
+            match syscall_recv(self.reply_slot.slot(), RecvMode::NonBlocking, self.rx_buf) {
+                Ok(meta) => {
+                    let rlen = meta.len as usize;
+                    if meta.tag != BLK_RESP_TAG || rlen < BLK_RESP_HEADER_WIRE_SIZE {
+                        continue;
+                    }
+                    let Ok(resp) = BlkRespHeader::decode_exact(
+                        &self.rx_buf[..BLK_RESP_HEADER_WIRE_SIZE],
+                    ) else {
+                        continue;
+                    };
+
+                    if resp.req_id == PROBE_REQ_ID {
+                        *probe_in_flight = false;
+                        *probe_wait_slices = 0;
+                        let prev = self.known_blk_epoch;
+                        self.known_blk_epoch = Some(meta.sender_epoch);
+                        if prev.is_some_and(|e| e != meta.sender_epoch) {
+                            return Ok(Some(Err(())));
+                        }
+                        continue;
+                    }
+
+                    if resp.req_id == req_id {
+                        self.known_blk_epoch = Some(meta.sender_epoch);
+                        if resp.status != 0 {
+                            return Err(StorageError::BlockIoError);
+                        }
+                        if let Some(dst) = read_dst.as_mut() {
+                            if rlen != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE {
+                                return Err(StorageError::BlockIoError);
+                            }
+                            dst.copy_from_slice(
+                                &self.rx_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_IPC_BUF_SIZE],
+                            );
+                        }
+                        return Ok(Some(Ok(resp.capacity_blocks)));
+                    }
+
+                    if self.known_blk_epoch.is_some_and(|e| e != meta.sender_epoch) {
+                        self.known_blk_epoch = Some(meta.sender_epoch);
+                        return Ok(Some(Err(())));
+                    }
+                }
+                Err(SyscallStatus::WouldBlock) => return Ok(None),
+                Err(st) if is_stale_ep_error(st) => {
+                    self.park_for_rebind();
+                    return Ok(Some(Err(())));
+                }
+                Err(_) => return Err(StorageError::BlockIoError),
+            }
+        }
+        Ok(None)
+    }
+
+    fn send_case_b_probe(&self) -> Result<bool, ()> {
+        let probe = BlkReqHeader {
+            req_id: PROBE_REQ_ID,
+            op: BlkOp::Capacity,
+            block_idx: 0,
+        };
+        let mut probe_wire = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
+        if probe.encode_to_slice(&mut probe_wire).is_err() {
+            return Ok(false);
+        }
+        match syscall_send(self.req_slot.slot(), BLK_REQ_TAG, &probe_wire, None, 0) {
+            Ok(_) => Ok(true),
+            Err(st) if is_stale_ep_error(st) => {
+                self.park_for_rebind();
+                Err(())
+            }
+            Err(_) => Ok(false),
+        }
     }
 
     fn execute_op(
@@ -234,121 +337,34 @@ impl<'a> BlkIpcDevice<'a> {
             } else {
                 BLK_REQ_HEADER_WIRE_SIZE
             };
+            self.send_with_case_a_retry(tx_len)?;
 
-            // 1. Transmit request, handling Case A stale-endpoint rebind park cleanly.
-            let mut sent = false;
-            let mut case_a_slices = 0usize;
-            while case_a_slices < CASE_A_MAX_SLICES {
-                match syscall_send(
-                    self.req_slot.slot(),
-                    BLK_REQ_TAG,
-                    &self.tx_buf[..tx_len],
-                    None,
-                    0,
-                ) {
-                    Ok(_) => {
-                        sent = true;
-                        break;
-                    }
-                    Err(st) if is_stale_ep_error(st) => {
-                        case_a_slices += 1;
-                        self.park_for_rebind();
-                    }
-                    Err(SyscallStatus::WouldBlock) => {
-                        case_a_slices += 1;
-                        let _ = syscall_endpoint_wait(self.reply_slot.slot_bit(), 1_000_000);
-                    }
-                    Err(_) => return Err(StorageError::BlockIoError),
-                }
-            }
-            if !sent {
-                return Err(StorageError::BlockIoError);
-            }
-
-            // 2. Await matching reply via bounded 5 ms `EndpointWait` + Case A/Case B detection.
             let mut retransmit = false;
             let mut probe_in_flight = false;
             let mut probe_wait_slices = 0usize;
 
             for _slice in 0..BLK_MAX_WAIT_SLICES {
-                // Drain any immediately queued reply messages before waiting.
-                loop {
-                    match syscall_recv(self.reply_slot.slot(), RecvMode::NonBlocking, self.rx_buf) {
-                        Ok(meta) => {
-                            let rlen = meta.len as usize;
-                            if meta.tag != BLK_RESP_TAG || rlen < BLK_RESP_HEADER_WIRE_SIZE {
-                                continue;
-                            }
-                            let Ok(resp) = BlkRespHeader::decode_exact(
-                                &self.rx_buf[..BLK_RESP_HEADER_WIRE_SIZE],
-                            ) else {
-                                continue;
-                            };
-
-                            if resp.req_id == PROBE_REQ_ID {
-                                probe_in_flight = false;
-                                probe_wait_slices = 0;
-                                let prev = self.known_blk_epoch;
-                                self.known_blk_epoch = Some(meta.sender_epoch);
-                                if prev.is_some_and(|e| e != meta.sender_epoch) {
-                                    // Case B confirmed: `virtio-blk` restarted & rebound in-place
-                                    // before we polled! Immediately re-transmit idempotent op.
-                                    retransmit = true;
-                                    break;
-                                }
-                                continue;
-                            }
-
-                            if resp.req_id == req_id {
-                                self.known_blk_epoch = Some(meta.sender_epoch);
-                                if resp.status != 0 {
-                                    return Err(StorageError::BlockIoError);
-                                }
-                                if let Some(dst) = read_dst.as_mut() {
-                                    if rlen != BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE {
-                                        return Err(StorageError::BlockIoError);
-                                    }
-                                    dst.copy_from_slice(
-                                        &self.rx_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_IPC_BUF_SIZE],
-                                    );
-                                }
-                                return Ok(resp.capacity_blocks);
-                            }
-
-                            // Stale reply from an earlier aborted attempt: still check epoch jump.
-                            if self.known_blk_epoch.is_some_and(|e| e != meta.sender_epoch) {
-                                self.known_blk_epoch = Some(meta.sender_epoch);
-                                retransmit = true;
-                                break;
-                            }
-                        }
-                        Err(SyscallStatus::WouldBlock) => break,
-                        Err(st) if is_stale_ep_error(st) => {
-                            // Case A: `virtio-blk` crashed before rebind completed.
-                            self.park_for_rebind();
-                            retransmit = true;
-                            break;
-                        }
-                        Err(_) => return Err(StorageError::BlockIoError),
+                if let Some(done) = self.drain_reply_queue_once(
+                    req_id,
+                    &mut read_dst,
+                    &mut probe_in_flight,
+                    &mut probe_wait_slices,
+                )? {
+                    if let Ok(cap) = done {
+                        return Ok(cap);
                     }
-                }
-                if retransmit {
+                    retransmit = true;
                     break;
                 }
 
                 match syscall_endpoint_wait(self.reply_slot.slot_bit(), BLK_WAIT_SLICE_NS) {
-                    Ok(_) => continue,
+                    Ok(_) => {}
                     Err(st) if is_stale_ep_error(st) => {
-                        // Case A wakeup while waiting.
                         self.park_for_rebind();
                         retransmit = true;
                         break;
                     }
                     Err(SyscallStatus::WouldBlock) => {
-                        // 5 ms elapsed with no reply: run Case B zero-side-effect Capacity probe
-                        // once we have an established `known_blk_epoch`. During cold-start
-                        // `init_capacity()` (`known_blk_epoch.is_none()`), allow re-transmitting
-                        // idempotent `BlkOp::Capacity` after `BLK_PROBE_REARM_SLICES` slices.
                         if self.known_blk_epoch.is_none() {
                             if op == BlkOp::Capacity {
                                 probe_wait_slices += 1;
@@ -367,31 +383,15 @@ impl<'a> BlkIpcDevice<'a> {
                             probe_in_flight = false;
                             probe_wait_slices = 0;
                         }
-
-                        let probe = BlkReqHeader {
-                            req_id: PROBE_REQ_ID,
-                            op: BlkOp::Capacity,
-                            block_idx: 0,
-                        };
-                        let mut probe_wire = [0u8; BLK_REQ_HEADER_WIRE_SIZE];
-                        if probe.encode_to_slice(&mut probe_wire).is_ok() {
-                            match syscall_send(
-                                self.req_slot.slot(),
-                                BLK_REQ_TAG,
-                                &probe_wire,
-                                None,
-                                0,
-                            ) {
-                                Ok(_) => {
-                                    probe_in_flight = true;
-                                    probe_wait_slices = 0;
-                                }
-                                Err(st) if is_stale_ep_error(st) => {
-                                    self.park_for_rebind();
-                                    retransmit = true;
-                                    break;
-                                }
-                                Err(_) => {}
+                        match self.send_case_b_probe() {
+                            Ok(true) => {
+                                probe_in_flight = true;
+                                probe_wait_slices = 0;
+                            }
+                            Ok(false) => {}
+                            Err(()) => {
+                                retransmit = true;
+                                break;
                             }
                         }
                     }
@@ -440,7 +440,7 @@ impl BlockDevice for BlkIpcDevice<'_> {
 fn send_admin_reply(reply: &VfsAdminReply) {
     let mut wire = [0u8; ADMIN_WIRE_BUF_SIZE];
     if let Ok(len) = reply.encode_to_slice(&mut wire) {
-        let _ = syscall_send(
+        let _sent = syscall_send(
             SLOT_ADMIN_REPLY_EP.slot(),
             VFS_ADMIN_REPLY_TAG,
             &wire[..len],
@@ -461,7 +461,7 @@ fn send_client_reply(
         data: payload,
     };
     if let Ok(len) = encode_vfs_response(&env, resp_buf) {
-        let _ = syscall_send(reply_slot.slot(), VFS_REPLY_TAG, &resp_buf[..len], None, 0);
+        let _sent = syscall_send(reply_slot.slot(), VFS_REPLY_TAG, &resp_buf[..len], None, 0);
     }
 }
 
@@ -471,7 +471,7 @@ fn drain_admin_queue(
 ) -> bool {
     let mut admin_buf = [0u8; ADMIN_WIRE_BUF_SIZE];
     let mut handled_any = false;
-    loop {
+    for _ in 0..64 {
         match syscall_recv(SLOT_ADMIN_EP.slot(), RecvMode::NonBlocking, &mut admin_buf) {
             Ok(meta) => {
                 handled_any = true;
@@ -488,11 +488,11 @@ fn drain_admin_queue(
                 };
                 send_admin_reply(&reply);
             }
-            Err(SyscallStatus::WouldBlock) => return handled_any,
             Err(st) if is_stale_ep_error(st) => syscall_exit(0),
             Err(_) => return handled_any,
         }
     }
+    handled_any
 }
 
 enum ClientPollResult {
@@ -538,13 +538,12 @@ fn poll_one_client(
             send_client_reply(reply_slot, hdr, &payload_buf[..plen], resp_buf);
             ClientPollResult::Handled
         }
-        Err(SyscallStatus::WouldBlock) => ClientPollResult::Empty,
         Err(st) if is_stale_ep_error(st) => ClientPollResult::EndpointClosed,
         Err(_) => ClientPollResult::Empty,
     }
 }
 
-fn vfs_svc_main(start_info: StackfulStartInfo) -> ! {
+fn vfs_svc_main(start_info: &StackfulStartInfo) -> ! {
     let mut has_alt_client = start_info.handles().iter().any(|h| {
         h.kind == HandleKind::Endpoint && CapSlot(h.slot) == SLOT_ALT_CLIENT_EP.slot()
     }) && start_info.handles().iter().any(|h| {
@@ -620,16 +619,12 @@ fn vfs_svc_main(start_info: StackfulStartInfo) -> ! {
             wait_mask |= SLOT_ALT_CLIENT_EP.slot_bit();
         }
 
-        match syscall_endpoint_wait(wait_mask, u64::MAX) {
-            Ok(_) => {}
-            Err(st) if is_stale_ep_error(st) => {
-                // Re-probe non-blocking at top of loop to identify whether an optional
-                // client slot closed vs. `admin_ep` itself.
-                if drain_admin_queue(svc, &mut blk) {
-                    continue;
-                }
-            }
-            Err(_) => {}
+        if let Err(st) = syscall_endpoint_wait(wait_mask, u64::MAX)
+            && is_stale_ep_error(st)
+        {
+            // Re-probe non-blocking at top of loop to identify whether an optional
+            // client slot closed vs. `admin_ep` itself.
+            let _drained = drain_admin_queue(svc, &mut blk);
         }
     }
 }

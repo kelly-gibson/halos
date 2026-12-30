@@ -48,6 +48,7 @@ fn try_rdseed64() -> Option<u64> {
     for _ in 0..RDSEED_RETRIES {
         let val: u64;
         let ok: u8;
+        // SAFETY: Caller verified `CPUID.(EAX=7,ECX=0):EBX[18]` (`RDSEED`) is supported.
         unsafe {
             asm!(
                 "rdseed {val}; setc {ok}",
@@ -68,6 +69,7 @@ fn try_rdrand64() -> Option<u64> {
     for _ in 0..RDRAND_RETRIES {
         let val: u64;
         let ok: u8;
+        // SAFETY: Caller verified `CPUID.01H:ECX[30]` (`RDRAND`) is supported.
         unsafe {
             asm!(
                 "rdrand {val}; setc {ok}",
@@ -110,21 +112,16 @@ pub fn try_seed_boot_entropy() -> Result<([u8; 32], EntropySource), EntropyError
             .map(|w| (w, EntropySource::Rdrand))
     });
 
-    let (hw_words, source) = match hw {
-        Some(pair) => pair,
-        None => {
-            #[cfg(feature = "insecure-tsc-entropy")]
-            {
-                crate::serial_println!(
-                    "[WARN] INSECURE ENTROPY: neither RDSEED nor RDRAND available; using RDTSC jitter fallback!"
-                );
-                ([0u64; 4], EntropySource::TscJitterFallback)
-            }
-            #[cfg(not(feature = "insecure-tsc-entropy"))]
-            {
-                return Err(EntropyError::NoHardwareRng);
-            }
-        }
+    #[cfg(feature = "insecure-tsc-entropy")]
+    let (hw_words, source) = hw.unwrap_or_else(|| {
+        crate::serial_println!(
+            "[WARN] INSECURE ENTROPY: neither RDSEED nor RDRAND available; using RDTSC jitter fallback!"
+        );
+        ([0u64; 4], EntropySource::TscJitterFallback)
+    });
+    #[cfg(not(feature = "insecure-tsc-entropy"))]
+    let Some((hw_words, source)) = hw else {
+        return Err(EntropyError::NoHardwareRng);
     };
 
     // Assemble a 128-byte conditioning input:
@@ -158,10 +155,11 @@ pub fn try_seed_boot_entropy() -> Result<([u8; 32], EntropySource), EntropyError
 /// unless `feature = "insecure-tsc-entropy"` is explicitly enabled.
 pub fn init_boot_entropy() -> EntropySource {
     BOOT_ENTROPY
-        .init(|| {
-            try_seed_boot_entropy().expect(
-                "FATAL: no hardware RNG (RDSEED/RDRAND) available; enable `insecure-tsc-entropy` only on non-production emulators",
-            )
+        .init(|| match try_seed_boot_entropy() {
+            Ok(seed) => seed,
+            Err(EntropyError::NoHardwareRng) => panic!(
+                "FATAL: no hardware RNG (RDSEED/RDRAND) available; enable `insecure-tsc-entropy` only on non-production emulators"
+            ),
         })
         .1
 }

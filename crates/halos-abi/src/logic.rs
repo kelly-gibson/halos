@@ -59,7 +59,7 @@ impl LogicVmStatus {
     }
 }
 
-/// Core -> Logic request to load a `HRNEUNIT` v2 policy image from CSpace `unit_cap_slot`.
+/// Core -> Logic request to load a `HRNEUNIT` v2 policy image from `CSpace` `unit_cap_slot`.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LogicLoadReq {
     pub unit_cap_slot: CapSlot,
@@ -223,7 +223,7 @@ impl PolicyEvent {
         for (dst, &member) in self.group_members.iter_mut().zip(members.iter()) {
             *dst = Some(member);
         }
-        self.group_member_count = members.len() as u32;
+        self.group_member_count = u32::try_from(members.len()).map_err(|_| CapacityError)?;
         Ok(self)
     }
 
@@ -274,7 +274,6 @@ impl RestartMode {
 }
 
 /// Single mechanism-level action proposed by Sentinel-Logic (`SENTINEL-SPEC §4.2`).
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Debug)]
 pub enum TopologyAction {
     RestartProcess {
@@ -461,7 +460,7 @@ impl WireCodec for PolicyEvent {
         if count > MAX_GROUP_MEMBERS {
             return Err(WireError::CountExceedsMax {
                 count: self.group_member_count,
-                max: MAX_GROUP_MEMBERS as u32,
+                max: u32::try_from(MAX_GROUP_MEMBERS).unwrap_or(u32::MAX),
             });
         }
         w.write_u32(self.group_member_count)?;
@@ -598,7 +597,7 @@ impl WireCodec for TopologyActionBatch {
         if count > MAX_TOPOLOGY_ACTIONS {
             return Err(WireError::CountExceedsMax {
                 count: self.action_count,
-                max: MAX_TOPOLOGY_ACTIONS as u32,
+                max: u32::try_from(MAX_TOPOLOGY_ACTIONS).unwrap_or(u32::MAX),
             });
         }
         w.write_u32(self.action_count)?;

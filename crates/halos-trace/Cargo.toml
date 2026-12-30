@@ -7,3 +7,6 @@ description = "Zero-dep, #![no_std], #![forbid(unsafe_code)] HTrace probe provid
 [dependencies]
 halos-abi = { path = "../halos-abi" }
 halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

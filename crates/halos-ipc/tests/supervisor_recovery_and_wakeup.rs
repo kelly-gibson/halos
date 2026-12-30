@@ -71,15 +71,24 @@ impl CapReclaimer for NoopReclaimer {
 }
 
 fn pid(v: u64) -> ProcessId {
-    ProcessId::new(v).unwrap()
+    let Some(p) = ProcessId::new(v) else {
+        panic!("non-zero pid required");
+    };
+    p
 }
 
 fn ep_id(v: u64) -> EndpointId {
-    EndpointId::new(v).unwrap()
+    let Some(e) = EndpointId::new(v) else {
+        panic!("non-zero endpoint id required");
+    };
+    e
 }
 
 fn dom(v: u64) -> DomainId {
-    DomainId::new(v).unwrap()
+    let Some(d) = DomainId::new(v) else {
+        panic!("non-zero domain id required");
+    };
+    d
 }
 
 fn stackful_exec() -> ExecState {
@@ -100,8 +109,8 @@ struct SpawnSpec<'a> {
     mutations: &'a [SlotMutation],
 }
 
-fn spawn_proc(rt: &mut KernelRuntime, spec: SpawnSpec<'_>, reclaimer: &mut NoopReclaimer) {
-    let SpawnSpec {
+fn spawn_proc(rt: &mut KernelRuntime, spec: &SpawnSpec<'_>, reclaimer: &mut NoopReclaimer) {
+    let &SpawnSpec {
         pid: p,
         epoch,
         domain,
@@ -109,7 +118,7 @@ fn spawn_proc(rt: &mut KernelRuntime, spec: SpawnSpec<'_>, reclaimer: &mut NoopR
         entry_ep,
         mutations,
     } = spec;
-    rt.create_process_shell_with_role(
+    let res = rt.create_process_shell_with_role(
         CreateProcessShellSpec {
             pid: p,
             epoch,
@@ -121,8 +130,8 @@ fn spawn_proc(rt: &mut KernelRuntime, spec: SpawnSpec<'_>, reclaimer: &mut NoopR
         role,
         |_spec, _doms| Err(CapError::InvalidGrantSpec),
         reclaimer,
-    )
-    .expect("create shell");
+    );
+    assert!(res.is_ok(), "create shell: {res:?}");
 
     let ep_handle_for = |endpoint: EndpointId| {
         rt.endpoints()
@@ -133,11 +142,14 @@ fn spawn_proc(rt: &mut KernelRuntime, spec: SpawnSpec<'_>, reclaimer: &mut NoopR
     let mut resolved_eps = [None; 4];
     for (i, m) in mutations.iter().enumerate().take(4) {
         if let SlotOp::Replace(CapGrantSpec::MintEndpoint { endpoint, .. }) = m.op {
-            resolved_eps[i] = Some((endpoint, ep_handle_for(endpoint).unwrap()));
+            let Ok(h) = ep_handle_for(endpoint) else {
+                panic!("endpoint missing for spawn_proc");
+            };
+            resolved_eps[i] = Some((endpoint, h));
         }
     }
 
-    rt.commit_constructed(
+    let res = rt.commit_constructed(
         CommitConstructedSpec {
             pid: p,
             epoch,
@@ -174,35 +186,33 @@ fn spawn_proc(rt: &mut KernelRuntime, spec: SpawnSpec<'_>, reclaimer: &mut NoopR
             _ => Err(CapError::InvalidGrantSpec),
         },
         reclaimer,
-    )
-    .expect("commit constructed");
-    rt.activate_process(p, epoch, entry_ep).expect("activate");
+    );
+    assert!(res.is_ok(), "commit constructed: {res:?}");
+    let res = rt.activate_process(p, epoch, entry_ep);
+    assert!(res.is_ok(), "activate: {res:?}");
 }
 
-#[test]
-fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
-    let mut reclaimer = NoopReclaimer;
-
-    let root_dom = rt
+fn setup_core_and_two_workers(
+    rt: &mut KernelRuntime,
+    reclaimer: &mut NoopReclaimer,
+    epoch_u32_max: Epoch,
+) -> (halos_cap::DomainHandle, [SlotMutation; 1]) {
+    let Ok(root_dom) = rt
         .domains_mut()
         .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let worker_dom = rt
-        .domains_mut()
-        .create_child(
-            root_dom,
-            dom(2),
-            DomainPolicy {
-                max_processes: 4,
-                ..DomainPolicy::LOGIC_SANDBOX
-            },
-        )
-        .unwrap();
-
-    // Start SupervisorCore right at u32::MAX so recovery crosses 2^32 and 2^32 + 1!
-    let core_pid = pid(1);
-    let epoch_u32_max = Epoch::new(u32::MAX as u64).unwrap();
+    else {
+        panic!("create root domain");
+    };
+    let Ok(worker_dom) = rt.domains_mut().create_child(
+        root_dom,
+        dom(2),
+        DomainPolicy {
+            max_processes: 4,
+            ..DomainPolicy::LOGIC_SANDBOX
+        },
+    ) else {
+        panic!("create worker domain");
+    };
     let core_muts = [SlotMutation {
         target_slot: CapSlot(1),
         op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
@@ -211,45 +221,42 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
         }),
     }];
     spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: core_pid,
+        rt,
+        &SpawnSpec {
+            pid: pid(1),
             epoch: epoch_u32_max,
             domain: root_dom,
             role: SlotRole::SupervisorCore,
             entry_ep: ep_id(1),
             mutations: &core_muts,
         },
-        &mut reclaimer,
+        reclaimer,
     );
+    for (p, e) in [(pid(2), ep_id(2)), (pid(3), ep_id(3))] {
+        spawn_proc(
+            rt,
+            &SpawnSpec {
+                pid: p,
+                epoch: Epoch::INITIAL,
+                domain: worker_dom,
+                role: SlotRole::Worker,
+                entry_ep: e,
+                mutations: &[],
+            },
+            reclaimer,
+        );
+    }
+    (root_dom, core_muts)
+}
 
-    // Spawn two workers (PID 2 and PID 3).
-    spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: pid(2),
-            epoch: Epoch::INITIAL,
-            domain: worker_dom,
-            role: SlotRole::Worker,
-            entry_ep: ep_id(2),
-            mutations: &[],
-        },
-        &mut reclaimer,
-    );
-    spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: pid(3),
-            epoch: Epoch::INITIAL,
-            domain: worker_dom,
-            role: SlotRole::Worker,
-            entry_ep: ep_id(3),
-            mutations: &[],
-        },
-        &mut reclaimer,
-    );
+#[test]
+fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
+    let mut reclaimer = NoopReclaimer;
+    let core_pid = pid(1);
+    let epoch_u32_max = Epoch::new(u64::from(u32::MAX)).unwrap();
+    let (root_dom, core_muts) = setup_core_and_two_workers(&mut rt, &mut reclaimer, epoch_u32_max);
 
-    // Queue 2 worker KernelEvents BEFORE Core faults (Fault on PID 2, ProcessExited on PID 3).
     let (w2_fault, woken1) = rt
         .report_fault(
             FaultReport {
@@ -268,12 +275,9 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
         .exit_process(pid(3), Epoch::INITIAL, 42, &mut reclaimer)
         .unwrap();
     assert!(woken2.is_empty());
-
     assert_eq!(rt.worker_event_count(), 2);
     assert_eq!(rt.pending_event_count(), 2);
 
-    // Now SupervisorCore faults at Epoch(u32::MAX)!
-    // Must NOT touch the worker FIFO queue!
     let (_core_notif, woken_core) = rt
         .report_fault(
             FaultReport {
@@ -287,21 +291,15 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
         )
         .unwrap();
     assert!(woken_core.is_empty());
-    assert_eq!(
-        rt.worker_event_count(),
-        2,
-        "SupervisorCore fault must NOT push onto or pop from worker KernelEvent FIFO"
-    );
+    assert_eq!(rt.worker_event_count(), 2);
 
-    // Ring-0 CoreRecovery destroys faulted Core slot -> Epoch(2^32) and latches SentinelFaultEvent.
     let epoch_2_32 = rt
         .destroy_process(core_pid, epoch_u32_max, &mut reclaimer)
         .unwrap();
-    assert_eq!(epoch_2_32.get(), (u32::MAX as u64) + 1);
-
+    assert_eq!(epoch_2_32.get(), u64::from(u32::MAX) + 1);
     spawn_proc(
         &mut rt,
-        SpawnSpec {
+        &SpawnSpec {
             pid: core_pid,
             epoch: epoch_2_32,
             domain: root_dom,
@@ -318,8 +316,6 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
     assert_eq!(latched1.faulted_core_epoch, epoch_u32_max);
     assert_eq!(latched1.new_core_epoch, epoch_2_32);
 
-    // Even if Core faults a SECOND time across 2^32 -> 2^32 + 1 before draining,
-    // both queued worker events remain strictly intact in FIFO order!
     let (_, _) = rt
         .report_fault(
             FaultReport {
@@ -335,7 +331,7 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
     let epoch_2_32_plus_1 = rt
         .destroy_process(core_pid, epoch_2_32, &mut reclaimer)
         .unwrap();
-    assert_eq!(epoch_2_32_plus_1.get(), (u32::MAX as u64) + 2);
+    assert_eq!(epoch_2_32_plus_1.get(), u64::from(u32::MAX) + 2);
 
     let (latched2, _) =
         rt.latch_sentinel_fault(FaultKind::IllegalInstruction, epoch_2_32, epoch_2_32_plus_1);
@@ -343,8 +339,6 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
     assert_eq!(rt.worker_event_count(), 2);
     assert_eq!(rt.pending_event_count(), 3);
 
-    // First POP_KERNEL_EVENT returns SentinelFault FIRST (consuming latch),
-    // followed by the exact 2 preserved worker events in strict FIFO order!
     assert_eq!(
         rt.peek_kernel_event(),
         Some(&KernelEvent::SentinelFault(latched2))
@@ -366,26 +360,22 @@ fn supervisor_core_fault_preserves_worker_fifo_across_64bit_epoch_wraparound() {
     rt.drain_all_for_teardown(&mut reclaimer);
 }
 
-#[test]
-fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
-    let mut reclaimer = NoopReclaimer;
-
-    let root_dom = rt
+fn setup_observe_core_and_worker(rt: &mut KernelRuntime, reclaimer: &mut NoopReclaimer) {
+    let Ok(root_dom) = rt
         .domains_mut()
         .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let worker_dom = rt
+    else {
+        panic!("root domain");
+    };
+    let Ok(worker_dom) = rt
         .domains_mut()
         .create_child(root_dom, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
+    else {
+        panic!("worker domain");
+    };
+    assert!(rt.create_endpoint(ep_id(10), root_dom, Epoch::INITIAL).is_ok());
+    assert!(rt.create_endpoint(ep_id(11), worker_dom, Epoch::INITIAL).is_ok());
 
-    rt.create_endpoint(ep_id(10), root_dom, Epoch::INITIAL)
-        .unwrap();
-    rt.create_endpoint(ep_id(11), worker_dom, Epoch::INITIAL)
-        .unwrap();
-
-    let core_pid = pid(1);
     let core_muts = [
         SlotMutation {
             target_slot: CapSlot(1),
@@ -405,25 +395,23 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
             target_slot: CapSlot(3),
             op: SlotOp::Replace(CapGrantSpec::MintSupervisor {
                 target_domain: dom(1),
-                rights: CapClass::PROC_LIFECYCLE, // deliberately lacks OBSERVE!
+                rights: CapClass::PROC_LIFECYCLE,
             }),
         },
     ];
     spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: core_pid,
+        rt,
+        &SpawnSpec {
+            pid: pid(1),
             epoch: Epoch::INITIAL,
             domain: root_dom,
             role: SlotRole::SupervisorCore,
             entry_ep: ep_id(10),
             mutations: &core_muts,
         },
-        &mut reclaimer,
+        reclaimer,
     );
 
-    // Worker holding Authority(OBSERVE) + EndpointRecv (tests role restriction!).
-    let worker_pid = pid(2);
     let worker_muts = [
         SlotMutation {
             target_slot: CapSlot(1),
@@ -441,29 +429,35 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
         },
     ];
     spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: worker_pid,
+        rt,
+        &SpawnSpec {
+            pid: pid(2),
             epoch: Epoch::INITIAL,
             domain: worker_dom,
             role: SlotRole::Worker,
             entry_ep: ep_id(11),
             mutations: &worker_muts,
         },
-        &mut reclaimer,
+        reclaimer,
     );
+}
 
-    // Dispatch SupervisorCore on CPU 0.
+#[test]
+fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
+    let mut reclaimer = NoopReclaimer;
+    setup_observe_core_and_worker(&mut rt, &mut reclaimer);
+
+    let core_pid = pid(1);
+    let worker_pid = pid(2);
     let (d1_pid, _, _, _) = rt.dispatch_next().unwrap();
     assert_eq!(d1_pid, core_pid);
 
-    // 1. Watching non-OBSERVE Authority slot (slot 3) fails with InvalidRights!
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 3, WaitTimeout::Infinite),
         Err(IpcError::Cap(CapError::InvalidRights))
     );
 
-    // 2. Watching OBSERVE slot (slot 1) + EndpointRecv (slot 2) parks cleanly when idle.
     let wait_mask = (1u64 << 1) | (1u64 << 2);
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, wait_mask, WaitTimeout::Infinite),
@@ -474,7 +468,6 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
         ProcessState::ParkedWaitSet
     );
 
-    // 3. Dispatch worker on CPU 0; worker attempting to watch its own Authority(OBSERVE) slot fails!
     let (d2_pid, _, _, _) = rt.dispatch_next().unwrap();
     assert_eq!(d2_pid, worker_pid);
     assert_eq!(
@@ -487,7 +480,6 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
         Err(IpcError::Cap(CapError::KindMismatch))
     );
 
-    // 4. Worker faults -> atomically wakes parked SupervisorCore with ready_mask == (1u64 << 1)!
     let (_notif, woken) = rt
         .report_fault(
             FaultReport {
@@ -515,16 +507,12 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
         ProcessState::Runnable
     );
 
-    // 5. Lost-wakeup prevention: dispatch SupervisorCore while worker fault is STILL pending
-    //    in `self.events`; calling `endpoint_wait` returns `Ready(1u64 << 1)` immediately!
     let (d3_pid, _, _, _) = rt.dispatch_next().unwrap();
     assert_eq!(d3_pid, core_pid);
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, wait_mask, WaitTimeout::Infinite),
         Ok(EndpointWaitOutcome::Ready(1u64 << 1))
     );
-
-    // Drain the event; now non-blocking probe returns WouldBlock.
     assert!(matches!(rt.pop_kernel_event(), Some(KernelEvent::Fault(_))));
     assert_eq!(
         rt.endpoint_wait(
@@ -540,46 +528,15 @@ fn supervisor_core_observe_slot_endpoint_wait_wakeup_and_worker_rejection() {
     rt.drain_all_for_teardown(&mut reclaimer);
 }
 
-#[test]
-fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wakes_waiter() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
-    let mut reclaimer = NoopReclaimer;
-
-    let root_dom = rt
-        .domains_mut()
-        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let child_dom = rt
-        .domains_mut()
-        .create_child(root_dom, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let target_dom = rt
-        .domains_mut()
-        .create_child(root_dom, dom(3), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-
-    // Spawn a target worker so we have a live `ProcessHandle` to scope `AuthorityScope::Process`.
-    let target_pid = pid(2);
-    spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: target_pid,
-            epoch: Epoch::INITIAL,
-            domain: target_dom,
-            role: SlotRole::Worker,
-            entry_ep: ep_id(20),
-            mutations: &[],
-        },
-        &mut reclaimer,
-    );
-    let target_ph = rt.processes().get(target_pid).unwrap().handle().unwrap();
-
-    // Spawn SupervisorCore holding:
-    // - slot 1: AuthorityScope::Domain(child_dom)  (grant_domain = root_dom!)
-    // - slot 2: AuthorityScope::Process(target_ph) (grant_domain = root_dom!)
-    // - slot 3: AuthorityScope::System             (grant_domain = root_dom!)
+fn spawn_scoped_core(
+    rt: &mut KernelRuntime,
+    root_dom: halos_cap::DomainHandle,
+    child_dom: halos_cap::DomainHandle,
+    target_ph: halos_cap::ProcessHandle,
+    reclaimer: &mut NoopReclaimer,
+) {
     let core_pid = pid(1);
-    rt.create_process_shell_with_role(
+    let res = rt.create_process_shell_with_role(
         CreateProcessShellSpec {
             pid: core_pid,
             epoch: Epoch::INITIAL,
@@ -590,10 +547,9 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
         },
         SlotRole::SupervisorCore,
         |_spec, _doms| Err(CapError::InvalidGrantSpec),
-        &mut reclaimer,
-    )
-    .expect("create core shell");
-
+        reclaimer,
+    );
+    assert!(res.is_ok(), "create core shell: {res:?}");
     let core_muts = [
         SlotMutation {
             target_slot: CapSlot(1),
@@ -617,7 +573,7 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
             }),
         },
     ];
-    rt.commit_constructed(
+    let res = rt.commit_constructed(
         CommitConstructedSpec {
             pid: core_pid,
             epoch: Epoch::INITIAL,
@@ -650,44 +606,72 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
             }
             _ => Err(CapError::InvalidGrantSpec),
         },
-        &mut reclaimer,
-    )
-    .expect("commit core");
-    rt.activate_process(core_pid, Epoch::INITIAL, ep_id(10))
-        .expect("activate core");
+        reclaimer,
+    );
+    assert!(res.is_ok(), "commit core: {res:?}");
+    assert!(rt.activate_process(core_pid, Epoch::INITIAL, ep_id(10)).is_ok());
+}
 
-    // Dispatch core (target_pid was activated first, so dispatch until core runs).
+#[test]
+fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wakes_waiter() {
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
+    let mut reclaimer = NoopReclaimer;
+
+    let root_dom = rt
+        .domains_mut()
+        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let child_dom = rt
+        .domains_mut()
+        .create_child(root_dom, dom(2), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let target_dom = rt
+        .domains_mut()
+        .create_child(root_dom, dom(3), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+
+    let target_pid = pid(2);
+    spawn_proc(
+        &mut rt,
+        &SpawnSpec {
+            pid: target_pid,
+            epoch: Epoch::INITIAL,
+            domain: target_dom,
+            role: SlotRole::Worker,
+            entry_ep: ep_id(20),
+            mutations: &[],
+        },
+        &mut reclaimer,
+    );
+    let target_ph = rt.processes().get(target_pid).unwrap().handle().unwrap();
+    let core_pid = pid(1);
+    spawn_scoped_core(&mut rt, root_dom, child_dom, target_ph, &mut reclaimer);
+
     let (p_a, _, _, _) = rt.dispatch_next().unwrap();
     if p_a != core_pid {
-        // Yield target_pid back to runqueue and dispatch core.
         rt.yield_running(p_a, Epoch::INITIAL).unwrap();
         let (p_b, _, _, _) = rt.dispatch_next().unwrap();
         assert_eq!(p_b, core_pid);
     }
 
-    // 1. Park Core watching `AuthorityScope::Domain(child_dom)` (slot 1).
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 1, WaitTimeout::Infinite),
         Ok(EndpointWaitOutcome::Parked)
     );
-
-    // Revoking `child_dom` MUST wake parked Core even though `grant_domain == root_dom` is live!
     let mut revoked_out = [None; 64];
     let (revoked_n, woken) = rt
         .revoke_domain_subtree(child_dom, &mut revoked_out, &mut reclaimer)
         .expect("revoke child_dom");
     assert_eq!(revoked_n, 1);
     assert_eq!(woken.len(), 1);
-    let w0 = woken.get(0).unwrap();
-    assert_eq!(w0.pid, core_pid);
+    assert_eq!(woken.get(0).unwrap().pid, core_pid);
     assert_eq!(
-        w0.reason,
+        woken.get(0).unwrap().reason,
         WakeReason::EndpointWaitReady {
             ready_mask: 1u64 << 1
         }
     );
 
-    // Re-dispatch Core: calling `endpoint_wait` on slot 1 now fails with StaleEpoch!
     let mut dispatched_core = false;
     for _ in 0..4 {
         let (p, _, _, _) = rt.dispatch_next().unwrap();
@@ -699,16 +683,10 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
     }
     assert!(dispatched_core);
     assert_eq!(
-        rt.endpoint_wait(
-            core_pid,
-            Epoch::INITIAL,
-            1u64 << 1,
-            WaitTimeout::NonBlockingProbe
-        ),
+        rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 1, WaitTimeout::NonBlockingProbe),
         Err(IpcError::StaleEpoch)
     );
 
-    // 2. Park Core watching `AuthorityScope::Process(target_ph)` (slot 2), then destroy `target_pid`.
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 2, WaitTimeout::Infinite),
         Ok(EndpointWaitOutcome::Parked)
@@ -716,48 +694,24 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
     let _next_ep = rt
         .destroy_process(target_pid, Epoch::INITIAL, &mut reclaimer)
         .expect("destroy target process");
-
-    // Latching a SentinelFault event MUST NOT wake Core on its dead `Process(target_ph)` slot!
-    let (_latched, woken_dead) = rt.latch_sentinel_fault(
-        FaultKind::PageFault,
-        Epoch::INITIAL,
-        Epoch::new(2).unwrap(),
-    );
-    assert!(
-        woken_dead.is_empty(),
-        "dead AuthorityScope::Process slot must not be woken by wake_supervisor_for_kernel_event"
-    );
+    let (_latched, woken_dead) =
+        rt.latch_sentinel_fault(FaultKind::PageFault, Epoch::INITIAL, Epoch::new(2).unwrap());
+    assert!(woken_dead.is_empty());
     assert_eq!(
         rt.processes().get(core_pid).unwrap().summary_state(),
         ProcessState::ParkedWaitSet
     );
 
-    // Wake Core via finite deadline or recreate/verify direct endpoint_wait rejection on dead ProcessHandle:
-    // Use `tick_deadlines`? Slot 2 was Infinite; let's test direct StaleEpoch by spawning a second
-    // check via `suspend` -> `resume`, or simpler: park with Finite deadline so we can wake cleanly!
-    // Re-verify by draining and running direct `endpoint_wait` on dead `Process(target_ph)`.
     rt.suspend_process(core_pid, Epoch::INITIAL).unwrap();
     rt.resume_suspended(core_pid, Epoch::INITIAL).unwrap();
     let (p_core, _, _, _) = rt.dispatch_next().unwrap();
     assert_eq!(p_core, core_pid);
     assert_eq!(
-        rt.endpoint_wait(
-            core_pid,
-            Epoch::INITIAL,
-            1u64 << 2,
-            WaitTimeout::NonBlockingProbe
-        ),
+        rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 2, WaitTimeout::NonBlockingProbe),
         Err(IpcError::StaleEpoch)
     );
-
-    // 3. `AuthorityScope::System` (slot 3) remains live and immediately observes the pending SentinelFault!
     assert_eq!(
-        rt.endpoint_wait(
-            core_pid,
-            Epoch::INITIAL,
-            1u64 << 3,
-            WaitTimeout::NonBlockingProbe
-        ),
+        rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 3, WaitTimeout::NonBlockingProbe),
         Ok(EndpointWaitOutcome::Ready(1u64 << 3))
     );
 
@@ -765,36 +719,26 @@ fn authority_scope_liveness_rejects_revoked_domain_and_destroyed_process_and_wak
     rt.drain_all_for_teardown(&mut reclaimer);
 }
 
-#[test]
-fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
-    use halos_abi::ProcessExit;
-    use halos_ipc::KERNEL_EVENT_QUEUE_CAP;
-
-    let mut rt: KernelRuntime = KernelRuntime::new();
-    let mut reclaimer = NoopReclaimer;
-
-    let root_dom = rt
+fn setup_exit_test_runtime(rt: &mut KernelRuntime, reclaimer: &mut NoopReclaimer) {
+    let Ok(root_dom) = rt
         .domains_mut()
         .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let worker_dom = rt
-        .domains_mut()
-        .create_child(
-            root_dom,
-            dom(2),
-            DomainPolicy {
-                max_processes: 8,
-                ..DomainPolicy::LOGIC_SANDBOX
-            },
-        )
-        .unwrap();
+    else {
+        panic!("root domain");
+    };
+    let Ok(worker_dom) = rt.domains_mut().create_child(
+        root_dom,
+        dom(2),
+        DomainPolicy {
+            max_processes: 8,
+            ..DomainPolicy::LOGIC_SANDBOX
+        },
+    ) else {
+        panic!("worker domain");
+    };
+    assert!(rt.create_endpoint(ep_id(10), root_dom, Epoch::INITIAL).is_ok());
+    assert!(rt.create_endpoint(ep_id(11), worker_dom, Epoch::INITIAL).is_ok());
 
-    rt.create_endpoint(ep_id(10), root_dom, Epoch::INITIAL)
-        .unwrap();
-    rt.create_endpoint(ep_id(11), worker_dom, Epoch::INITIAL)
-        .unwrap();
-
-    let core_pid = pid(1);
     let core_muts = [
         SlotMutation {
             target_slot: CapSlot(1),
@@ -812,38 +756,43 @@ fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
         },
     ];
     spawn_proc(
-        &mut rt,
-        SpawnSpec {
-            pid: core_pid,
+        rt,
+        &SpawnSpec {
+            pid: pid(1),
             epoch: Epoch::INITIAL,
             domain: root_dom,
             role: SlotRole::SupervisorCore,
             entry_ep: ep_id(10),
             mutations: &core_muts,
         },
-        &mut reclaimer,
+        reclaimer,
     );
-
-    let worker1_pid = pid(2);
-    let worker2_pid = pid(3);
-    let worker3_pid = pid(4);
-    for (wpid, wep) in [(worker1_pid, ep_id(11)), (worker2_pid, ep_id(11)), (worker3_pid, ep_id(11))] {
+    for wpid in [pid(2), pid(3), pid(4)] {
         spawn_proc(
-            &mut rt,
-            SpawnSpec {
+            rt,
+            &SpawnSpec {
                 pid: wpid,
                 epoch: Epoch::INITIAL,
                 domain: worker_dom,
                 role: SlotRole::Worker,
-                entry_ep: wep,
+                entry_ep: ep_id(11),
                 mutations: &[],
             },
-            &mut reclaimer,
+            reclaimer,
         );
     }
+}
 
-    // 1. `SupervisorCore` attempting `exit_process` MUST fail closed with `InsufficientRights`
-    //    (maps to `SyscallStatus::PermissionDenied`) without mutating its live slot!
+#[test]
+fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
+    use halos_abi::ProcessExit;
+    use halos_ipc::KERNEL_EVENT_QUEUE_CAP;
+
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
+    let mut reclaimer = NoopReclaimer;
+    setup_exit_test_runtime(&mut rt, &mut reclaimer);
+
+    let (core_pid, worker1_pid, worker2_pid, worker3_pid) = (pid(1), pid(2), pid(3), pid(4));
     let (d_core, _, _, _) = rt.dispatch_next().unwrap();
     assert_eq!(d_core, core_pid);
     assert_eq!(
@@ -855,7 +804,6 @@ fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
         ProcessState::Running
     );
 
-    // 2. Park `SupervisorCore` watching `OBSERVE` (slot 1), then exit `worker1` -> wakes Core!
     assert_eq!(
         rt.endpoint_wait(core_pid, Epoch::INITIAL, 1u64 << 1, WaitTimeout::Infinite),
         Ok(EndpointWaitOutcome::Parked)
@@ -871,9 +819,8 @@ fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
         ProcessState::Exited
     );
 
-    // 3. Saturate the worker event FIFO to exact `KERNEL_EVENT_QUEUE_CAP = 128`!
     while rt.worker_event_count() < KERNEL_EVENT_QUEUE_CAP {
-        let _ = rt
+        let _woken = rt
             .push_kernel_event(KernelEvent::ProcessExited(ProcessExit {
                 pid: worker1_pid,
                 epoch: Epoch::INITIAL,
@@ -883,8 +830,6 @@ fn process_exit_rejects_supervisor_core_and_survives_saturated_event_queue() {
     }
     assert_eq!(rt.worker_event_count(), KERNEL_EVENT_QUEUE_CAP);
 
-    // 4. Both `exit_process` and `report_fault` on saturated queue MUST succeed cleanly
-    //    (never returning `Err(EventQueueFull)` after tearing down `LiveProcBody`)!
     let (ev2, _woken2) = rt
         .exit_process(worker2_pid, Epoch::INITIAL, 99, &mut reclaimer)
         .expect("worker2 exit must succeed even when worker event FIFO is saturated");

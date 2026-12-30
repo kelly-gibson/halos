@@ -19,9 +19,6 @@
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
-use x86_64::VirtAddr;
-use x86_64::instructions::tlb as x86_tlb;
-use x86_64::registers::control::Cr4;
 
 use crate::arch::IrqSavedGuard;
 use crate::arch::acpi::MAX_CPUS;
@@ -29,6 +26,7 @@ use crate::arch::apic;
 use crate::arch::gdt;
 use crate::arch::security;
 use crate::arch::smp;
+use crate::arch::x86::{Cr4, VirtAddr, invlpg};
 
 const MODE_PAGE: u8 = 0;
 const MODE_ALL: u8 = 1;
@@ -63,7 +61,7 @@ fn invpcid_exec(kind: u64, pcid: u16, addr: u64) {
         asm!(
             "invpcid {kind}, [{desc}]",
             kind = in(reg) kind,
-            desc = in(reg) &desc,
+            desc = in(reg) core::ptr::from_ref(&desc),
             options(nostack, preserves_flags),
         );
     }
@@ -72,11 +70,14 @@ fn invpcid_exec(kind: u64, pcid: u16, addr: u64) {
 #[inline]
 fn flush_all_pcids_via_pge_toggle() {
     let _irq = IrqSavedGuard::new();
+    let cr4 = security::read_cr4_raw();
     // SAFETY: `CR4.PGE` is guaranteed active whenever `pcide && !invpcid` (`QA-015`).
-    // Clearing and restoring `CR4.PGE` flushes all TLB entries across all PCIDs.
+    // Clearing `CR4.PGE` flushes all TLB entries across all PCIDs.
     unsafe {
-        let cr4 = security::read_cr4_raw();
         Cr4::write_raw(cr4 & !security::CR4_PGE);
+    }
+    // SAFETY: Restoring `CR4.PGE` re-enables global kernel mappings after the PCID flush.
+    unsafe {
         Cr4::write_raw(cr4 | security::CR4_PGE);
     }
 }
@@ -98,7 +99,7 @@ fn reload_cr3_flush() {
 fn flush_local(mode: u8, pcid: u16, va: u64) {
     match mode {
         MODE_PAGE => {
-            x86_tlb::flush(VirtAddr::new(va));
+            invlpg(VirtAddr::new(va));
         }
         MODE_PCID => {
             if security::pcide_enabled() {

@@ -477,7 +477,7 @@ pub enum Htrace02PayloadRef<'a> {
 
 /// Zero-alloc iterator over validated 64-byte [`ProbeEvent`] records in a
 /// `ProbeEventBatch (0x02)` payload.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Htrace02ProbeEventIter<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -517,7 +517,7 @@ impl Iterator for Htrace02ProbeEventIter<'_> {
 /// Zero-alloc iterator over self-describing [`AggEntryV2`] records inside an
 /// `AggSnapshotBatch (0x03)` payload (`Count`/`ScalarStats` = `80` B summary,
 /// `QuantizeLog2`/`LquantizeLinear` = `592` B full histogram; `QA-031 §3c`).
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Htrace02AggEntryIter<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -569,7 +569,7 @@ impl Iterator for Htrace02AggEntryIter<'_> {
 
 /// Zero-alloc iterator over validated 96-byte [`HtraceSymbolRecord`] entries in
 /// a `TopologySymbolBatch (0x05)` payload.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Htrace02SymbolIter<'a> {
     bytes: &'a [u8],
     offset: usize,
@@ -627,7 +627,7 @@ pub fn encode_htrace02_frame(
 ) -> Result<usize, Htrace02Error> {
     if payload.len() > HTRACE02_MAX_PAYLOAD_LEN {
         return Err(Htrace02Error::PayloadTooLarge(
-            payload.len().min(u32::MAX as usize) as u32,
+            u32::try_from(payload.len()).unwrap_or(u32::MAX),
         ));
     }
     let total = HTRACE02_HEADER_SIZE + payload.len();
@@ -636,9 +636,10 @@ pub fn encode_htrace02_frame(
     }
     // Validate payload before sealing so we never emit a malformed frame.
     let _ = validate_payload(frame_kind, payload)?;
+    let payload_len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     let prefix = Htrace02FrameHeader::prefix_bytes(
         frame_kind,
-        payload.len() as u32,
+        payload_len_u32,
         session_epoch,
         frame_seq,
     );
@@ -679,7 +680,9 @@ pub fn encode_probe_event_batch_frame(
         .checked_mul(PROBE_EVENT_WIRE_SIZE)
         .ok_or(Htrace02Error::PayloadTooLarge(u32::MAX))?;
     if payload_len > HTRACE02_MAX_PAYLOAD_LEN {
-        return Err(Htrace02Error::PayloadTooLarge(payload_len as u32));
+        return Err(Htrace02Error::PayloadTooLarge(
+            u32::try_from(payload_len).unwrap_or(u32::MAX),
+        ));
     }
     let total = HTRACE02_HEADER_SIZE + payload_len;
     if dst.len() < total {
@@ -694,13 +697,13 @@ pub fn encode_probe_event_batch_frame(
             .ok_or(Htrace02Error::BufferTooSmall)?;
         off += PROBE_EVENT_WIRE_SIZE;
     }
-    seal_in_place(
+    Ok(seal_in_place(
         Htrace02FrameKind::ProbeEventBatch,
         session_epoch,
         frame_seq,
         payload_len,
         dst,
-    )
+    ))
 }
 
 /// Encode an `AggSnapshotBatch (0x03)` frame from an [`AggregationTableV2`] directly into `dst`.
@@ -723,9 +726,10 @@ pub fn encode_agg_table_frame(
         if off + need > dst.len() {
             return Err(Htrace02Error::BufferTooSmall);
         }
-        if (off - HTRACE02_HEADER_SIZE) + need > HTRACE02_MAX_PAYLOAD_LEN {
+        let next_payload = (off - HTRACE02_HEADER_SIZE) + need;
+        if next_payload > HTRACE02_MAX_PAYLOAD_LEN {
             return Err(Htrace02Error::PayloadTooLarge(
-                ((off - HTRACE02_HEADER_SIZE) + need) as u32,
+                u32::try_from(next_payload).unwrap_or(u32::MAX),
             ));
         }
         let wrote = match entry.agg_kind {
@@ -740,13 +744,13 @@ pub fn encode_agg_table_frame(
         Htrace02FrameKind::AggSnapshotBatch,
         &dst[HTRACE02_HEADER_SIZE..off],
     )?;
-    seal_in_place(
+    Ok(seal_in_place(
         Htrace02FrameKind::AggSnapshotBatch,
         session_epoch,
         frame_seq,
         payload_len,
         dst,
-    )
+    ))
 }
 
 /// Encode a `DropAudit (0x04)` frame directly into `dst`.
@@ -779,7 +783,9 @@ pub fn encode_topology_symbol_batch_frame(
         .checked_mul(HTRACE02_SYMBOL_RECORD_SIZE)
         .ok_or(Htrace02Error::PayloadTooLarge(u32::MAX))?;
     if payload_len > HTRACE02_MAX_PAYLOAD_LEN {
-        return Err(Htrace02Error::PayloadTooLarge(payload_len as u32));
+        return Err(Htrace02Error::PayloadTooLarge(
+            u32::try_from(payload_len).unwrap_or(u32::MAX),
+        ));
     }
     let total = HTRACE02_HEADER_SIZE + payload_len;
     if dst.len() < total {
@@ -791,13 +797,13 @@ pub fn encode_topology_symbol_batch_frame(
             .map_err(|_| Htrace02Error::InvalidPayload)?;
         off += HTRACE02_SYMBOL_RECORD_SIZE;
     }
-    seal_in_place(
+    Ok(seal_in_place(
         Htrace02FrameKind::TopologySymbolBatch,
         session_epoch,
         frame_seq,
         payload_len,
         dst,
-    )
+    ))
 }
 
 /// Encode a `UnitHotSwap (0x06)` frame directly into `dst`.
@@ -980,10 +986,11 @@ fn seal_in_place(
     frame_seq: u64,
     payload_len: usize,
     dst: &mut [u8],
-) -> Result<usize, Htrace02Error> {
+) -> usize {
+    let payload_len_u32 = u32::try_from(payload_len).unwrap_or(u32::MAX);
     let prefix = Htrace02FrameHeader::prefix_bytes(
         frame_kind,
-        payload_len as u32,
+        payload_len_u32,
         session_epoch,
         frame_seq,
     );
@@ -991,7 +998,7 @@ fn seal_in_place(
     let digest = Htrace02FrameHeader::compute_digest(&prefix, &dst[HTRACE02_HEADER_SIZE..total]);
     dst[0x00..0x20].copy_from_slice(&prefix);
     dst[0x20..0x40].copy_from_slice(&digest);
-    Ok(total)
+    total
 }
 
 fn validate_payload(

@@ -84,7 +84,7 @@ impl Drop for OwnedDeviceGrant {
     }
 }
 
-/// Linear paravirtual VirtIO `IoQueue` grant (`IOMMU-IO-SPEC §4`).
+/// Linear paravirtual `VirtIO` `IoQueue` grant (`IOMMU-IO-SPEC §4`).
 ///
 /// Stamped with a kernel-wide monotonic `grant_epoch: NonZeroEpoch` on minting
 /// so stale/unactivated grant drops never clobber a newer active binding of the
@@ -158,7 +158,7 @@ impl Drop for OwnedIoQueueGrant {
     }
 }
 
-/// Linear capability-owned HTrace session grant (`HTRACE-SPEC §3`).
+/// Linear capability-owned `HTrace` session grant (`HTRACE-SPEC §3`).
 ///
 /// Constructed exclusively via typed scope constructors ([`Self::new_system`],
 /// [`Self::new_domain`], [`Self::new_process`]) so `TraceScope::Process(pid)`
@@ -526,7 +526,11 @@ impl KernelCap {
                     return Err(CapError::InvalidRights);
                 }
             }
-            Self::Endpoint { .. } | Self::ImageRead { .. } => {}
+            Self::Endpoint { .. }
+            | Self::ImageRead { .. }
+            | Self::IoQueue { .. }
+            | Self::VfsMount { .. }
+            | Self::SystemShutdown { .. } => {}
             Self::Authority { rights, .. } => {
                 if rights.is_empty() || !rights.is_subset_of(CapClass::SENTINEL_CORE) {
                     return Err(CapError::InvalidRights);
@@ -537,7 +541,6 @@ impl KernelCap {
                     return Err(CapError::InvalidRights);
                 }
             }
-            Self::IoQueue { .. } => {}
             Self::Trace { session, rights } => {
                 if rights.is_empty() || TraceClass::from_bits(rights.0).is_none() {
                     return Err(CapError::InvalidRights);
@@ -550,7 +553,6 @@ impl KernelCap {
                     return Err(CapError::InvalidRights);
                 }
             }
-            Self::VfsMount { .. } | Self::SystemShutdown { .. } => {}
         }
         Ok(())
     }
@@ -638,7 +640,6 @@ impl KernelCap {
         self.validate_move_attenuation(attenuate_rights)?;
         let mut req = self.required_domain_policy();
         match (self, attenuate_rights) {
-            (_, RightsAttenuation::Keep) => {}
             (Self::Endpoint { .. }, RightsAttenuation::Endpoint(att)) => {
                 req.allowed_cap_classes = att.required_cap_class();
             }
@@ -734,48 +735,12 @@ impl KernelCap {
                     epoch,
                     rights,
                 },
-                RightsAttenuation::Keep,
-            ) => Ok(Self::Memory {
-                owner_pid: *owner_pid,
-                region: *region,
-                epoch: *epoch,
-                rights: *rights,
-            }),
+                RightsAttenuation::Keep | RightsAttenuation::Memory(_),
+            ) => Self::copy_memory(*owner_pid, *region, *epoch, *rights, attenuate_rights),
             (
-                Self::Memory {
-                    owner_pid,
-                    region,
-                    epoch,
-                    rights,
-                },
-                RightsAttenuation::Memory(req),
-            ) => {
-                if req == Protection::None {
-                    return Err(CapError::InvalidRights);
-                }
-                if !req.is_subset_of(*rights) {
-                    return Err(CapError::RightsEscalation);
-                }
-                Ok(Self::Memory {
-                    owner_pid: *owner_pid,
-                    region: *region,
-                    epoch: *epoch,
-                    rights: req,
-                })
-            }
-            (Self::Endpoint { ep, rights }, RightsAttenuation::Keep) => Ok(Self::Endpoint {
-                ep: *ep,
-                rights: *rights,
-            }),
-            (Self::Endpoint { ep, rights }, RightsAttenuation::Endpoint(req)) => {
-                if !req.is_subset_of(*rights) {
-                    return Err(CapError::RightsEscalation);
-                }
-                Ok(Self::Endpoint {
-                    ep: *ep,
-                    rights: req,
-                })
-            }
+                Self::Endpoint { ep, rights },
+                RightsAttenuation::Keep | RightsAttenuation::Endpoint(_),
+            ) => Self::copy_endpoint(*ep, *rights, attenuate_rights),
             (
                 Self::ImageRead {
                     image,
@@ -788,43 +753,14 @@ impl KernelCap {
                 module_id: *module_id,
                 lease_reply_ep: None,
             }),
-            (Self::Authority { scope, rights }, RightsAttenuation::Keep) => Ok(Self::Authority {
-                scope: *scope,
-                rights: *rights,
-            }),
-            (Self::Authority { scope, rights }, RightsAttenuation::Authority(req)) => {
-                if req.is_empty() || !req.is_subset_of(CapClass::SENTINEL_CORE) {
-                    return Err(CapError::InvalidRights);
-                }
-                if !req.is_subset_of(*rights) {
-                    return Err(CapError::RightsEscalation);
-                }
-                Ok(Self::Authority {
-                    scope: *scope,
-                    rights: req,
-                })
-            }
-            (Self::VfsMount { mount }, RightsAttenuation::Keep) => {
-                let cloned = reclaimer.clone_vfs_mount(
-                    mount.handle(),
-                    mount.volume_id(),
-                    mount.volume_epoch(),
-                    mount.rights(),
-                )?;
-                Ok(Self::VfsMount { mount: cloned })
-            }
-            (Self::VfsMount { mount }, RightsAttenuation::VfsMount(req)) => {
-                if !req.is_subset_of(mount.rights()) {
-                    return Err(CapError::RightsEscalation);
-                }
-                let cloned = reclaimer.clone_vfs_mount(
-                    mount.handle(),
-                    mount.volume_id(),
-                    mount.volume_epoch(),
-                    req,
-                )?;
-                Ok(Self::VfsMount { mount: cloned })
-            }
+            (
+                Self::Authority { scope, rights },
+                RightsAttenuation::Keep | RightsAttenuation::Authority(_),
+            ) => Self::copy_authority(*scope, *rights, attenuate_rights),
+            (
+                Self::VfsMount { mount },
+                RightsAttenuation::Keep | RightsAttenuation::VfsMount(_),
+            ) => Self::copy_vfs_mount(mount, attenuate_rights, reclaimer),
             (
                 Self::ImageRead {
                     lease_reply_ep: Some(_),
@@ -844,6 +780,103 @@ impl KernelCap {
         }
     }
 
+    fn copy_memory(
+        owner_pid: ProcessId,
+        region: RegionId,
+        epoch: Epoch,
+        rights: Protection,
+        attenuate: RightsAttenuation,
+    ) -> Result<Self, CapError> {
+        let new_rights = match attenuate {
+            RightsAttenuation::Keep => rights,
+            RightsAttenuation::Memory(req) => {
+                if req == Protection::None {
+                    return Err(CapError::InvalidRights);
+                }
+                if !req.is_subset_of(rights) {
+                    return Err(CapError::RightsEscalation);
+                }
+                req
+            }
+            _ => return Err(CapError::KindMismatch),
+        };
+        Ok(Self::Memory {
+            owner_pid,
+            region,
+            epoch,
+            rights: new_rights,
+        })
+    }
+
+    fn copy_endpoint(
+        ep: EndpointHandle,
+        rights: EpRights,
+        attenuate: RightsAttenuation,
+    ) -> Result<Self, CapError> {
+        let new_rights = match attenuate {
+            RightsAttenuation::Keep => rights,
+            RightsAttenuation::Endpoint(req) => {
+                if !req.is_subset_of(rights) {
+                    return Err(CapError::RightsEscalation);
+                }
+                req
+            }
+            _ => return Err(CapError::KindMismatch),
+        };
+        Ok(Self::Endpoint {
+            ep,
+            rights: new_rights,
+        })
+    }
+
+    fn copy_authority(
+        scope: AuthorityScope,
+        rights: CapClass,
+        attenuate: RightsAttenuation,
+    ) -> Result<Self, CapError> {
+        let new_rights = match attenuate {
+            RightsAttenuation::Keep => rights,
+            RightsAttenuation::Authority(req) => {
+                if req.is_empty() || !req.is_subset_of(CapClass::SENTINEL_CORE) {
+                    return Err(CapError::InvalidRights);
+                }
+                if !req.is_subset_of(rights) {
+                    return Err(CapError::RightsEscalation);
+                }
+                req
+            }
+            _ => return Err(CapError::KindMismatch),
+        };
+        Ok(Self::Authority {
+            scope,
+            rights: new_rights,
+        })
+    }
+
+    fn copy_vfs_mount(
+        mount: &OwnedVfsMount,
+        attenuate: RightsAttenuation,
+        reclaimer: &mut impl CapReclaimer,
+    ) -> Result<Self, CapError> {
+        let new_rights = match attenuate {
+            RightsAttenuation::Keep => mount.rights(),
+            RightsAttenuation::VfsMount(req) => {
+                if !req.is_subset_of(mount.rights()) {
+                    return Err(CapError::RightsEscalation);
+                }
+                req
+            }
+            _ => return Err(CapError::KindMismatch),
+        };
+        let cloned = reclaimer.clone_vfs_mount(
+            mount.handle(),
+            mount.volume_id(),
+            mount.volume_epoch(),
+            new_rights,
+        )?;
+        Ok(Self::VfsMount { mount: cloned })
+    }
+
     /// Validate that `self` can be moved with typed `attenuate_rights` (`QA-006`)
     /// BEFORE mutating or removing the capability from its source slot.
     pub(crate) fn validate_move_attenuation(
@@ -855,7 +888,8 @@ impl KernelCap {
             return Err(CapError::LeaseCannotDelegate);
         }
         match (self, attenuate_rights) {
-            (_, RightsAttenuation::Keep) => Ok(()),
+            (_, RightsAttenuation::Keep)
+            | (Self::ImageRead { .. }, RightsAttenuation::ImageRead) => Ok(()),
             (Self::Memory { rights, .. }, RightsAttenuation::Memory(req)) => {
                 if req == Protection::None {
                     return Err(CapError::InvalidRights);
@@ -871,7 +905,6 @@ impl KernelCap {
                 }
                 Ok(())
             }
-            (Self::ImageRead { .. }, RightsAttenuation::ImageRead) => Ok(()),
             (Self::Authority { rights, .. }, RightsAttenuation::Authority(req)) => {
                 if req.is_empty() || !req.is_subset_of(CapClass::SENTINEL_CORE) {
                     return Err(CapError::InvalidRights);
@@ -931,21 +964,25 @@ impl KernelCap {
                     rights: EpRights::Send,
                     ..
                 },
-            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
-            (
+            )
+            | (
                 ExpectedCapKind::EndpointRecv,
                 Self::Endpoint {
                     rights: EpRights::Recv,
                     ..
                 },
-            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
-            (
+            )
+            | (
                 ExpectedCapKind::EndpointSendRecv,
                 Self::Endpoint {
                     rights: EpRights::SendRecv,
                     ..
                 },
-            ) => spec.rights_mask == 0 && !spec.is_lease_target(),
+            )
+            | (ExpectedCapKind::IoQueue, Self::IoQueue { .. })
+            | (ExpectedCapKind::SystemShutdown, Self::SystemShutdown { .. }) => {
+                spec.rights_mask == 0 && !spec.is_lease_target()
+            }
             (
                 ExpectedCapKind::ImageRead,
                 Self::ImageRead { lease_reply_ep, .. },
@@ -968,9 +1005,6 @@ impl KernelCap {
                     _ => false,
                 }
             }
-            (ExpectedCapKind::IoQueue, Self::IoQueue { .. }) => {
-                spec.rights_mask == 0 && !spec.is_lease_target()
-            }
             (ExpectedCapKind::TraceSession, Self::Trace { rights, .. }) => {
                 if spec.is_lease_target() {
                     return false;
@@ -979,9 +1013,6 @@ impl KernelCap {
                     Some(req) if !req.is_empty() => req.is_subset_of(*rights),
                     _ => false,
                 }
-            }
-            (ExpectedCapKind::SystemShutdown, Self::SystemShutdown { .. }) => {
-                spec.rights_mask == 0 && !spec.is_lease_target()
             }
             (ExpectedCapKind::VfsMount, Self::VfsMount { mount }) => {
                 if spec.is_lease_target() {
@@ -1001,13 +1032,13 @@ impl KernelCap {
     pub(crate) const fn matches_slot_spec_after_move_attenuation(
         &self,
         attenuate_rights: RightsAttenuation,
-        spec: &CSpaceSlotSpec,
+        spec: CSpaceSlotSpec,
     ) -> bool {
         if !spec.is_well_formed() {
             return false;
         }
         match (spec.expected_kind, self, attenuate_rights) {
-            (_, _, RightsAttenuation::Keep) => self.matches_slot_spec(spec),
+            (_, _, RightsAttenuation::Keep) => self.matches_slot_spec(&spec),
             (
                 ExpectedCapKind::EndpointSend,
                 Self::Endpoint { .. },
@@ -1088,7 +1119,6 @@ impl KernelCap {
     /// have already succeeded).
     pub(crate) fn apply_validated_move_attenuation(&mut self, attenuate_rights: RightsAttenuation) {
         match (self, attenuate_rights) {
-            (_, RightsAttenuation::Keep) => {}
             (Self::Memory { rights, .. }, RightsAttenuation::Memory(req)) => {
                 *rights = req;
             }
@@ -1107,7 +1137,6 @@ impl KernelCap {
             (Self::VfsMount { mount }, RightsAttenuation::VfsMount(req)) => {
                 mount.set_rights(req);
             }
-            (Self::ImageRead { .. }, RightsAttenuation::ImageRead) => {}
             _ => {}
         }
     }

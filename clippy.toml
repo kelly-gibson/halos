@@ -1,0 +1,11 @@
+# HALOS v0.6.0 Normative HALOS-P10 Clippy Configuration (`docs/v0.6.0/CODING-STANDARDS-P10.md`)
+too-many-lines-threshold = 100
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+# `#![no_std]` zero-`alloc` sum types (`P10-R3` forbids `Box<T>`); passing large types
+# by value remains `DENY` via `clippy::large_types_passed_by_value`, and Ring-0 stack
+# frames are bounded <= 16 KiB via `-Z emit-stack-sizes` (§3).
+enum-variant-size-threshold = 16384
+# Permits linear rollback tuples such as `Result<AddressSpace<R2>, (MemError, AddressSpace<R>)>` (~624 B)
+# without heap boxing while rejecting multi-KiB `Err` payloads.
+large-error-threshold = 1024

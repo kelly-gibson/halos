@@ -9,3 +9,6 @@ halos-abi = { path = "../halos-abi" }
 halos-cap = { path = "../halos-cap" }
 halos-rune-vm = { path = "../halos-rune-vm" }
 halos-trace = { path = "../halos-trace" }
+
+[lints]
+workspace = true

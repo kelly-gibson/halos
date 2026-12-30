@@ -9,6 +9,7 @@
 - `IOMMU-IO-SPEC-v0_6_0.md` (ACPI `DMAR`/`IVRS`/`MCFG` ECAM, 64-bit BARs `>= 4 GiB`, `IommuDomain`, Firecracker `IoQueue`)
 - `HTRACE-SPEC-v0_6_0.md` (Binary `HTRACE02` telemetry framing & symbol-resolved `halos-trace-replay`)
 - `VFS-SPEC-v0_6_0.md` (4 KiB CoW Merkle volume & host `SIGKILL` crash-loop qualification)
+- `CODING-STANDARDS-P10.md` (`HALOS-P10` NASA/JPL *Power of Ten* Rust rules, centralized `[lints]` / `clippy.toml`, & Ring-0 `<= 16 KiB` `-Z emit-stack-sizes` verification)
 
 ---
 
@@ -19,7 +20,7 @@ HALOS v0.6.0 closes all supply-chain, boot-orchestration, reproducibility, and m
 1. **`HALOS_BUNDLE` v2 & `BundleKind::SystemTopology` (`SystemBootManifest`):** Replaces boot-module filename sniffing in `sentinel-core` and `kernel/init.rs` with a declarative, BLAKE3-measured, Ed25519-signed `SystemBootManifest` compiled by `mkinitrd` and executed by `sentinel-core` (`CoreController`), booting **all** system daemons (`berth`, `sentinel-logic`, `virtio-blk`, `vfs-svc`, `trace-svc`, workloads) concurrently inside one persistent production image.
 2. **Deletion of `DEFAULT_QUAL_BOOT_PUBKEY_HEX` & Fail-Closed `build.rs` Key Gate:** Deletes the RFC 8032 §7.1 Test Vector 1 fallback key from `src/boot/modules.rs`. Under `--features require-signed-boot`, `build.rs` emits `compile_error!` if `HALOS_BOOT_PUBKEY_HEX` is unset **or** matches a hardcoded blocklist of known RFC 8032 / repository test keys (unless the explicit `insecure-ci-test-signing-key` feature is enabled, which `scripts/audit_tcb.sh --release` rejects fail-closed).
 3. **Upgrade `HLOSSIG1` → `HLOSSIG2` (`136`-Byte Authenticated Envelope):** Embeds `key_id: [u8; 8]`, monotonic anti-rollback `rollback_svn: u64`, `target_arch_flags: u32`, and `build_epoch: u64` **inside the RFC 8032 Ed25519 signed message**, enforcing anti-rollback and IOMMU/platform profile matching before any boot entry is parsed.
-4. **True End-to-End Bit-for-Bit Reproducibility & Literal Zero-Crate Ring 0:** Pins a dated compiler in `rust-toolchain.toml` (`nightly-2026-12-04`), eliminates the 8-crate Ring-0 allowlist in `audit_tcb.sh`, and verifies bit-for-bit reproducibility of **both** the `halos` Ring-0 kernel ELF **and** the complete multi-service signed `HALOS_BUNDLE` v2 (`halos-system-bundle.signed.img` + all `HRNEUNIT` v2 units).
+4. **True End-to-End Bit-for-Bit Reproducibility & Literal Zero-Crate Ring 0:** Pins a dated compiler in `rust-toolchain.toml` (`nightly-2026-12-05`, distributing `rustc 1.102.0-nightly (61893d563 2026-12-04)`), eliminates the 8-crate Ring-0 allowlist in `audit_tcb.sh`, enforces `CODING-STANDARDS-P10.md` (`HALOS-P10`), and verifies bit-for-bit reproducibility of **both** the `halos` Ring-0 kernel ELF **and** the complete multi-service signed `HALOS_BUNDLE` v2 (`halos-system-bundle.signed.img` + all `HRNEUNIT` v2 units).
 5. **Permanent Daemon Lifecycle & MicroVM Readiness:** Purges port `0xf4` self-termination, `MAX_DISPATCH_SLICES`, and trace-completion exits from Ring 0; isolates qualification shutdown inside an unprivileged `apps/qual-runner` actor holding `ExpectedCapKind::SystemShutdown`; aligns all ops ABI tables; and standardizes Firecracker (`--enable-pci` + `IoQueue`), Cloud Hypervisor (ECAM + 64-bit BARs + `virtio-iommu`), QEMU `q35,iommu=on`, Xen PVH, and UEFI deployments on `halos-system-bundle.signed.img`.
 
 ---
@@ -264,10 +265,11 @@ pub struct SystemBootManifest {
 
 ```rust
 pub const BUNDLE_SIG_DOMAIN_V2: &[u8; 26] = b"HALOS-v0.6.0-BUNDLE-SIG-v2";
+pub const KERNEL_SIG_DOMAIN_V2: &[u8; 26] = b"HALOS-v0.6.0-KERNEL-SIG-v2";
 pub const SIG_TRANSCRIPT_V2_SIZE: usize   = 90;
 ```
 
-`SigningKey::sign` and `verify_signed_bundle_v2` construct the exact 90-byte message:
+`SigningKey::sign` and `verify_signed_bundle_v2` construct the exact 90-byte message using `BUNDLE_SIG_DOMAIN_V2` over `bundle_blake3` (while detached Tier-2 UEFI kernel signatures `\HALOS\KERNEL.SIG` construct the identical 90-byte layout using `KERNEL_SIG_DOMAIN_V2` over unkeyed `BLAKE3(halos-kernel.elf)`, preventing kernel/bundle cross-artifact confusion while keeping the Ring-0 `halos` ELF byte-identical across PVH and UEFI; `ARCH-QA-LOG QA-036 §2`):
 ```text
 msg[0..26]  = b"HALOS-v0.6.0-BUNDLE-SIG-v2"
 msg[26..34] = key_id[0..8]
@@ -283,7 +285,7 @@ msg[58..90] = bundle_blake3[0..32]
 2. Recompute expected `key_id` from `pubkey` and verify `ct_eq_8(&trailer.key_id, &expected_key_id)` and, when `expected_pubkey` is `Some`, `ct_eq_32(&trailer.pubkey, expected_pubkey)`.
 3. Parse `BundleView` (`version == 2`) over `bytes[..payload_len]` and verify whole-bundle keyed BLAKE3 + every per-entry BLAKE3 in constant time (`ct_eq_32`).
 4. Verify canonical RFC 8032 Ed25519 signature (`S < L`, non-small-order `pubkey` and `R`) over the 90-byte transcript `msg`.
-5. Enforce `target_arch_flags` against live hardware capabilities (`ARCH_FLAG_REQ_HARDWARE_IOMMU` -> active IOMMU required; `!ARCH_FLAG_QUALIFICATION_IMAGE` -> reject any `BootGrantKind::SystemShutdown` in `system.topology`).
+5. Enforce `target_arch_flags` against live hardware capabilities (`ARCH_FLAG_REQ_HARDWARE_IOMMU` -> active IOMMU required; `!ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE` -> reject any `DeviceIsolationMode::ParavirtIoQueue` binding in `system.topology` and any runtime `MintIoQueue` on signed bundles with `BootModuleError::ParavirtIoQueueNotAllowed` / `PermissionDenied`, `QA-037 §3c`; `!ARCH_FLAG_QUALIFICATION_IMAGE` -> reject any `BootGrantKind::SystemShutdown` or `allow_shutdown` domain in `system.topology`).
 
 ---
 
@@ -291,23 +293,24 @@ msg[58..90] = bundle_blake3[0..32]
 
 ### 3.1 Pinned Toolchain (`rust-toolchain.toml`)
 
-Floating `channel = "nightly"` is prohibited across `rust-toolchain.toml`, `.github/workflows/ci.yml`, and `scripts/*`. `rust-toolchain.toml` pins an exact dated nightly snapshot:
+Floating `channel = "nightly"` is prohibited across `rust-toolchain.toml`, `.github/workflows/ci.yml`, and `scripts/*`. `rust-toolchain.toml` pins the exact dated Rustup nightly snapshot distributing the verified `rustc 1.102.0-nightly (61893d563 2026-12-04)` (LLVM `23.1.7`) compiler (`ARCH-QA-LOG QA-034 §2`):
 
 ```toml
 [toolchain]
-channel = "nightly-2026-12-04"
+# Distributes rustc 1.102.0-nightly (61893d563 2026-12-04), LLVM 23.1.7
+channel = "nightly-2026-12-05"
 components = ["rustfmt", "clippy", "llvm-tools-preview", "rust-src", "miri"]
 profile = "minimal"
-targets = ["x86_64-unknown-none"]
+targets = ["x86_64-unknown-none", "x86_64-unknown-uefi"]
 ```
 
 ### 3.2 End-to-End Kernel + Multi-Service Bundle Reproducibility (`scripts/verify_reproducible_build.sh`)
 
-`verify_reproducible_build.sh` MUST execute two completely clean builds from **distinct filesystem root directories** (`$TMP_WORK/workspace-alpha` vs. `$TMP_WORK/workspace-beta`, catching unremapped absolute path leaks!) under `SOURCE_DATE_EPOCH=1700000000`, `LC_ALL=C`, `TZ=UTC`, `-C debuginfo=0`, `-C strip=debuginfo`, `-C codegen-units=1`, `-C link-arg=--build-id=none`, and deterministic `--remap-path-prefix`, then assert byte-for-byte `cmp` + BLAKE3 + SHA-256 equality across **all three artifact tiers**:
+`verify_reproducible_build.sh` MUST execute two completely clean builds from **distinct filesystem root directories at distinct path depths** (`$TMP_WORK/alpha/workspace-alpha` vs. `$TMP_WORK/beta/nested/workspace-beta`, catching both unremapped absolute paths and path-length leaks!) under `SOURCE_DATE_EPOCH=1700000000`, `LC_ALL=C`, `TZ=UTC`, `-C debuginfo=0`, `-C strip=debuginfo`, `-C codegen-units=1`, `-C link-arg=--build-id=none` (ELF) / `-C link-arg=/BREPRO -C link-arg=/DEBUG:NONE` (UEFI PE32+), and deterministic `--remap-path-prefix`, assert zero raw occurrences of source/host path strings inside any output binary, and assert byte-for-byte `cmp` + BLAKE3 + SHA-256 equality across **all artifact tiers** (`QA-036 §3`):
 
-1. **Tier 1 — Ring-0 Kernel ELF (`halos`):** Built with `--release --features require-signed-boot` (`HALOS_BOOT_PUBKEY_HEX` set to a freshly generated ephemeral HSM-simulating keypair, `HALOS_MIN_ROLLBACK_SVN=1`).
+1. **Tier 1 — Ring-0 Kernel ELF (`halos` + detached `halos-kernel.sig`) & Tier-2 UEFI Loader (`halos-uefi-loader.efi`):** Built with `--release --features require-signed-boot` (`HALOS_BOOT_PUBKEY_HEX` set to a freshly generated ephemeral HSM-simulating keypair, `HALOS_MIN_ROLLBACK_SVN=2`).
 2. **Tier 2 — All AOT `HRNEUNIT` v2 Bytecode Units (`halos-runec`):** `default_policy.unit`, `counter.unit`, `stackful_worker.unit`, `trace_syscall_latency.unit`, and `trace_ipc_audit.unit`.
-3. **Tier 3 — Full Multi-Service Production `HALOS_BUNDLE` v2 & `HLOSSIG2` Image (`halos-system-bundle.signed.img`):** Packing **every** production service (`sentinel-core.elf`, `sentinel-core.manifest`, `berth.elf`, `sentinel-logic.elf`, `virtio-blk.elf`, `vfs-svc.elf`, `trace-svc.elf`), workload binaries (`echo-stackless.elf`, `rune-stackless.elf`, `rune-stackful.elf`), all 5 `.unit` files, and `system.topology`, signed deterministically via `halos-sign sign-bundle --svn 1 --build-epoch "$SOURCE_DATE_EPOCH"`.
+3. **Tier 3 — Full Multi-Service Production `HALOS_BUNDLE` v2 & `HLOSSIG2` Image (`halos-system-bundle.signed.img`):** Packing **every** production service (`sentinel-core.elf`, `sentinel-core.manifest`, `berth.elf`, `sentinel-logic.elf`, `virtio-blk.elf`, `virtio-console.elf`, `virtio-rng.elf`, `virtio-net.elf`, `vfs-svc.elf`, `trace-svc.elf`), workload binaries (`echo-stackless.elf`, `rune-stackless.elf`, `rune-stackful.elf`), all 5 `.unit` files, and `system.topology`, signed deterministically via `halos-sign sign-bundle --svn 2 --build-epoch "$SOURCE_DATE_EPOCH"`.
 
 Negative live-boot verification MUST prove fail-closed kernel halt (`fail_boot()`) on:
 - Missing initrd (`UnsignedBundleRejected`),
@@ -316,13 +319,14 @@ Negative live-boot verification MUST prove fail-closed kernel halt (`fail_boot()
 - 1-bit payload, header, or `target_arch_flags` flip (`DigestMismatch` / `InvalidSignature`), and
 - Valid signature from the pinned keypair with `rollback_svn < HALOS_MIN_ROLLBACK_SVN` (`RollbackSvnTooLow`).
 
-### 3.3 Hardened Zero-Dependency Audit (`scripts/audit_tcb.sh --release`)
+### 3.3 Hardened Zero-Dependency & `HALOS-P10` Audit (`scripts/audit_tcb.sh --release`)
 
 `audit_tcb.sh` enforces:
-1. **Literal `0` External Crates Everywhere:** Retires the v0.5.0 8-crate Ring-0 allowlist (`spin`, `lazy_static`, `x86_64`, etc. removed from root `Cargo.toml`). Every `Cargo.lock` in the repository—including root `./Cargo.lock`, `crates/Cargo.lock`, `tools/*/Cargo.lock`, `services/*/Cargo.lock`, and `apps/*/Cargo.lock`—MUST contain **zero** `source = "..."` external packages.
+1. **Literal `0` External Crates Across All Shipped Lockfiles (`QA-034 §2`):** Retires the v0.5.0 8-crate Ring-0 allowlist (`spin`, `lazy_static`, `x86_64`, etc. removed from root `Cargo.toml`). Every shipped `Cargo.lock` in the repository—root `./Cargo.lock`, `crates/Cargo.lock`, `tools/*/Cargo.lock`, `services/*/Cargo.lock`, `apps/*/Cargo.lock`, and `boot/*/Cargo.lock` (plus any retained historical `candidates/*/Cargo.lock`)—MUST contain **zero** `source = "..."` external packages. Full-tree `rglob("Cargo.lock")` discovery permits external crates **solely** in isolated host-only verification harnesses (`tests/loom-kmem/Cargo.lock` and `fuzz/Cargo.lock`), mechanically verifying that zero shipped `Cargo.toml` manifests ever reference `tests/*`, `fuzz/*`, or `candidates/*`.
 2. **Ring-0 / Ring-3 Separation:** Zero `halos_berth`, `halos_rune_vm`, or `halos_rt` references inside Ring-0 `src/` (shared Ring-0 memory primitives live in `#![no_std]` `halos-kmem`).
 3. **Mandatory `halos-rune-host` Choke Point:** Verifies that every binary linking `halos-rune-vm` in `services/*` and `apps/*` links `halos-rune-host` and never instantiates `halos_rune_vm::Vm` directly.
-4. **Release Purity (`--release` flag, mandatory in CI & release tags):** Fails closed if `insecure-ci-test-signing-key` or `fault-injection` appears in default features or if release ELF symbol tables contain `__HALOS_INSECURE_CI_TEST_KEY_ACTIVE` or any `FAULT_TRIGGER` handler symbol.
+4. **Release Purity (`--release` flag, mandatory in CI & release tags):** Fails closed if `insecure-ci-test-signing-key` or `fault-injection` appears in default features or if release ELF symbol tables / raw bytes contain `__HALOS_INSECURE_CI_TEST_KEY_ACTIVE`, `__HALOS_FAULT_INJECTION_ACTIVE__`, or any `FAULT_TRIGGER` handler symbol.
+5. **`HALOS-P10` Mechanical Hygiene & `<= 16 KiB` Ring-0 Stack Gate (`CODING-STANDARDS-P10.md`):** Enforces zero `#[allow(...)]` / `#![allow(...)]` / `#[expect(...)]` / `#![expect(...)]` attributes, zero `extern crate alloc` outside `tools/*`, zero non-test `debug_assert*!`, centralized `[lints]` across all manifests, and `--release` `-Z emit-stack-sizes` + whole-ELF `.text` call-graph DAG acyclicity proving every Ring-0 entry point stays strictly `<= 16,384` bytes (`16 KiB`).
 
 ---
 
@@ -355,18 +359,20 @@ Negative live-boot verification MUST prove fail-closed kernel halt (`fail_boot()
 
 ## 5. MicroVM & Hardware Deployment Profiles
 
-All launchers under `deploy/` target the single canonical build output `target/halos-system-bundle.signed.img` (retiring dead `halos-m5-bundle.signed.img` paths):
+All launchers under `deploy/` boot the **single byte-identical Ring-0 `halos` ELF** (emitting `.note.Xen` + `.note.HalosBoot` consolidated inside **one** `PT_NOTE` segment so `rust-vmm/linux-loader`, QEMU PVH, Xen PVH, and `boot/halos-uefi-loader` all parse the same binary cleanly; `QA-037 §1`) paired with the profile-signed `HLOSSIG2` system bundle (`retiring dead halos-m5-bundle.signed.img` paths):
 
 ### 5.1 Tier-1 PVH Direct-Boot Hypervisors (`XEN_ELFNOTE_PHYS32_ENTRY`)
 
-| Target Platform | Launcher / Artifact | PCIe / BAR / DMA Contract (`IOMMU-IO-SPEC-v0_6_0.md`) | `HLOSSIG2` Flags |
+| Target Platform | Launcher / Profile Artifact | PCIe / BAR / DMA Contract (`IOMMU-IO-SPEC-v0_6_0.md`) | `HLOSSIG2` Flags |
 | :--- | :--- | :--- | :--- |
-| **Firecracker** (`>= v1.7`) | `deploy/firecracker/run_firecracker.sh` (`--enable-pci`) | Supports 64-bit VirtIO-PCI BARs `>= 4 GiB` mapped into `MMIO_WINDOW_BASE` (`0xFFFF_C000_0000_0000`). Because Firecracker exposes no guest vIOMMU, `virtio-blk` binds via `DeviceIsolationMode::ParavirtIoQueue` (`ExpectedCapKind::IoQueue`) where Ring 0 validates & pins VirtIO descriptor chains without exposing `PhysAddr` to Ring 3. | `X86_64 \| ALLOW_PARAVIRT_IOQUEUE` |
-| **Cloud Hypervisor** | `deploy/cloud-hypervisor/run_cloud_hypervisor.sh` (`--cpus boot=4 --iommu on`) | Discovers PCIe ECAM via ACPI `MCFG`, maps 64-bit VirtIO 1.2 BARs `>= 4 GiB`, wires MSI-X interrupts via `IO_BIND_IRQ`, and isolates `virtio-blk` inside a hardware/paravirt `virtio-iommu` / VT-d `IommuDomain` (`IoVa` SLPTs). | `X86_64 \| REQ_HARDWARE_IOMMU` |
-| **QEMU / KVM** | `scripts/qemu_pvh_runner.sh` (`-machine q35,iommu=on -device intel-iommu,intremap=on -smp 4`) | Full Intel VT-d `DMAR` + Interrupt Remapping + PCIe ECAM + 4-core concurrent Ring-3 SMP stress & host `SIGKILL` crash qualification. | `X86_64 \| REQ_HARDWARE_IOMMU [\| QUAL]` |
+| **Firecracker** (`>= v1.7`, verified `v1.19.0`) | `deploy/firecracker/run_firecracker.sh` (`--enable-pci`, `deploy/topologies/firecracker.toml` -> `halos-system-bundle-firecracker.signed.img`) | Discovers PCIe ECAM + 4 SMP vCPUs (`virtio-blk` `0x1042` + `virtio-rng` `0x1044`, no `virtio-console`). Because Firecracker exposes no guest vIOMMU (`HardwareIommu` production bundles fail closed with `HardwareIommuRequired`), `firecracker.toml` binds `virtio-blk` & `virtio-rng` via `DeviceIsolationMode::ParavirtIoQueue` (`CapSlot(4)`), formatting & flushing BLAKE3 `SuperblockV2` (`b"HLOSVFS2"`) on the host backing disk. | `X86_64 \| ALLOW_PARAVIRT_IOQUEUE` (`0x05`) |
+| **Cloud Hypervisor** (verified `v55.0`) | `deploy/cloud-hypervisor/run_cloud_hypervisor.sh` (`--cpus boot=4`, per-device `iommu=virtio`, `deploy/topologies/cloud-hypervisor.toml` -> `halos-system-bundle-cloud-hypervisor.signed.img`) | Discovers PCIe ECAM via ACPI `MCFG` + `virtio-iommu` (`0x1057`, Queue 0 `requestq` + Queue 1 `eventq` enabled), wires MSI-X interrupts via `IO_BIND_IRQ`, and isolates `virtio-blk` (`image_type=raw,iommu=virtio`), `virtio-rng` (`iommu=virtio`), and single-port `virtio-console` (`--console file=...,iommu=virtio`) inside `IommuDomain`s (`DeviceIo` `CapSlot(3)`), streaming pure binary `HTRACE02` verified offline by `halos-trace-replay`. | `X86_64 \| REQ_HARDWARE_IOMMU` (`0x03`) |
+| **QEMU / KVM** (`>= 11.1`) | `scripts/qemu_pvh_runner.sh` (`-machine q35,accel=kvm,kernel-irqchip=split -device intel-iommu,intremap=on,caching-mode=on -smp 4`, `production.toml` / `qual.toml`) | Full Intel VT-d `DMAR` + Interrupt Remapping + PCIe ECAM + all 4 VirtIO 1.2 PCI devices (`blk`, multiport `console`, `rng`, `net`) + 4-core concurrent Ring-3 SMP stress & host `SIGKILL` crash qualification. | `X86_64 \| REQ_HARDWARE_IOMMU [\| QUAL]` (`0x03` / `0x0B`) |
 | **Xen PVH DomU** | `deploy/xen/halos-domu.cfg` (`type = "pvh"`, `/var/lib/halos/halos-v0.6.0.elf` + `halos-system-bundle.signed.img`) | Supports PCI passthrough under hardware IOMMU (`HardwareIommu`) or Ring-0 grant-table `IoQueue` backend (`ParavirtIoQueue`). | `X86_64 \| REQ_HARDWARE_IOMMU` (or `ALLOW_PARAVIRT_IOQUEUE`) |
 
-### 5.2 Tier-2 Bare-Metal UEFI x86_64 (`boot/halos-uefi-loader`)
+### 5.2 Tier-2 Bare-Metal UEFI x86_64 (`boot/halos-uefi-loader`, `ARCH-QA-LOG QA-036`)
 
-1. `halos-uefi-loader` (compiled separately for `x86_64-unknown-uefi`, outside the Ring-0 kernel TCB) loads `halos-v0.6.0.elf` and `halos-system-bundle.signed.img` from the EFI System Partition.
-2. Verifies `HLOSSIG2` against the embedded `TRUSTED_BOOT_PUBKEY`, compares `trailer.rollback_svn` against the monotonic UEFI BootServices/TPM 2.0 NV anti-rollback counter (updating NV counter on higher valid `rollback_svn`), extends `bundle_blake3` + kernel ELF digest into TPM 2.0 PCRs `4` and `8`, calls `ExitBootServices`, constructs higher-half (`KERNEL_VMA_BASE`) + physical direct-map (`PHYS_MAP_BASE`) page tables, and transfers control to Ring-0 `BootInfo` entry—which independently re-verifies `HLOSSIG2` before initializing `BootModuleRegistry`.
+1. `boot/halos-uefi-loader` (`x86_64-unknown-uefi`, standalone 20th zero-external-crate `Cargo.lock` obeying `CODING-STANDARDS-P10.md`, outside the Ring-0 kernel TCB) loads `\HALOS\KERNEL.ELF`, detached 136-byte `\HALOS\KERNEL.SIG` (`KERNEL_SIG_DOMAIN_V2`), and `\HALOS\BUNDLE.IMG` (`BUNDLE_SIG_DOMAIN_V2`) from the EFI System Partition.
+2. Reads monotonic UEFI NVRAM variable `HalosRollbackSvn` (vendor GUID `{0x48414C4F, 0x5306, 0x4000, [0x80, 0x01, 0x48, 0x41, 0x4C, 0x4F, 0x53, 0x06]}`, `NV|BS|RT`, `u64` LE), enforces `effective_min_svn = TRUSTED_MIN_ROLLBACK_SVN.max(stored_svn).max(1)` and `TRUSTED_BOOT_PUBKEY` against **both** `\HALOS\KERNEL.SIG` and `\HALOS\BUNDLE.IMG` before ELF loading (invoking `ResetSystem(EfiResetShutdown, EFI_SECURITY_VIOLATION, ...)` fail-closed on any violation), ratchets `HalosRollbackSvn` (+ read-back confirmation) when `min(kernel_svn, bundle_svn) > stored_svn`, and extends kernel ELF + signed bundle measurements into TPM 2.0 PCRs `4` and `8` via `EFI_TCG2_PROTOCOL` (`EV_IPL = 0x0D`) when a hardware/virtual TPM 2.0 is present.
+3. Reserves `AP_TRAMPOLINE_PHYS` (`0x8000..0x9000`) and dynamically allocates `< 2 GiB` physical frames for higher-half `PT_LOAD` segments (`min_hh_vaddr = _text_start` -> `UefiBootHandoff.kernel_vma_base`), `BUNDLE.IMG`, `UefiBootHandoff` (`*b"HLOSUEFI"` in `halos-abi::boot`), a `< 4 GiB` `CR3`-switch trampoline page, and 4-level handoff page tables (`PML4[0]` temporary `0..4 GiB` identity map, `PML4[256]` `PHYS_MAP_BASE` RW+NX, `PML4[511]` 4 KiB W^X higher-half kernel segments leaving `_boot_stack_guard` unmapped).
+4. Calls `ExitBootServices` (`<= 4` bounded retries), disables interrupts (`cli; cld`), ensures `IA32_EFER.NXE = 1` and `CR0.WP = 1`, switches `CR3`, and jumps via `HALOS_ELFNOTE_UEFI64_ENTRY (0x4841_0010)` (`_uefi_start64 -> uefi_rust_entry(handoff_phys)`), where Ring 0 constructs `.bss`-backed `BootInfo` (`MAX_BOOT_MEMORY_REGIONS = 256`) and independently re-verifies `HLOSSIG2` + `HALOS_BUNDLE` v2 before launching `sentinel-core`.

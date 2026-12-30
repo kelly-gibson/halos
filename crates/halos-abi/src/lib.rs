@@ -12,6 +12,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod boot;
 pub mod bundle;
 pub mod cap;
 pub mod event;
@@ -27,6 +28,7 @@ pub mod trace;
 pub mod types;
 pub mod wire;
 
+pub use boot::*;
 pub use bundle::*;
 pub use cap::*;
 pub use event::*;

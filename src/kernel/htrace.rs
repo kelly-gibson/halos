@@ -1,4 +1,4 @@
-//! Capability-owned, budget-charged Ring-0 HTrace observability engine
+//! Capability-owned, budget-charged Ring-0 `HTrace` observability engine
 //! (`HTRACE-SPEC-v0_6_0.md §1–§4`, `ARCH-QA-LOG QA-009, QA-031, QA-032`).
 //!
 //! # Structural Invariants (v0.6.0)
@@ -50,11 +50,11 @@ use crate::arch::percpu::{self, DRAIN_CHUNK_EVENTS};
 use crate::arch::{self, idt, smp, tlb, uaccess};
 use crate::kernel::io_caps::DeferredDomainCredits;
 use crate::kernel::scheduler::{
-    GlobalKernelState, KERNEL_STATE, enqueue_woken_under_lock, send_wake_ipis,
+    GlobalKernelState, KERNEL_STATE, send_wake_ipis,
 };
 use crate::serial::IrqSpinLock;
 
-/// Maximum concurrently open capability-owned HTrace sessions (`HTRACE-SPEC §3.1`, `QA-032`).
+/// Maximum concurrently open capability-owned `HTrace` sessions (`HTRACE-SPEC §3.1`, `QA-032`).
 pub const MAX_TRACE_SESSIONS: usize = 16;
 
 /// Number of cache-line-aligned 64-byte [`ProbeEvent`] records per 4 KiB `TraceRing` page.
@@ -93,7 +93,9 @@ static PENDING_TRACE_WAKES: AtomicU16 = AtomicU16::new(0);
 /// frame mapped in `PHYS_MAP_BASE`, and `off` must be a 64-byte-aligned offset `< 4096`.
 #[inline]
 unsafe fn read_slot_words(phys: u64, off: usize) -> [u64; 8] {
-    let va = (PHYS_MAP_BASE + phys) as usize + off;
+    let va = usize::try_from(PHYS_MAP_BASE + phys).unwrap_or(0) + off;
+    // SAFETY: Caller guarantees `phys` is a live `TraceRing` frame in `PHYS_MAP_BASE`
+    // and `off` is 64-byte-aligned `< 4096`.
     let slot_words = unsafe { &*(va as *const [AtomicU64; 8]) };
     let mut out = [0u64; 8];
     for (dst, src) in out.iter_mut().zip(slot_words.iter()) {
@@ -110,7 +112,9 @@ unsafe fn read_slot_words(phys: u64, off: usize) -> [u64; 8] {
 /// Caller must be the sole producer for this CPU's ring (`IF = 0`).
 #[inline]
 unsafe fn write_slot_words(phys: u64, off: usize, words: [u64; 8]) {
-    let va = (PHYS_MAP_BASE + phys) as usize + off;
+    let va = usize::try_from(PHYS_MAP_BASE + phys).unwrap_or(0) + off;
+    // SAFETY: Caller guarantees sole producer access (`IF = 0`) to a live `TraceRing`
+    // frame in `PHYS_MAP_BASE` at 64-byte-aligned `off < 4096`.
     let slot_words = unsafe { &*(va as *const [AtomicU64; 8]) };
     for (dst, &val) in slot_words.iter().zip(words.iter()) {
         dst.store(val, Ordering::Relaxed);
@@ -158,9 +162,9 @@ impl SessionCpuRing {
         if pages == 0 {
             return None;
         }
-        let cap = pages * SLOTS_PER_TRACE_PAGE;
+        let cap = (pages * SLOTS_PER_TRACE_PAGE) as u64;
         let s = self.write_done_seq.load(Ordering::Relaxed);
-        let idx = (s as usize) & (cap - 1);
+        let idx = usize::try_from(s & (cap - 1)).unwrap_or(0);
         let page = idx / SLOTS_PER_TRACE_PAGE;
         let off = (idx & (SLOTS_PER_TRACE_PAGE - 1)) * PROBE_EVENT_WIRE_SIZE;
         let phys = self.frame_phys[page].load(Ordering::Relaxed);
@@ -198,7 +202,7 @@ impl SessionCpuRing {
             *cursor = jump;
         }
 
-        let max_attempts = (cap as usize).saturating_add(4);
+        let max_attempts = usize::try_from(cap).unwrap_or(usize::MAX).saturating_add(4);
         for _ in 0..max_attempts {
             if *cursor >= head {
                 break;
@@ -218,7 +222,7 @@ impl SessionCpuRing {
                 continue;
             }
 
-            let idx = (s as usize) & ((cap as usize) - 1);
+            let idx = usize::try_from(s & (cap - 1)).unwrap_or(0);
             let page = idx / SLOTS_PER_TRACE_PAGE;
             let off = (idx & (SLOTS_PER_TRACE_PAGE - 1)) * PROBE_EVENT_WIRE_SIZE;
             let phys = self.frame_phys[page].load(Ordering::Relaxed);
@@ -469,7 +473,7 @@ pub enum ResolvedNotifyUpdate {
 }
 
 /// Fast-path 1-cycle relaxed check for whether any active session enables `provider`.
-#[inline(always)]
+#[inline]
 pub fn is_provider_enabled(provider: ProbeProvider) -> bool {
     (GLOBAL_ACTIVE_PROVIDERS.load(Ordering::Relaxed) & provider.bits()) != 0
 }
@@ -481,7 +485,7 @@ pub fn enabled_mask() -> ProbeProvider {
 }
 
 /// Returns `true` iff any `TraceSession` has a pending watermark wakeup latched (`QA-032 §2`).
-#[inline(always)]
+#[inline]
 pub fn has_pending_wakes() -> bool {
     PENDING_TRACE_WAKES.load(Ordering::Acquire) != 0
 }
@@ -553,14 +557,15 @@ pub fn create_session(
         TRACE_SESSION_SLOTS[slot_idx]
             .state
             .store(SLOT_STATE_RECLAIMING, Ordering::Release);
-        (slot_idx, table.minter.mint(slot_idx as u16, epoch))
+        let slot_u16 = u16::try_from(slot_idx).map_err(|_| CapError::CSpaceFull)?;
+        (slot_idx, table.minter.mint(slot_u16, epoch))
     };
 
     // 2. Allocate `pages` non-contiguous `FrameState::TraceRing` frames per active CPU
     //    and zero each frame via `PHYS_MAP_BASE`. Roll back cleanly on physical OOM.
     let slot = &TRACE_SESSION_SLOTS[idx];
     let bound = discovered_cpu_bound();
-    let owner_tag = owner_domain_id.get() as u32;
+    let owner_tag = u32::try_from(owner_domain_id.get()).unwrap_or(u32::MAX);
     let mut chain = OwnedFrameChain::empty(FrameState::TraceRing);
     let mut alloc_failed = false;
 
@@ -596,7 +601,7 @@ pub fn create_session(
     }
 
     let allocated_frames = chain.len();
-    debug_assert_eq!(allocated_frames, expected_frames);
+    assert_eq!(allocated_frames, expected_frames);
 
     // 3. Publish immutable session metadata before enabling bit `idx` in `ACTIVE_SESSION_MASK`.
     let (scope_kind, scope_subject) = match scope {
@@ -666,15 +671,16 @@ pub fn detach_session(handle: TraceSessionHandle) -> Option<u16> {
 
     let owner_meta = table.slots[idx].take()?;
     let _ = table.recompute_global_providers();
-    debug_assert!(table.reclaiming[idx].is_none());
+    assert!(table.reclaiming[idx].is_none());
+    let idx_u16 = u16::try_from(idx).ok()?;
     table.reclaiming[idx] = Some(DetachedTraceSession {
-        slot_idx: idx as u16,
+        slot_idx: idx_u16,
         owner_domain: owner_meta.owner_domain_handle,
         frame_count: owner_meta.frame_count,
         chain: owner_meta.frame_chain,
     });
 
-    Some(idx as u16)
+    Some(idx_u16)
 }
 
 /// Phase 2 (strictly OUTSIDE `KERNEL_STATE`; `QA-032 §1b`): execute a single cross-CPU
@@ -721,7 +727,7 @@ pub fn reclaim_detached_sessions_outside_lock(
             continue;
         };
         let freed = frame_alloc.free_frame_chain(det.chain, FrameState::TraceRing);
-        debug_assert_eq!(freed, det.frame_count as usize);
+        assert_eq!(freed, det.frame_count as usize);
 
         {
             let _table = TRACE_META_LOCK.lock();
@@ -732,7 +738,7 @@ pub fn reclaim_detached_sessions_outside_lock(
     }
 }
 
-/// Number of currently active capability-owned HTrace sessions (diagnostic/test helper).
+/// Number of currently active capability-owned `HTrace` sessions (diagnostic/test helper).
 pub fn active_session_count() -> usize {
     TRACE_META_LOCK
         .lock()
@@ -771,7 +777,8 @@ pub fn preview_session_status(
         return Err(SyscallStatus::StaleEpoch);
     }
     let slot = &TRACE_SESSION_SLOTS[idx];
-    let mask = preview_mask.map_or_else(|| slot.provider_mask.load(Ordering::Acquire), |m| m.bits());
+    let mask =
+        preview_mask.map_or_else(|| slot.provider_mask.load(Ordering::Acquire), ProbeProvider::bits);
     Ok(TraceSessionStatus {
         session_provider_mask: mask,
         online_cpus,
@@ -857,7 +864,7 @@ pub fn commit_session_config(
 /// `#DF`, `#MC`).
 #[inline]
 pub fn emit_probe(event: ProbeEvent) {
-    let prov_bits = event.provider as u32;
+    let prov_bits = u32::from(event.provider);
     if (GLOBAL_ACTIVE_PROVIDERS.load(Ordering::Relaxed) & prov_bits) == 0 {
         return;
     }
@@ -867,15 +874,15 @@ pub fn emit_probe(event: ProbeEvent) {
 #[cold]
 #[inline(never)]
 fn emit_slow(mut event: ProbeEvent) {
-    let prov_bits = event.provider as u32;
+    let prov_bits = u32::from(event.provider);
     let cpu_idx = arch::core_id() % MAX_CPUS;
-    event.cpu_id = cpu_idx as u16;
+    event.cpu_id = u16::try_from(cpu_idx).unwrap_or(0);
     if event.timestamp_tsc == 0 {
         event.timestamp_tsc = idt::read_tsc();
     }
 
     let mut triggered_wake = false;
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    arch::x86::interrupts::without_interrupts(|| {
         let per_cpu = percpu::by_id(cpu_idx);
         per_cpu.in_htrace_emit.store(true, Ordering::SeqCst);
 
@@ -946,13 +953,20 @@ pub fn flush_pending_wakes_under_lock(st: &mut GlobalKernelState) -> u64 {
                 None
             }
         };
-        if let Some((ep_handle, signal_bit)) = target
-            && let Ok(woken) = st
-                .coord
-                .runtime_mut()
-                .signal_endpoint_irq(ep_handle, signal_bit)
-        {
-            wake_mask |= enqueue_woken_under_lock(st, &woken);
+        if let Some((ep_handle, signal_bit)) = target {
+            let signalled = {
+                let GlobalKernelState {
+                    coord, irq_woken, ..
+                } = st;
+                irq_woken.clear();
+                coord
+                    .runtime_mut()
+                    .signal_endpoint_irq_into(ep_handle, signal_bit, irq_woken)
+                    .is_ok()
+            };
+            if signalled {
+                wake_mask |= crate::kernel::scheduler::enqueue_irq_woken_under_lock(st);
+            }
         }
     }
     wake_mask
@@ -992,6 +1006,43 @@ pub fn flush_pending_wakes_blocking() {
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
+}
+
+fn drain_chunk_round_robin(
+    slot: &SessionSlot,
+    bound: usize,
+    want: usize,
+    chunk_cursors: &mut [u64; MAX_CPUS],
+    chunk_rr: &mut usize,
+    drain_wire: &mut [u8],
+) -> (usize, u64) {
+    let mut chunk_written = 0usize;
+    let mut chunk_missed = 0u64;
+    while chunk_written < want {
+        let mut sweep_found = false;
+        for step in 0..bound {
+            if chunk_written >= want {
+                break;
+            }
+            let cpu = (*chunk_rr + step) % bound;
+            if slot.rings[cpu].page_count.load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            if let Some(evt) =
+                slot.rings[cpu].drain_one(&mut chunk_cursors[cpu], &mut chunk_missed)
+            {
+                let off = chunk_written * PROBE_EVENT_WIRE_SIZE;
+                let _ = evt.encode_bytes(&mut drain_wire[off..off + PROBE_EVENT_WIRE_SIZE]);
+                chunk_written += 1;
+                sweep_found = true;
+                *chunk_rr = (cpu + 1) % bound;
+            }
+        }
+        if !sweep_found {
+            break;
+        }
+    }
+    (chunk_written, chunk_missed)
 }
 
 /// Drain session-local [`ProbeEvent`] wire records round-robin across `0..online_cpus`
@@ -1054,35 +1105,15 @@ pub fn drain_to_user(
     while total_written < limit {
         let want = (limit - total_written).min(chunk_cap);
         let mut chunk_cursors = working_cursors;
-        let mut chunk_written = 0usize;
-        let mut chunk_missed = 0u64;
         let mut chunk_rr = rr_cursor;
-
-        // Round-robin sweep across `0..bound` CPUs so a noisy core never starves peer cores.
-        while chunk_written < want {
-            let mut sweep_found = false;
-            for step in 0..bound {
-                if chunk_written >= want {
-                    break;
-                }
-                let cpu = (chunk_rr + step) % bound;
-                if slot.rings[cpu].page_count.load(Ordering::Relaxed) == 0 {
-                    continue;
-                }
-                if let Some(evt) =
-                    slot.rings[cpu].drain_one(&mut chunk_cursors[cpu], &mut chunk_missed)
-                {
-                    let off = chunk_written * PROBE_EVENT_WIRE_SIZE;
-                    let _ = evt.encode_bytes(&mut drain_wire[off..off + PROBE_EVENT_WIRE_SIZE]);
-                    chunk_written += 1;
-                    sweep_found = true;
-                    chunk_rr = (cpu + 1) % bound;
-                }
-            }
-            if !sweep_found {
-                break;
-            }
-        }
+        let (chunk_written, chunk_missed) = drain_chunk_round_robin(
+            slot,
+            bound,
+            want,
+            &mut chunk_cursors,
+            &mut chunk_rr,
+            drain_wire,
+        );
 
         if chunk_written > 0 {
             let byte_len = chunk_written * PROBE_EVENT_WIRE_SIZE;

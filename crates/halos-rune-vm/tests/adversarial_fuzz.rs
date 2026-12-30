@@ -39,52 +39,96 @@ fn reseal_unit_blake3(bytes: &mut [u8]) {
     bytes[64..96].copy_from_slice(&digest);
 }
 
+fn emit_ops(b: &mut UnitBuilder, ops: &[Opcode]) {
+    for &op in ops {
+        assert!(b.emit(op).is_ok());
+    }
+}
+
 fn build_seed_unit(kind: UnitKind) -> Vec<u8> {
     let mut b = UnitBuilder::new(kind);
-    let c0 = b.add_const(10).unwrap();
-    let c1 = b.add_const(5).unwrap();
+    let Ok(c0) = b.add_const(10) else {
+        panic!("add_const c0");
+    };
+    let Ok(c1) = b.add_const(5) else {
+        panic!("add_const c1");
+    };
     match kind {
         UnitKind::Policy => {
-            b.set_global_slots(4).unwrap();
-            b.emit(Opcode::LoadPolicyField(0)).unwrap();
-            b.emit(Opcode::PushConst(c0)).unwrap();
-            b.emit(Opcode::Add).unwrap();
-            b.emit(Opcode::StoreGlobal(0)).unwrap();
-            b.emit(Opcode::Halt).unwrap();
+            assert!(b.set_global_slots(4).is_ok());
+            emit_ops(
+                &mut b,
+                &[
+                    Opcode::LoadPolicyField(0),
+                    Opcode::PushConst(c0),
+                    Opcode::Add,
+                    Opcode::StoreGlobal(0),
+                    Opcode::Halt,
+                ],
+            );
         }
         UnitKind::SentinelProcStackless => {
             b.set_frame_layout(2, [0x5A; 32]);
-            b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0))
-                .unwrap();
-            b.emit(Opcode::PushConst(c0)).unwrap();
-            b.emit(Opcode::StoreFrameSlot(0)).unwrap();
-            b.emit(Opcode::YieldCoop(1)).unwrap();
-            b.emit(Opcode::LoadFrameSlot(0)).unwrap();
-            b.emit(Opcode::PushConst(c1)).unwrap();
-            b.emit(Opcode::Add).unwrap();
-            b.emit(Opcode::Halt).unwrap();
+            assert!(
+                b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0))
+                    .is_ok()
+            );
+            emit_ops(
+                &mut b,
+                &[
+                    Opcode::PushConst(c0),
+                    Opcode::StoreFrameSlot(0),
+                    Opcode::YieldCoop(1),
+                    Opcode::LoadFrameSlot(0),
+                    Opcode::PushConst(c1),
+                    Opcode::Add,
+                    Opcode::Halt,
+                ],
+            );
         }
         UnitKind::Stackful => {
-            b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0))
-                .unwrap();
-            b.emit(Opcode::PushConst(c0)).unwrap();
-            b.emit(Opcode::PushConst(c1)).unwrap();
-            b.emit(Opcode::Mul).unwrap();
-            b.emit(Opcode::Halt).unwrap();
+            assert!(
+                b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0))
+                    .is_ok()
+            );
+            emit_ops(
+                &mut b,
+                &[
+                    Opcode::PushConst(c0),
+                    Opcode::PushConst(c1),
+                    Opcode::Mul,
+                    Opcode::Halt,
+                ],
+            );
         }
         UnitKind::TraceProbe => {
-            b.set_global_slots(2).unwrap();
-            b.emit(Opcode::LoadProbeField(1)).unwrap();
-            b.emit(Opcode::PushInt(0)).unwrap();
-            b.emit(Opcode::PushInt(1)).unwrap();
-            b.emit(Opcode::EmitProbeCount(0)).unwrap();
-            b.emit(Opcode::PushInt(1)).unwrap();
-            b.emit(Opcode::Halt).unwrap();
+            assert!(b.set_global_slots(2).is_ok());
+            emit_ops(
+                &mut b,
+                &[
+                    Opcode::LoadProbeField(1),
+                    Opcode::PushInt(0),
+                    Opcode::PushInt(1),
+                    Opcode::EmitProbeCount(0),
+                    Opcode::PushInt(1),
+                    Opcode::Halt,
+                ],
+            );
         }
     }
     let mut out = [0u8; 512];
-    let n = b.encode(&mut out).unwrap();
+    let Ok(n) = b.encode(&mut out) else {
+        panic!("encode seed unit");
+    };
     out[..n].to_vec()
+}
+
+fn next_u32_mod(rng: &mut XorShift64, bound: u32) -> u32 {
+    if bound == 0 {
+        0
+    } else {
+        u32::try_from(rng.next_u64() % u64::from(bound)).unwrap_or(0)
+    }
 }
 
 fn craft_random_opcode(
@@ -96,17 +140,17 @@ fn craft_random_opcode(
     let pc = if code_insns == 0 {
         0
     } else if valid_bounds {
-        (rng.next_u64() as u32) % code_insns
+        next_u32_mod(rng, code_insns)
     } else {
-        (rng.next_u64() as u32) % (code_insns + 4)
+        next_u32_mod(rng, code_insns + 4)
     };
-    let local_slot = (rng.next_u64() % 8) as u16;
-    let global_slot = (rng.next_u64() % 4) as u16;
-    let frame_slot = (rng.next_u64() % 2) as u16;
+    let local_slot = u16::try_from(rng.next_u64() % 8).unwrap_or(0);
+    let global_slot = u16::try_from(rng.next_u64() % 4).unwrap_or(0);
+    let frame_slot = u16::try_from(rng.next_u64() % 2).unwrap_or(0);
 
     match rng.next_usize(26) {
-        0 => Opcode::PushInt((rng.next_u64() & 0xFF) as i32),
-        1 => Opcode::PushConst((rng.next_u64() % 4) as u16),
+        0 => Opcode::PushInt(i32::try_from(rng.next_u64() & 0xFF).unwrap_or(0)),
+        1 => Opcode::PushConst(u16::try_from(rng.next_u64() % 4).unwrap_or(0)),
         2 => Opcode::Pop,
         3 => Opcode::Dup,
         4 => Opcode::LoadLocal(local_slot),
@@ -126,18 +170,24 @@ fn craft_random_opcode(
         18 => Opcode::Jump(pc),
         19 => Opcode::JumpIfFalse(pc),
         20 => Opcode::NativeTrace,
-        21 if kind == UnitKind::Policy => Opcode::LoadPolicyField((rng.next_u64() % 8) as u8),
-        22 if kind == UnitKind::Policy => Opcode::EmitPolicyRestart((rng.next_u64() & 1) as u8),
+        21 if kind == UnitKind::Policy => {
+            Opcode::LoadPolicyField(u8::try_from(rng.next_u64() % 8).unwrap_or(0))
+        }
+        22 if kind == UnitKind::Policy => {
+            Opcode::EmitPolicyRestart(u8::try_from(rng.next_u64() & 1).unwrap_or(0))
+        }
         23 if kind == UnitKind::SentinelProcStackless => Opcode::LoadFrameSlot(frame_slot),
         24 if kind == UnitKind::SentinelProcStackless => Opcode::StoreFrameSlot(frame_slot),
         _ => match kind {
             UnitKind::Policy => Opcode::EmitPolicyTeardown,
-            UnitKind::SentinelProcStackless => Opcode::YieldCoop((rng.next_u64() % 3) as u32),
+            UnitKind::SentinelProcStackless => Opcode::YieldCoop(next_u32_mod(rng, 3)),
             UnitKind::Stackful => Opcode::NativeCapInvoke {
-                argc: (rng.next_u64() % 3) as u8,
+                argc: u8::try_from(rng.next_u64() % 3).unwrap_or(0),
                 cap_slot: 2,
             },
-            UnitKind::TraceProbe => Opcode::LoadProbeField((rng.next_u64() % 11) as u8),
+            UnitKind::TraceProbe => {
+                Opcode::LoadProbeField(u8::try_from(rng.next_u64() % 11).unwrap_or(0))
+            }
         },
     }
 }
@@ -148,31 +198,78 @@ fn build_crafted_adversarial_unit(
     valid_bounds: bool,
 ) -> Vec<u8> {
     let mut b = UnitBuilder::new(kind);
-    let _ = b.add_const(0);
-    let _ = b.add_const(1);
-    let _ = b.add_const(i64::MIN);
-    let _ = b.add_const(-1);
-    let _ = b.set_global_slots(4);
+    let _c0 = b.add_const(0);
+    let _c1 = b.add_const(1);
+    let _c2 = b.add_const(i64::MIN);
+    let _c3 = b.add_const(-1);
+    let _g = b.set_global_slots(4);
     if kind == UnitKind::SentinelProcStackless {
         b.set_frame_layout(2, [0xAA; 32]);
-        let _ = b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0));
+        let _s = b.add_cspace_slot(CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0));
     } else if kind == UnitKind::Stackful {
-        let _ = b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0));
+        let _s = b.add_cspace_slot(CSpaceSlotSpec::new(2, ExpectedCapKind::ImageRead, 0, 0));
     }
 
     let preamble = if valid_bounds { 4 } else { 0 };
     for _ in 0..preamble {
-        let _ = b.emit(Opcode::PushInt((rng.next_u64() & 0xF) as i32));
+        let _op = b.emit(Opcode::PushInt(
+            i32::try_from(rng.next_u64() & 0xF).unwrap_or(0),
+        ));
     }
 
     let insn_count = 1 + rng.next_usize(16);
+    let total_insns = u32::try_from(preamble + insn_count).unwrap_or(u32::MAX);
     for _ in 0..insn_count {
-        let op = craft_random_opcode(rng, kind, (preamble + insn_count) as u32, valid_bounds);
-        let _ = b.emit(op);
+        let op = craft_random_opcode(rng, kind, total_insns, valid_bounds);
+        let _em = b.emit(op);
     }
     let mut out = [0u8; 1024];
-    let n = b.encode(&mut out).unwrap();
+    let Ok(n) = b.encode(&mut out) else {
+        panic!("encode adversarial unit");
+    };
     out[..n].to_vec()
+}
+
+fn generate_fuzz_unit_bytes(
+    rng: &mut XorShift64,
+    seeds: &[Vec<u8>; 4],
+    iter: usize,
+    kind: UnitKind,
+) -> Vec<u8> {
+    match (iter / 4) % 4 {
+        0 => build_crafted_adversarial_unit(rng, kind, (iter & 16) == 0),
+        1 => {
+            let mut b = seeds[iter % 4].clone();
+            rng.flip_bits(&mut b, 6);
+            reseal_unit_blake3(&mut b);
+            b
+        }
+        2 => {
+            let mut b = seeds[iter % 4].clone();
+            if (iter & 1) == 0 {
+                let cut = rng.next_usize(b.len());
+                b.truncate(cut);
+            } else {
+                rng.flip_bits(&mut b, 1);
+            }
+            b
+        }
+        _ => {
+            let mut b = rng.random_bytes(256);
+            if b.len() >= UNIT_HEADER_SIZE && (iter & 1) == 0 {
+                b[0..8].copy_from_slice(b"HRNEUNIT");
+                b[8..10].copy_from_slice(&UNIT_VERSION.to_le_bytes());
+                b[10] = kind as u8;
+                b[11] = 0;
+                let code_bytes = ((b.len() - UNIT_HEADER_SIZE) / INSN_BYTES) * INSN_BYTES;
+                let code_u32 = u32::try_from(code_bytes).unwrap_or(0);
+                b[24..28].copy_from_slice(&code_u32.to_le_bytes());
+                b[28..32].copy_from_slice(&0u32.to_le_bytes());
+                reseal_unit_blake3(&mut b);
+            }
+            b
+        }
+    }
 }
 
 #[test]
@@ -223,39 +320,7 @@ fn fuzz_rune_vm_v2_hostile_units_all_four_kinds() {
             _ => UnitKind::TraceProbe,
         };
 
-        let bytes = match (iter / 4) % 4 {
-            0 => build_crafted_adversarial_unit(&mut rng, kind, (iter & 16) == 0),
-            1 => {
-                let mut b = seeds[iter % 4].clone();
-                rng.flip_bits(&mut b, 6);
-                reseal_unit_blake3(&mut b);
-                b
-            }
-            2 => {
-                let mut b = seeds[iter % 4].clone();
-                if (iter & 1) == 0 {
-                    let cut = rng.next_usize(b.len());
-                    b.truncate(cut);
-                } else {
-                    rng.flip_bits(&mut b, 1);
-                }
-                b
-            }
-            _ => {
-                let mut b = rng.random_bytes(256);
-                if b.len() >= UNIT_HEADER_SIZE && (iter & 1) == 0 {
-                    b[0..8].copy_from_slice(b"HRNEUNIT");
-                    b[8..10].copy_from_slice(&UNIT_VERSION.to_le_bytes());
-                    b[10] = kind as u8;
-                    b[11] = 0;
-                    let code_bytes = ((b.len() - UNIT_HEADER_SIZE) / INSN_BYTES) * INSN_BYTES;
-                    b[24..28].copy_from_slice(&(code_bytes as u32).to_le_bytes());
-                    b[28..32].copy_from_slice(&0u32.to_le_bytes());
-                    reseal_unit_blake3(&mut b);
-                }
-                b
-            }
-        };
+        let bytes = generate_fuzz_unit_bytes(&mut rng, &seeds, iter, kind);
 
         if let Ok(unit) = Unit::parse(&bytes) {
             parsed_ok += 1;
@@ -274,7 +339,6 @@ fn fuzz_rune_vm_v2_hostile_units_all_four_kinds() {
                     .eval_probe_step(&unit, &probe_ev, &scratch, 96)
                     .map(|_| ()),
             };
-            // VM-STEP-ATOMICITY: Vm::globals is NEVER mutated directly before commit_globals!
             assert_eq!(*vm.globals(), saved_globals);
             if res == Err(VmError::FuelExhausted) {
                 fuel_exhausted += 1;

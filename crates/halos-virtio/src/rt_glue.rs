@@ -17,7 +17,9 @@ use halos_rt::{
     syscall_io_read_device_cfg, trap_invalid_poll,
 };
 
-use crate::transport::{DmaBufferOps, IoQueueOps, IrqWaiter, VirtioError, VirtioMmioOps};
+use crate::transport::{
+    COMMON_NUM_QUEUES, DmaBufferOps, IoQueueOps, IrqWaiter, VirtioError, VirtioMmioOps,
+};
 
 #[inline]
 fn map_mem_err(err: IoMemError) -> VirtioError {
@@ -203,7 +205,7 @@ impl IoQueueOps for RtIoQueue {
     }
 }
 
-/// Returns `true` iff `info` advertises at least one VirtIO 1.2 PCI capability.
+/// Returns `true` iff `info` advertises at least one `VirtIO` 1.2 PCI capability.
 #[inline]
 pub const fn has_virtio_caps(info: &PciBarMapInfo) -> bool {
     info.common_cfg_off != u32::MAX
@@ -212,7 +214,7 @@ pub const fn has_virtio_caps(info: &PciBarMapInfo) -> bool {
         || info.device_cfg_off != u32::MAX
 }
 
-/// Probe and map up to 2 VirtIO 1.2 PCIe MMIO BARs (`0..6`) for `device_io_slot`.
+/// Probe and map up to 2 `VirtIO` 1.2 `PCIe` MMIO BARs (`0..6`) for `device_io_slot`.
 pub fn map_virtio_bars(
     device_io_slot: TypedSlot<DeviceIoRole>,
 ) -> ((PciBarMapInfo, RtMmio), Option<(PciBarMapInfo, RtMmio)>) {
@@ -237,4 +239,28 @@ pub fn map_virtio_bars(
         trap_invalid_poll()
     };
     (first, bar1)
+}
+
+/// Safely read `COMMON_NUM_QUEUES` (`common_cfg_off + 0x12`) across mapped
+/// `VirtIO` 1.2 `PCIe` BARs (`bar0`, optional `bar1`) without assuming
+/// `COMMON_CFG` sits at offset `0` of `bar0` (`QA-037 §4`).
+pub fn probe_virtio_num_queues(
+    bar0: &(PciBarMapInfo, RtMmio),
+    bar1: Option<&(PciBarMapInfo, RtMmio)>,
+) -> Result<u16, VirtioError> {
+    let common_bar = if bar0.0.common_cfg_off != u32::MAX {
+        bar0
+    } else if let Some(b1) = bar1
+        && b1.0.common_cfg_off != u32::MAX
+    {
+        b1
+    } else {
+        return Err(VirtioError::InvalidConfig);
+    };
+    let base = usize::try_from(common_bar.0.common_cfg_off)
+        .map_err(|_| VirtioError::InvalidConfig)?;
+    let off = base
+        .checked_add(COMMON_NUM_QUEUES)
+        .ok_or(VirtioError::OutOfBounds)?;
+    common_bar.1.read_u16(off)
 }

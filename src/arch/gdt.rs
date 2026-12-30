@@ -16,23 +16,25 @@
 //! - `IA32_TSC_AUX        = core_id` (so `RDTSCP` / `crate::arch::core_id()` runs in $O(1)$)
 //! - `TSS.RSP0            = PerCpu[core_id].kernel_rsp` (unified Ring-0 trap/syscall stack)
 //! - `TSS.IST1            = dedicated #DF stack` (strictly distinct from `kernel_rsp`)
+//! - `TSS.IST2            = dedicated NMI / #MC emergency stack` (strictly distinct from `kernel_rsp` and `IST1`)
 
-use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 use core::cell::UnsafeCell;
-use core::ptr::{addr_of, addr_of_mut};
 use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
-use x86_64::VirtAddr;
-use x86_64::instructions::segmentation::{CS, DS, ES, SS, Segment};
-use x86_64::instructions::tables::load_tss;
-use x86_64::registers::model_specific::Msr;
-use x86_64::structures::gdt::{Descriptor, GlobalDescriptorTable, SegmentSelector};
-use x86_64::structures::tss::TaskStateSegment;
 
 use crate::arch::acpi::MAX_CPUS;
 use crate::arch::percpu;
+use crate::arch::x86::{
+    Descriptor, GlobalDescriptorTable, Msr, SegmentSelector, TaskStateSegment, VirtAddr, load_ds,
+    load_es, load_ss, load_tss, reload_cs,
+};
 
 /// IST index 0 (`IST1`) reserved exclusively for `#DF` (Double Fault) stack.
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
+
+/// IST index 1 (`IST2`) reserved exclusively for `NMI` (vector `2`) and `#MC` (vector `18`)
+/// non-maskable emergency traps so they never run on an interrupted Ring-0 kernel stack.
+pub const NMI_MC_IST_INDEX: u16 = 1;
 
 /// Raw segment selectors verified against `IA32_STAR` at runtime during `init()` / `init_ap()`.
 pub const KERNEL_CS_RAW: u16 = 0x08;
@@ -42,6 +44,7 @@ pub const USER_CS_RAW: u16 = 0x23; // 0x20 | RPL 3
 
 const EARLY_BSP_KERNEL_STACK_SIZE: usize = 64 * 1024;
 const DOUBLE_FAULT_STACK_SIZE: usize = 32 * 1024;
+const NMI_MC_STACK_SIZE: usize = 16 * 1024;
 
 #[repr(align(16))]
 struct AlignedStack<const N: usize>([u8; N]);
@@ -50,6 +53,8 @@ static mut EARLY_BSP_RING0_STACK: AlignedStack<EARLY_BSP_KERNEL_STACK_SIZE> =
     AlignedStack([0u8; EARLY_BSP_KERNEL_STACK_SIZE]);
 static mut BSP_DOUBLE_FAULT_STACK: AlignedStack<DOUBLE_FAULT_STACK_SIZE> =
     AlignedStack([0u8; DOUBLE_FAULT_STACK_SIZE]);
+static mut BSP_NMI_MC_STACK: AlignedStack<NMI_MC_STACK_SIZE> =
+    AlignedStack([0u8; NMI_MC_STACK_SIZE]);
 
 #[repr(align(64))]
 struct SyncTss(UnsafeCell<TaskStateSegment>);
@@ -88,34 +93,12 @@ pub fn active_core_id() -> usize {
 /// Verify `CPUID.(EAX=0x8000_0001):EDX[27]` (`RDTSCP`) is supported before
 /// programming `IA32_TSC_AUX`.
 fn assert_rdtscp_supported() {
-    let max_ext: u32;
-    let ext_edx: u32;
-    unsafe {
-        asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            inout("eax") 0x8000_0000u32 => max_ext,
-            out("ecx") _,
-            out("edx") _,
-            options(nomem, preserves_flags),
-        );
-    }
+    let max_ext = __cpuid(0x8000_0000).eax;
     assert!(
         max_ext >= 0x8000_0001,
         "CPU lacks extended CPUID leaf 0x8000_0001 (RDTSCP unavailable)"
     );
-    unsafe {
-        asm!(
-            "push rbx",
-            "cpuid",
-            "pop rbx",
-            inout("eax") 0x8000_0001u32 => _,
-            out("ecx") _,
-            out("edx") ext_edx,
-            options(nomem, preserves_flags),
-        );
-    }
+    let ext_edx = __cpuid(0x8000_0001).edx;
     assert!(
         (ext_edx & (1 << 27)) != 0,
         "CPU lacks RDTSCP support (CPUID.80000001h:EDX[27] == 0)"
@@ -148,61 +131,98 @@ pub fn apic_id_for_core(core_id: usize) -> Option<u8> {
 pub unsafe fn upgrade_bsp_kernel_stack(kernel_rsp_top: u64) {
     assert_eq!(active_core_id(), 0, "upgrade_bsp_kernel_stack requires BSP");
     assert_eq!(kernel_rsp_top % 16, 0, "kernel_rsp must be 16-byte aligned");
+    let tss_ptr = TSS_TABLE[0].0.get();
+    // SAFETY: Caller guarantees BSP execution with interrupts masked and no active Ring-3 process.
     unsafe {
-        let rsp0_ptr = addr_of_mut!((*TSS_TABLE[0].0.get()).privilege_stack_table[0]);
-        rsp0_ptr.write_unaligned(VirtAddr::new(kernel_rsp_top));
-        percpu::set_bsp_kernel_rsp(kernel_rsp_top);
-        compiler_fence(Ordering::SeqCst);
+        TaskStateSegment::set_rsp0(tss_ptr, VirtAddr::new(kernel_rsp_top));
     }
+    // SAFETY: Caller guarantees exclusive BSP access to `PER_CPU[0]` with IRQs disabled.
+    unsafe {
+        percpu::set_bsp_kernel_rsp(kernel_rsp_top);
+    }
+    compiler_fence(Ordering::SeqCst);
 }
 
 /// Common per-CPU GDT, TSS, `PerCpu`, segment register, and MSR bring-up for core `core_id`.
 ///
 /// # Safety
 /// Must be called at most once per `core_id`, executing on CPU `core_id`, with
-/// valid 16-byte-aligned higher-half stack tops (`kernel_rsp_top` distinct from `df_ist_top`).
+/// valid pairwise-distinct 16-byte-aligned stack tops (`kernel_rsp_top`, `df_ist_top`, `nmi_mc_ist_top`).
 unsafe fn init_cpu_slot(
     core_id: usize,
     apic_id: u32,
     kernel_rsp_top: u64,
     df_ist_top: u64,
+    nmi_mc_ist_top: u64,
 ) -> Selectors {
     assert!(core_id < MAX_CPUS, "core_id {core_id} exceeds MAX_CPUS");
     assert_eq!(kernel_rsp_top % 16, 0, "kernel_rsp top must be 16-byte aligned");
     assert_eq!(df_ist_top % 16, 0, "DF IST top must be 16-byte aligned");
+    assert_eq!(nmi_mc_ist_top % 16, 0, "NMI/#MC IST top must be 16-byte aligned");
     assert_ne!(
         kernel_rsp_top, df_ist_top,
         "#DF IST stack must be distinct from PerCpu.kernel_rsp"
     );
+    assert_ne!(
+        kernel_rsp_top, nmi_mc_ist_top,
+        "NMI/#MC IST2 stack must be distinct from PerCpu.kernel_rsp"
+    );
+    assert_ne!(
+        df_ist_top, nmi_mc_ist_top,
+        "NMI/#MC IST2 stack must be distinct from #DF IST1 stack"
+    );
 
-    let sel = unsafe {
-        let tss_ptr = TSS_TABLE[core_id].0.get();
-        let rsp0_ptr = addr_of_mut!((*tss_ptr).privilege_stack_table[0]);
-        let ist_ptr =
-            addr_of_mut!((*tss_ptr).interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize]);
-        rsp0_ptr.write_unaligned(VirtAddr::new(kernel_rsp_top));
-        ist_ptr.write_unaligned(VirtAddr::new(df_ist_top));
-        compiler_fence(Ordering::SeqCst);
+    let tss_ptr = TSS_TABLE[core_id].0.get();
+    // SAFETY: Caller guarantees exclusive single-init access to CPU `core_id`'s TSS slot.
+    unsafe {
+        TaskStateSegment::set_rsp0(tss_ptr, VirtAddr::new(kernel_rsp_top));
+    }
+    // SAFETY: Caller guarantees exclusive single-init access to CPU `core_id`'s TSS slot.
+    unsafe {
+        TaskStateSegment::set_ist(
+            tss_ptr,
+            usize::from(DOUBLE_FAULT_IST_INDEX),
+            VirtAddr::new(df_ist_top),
+        );
+    }
+    // SAFETY: Caller guarantees exclusive single-init access to CPU `core_id`'s TSS slot.
+    unsafe {
+        TaskStateSegment::set_ist(
+            tss_ptr,
+            usize::from(NMI_MC_IST_INDEX),
+            VirtAddr::new(nmi_mc_ist_top),
+        );
+    }
+    compiler_fence(Ordering::SeqCst);
 
-        let mut gdt = GlobalDescriptorTable::new();
-        let kernel_code = gdt.append(Descriptor::kernel_code_segment());
-        let kernel_data = gdt.append(Descriptor::kernel_data_segment());
-        let user_data = gdt.append(Descriptor::user_data_segment());
-        let user_code = gdt.append(Descriptor::user_code_segment());
-        let tss = gdt.append(Descriptor::tss_segment_unchecked(tss_ptr));
+    let mut gdt = GlobalDescriptorTable::new();
+    let kernel_code = gdt.append(Descriptor::kernel_code_segment());
+    let kernel_data = gdt.append(Descriptor::kernel_data_segment());
+    let user_data = gdt.append(Descriptor::user_data_segment());
+    let user_code = gdt.append(Descriptor::user_code_segment());
+    // SAFETY: `tss_ptr` points to the `'static`-lived `TSS_TABLE[core_id]` slot.
+    let tss_desc = unsafe { Descriptor::tss_segment_unchecked(tss_ptr.cast_const()) };
+    let tss = gdt.append(tss_desc);
 
-        let gdt_ptr = GDT_TABLE[core_id].0.get();
+    let gdt_ptr = GDT_TABLE[core_id].0.get();
+    // SAFETY: Exclusive single-init write to CPU `core_id`'s `'static` GDT slot.
+    unsafe {
         gdt_ptr.write(gdt);
-        compiler_fence(Ordering::SeqCst);
-        (*gdt_ptr).load_unsafe();
+    }
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: `gdt_ptr` points to the initialized `'static` GDT slot for CPU `core_id`.
+    let gdt_ref = unsafe { &*gdt_ptr.cast_const() };
+    // SAFETY: `gdt_ref` resides in permanent `.bss` storage for the lifetime of the kernel.
+    unsafe {
+        gdt_ref.load_unsafe();
+    }
 
-        Selectors {
-            kernel_code,
-            kernel_data,
-            user_data,
-            user_code,
-            tss,
-        }
+    let sel = Selectors {
+        kernel_code,
+        kernel_data,
+        user_data,
+        user_code,
+        tss,
     };
 
     assert_eq!(sel.kernel_code.0, KERNEL_CS_RAW, "KERNEL_CS selector mismatch");
@@ -210,25 +230,48 @@ unsafe fn init_cpu_slot(
     assert_eq!(sel.user_data.0, USER_SS_RAW, "USER_SS selector mismatch");
     assert_eq!(sel.user_code.0, USER_CS_RAW, "USER_CS selector mismatch");
 
+    // Reload segment registers and TR strictly BEFORE writing `IA32_GS_BASE` / `IA32_KERNEL_GS_BASE` (`QA-034 §3a(3)`).
+    // SAFETY: `sel.kernel_code` is a valid Ring-0 64-bit RX code descriptor in the active GDT.
     unsafe {
-        CS::set_reg(sel.kernel_code);
-        SS::set_reg(sel.kernel_data);
-        DS::set_reg(sel.kernel_data);
-        ES::set_reg(sel.kernel_data);
+        reload_cs(sel.kernel_code);
+    }
+    // SAFETY: `sel.kernel_data` is a valid Ring-0 RW data descriptor in the active GDT.
+    unsafe {
+        load_ss(sel.kernel_data);
+    }
+    // SAFETY: `sel.kernel_data` is a valid Ring-0 RW data descriptor in the active GDT.
+    unsafe {
+        load_ds(sel.kernel_data);
+    }
+    // SAFETY: `sel.kernel_data` is a valid Ring-0 RW data descriptor in the active GDT.
+    unsafe {
+        load_es(sel.kernel_data);
+    }
+    // SAFETY: `sel.tss` references the freshly written Available 64-bit TSS descriptor in the active GDT.
+    unsafe {
         load_tss(sel.tss);
+    }
 
-        let per_cpu_ptr = percpu::init_slot(core_id, apic_id, kernel_rsp_top);
-        APIC_IDS[core_id].store(apic_id, Ordering::Release);
+    // SAFETY: Called once per `core_id` on CPU `core_id` with valid `kernel_rsp_top`.
+    let per_cpu_ptr = unsafe { percpu::init_slot(core_id, apic_id, kernel_rsp_top) };
+    APIC_IDS[core_id].store(apic_id, Ordering::Release);
 
-        // `QA-017` rule 3:
-        //   Ring 0: IA32_GS_BASE = &PER_CPU[core_id], IA32_KERNEL_GS_BASE = 0 (user GS).
-        //   Ring 3: swapgs on exit sets IA32_GS_BASE = 0, IA32_KERNEL_GS_BASE = &PER_CPU[core_id].
-        let mut gs_base = Msr::new(0xC000_0101);
-        let mut kernel_gs_base = Msr::new(0xC000_0102);
-        let mut tsc_aux = Msr::new(0xC000_0103);
-        gs_base.write(per_cpu_ptr as u64);
+    // `QA-017` rule 3:
+    //   Ring 0: IA32_GS_BASE = &PER_CPU[core_id], IA32_KERNEL_GS_BASE = 0 (user GS).
+    //   Ring 3: swapgs on exit sets IA32_GS_BASE = 0, IA32_KERNEL_GS_BASE = &PER_CPU[core_id].
+    let mut gs_base = Msr::new(0xC000_0101);
+    let mut kernel_gs_base = Msr::new(0xC000_0102);
+    let mut tsc_aux = Msr::new(0xC000_0103);
+    // SAFETY: `IA32_GS_BASE` points to the `'static`-lived `PER_CPU[core_id]` slot.
+    unsafe {
+        gs_base.write(per_cpu_ptr as usize as u64);
+    }
+    // SAFETY: `IA32_KERNEL_GS_BASE` starts at `0` for initial Ring-3 user GS after `swapgs`.
+    unsafe {
         kernel_gs_base.write(0);
-        // IA32_TSC_AUX = core_id for RDTSCP (`crate::arch::core_id()` & `halos_kmem::core_id()`).
+    }
+    // SAFETY: `assert_rdtscp_supported()` verified `IA32_TSC_AUX` availability for `core_id`.
+    unsafe {
         tsc_aux.write(core_id as u64);
     }
 
@@ -239,16 +282,18 @@ unsafe fn init_cpu_slot(
 /// `IA32_GS_BASE = &PER_CPU[0]` / `IA32_KERNEL_GS_BASE = 0` / `IA32_TSC_AUX = 0` for BSP.
 pub fn init() -> Selectors {
     assert_rdtscp_supported();
-    // SAFETY: Called once on BSP (`core_id = 0`) during single-core bring-up.
-    unsafe {
-        let kernel_rsp_top = ((addr_of!(EARLY_BSP_RING0_STACK.0) as u64)
-            + EARLY_BSP_KERNEL_STACK_SIZE as u64)
-            & !0xFu64;
-        let df_top = ((addr_of!(BSP_DOUBLE_FAULT_STACK.0) as u64)
-            + DOUBLE_FAULT_STACK_SIZE as u64)
-            & !0xFu64;
-        init_cpu_slot(0, 0, kernel_rsp_top, df_top)
-    }
+    // SAFETY: Taking the raw address of static `.bss` early BSP stack without dereferencing.
+    let early_base = unsafe { &raw const EARLY_BSP_RING0_STACK.0 } as usize as u64;
+    let kernel_rsp_top = (early_base + EARLY_BSP_KERNEL_STACK_SIZE as u64) & !0xFu64;
+    // SAFETY: Taking the raw address of static `.bss` BSP `#DF` IST stack without dereferencing.
+    let df_base = unsafe { &raw const BSP_DOUBLE_FAULT_STACK.0 } as usize as u64;
+    let df_top = (df_base + DOUBLE_FAULT_STACK_SIZE as u64) & !0xFu64;
+    // SAFETY: Taking the raw address of static `.bss` BSP `NMI`/`#MC` IST2 stack without dereferencing.
+    let nmi_mc_base = unsafe { &raw const BSP_NMI_MC_STACK.0 } as usize as u64;
+    let nmi_mc_top = (nmi_mc_base + NMI_MC_STACK_SIZE as u64) & !0xFu64;
+    // SAFETY: Called once on BSP (`core_id = 0`) during single-core bring-up with
+    // pairwise-distinct 16-byte-aligned static `.bss` stack tops.
+    unsafe { init_cpu_slot(0, 0, kernel_rsp_top, df_top, nmi_mc_top) }
 }
 
 /// Initialize per-AP GDT, TSS, `PerCpu`, segment registers, `IA32_GS_BASE = &PER_CPU[core_id]`,
@@ -262,7 +307,9 @@ pub unsafe fn init_ap(
     apic_id: u32,
     kernel_rsp_top: u64,
     df_ist_top: u64,
+    nmi_mc_ist_top: u64,
 ) -> Selectors {
     assert!(core_id > 0 && core_id < MAX_CPUS, "invalid AP core_id");
-    unsafe { init_cpu_slot(core_id, apic_id, kernel_rsp_top, df_ist_top) }
+    // SAFETY: Caller upholds single-init AP bring-up contract with valid guard-bounded stack tops.
+    unsafe { init_cpu_slot(core_id, apic_id, kernel_rsp_top, df_ist_top, nmi_mc_ist_top) }
 }

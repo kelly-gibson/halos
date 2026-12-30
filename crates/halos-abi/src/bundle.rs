@@ -129,6 +129,17 @@ pub struct BundleHeader {
     pub bundle_blake3: [u8; 32],
 }
 
+impl BundleHeader {
+    /// Zero-initialized placeholder header for `.bss` scratch [`BundleView`] storage.
+    pub const EMPTY: Self = Self {
+        magic: [0u8; 8],
+        version: 0,
+        entry_count: 0,
+        total_size: 0,
+        bundle_blake3: [0u8; 32],
+    };
+}
+
 /// Decoded 84-byte `HALOS_BUNDLE` entry descriptor.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct BundleEntry {
@@ -303,8 +314,17 @@ pub struct BundleView<'a> {
 }
 
 impl<'a> BundleView<'a> {
-    /// Parse and structurally validate a `HALOS_BUNDLE` archive without allocation.
-    pub fn parse(bytes: &'a [u8]) -> Result<Self, BundleError> {
+    /// Empty placeholder view for static `.bss` scratch storage (zero 3 KiB stack frames).
+    pub const EMPTY: Self = Self {
+        bytes: &[],
+        header: BundleHeader::EMPTY,
+        entries: [BundleEntry::EMPTY; MAX_BUNDLE_ENTRIES],
+    };
+
+    /// Parse and structurally validate a `HALOS_BUNDLE` archive directly into `self`
+    /// without returning a multi-KiB [`BundleView`] by value.
+    #[inline(never)]
+    pub fn parse_into(&mut self, bytes: &'a [u8]) -> Result<(), BundleError> {
         let header = parse_bundle_header(bytes)?;
         let count = header.entry_count as usize;
 
@@ -326,7 +346,6 @@ impl<'a> BundleView<'a> {
             return Err(BundleError::InvalidTotalSize);
         }
 
-        let mut entries = [BundleEntry::EMPTY; MAX_BUNDLE_ENTRIES];
         let mut ranges = [(0u64, 0u64); MAX_BUNDLE_ENTRIES];
 
         for i in 0..count {
@@ -344,7 +363,7 @@ impl<'a> BundleView<'a> {
             }
 
             let entry_name = entry.name_str()?;
-            for prev in &entries[..i] {
+            for prev in &self.entries[..i] {
                 if prev.name_str()? == entry_name {
                     return Err(BundleError::DuplicateEntryName);
                 }
@@ -355,15 +374,20 @@ impl<'a> BundleView<'a> {
                 }
             }
 
-            entries[i] = entry;
+            self.entries[i] = entry;
             ranges[i] = (entry.offset, end);
         }
 
-        Ok(Self {
-            bytes,
-            header,
-            entries,
-        })
+        self.bytes = bytes;
+        self.header = header;
+        Ok(())
+    }
+
+    /// Parse and structurally validate a `HALOS_BUNDLE` archive without allocation.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, BundleError> {
+        let mut view = Self::EMPTY;
+        view.parse_into(bytes)?;
+        Ok(view)
     }
 
     /// Validated archive header.
@@ -399,8 +423,9 @@ impl<'a> BundleView<'a> {
     /// Zero-copy payload slice for an entry belonging to this archive.
     #[inline]
     pub fn entry_data(&self, entry: &BundleEntry) -> &'a [u8] {
-        let start = entry.offset as usize;
-        let end = start + entry.len as usize;
+        let start = usize::try_from(entry.offset).unwrap_or(self.bytes.len());
+        let len = usize::try_from(entry.len).unwrap_or(0);
+        let end = start.saturating_add(len);
         &self.bytes[start..end]
     }
 
@@ -475,9 +500,11 @@ mod tests {
         let p1 = b"\x7fELF-mock-sentinel-core";
         let p2 = b"manifest-wire-bytes-1234";
         let data_start = BUNDLE_HEADER_SIZE + 2 * BUNDLE_ENTRY_SIZE;
-        let off1 = data_start as u64;
-        let off2 = off1 + p1.len() as u64;
-        let total = (off2 + p2.len() as u64) as usize;
+        let off1_usize = data_start;
+        let off2_usize = off1_usize + p1.len();
+        let total = off2_usize + p2.len();
+        let off1 = off1_usize as u64;
+        let off2 = off2_usize as u64;
 
         let hdr = BundleHeader {
             magic: BUNDLE_MAGIC,
@@ -512,8 +539,8 @@ mod tests {
             &e2,
         )
         .unwrap();
-        buf[off1 as usize..off1 as usize + p1.len()].copy_from_slice(p1);
-        buf[off2 as usize..off2 as usize + p2.len()].copy_from_slice(p2);
+        buf[off1_usize..off1_usize + p1.len()].copy_from_slice(p1);
+        buf[off2_usize..off2_usize + p2.len()].copy_from_slice(p2);
         total
     }
 
@@ -566,7 +593,7 @@ mod tests {
 
         // Extra trailing bytes (size mismatch)
         assert_eq!(
-            BundleView::parse(&buf[..total + 1]).unwrap_err(),
+            BundleView::parse(&buf[..=total]).unwrap_err(),
             BundleError::InvalidTotalSize
         );
 
@@ -593,7 +620,7 @@ mod tests {
 
         // Excess entry count (> MAX_BUNDLE_ENTRIES)
         let mut too_many = buf;
-        let excess = (MAX_BUNDLE_ENTRIES as u32) + 1;
+        let excess = u32::try_from(MAX_BUNDLE_ENTRIES).unwrap() + 1;
         too_many[12..16].copy_from_slice(&excess.to_le_bytes());
         assert_eq!(
             BundleView::parse(&too_many[..total]).unwrap_err(),
@@ -695,15 +722,15 @@ mod tests {
         ];
 
         let data_start = BUNDLE_HEADER_SIZE + entries_spec.len() * BUNDLE_ENTRY_SIZE;
-        let mut off = data_start as u64;
+        let mut off = data_start;
         let mut buf = [0u8; 1024];
         for (i, &(name, kind, data)) in entries_spec.iter().enumerate() {
             let entry = BundleEntry {
                 name: encode_name(name).unwrap(),
                 kind,
-                offset: off,
+                offset: off as u64,
                 len: data.len() as u64,
-                entry_blake3: [i as u8 + 1; 32],
+                entry_blake3: [u8::try_from(i).unwrap() + 1; 32],
             };
             write_entry(
                 &mut buf[BUNDLE_HEADER_SIZE + i * BUNDLE_ENTRY_SIZE
@@ -711,14 +738,14 @@ mod tests {
                 &entry,
             )
             .unwrap();
-            buf[off as usize..off as usize + data.len()].copy_from_slice(data);
-            off += data.len() as u64;
+            buf[off..off + data.len()].copy_from_slice(data);
+            off += data.len();
         }
-        let total = off as usize;
+        let total = off;
         let hdr = BundleHeader {
             magic: BUNDLE_MAGIC,
             version: BUNDLE_VERSION,
-            entry_count: entries_spec.len() as u32,
+            entry_count: u32::try_from(entries_spec.len()).unwrap(),
             total_size: total as u64,
             bundle_blake3: [0xCD; 32],
         };

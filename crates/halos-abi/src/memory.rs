@@ -463,7 +463,7 @@ pub enum RegionBacking {
     Ram,
     /// Unmapped guard reservation (`prot` MUST equal `Protection::None`).
     Guard,
-    /// PCIe MMIO BAR (`UC + NX`; structurally excluded from `ValidatedUserSlice`).
+    /// `PCIe` MMIO BAR (`UC + NX`; structurally excluded from `ValidatedUserSlice`).
     MmioBar { bdf: PciBdf, bar_index: u8 },
     /// Hardware-IOMMU-isolated DMA buffer (`FrameState::DmaPinned`, `IoVa`-bound).
     DmaPinned {
@@ -505,12 +505,14 @@ impl RegionAttrs {
     }
 
     /// Bitwise union of two attribute sets.
+    #[must_use]
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
     /// Bitwise intersection of two attribute sets.
+    #[must_use]
     #[inline]
     pub const fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
@@ -732,8 +734,9 @@ impl PollKind {
     /// Unpack `(PollKind, resume_state)` from the canonical `RDX` register word.
     #[inline]
     pub const fn unpack_rdx(rdx: u64) -> Option<(Self, u32)> {
-        let resume_state = rdx as u32;
-        let kind_raw = (rdx >> 32) as u32;
+        let b = rdx.to_le_bytes();
+        let resume_state = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let kind_raw = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
         match Self::from_u32(kind_raw) {
             Some(kind) => Some((kind, resume_state)),
             None => None,
@@ -785,7 +788,7 @@ impl HandleKind {
     }
 }
 
-/// One initial handle in a [`StartRecord`], named by CSpace slot index
+/// One initial handle in a [`StartRecord`], named by `CSpace` slot index
 /// (`HALOS-MEMORY §6.3`).
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]

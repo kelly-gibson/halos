@@ -73,15 +73,24 @@ impl CapReclaimer for NoopReclaimer {
 }
 
 fn pid(v: u64) -> ProcessId {
-    ProcessId::new(v).unwrap()
+    let Some(p) = ProcessId::new(v) else {
+        panic!("non-zero pid required");
+    };
+    p
 }
 
 fn ep_id(v: u64) -> EndpointId {
-    EndpointId::new(v).unwrap()
+    let Some(e) = EndpointId::new(v) else {
+        panic!("non-zero endpoint id required");
+    };
+    e
 }
 
 fn dom(v: u64) -> DomainId {
-    DomainId::new(v).unwrap()
+    let Some(d) = DomainId::new(v) else {
+        panic!("non-zero domain id required");
+    };
+    d
 }
 
 fn stackful_exec() -> ExecState {
@@ -113,7 +122,7 @@ fn spawn_driver(
     slots: &[(CapSlot, halos_cap::EndpointHandle, EpRights)],
     reclaimer: &mut NoopReclaimer,
 ) {
-    rt.create_process_shell_with_role(
+    let res = rt.create_process_shell_with_role(
         CreateProcessShellSpec {
             pid: p,
             epoch: Epoch::INITIAL,
@@ -125,8 +134,8 @@ fn spawn_driver(
         SlotRole::Worker,
         |_spec, _doms| Err(CapError::InvalidGrantSpec),
         reclaimer,
-    )
-    .expect("create shell");
+    );
+    assert!(res.is_ok(), "create shell: {res:?}");
 
     let mut muts = [SlotMutation::EMPTY; 4];
     for (i, (slot, _h, rights)) in slots.iter().enumerate() {
@@ -139,7 +148,7 @@ fn spawn_driver(
         };
     }
     let mut call_idx = 0usize;
-    rt.commit_constructed(
+    let res = rt.commit_constructed(
         CommitConstructedSpec {
             pid: p,
             epoch: Epoch::INITIAL,
@@ -162,15 +171,15 @@ fn spawn_driver(
             ))
         },
         reclaimer,
-    )
-    .expect("commit constructed");
-    rt.activate_process(p, Epoch::INITIAL, entry_ep)
-        .expect("activate");
+    );
+    assert!(res.is_ok(), "commit constructed: {res:?}");
+    let res = rt.activate_process(p, Epoch::INITIAL, entry_ep);
+    assert!(res.is_ok(), "activate: {res:?}");
 }
 
 #[test]
 fn irq_before_endpoint_wait_returns_ready_immediately_and_drains_without_double_wake() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -230,7 +239,7 @@ fn irq_before_endpoint_wait_returns_ready_immediately_and_drains_without_double_
 
 #[test]
 fn irq_while_parked_in_waitset_wakes_caller_and_consumes_bits() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -285,9 +294,24 @@ fn irq_while_parked_in_waitset_wakes_caller_and_consumes_bits() {
     assert!(rt.verify_invariants().is_ok());
 }
 
+fn poll_park_slot2(rt: &mut KernelRuntime, next_state: u32) -> PollParkOutcome {
+    let Ok(out) = rt.poll_park_atomic(
+        pid(4),
+        Epoch::INITIAL,
+        PollParkRequest {
+            next_state,
+            wait_ep_mask: 1u64 << 2,
+            arena_bump_off: 64,
+        },
+    ) else {
+        panic!("poll_park_atomic failed");
+    };
+    out
+}
+
 #[test]
 fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -312,19 +336,8 @@ fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
     let _ = rt.dispatch_next().unwrap();
     let w0 = rt.signal_endpoint_irq(irq_ep, 3).unwrap();
     assert!(w0.is_empty());
-    let park1 = rt
-        .poll_park_atomic(
-            pid(4),
-            Epoch::INITIAL,
-            PollParkRequest {
-                next_state: 1,
-                wait_ep_mask: 1u64 << 2,
-                arena_bump_off: 64,
-            },
-        )
-        .unwrap();
     assert_eq!(
-        park1,
+        poll_park_slot2(&mut rt, 1),
         PollParkOutcome::ReadyImmediate {
             ready_mask: 1u64 << 2,
         }
@@ -336,18 +349,7 @@ fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
 
     // 2. Park in QuiescentAwait, then signal IRQ -> wakes caller and drains bits.
     let _ = rt.dispatch_next().unwrap();
-    let park2 = rt
-        .poll_park_atomic(
-            pid(4),
-            Epoch::INITIAL,
-            PollParkRequest {
-                next_state: 2,
-                wait_ep_mask: 1u64 << 2,
-                arena_bump_off: 64,
-            },
-        )
-        .unwrap();
-    assert_eq!(park2, PollParkOutcome::Parked);
+    assert_eq!(poll_park_slot2(&mut rt, 2), PollParkOutcome::Parked);
     assert_eq!(
         rt.processes().get(pid(4)).unwrap().summary_state(),
         ProcessState::QuiescentAwait
@@ -372,19 +374,7 @@ fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
     rt.suspend_process(pid(4), Epoch::INITIAL).unwrap();
     let w2 = rt.signal_endpoint_irq(irq_ep, 19).unwrap();
     assert!(w2.is_empty());
-    let park3 = rt
-        .poll_park_atomic(
-            pid(4),
-            Epoch::INITIAL,
-            PollParkRequest {
-                next_state: 3,
-                wait_ep_mask: 1u64 << 2,
-                arena_bump_off: 64,
-            },
-        )
-        .unwrap();
-    assert_eq!(park3, PollParkOutcome::Suspended);
-    // Latched bit 19 MUST still be intact!
+    assert_eq!(poll_park_slot2(&mut rt, 3), PollParkOutcome::Suspended);
     assert_eq!(
         rt.endpoints().get_by_handle(irq_ep).unwrap().irq_pending_bits(),
         1u64 << 19
@@ -393,19 +383,8 @@ fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
     // Resume and PollPark -> latched IRQ bit 19 is delivered immediately.
     rt.resume_suspended(pid(4), Epoch::INITIAL).unwrap();
     let _ = rt.dispatch_next().unwrap();
-    let park4 = rt
-        .poll_park_atomic(
-            pid(4),
-            Epoch::INITIAL,
-            PollParkRequest {
-                next_state: 4,
-                wait_ep_mask: 1u64 << 2,
-                arena_bump_off: 64,
-            },
-        )
-        .unwrap();
     assert_eq!(
-        park4,
+        poll_park_slot2(&mut rt, 4),
         PollParkOutcome::ReadyImmediate {
             ready_mask: 1u64 << 2,
         }
@@ -419,7 +398,7 @@ fn irq_integration_with_stackless_poll_park_and_deferred_suspend_barrier() {
 
 #[test]
 fn two_pass_validation_preserves_irq_bits_and_parked_recv_is_never_woken() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -448,7 +427,7 @@ fn two_pass_validation_preserves_irq_bits_and_parked_recv_is_never_woken() {
     let _ = rt.dispatch_next().unwrap();
 
     // Latch bit 5 on irq_ep, then call EndpointWait with valid slot 2 + invalid Send-only slot 3.
-    let _ = rt.signal_endpoint_irq(irq_ep, 5).unwrap();
+    let _w = rt.signal_endpoint_irq(irq_ep, 5).unwrap();
     let err = rt
         .endpoint_wait(
             pid(5),
@@ -503,7 +482,7 @@ fn two_pass_validation_preserves_irq_bits_and_parked_recv_is_never_woken() {
 
 #[test]
 fn rejects_invalid_signal_bit_and_closed_or_stale_endpoints() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -534,7 +513,7 @@ fn rejects_invalid_signal_bit_and_closed_or_stale_endpoints() {
     assert_eq!(ep.clear_irq_bit(64), 1u64 << 4);
 
     // Close endpoint -> clears irq_pending_bits & rejects subsequent signal/drain.
-    let _ = rt
+    let _closed = rt
         .close_endpoint_with(ep_id(50), &mut reclaimer, None)
         .unwrap();
     assert_eq!(
@@ -566,7 +545,7 @@ fn rejects_invalid_signal_bit_and_closed_or_stale_endpoints() {
 
 #[test]
 fn endpoint_wait_pending_teardown_checked_before_irq_drain_preserves_bits() {
-    let mut rt: KernelRuntime = KernelRuntime::new();
+    let mut rt: KernelRuntime = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
 
     let root_dom = rt
@@ -590,7 +569,7 @@ fn endpoint_wait_pending_teardown_checked_before_irq_drain_preserves_bits() {
 
     // Mark process pending teardown AND latch an IRQ bit on its watched endpoint.
     rt.mark_pending_teardown(pid(6), Epoch::INITIAL).unwrap();
-    let _ = rt.signal_endpoint_irq(irq_ep, 11).unwrap();
+    let _w = rt.signal_endpoint_irq(irq_ep, 11).unwrap();
     assert_eq!(
         rt.endpoints().get_by_handle(irq_ep).unwrap().irq_pending_bits(),
         1u64 << 11

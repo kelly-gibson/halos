@@ -51,7 +51,7 @@ BOOT_PUBKEY_HEX="$(tr -d '[:space:]' < "$PUB_FILE")"
 
 echo "=== Building Release PVH Kernel (--features require-signed-boot) for Power-Cut Gate ==="
 HALOS_BOOT_PUBKEY_HEX="$BOOT_PUBKEY_HEX" \
-  cargo +nightly kernel-build --release --features require-signed-boot >/dev/null
+  cargo kernel-build --release --features require-signed-boot >/dev/null
 KERNEL_ELF="$REPO_ROOT/target/x86_64-halos/release/halos"
 
 rm -f "$DISK_IMG"
@@ -61,7 +61,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "=== Starting ${ITERS}-Iteration External Host SIGKILL Power-Cut Gate (-smp ${SMP_CPUS}, 16 MiB ${DISK_IMG}) ==="
-python3 - "$KERNEL_ELF" "$BUNDLE" "$DISK_IMG" "$TMP_DIR" "$ITERS" "$SMP_CPUS" "$NO_KVM" <<'PY'
+python3 -B - "$KERNEL_ELF" "$BUNDLE" "$DISK_IMG" "$TMP_DIR" "$ITERS" "$SMP_CPUS" "$NO_KVM" <<'PY'
 import os
 import pathlib
 import re

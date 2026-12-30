@@ -68,6 +68,22 @@ fn usage() -> &'static str {
      [--unit <name>=<path> ...] [--manifest-from <elf-name> <manifest-name> ...]"
 }
 
+fn parse_name_path_arg<I: Iterator<Item = String>>(
+    iter: &mut I,
+    flag: &str,
+) -> Result<(String, PathBuf), String> {
+    let spec = iter
+        .next()
+        .ok_or_else(|| format!("missing <name>=<path> after {flag}\n{}", usage()))?;
+    let (name, path) = spec.split_once('=').ok_or_else(|| {
+        format!("invalid {flag} specification '{spec}' (expected <name>=<path>)")
+    })?;
+    if name.is_empty() || path.is_empty() {
+        return Err(format!("empty name or path in {flag} '{spec}'"));
+    }
+    Ok((name.to_owned(), PathBuf::from(path)))
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String> {
     let mut iter = args.into_iter();
     let _prog = iter.next();
@@ -100,42 +116,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs, String
                 }
                 topology_path = Some(PathBuf::from(val));
             }
-            "--elf" => {
-                let spec = iter
-                    .next()
-                    .ok_or_else(|| format!("missing <name>=<path> after --elf\n{}", usage()))?;
-                let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    format!("invalid --elf specification '{spec}' (expected <name>=<path>)")
-                })?;
-                if name.is_empty() || path.is_empty() {
-                    return Err(format!("empty name or path in --elf '{spec}'"));
-                }
-                elfs.push((name.to_owned(), PathBuf::from(path)));
-            }
-            "--raw" => {
-                let spec = iter
-                    .next()
-                    .ok_or_else(|| format!("missing <name>=<path> after --raw\n{}", usage()))?;
-                let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    format!("invalid --raw specification '{spec}' (expected <name>=<path>)")
-                })?;
-                if name.is_empty() || path.is_empty() {
-                    return Err(format!("empty name or path in --raw '{spec}'"));
-                }
-                raws.push((name.to_owned(), PathBuf::from(path)));
-            }
-            "--unit" => {
-                let spec = iter
-                    .next()
-                    .ok_or_else(|| format!("missing <name>=<path> after --unit\n{}", usage()))?;
-                let (name, path) = spec.split_once('=').ok_or_else(|| {
-                    format!("invalid --unit specification '{spec}' (expected <name>=<path>)")
-                })?;
-                if name.is_empty() || path.is_empty() {
-                    return Err(format!("empty name or path in --unit '{spec}'"));
-                }
-                units.push((name.to_owned(), PathBuf::from(path)));
-            }
+            "--elf" => elfs.push(parse_name_path_arg(&mut iter, "--elf")?),
+            "--raw" => raws.push(parse_name_path_arg(&mut iter, "--raw")?),
+            "--unit" => units.push(parse_name_path_arg(&mut iter, "--unit")?),
             "--manifest-from" => {
                 let elf_name = iter.next().ok_or_else(|| {
                     format!("missing <elf-name> after --manifest-from\n{}", usage())
@@ -185,11 +168,15 @@ fn process_and_validate_elf(
     mut bytes: Vec<u8>,
     force_stamp: bool,
 ) -> Result<(Vec<u8>, ManifestBuf), String> {
+    const TEMPLATE_PID: ProcessId = match ProcessId::new(1) {
+        Some(p) => p,
+        None => unreachable!(),
+    };
     if bytes.len() < 64 {
         return Err(format!("ELF '{name}' is too small ({} bytes)", bytes.len()));
     }
 
-    let template_pid = ProcessId::new(1).expect("1 is non-zero");
+    let template_pid = TEMPLATE_PID;
     let mut manifest =
         ManifestBuf::new(template_pid, Epoch::INITIAL, ProgramAbi::systemv_amd64(1), 0);
 
@@ -248,10 +235,12 @@ fn assemble_bundle(entries: &[PreparedEntry], require_bootable_v2: bool) -> Resu
     let mut out = vec![0u8; total_size];
 
     // Write header with placeholder digest first so header prefix [0..24] is populated.
+    let entry_count =
+        u32::try_from(entries.len()).map_err(|_| "entry count exceeds u32".to_owned())?;
     let mut header = BundleHeader {
         magic: BUNDLE_MAGIC,
         version: BUNDLE_VERSION,
-        entry_count: entries.len() as u32,
+        entry_count,
         total_size: total_size as u64,
         bundle_blake3: [0u8; 32],
     };
@@ -272,7 +261,8 @@ fn assemble_bundle(entries: &[PreparedEntry], require_bootable_v2: bool) -> Resu
         write_entry(&mut out[desc_off..desc_off + BUNDLE_ENTRY_SIZE], &desc)
             .map_err(|e| format!("write_entry failed for '{}': {e:?}", entry.name))?;
 
-        let data_start = offset as usize;
+        let data_start =
+            usize::try_from(offset).map_err(|_| "entry offset exceeds usize".to_owned())?;
         let data_end = data_start + entry.data.len();
         out[data_start..data_end].copy_from_slice(&entry.data);
     }
@@ -300,7 +290,9 @@ fn assemble_bundle(entries: &[PreparedEntry], require_bootable_v2: bool) -> Resu
     Ok(out)
 }
 
-fn run(cli: CliArgs) -> Result<(), String> {
+type LoadedInputs = (Vec<PreparedEntry>, Vec<(String, ManifestBuf)>);
+
+fn load_cli_inputs(cli: &CliArgs) -> Result<LoadedInputs, String> {
     let mut prepared: Vec<PreparedEntry> = Vec::new();
     let mut parsed_manifests: Vec<(String, ManifestBuf)> = Vec::new();
 
@@ -367,6 +359,12 @@ fn run(cli: CliArgs) -> Result<(), String> {
         });
     }
 
+    Ok((prepared, parsed_manifests))
+}
+
+fn run(cli: &CliArgs) -> Result<(), String> {
+    let (mut prepared, parsed_manifests) = load_cli_inputs(cli)?;
+
     let has_topology = if let Some(topo_path) = &cli.topology_path {
         let toml_src = fs::read_to_string(topo_path).map_err(|e| {
             format!(
@@ -415,7 +413,7 @@ fn run(cli: CliArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    match parse_args(env::args()).and_then(run) {
+    match parse_args(env::args()).and_then(|cli| run(&cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("mkinitrd: {msg}");
@@ -482,8 +480,10 @@ mod tests {
 
         let n = 4096 + 32;
         let desc = HalosAbiDescV2::from_program_abi(abi);
-        img[n..n + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
-        img[n + 4..n + 8].copy_from_slice(&(HALOS_ABI_DESC_V2_SIZE as u32).to_le_bytes());
+        let note_name_len = u32::try_from(HALOS_NOTE_NAME.len()).unwrap();
+        let abi_desc_len = u32::try_from(HALOS_ABI_DESC_V2_SIZE).unwrap();
+        img[n..n + 4].copy_from_slice(&note_name_len.to_le_bytes());
+        img[n + 4..n + 8].copy_from_slice(&abi_desc_len.to_le_bytes());
         img[n + 8..n + 12].copy_from_slice(&HALOS_NOTE_TYPE_ABI_V2.to_le_bytes());
         img[n + 12..n + 18].copy_from_slice(HALOS_NOTE_NAME);
         img[n + 20] = desc.substrate;
@@ -494,8 +494,9 @@ mod tests {
         img[n + 32..n + 64].copy_from_slice(&desc.schema_hash);
 
         let c = n + 64;
-        img[c..c + 4].copy_from_slice(&(HALOS_NOTE_NAME.len() as u32).to_le_bytes());
-        img[c + 4..c + 8].copy_from_slice(&(cspace_desc_len as u32).to_le_bytes());
+        let cspace_len_u32 = u32::try_from(cspace_desc_len).unwrap();
+        img[c..c + 4].copy_from_slice(&note_name_len.to_le_bytes());
+        img[c + 4..c + 8].copy_from_slice(&cspace_len_u32.to_le_bytes());
         img[c + 8..c + 12].copy_from_slice(&HALOS_NOTE_TYPE_CSPACE_SCHEMA.to_le_bytes());
         img[c + 12..c + 18].copy_from_slice(HALOS_NOTE_NAME);
         for (i, spec) in specs.iter().enumerate() {
@@ -548,41 +549,47 @@ mod tests {
         bytes
     }
 
-    /// Build the complete canonical QA-021 §3a (+ `qual-runner`) synthetic ELF &
-    /// HRNEUNIT v2 fixture set used to compile the real `deploy/topologies/{production,qual}.toml`.
-    fn build_canonical_os_fixtures(include_qual: bool) -> (Vec<PreparedEntry>, Vec<(String, ManifestBuf)>) {
-        let mut prepared = Vec::new();
-        let mut parsed = Vec::new();
+    fn push_fixture_elf(
+        prepared: &mut Vec<PreparedEntry>,
+        parsed: &mut Vec<(String, ManifestBuf)>,
+        name: &str,
+        abi: ProgramAbi,
+        specs: &[CSpaceSlotSpec],
+    ) {
+        let raw = make_elf_with_cspace(ELFOSABI_SYSV, abi, specs);
+        let (validated, manifest) = process_and_validate_elf(name, raw, false)
+            .unwrap_or_else(|e| panic!("fixture ELF '{name}' failed Berth: {e}"));
+        prepared.push(PreparedEntry {
+            name: name.to_owned(),
+            kind: BundleKind::ElfImage,
+            blake3: halos_hash::hash(&validated),
+            data: validated,
+        });
+        parsed.push((name.to_owned(), manifest));
+    }
 
-        let mut add_elf = |name: &str, abi: ProgramAbi, specs: &[CSpaceSlotSpec]| {
-            let raw = make_elf_with_cspace(ELFOSABI_SYSV, abi, specs);
-            let (validated, manifest) = process_and_validate_elf(name, raw, false)
-                .unwrap_or_else(|e| panic!("fixture ELF '{name}' failed Berth: {e}"));
-            prepared.push(PreparedEntry {
-                name: name.to_owned(),
-                kind: BundleKind::ElfImage,
-                blake3: halos_hash::hash(&validated),
-                data: validated,
-            });
-            parsed.push((name.to_owned(), manifest));
-        };
-
-        // 1. sentinel-core.elf
-        let core_specs = [
-            CSpaceSlotSpec::SELF_HEAP,
-            CSpaceSlotSpec::new(1, ExpectedCapKind::SupervisorCore, CapClass::SENTINEL_CORE.0, 0),
-            CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
-        ];
-        add_elf(
+    fn add_core_and_driver_fixtures(
+        prepared: &mut Vec<PreparedEntry>,
+        parsed: &mut Vec<(String, ManifestBuf)>,
+    ) {
+        let sf = stackful_abi(RuntimeSubstrate::HalosNative);
+        let io_rights = IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0;
+        push_fixture_elf(
+            prepared,
+            parsed,
             "sentinel-core.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
-            &core_specs,
+            sf,
+            &[
+                CSpaceSlotSpec::SELF_HEAP,
+                CSpaceSlotSpec::new(1, ExpectedCapKind::SupervisorCore, CapClass::SENTINEL_CORE.0, 0),
+                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSendRecv, 0, 0),
+            ],
         );
-
-        // 2. berth.elf (QA-021 §3a: slot 3 = ImageRead | OPTIONAL | LEASE_TARGET)
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "berth.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
+            sf,
             &[
                 CSpaceSlotSpec::SELF_HEAP,
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
@@ -595,11 +602,11 @@ mod tests {
                 ),
             ],
         );
-
-        // 3. sentinel-logic.elf
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "sentinel-logic.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
+            sf,
             &[
                 CSpaceSlotSpec::SELF_HEAP,
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
@@ -608,82 +615,57 @@ mod tests {
                 CSpaceSlotSpec::new(4, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
-
-        // 4. virtio-blk.elf (M5 dual-transport + CAP_IRQ + optional direct qual client slots)
-        add_elf(
-            "virtio-blk.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
-            &[
-                CSpaceSlotSpec::SELF_HEAP,
-                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
-                CSpaceSlotSpec::new(
-                    3,
-                    ExpectedCapKind::DeviceIo,
-                    IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
-                    SLOT_FLAG_OPTIONAL,
-                ),
-                CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
-                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
-                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
-            ],
-        );
-
-        // 4b. virtio-console.elf (M6 dual-client: primary trace-svc + optional qual-runner)
-        add_elf(
-            "virtio-console.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
-            &[
-                CSpaceSlotSpec::SELF_HEAP,
-                CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
-                CSpaceSlotSpec::new(
-                    3,
-                    ExpectedCapKind::DeviceIo,
-                    IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
-                    SLOT_FLAG_OPTIONAL,
-                ),
-                CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
-                CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
-                CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
-                CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
-            ],
-        );
-
-        // 4c–4d. virtio-rng.elf, virtio-net.elf (M5 dual-transport + CAP_IRQ)
-        for v_elf in ["virtio-rng.elf", "virtio-net.elf"] {
-            add_elf(
+        for v_elf in ["virtio-blk.elf", "virtio-console.elf"] {
+            push_fixture_elf(
+                prepared,
+                parsed,
                 v_elf,
-                stackful_abi(RuntimeSubstrate::HalosNative),
+                sf,
                 &[
                     CSpaceSlotSpec::SELF_HEAP,
                     CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
                     CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(
-                        3,
-                        ExpectedCapKind::DeviceIo,
-                        IoClass::MMIO.0 | IoClass::DMA.0 | IoClass::IRQ.0,
-                        SLOT_FLAG_OPTIONAL,
-                    ),
+                    CSpaceSlotSpec::new(3, ExpectedCapKind::DeviceIo, io_rights, SLOT_FLAG_OPTIONAL),
+                    CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
+                    CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
+                    CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
+                ],
+            );
+        }
+        for v_elf in ["virtio-rng.elf", "virtio-net.elf"] {
+            push_fixture_elf(
+                prepared,
+                parsed,
+                v_elf,
+                sf,
+                &[
+                    CSpaceSlotSpec::SELF_HEAP,
+                    CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+                    CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
+                    CSpaceSlotSpec::new(3, ExpectedCapKind::DeviceIo, io_rights, SLOT_FLAG_OPTIONAL),
                     CSpaceSlotSpec::new(4, ExpectedCapKind::IoQueue, 0, SLOT_FLAG_OPTIONAL),
                     CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, 0),
                 ],
             );
         }
+    }
 
-        // 5. trace-svc.elf (QA-033 §2a autonomous binary HTRACE02 daemon)
-        add_elf(
+    fn add_service_and_app_fixtures(
+        prepared: &mut Vec<PreparedEntry>,
+        parsed: &mut Vec<(String, ManifestBuf)>,
+        include_qual: bool,
+    ) {
+        let sf = stackful_abi(RuntimeSubstrate::HalosNative);
+        let trace_rights = TraceClass::READ_RING.0 | TraceClass::CONFIGURE.0;
+        push_fixture_elf(
+            prepared,
+            parsed,
             "trace-svc.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
+            sf,
             &[
                 CSpaceSlotSpec::SELF_HEAP,
-                CSpaceSlotSpec::new(
-                    1,
-                    ExpectedCapKind::TraceSession,
-                    TraceClass::READ_RING.0 | TraceClass::CONFIGURE.0,
-                    SLOT_FLAG_OPTIONAL,
-                ),
+                CSpaceSlotSpec::new(1, ExpectedCapKind::TraceSession, trace_rights, SLOT_FLAG_OPTIONAL),
                 CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointRecv, 0, 0),
                 CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSend, 0, 0),
                 CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointRecv, 0, 0),
@@ -694,11 +676,11 @@ mod tests {
                 CSpaceSlotSpec::new(9, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
-
-        // 6. vfs-svc.elf (QA-033 §1a production 4 KiB CoW Merkle VFS daemon)
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "vfs-svc.elf",
-            stackful_abi(RuntimeSubstrate::HalosNative),
+            sf,
             &[
                 CSpaceSlotSpec::SELF_HEAP,
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
@@ -711,28 +693,23 @@ mod tests {
                 CSpaceSlotSpec::new(8, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
-
-        // 7. echo-stackless.elf (QA-033 §1a, §2a: READ_RING | CONFIGURE + optional alt VFS client)
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "echo-stackless.elf",
             stackless_abi(RuntimeSubstrate::HalosNative),
             &[
                 CSpaceSlotSpec::SELF_HEAP,
                 CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
                 CSpaceSlotSpec::new(2, ExpectedCapKind::EndpointSend, 0, 0),
-                CSpaceSlotSpec::new(
-                    3,
-                    ExpectedCapKind::TraceSession,
-                    TraceClass::READ_RING.0 | TraceClass::CONFIGURE.0,
-                    SLOT_FLAG_OPTIONAL,
-                ),
+                CSpaceSlotSpec::new(3, ExpectedCapKind::TraceSession, trace_rights, SLOT_FLAG_OPTIONAL),
                 CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL),
                 CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL),
             ],
         );
-
-        // 8. rune-stackless.elf (mandatory CapSlot(3) = ImageRead)
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "rune-stackless.elf",
             stackless_abi(RuntimeSubstrate::HalosRune),
             &[
@@ -742,9 +719,9 @@ mod tests {
                 CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, 0),
             ],
         );
-
-        // 9. rune-stackful.elf (CapSlot(2) = ImageRead, CapSlot(3) = EndpointSend)
-        add_elf(
+        push_fixture_elf(
+            prepared,
+            parsed,
             "rune-stackful.elf",
             stackful_abi(RuntimeSubstrate::HalosRune),
             &[
@@ -754,70 +731,52 @@ mod tests {
                 CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSend, 0, 0),
             ],
         );
-
         if include_qual {
-            add_elf(
-                "qual-runner.elf",
-                stackful_abi(RuntimeSubstrate::HalosNative),
-                &[
-                    CSpaceSlotSpec::SELF_HEAP,
-                    CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(2, ExpectedCapKind::SystemShutdown, 0, 0),
-                    CSpaceSlotSpec::new(3, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(4, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(5, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(6, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(7, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(8, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(9, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(10, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(
-                        11,
-                        ExpectedCapKind::VfsMount,
-                        halos_abi::MountRights::SnapshotAdmin as u8,
-                        0,
-                    ),
-                    CSpaceSlotSpec::new(
-                        12,
-                        ExpectedCapKind::VfsMount,
-                        halos_abi::MountRights::ReadOnly as u8,
-                        SLOT_FLAG_OPTIONAL,
-                    ),
-                    CSpaceSlotSpec::new(13, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(14, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(15, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(16, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(17, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(18, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(19, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(20, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(21, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(22, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(23, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(24, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(25, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(26, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(27, ExpectedCapKind::EndpointRecv, 0, 0),
-                    CSpaceSlotSpec::new(28, ExpectedCapKind::EndpointSend, 0, 0),
-                    CSpaceSlotSpec::new(29, ExpectedCapKind::EndpointRecv, 0, 0),
-                ],
-            );
+            add_qual_runner_fixture(prepared, parsed, sf);
         }
+    }
 
-        let core_manifest_wire = encode_manifest_wire(&parsed[0].1).unwrap();
-        prepared.push(PreparedEntry {
-            name: "sentinel-core.manifest".to_owned(),
-            kind: BundleKind::BootManifest,
-            blake3: halos_hash::hash(&core_manifest_wire),
-            data: core_manifest_wire,
-        });
-        let berth_manifest_wire = encode_manifest_wire(&parsed[1].1).unwrap();
-        prepared.push(PreparedEntry {
-            name: "berth.manifest".to_owned(),
-            kind: BundleKind::BootManifest,
-            blake3: halos_hash::hash(&berth_manifest_wire),
-            data: berth_manifest_wire,
-        });
+    fn add_qual_runner_fixture(
+        prepared: &mut Vec<PreparedEntry>,
+        parsed: &mut Vec<(String, ManifestBuf)>,
+        sf: ProgramAbi,
+    ) {
+        let mut specs = vec![
+            CSpaceSlotSpec::SELF_HEAP,
+            CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
+            CSpaceSlotSpec::new(2, ExpectedCapKind::SystemShutdown, 0, 0),
+        ];
+        for s in [3u8, 5, 7, 9] {
+            specs.push(CSpaceSlotSpec::new(s, ExpectedCapKind::EndpointSend, 0, 0));
+            specs.push(CSpaceSlotSpec::new(s + 1, ExpectedCapKind::EndpointRecv, 0, 0));
+        }
+        specs.push(CSpaceSlotSpec::new(11, ExpectedCapKind::VfsMount, halos_abi::MountRights::SnapshotAdmin as u8, 0));
+        specs.push(CSpaceSlotSpec::new(12, ExpectedCapKind::VfsMount, halos_abi::MountRights::ReadOnly as u8, SLOT_FLAG_OPTIONAL));
+        specs.push(CSpaceSlotSpec::new(13, ExpectedCapKind::EndpointSend, 0, 0));
+        for s in [14u8, 16, 18, 20, 22, 24, 26, 28] {
+            specs.push(CSpaceSlotSpec::new(s, ExpectedCapKind::EndpointSend, 0, 0));
+            specs.push(CSpaceSlotSpec::new(s + 1, ExpectedCapKind::EndpointRecv, 0, 0));
+        }
+        push_fixture_elf(prepared, parsed, "qual-runner.elf", sf, &specs);
+    }
+
+    /// Build the complete canonical QA-021 §3a (+ `qual-runner`) synthetic ELF &
+    /// HRNEUNIT v2 fixture set used to compile the real `deploy/topologies/{production,qual}.toml`.
+    fn build_canonical_os_fixtures(include_qual: bool) -> (Vec<PreparedEntry>, Vec<(String, ManifestBuf)>) {
+        let mut prepared = Vec::new();
+        let mut parsed = Vec::new();
+        add_core_and_driver_fixtures(&mut prepared, &mut parsed);
+        add_service_and_app_fixtures(&mut prepared, &mut parsed, include_qual);
+
+        for (idx, name) in [(0usize, "sentinel-core.manifest"), (1usize, "berth.manifest")] {
+            let wire = encode_manifest_wire(&parsed[idx].1).unwrap();
+            prepared.push(PreparedEntry {
+                name: name.to_owned(),
+                kind: BundleKind::BootManifest,
+                blake3: halos_hash::hash(&wire),
+                data: wire,
+            });
+        }
 
         let mut add_unit = |name: &str, kind: UnitKind| {
             let bytes = make_unit(kind);
@@ -926,7 +885,7 @@ mod tests {
         img[54..56].copy_from_slice(&56u16.to_le_bytes());
         img[56..58].copy_from_slice(&1u16.to_le_bytes());
 
-        let p0 = phdr_off as usize;
+        let p0 = usize::try_from(phdr_off).unwrap();
         img[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes());
         img[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes());
         img[p0 + 8..p0 + 16].copy_from_slice(&code_off.to_le_bytes());
@@ -955,7 +914,25 @@ mod tests {
         assert_eq!(manifest.service_count, 11);
         assert_eq!(manifest.group_count, 1);
         assert_eq!(manifest.device_binding_count, 4);
-        assert_eq!(manifest.edge_count, 1);
+        assert_eq!(manifest.edge_count, 2);
+        let trace_idx = manifest
+            .services()
+            .iter()
+            .position(|s| s.name_str() == Some("trace-svc"))
+            .expect("trace-svc in production manifest");
+        let vcon_idx = manifest
+            .services()
+            .iter()
+            .position(|s| s.name_str() == Some("virtio-console"))
+            .expect("virtio-console in production manifest");
+        assert!(
+            manifest.edges().iter().any(|e| {
+                e.from_service_idx as usize == trace_idx
+                    && e.to_service_idx as usize == vcon_idx
+                    && e.kind == halos_abi::EdgeKind::DependsOn
+            }),
+            "production.toml must declare trace-svc -> virtio-console DependsOn edge"
+        );
 
         entries.push(PreparedEntry {
             name: SYSTEM_TOPOLOGY_ENTRY_NAME.to_owned(),
@@ -1011,7 +988,25 @@ mod tests {
                     .is_some()
             );
         }
-        assert_eq!(manifest.edge_count, 2);
+        assert_eq!(manifest.edge_count, 3);
+        let trace_idx = manifest
+            .services()
+            .iter()
+            .position(|s| s.name_str() == Some("trace-svc"))
+            .expect("trace-svc in qual manifest");
+        let vcon_idx = manifest
+            .services()
+            .iter()
+            .position(|s| s.name_str() == Some("virtio-console"))
+            .expect("virtio-console in qual manifest");
+        assert!(
+            manifest.edges().iter().any(|e| {
+                e.from_service_idx as usize == trace_idx
+                    && e.to_service_idx as usize == vcon_idx
+                    && e.kind == halos_abi::EdgeKind::DependsOn
+            }),
+            "qual.toml must declare trace-svc -> virtio-console DependsOn edge"
+        );
 
         entries.push(PreparedEntry {
             name: SYSTEM_TOPOLOGY_ENTRY_NAME.to_owned(),
@@ -1023,6 +1018,92 @@ mod tests {
         let view = BundleView::parse(&bundle).expect("parse qual v2 bundle");
         view.validate_bootable_v2()
             .expect("validate_bootable_v2 must succeed on qual bundle");
+    }
+
+    fn assert_adversarial_budget_and_key_rejections(
+        base_toml: &str,
+        entries: &[PreparedEntry],
+        parsed: &[(String, ManifestBuf)],
+    ) {
+        // 8. Budget cross-checks against `.note.halos` ABI & segments:
+        // (a) Stackless service with non-zero stack_bytes rejected.
+        let bad_stackless_stack = base_toml.replacen(
+            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072\nstack_bytes = 0",
+            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072\nstack_bytes = 4096",
+            1,
+        );
+        let err = compile_topology_toml(&bad_stackless_stack, entries, parsed).unwrap_err();
+        assert!(err.contains("stack_bytes = 0"), "got: {err}");
+
+        // (b) Stackless service whose arena_bytes < align_up(sizeof(StartRecord), 16) + align_up(frame_bytes, 16) rejected.
+        let mut big_frame_parsed = parsed.to_vec();
+        for (name, mf) in &mut big_frame_parsed {
+            if name == "echo-stackless.elf" {
+                mf.abi.flavour = ExecFlavour::Stackless {
+                    frame_bytes: 4096,
+                    initial_state: 0,
+                    schema_hash: [0x5A; 32],
+                };
+            }
+        }
+        let small_arena = base_toml.replacen(
+            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072",
+            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 4096",
+            1,
+        );
+        let err = compile_topology_toml(&small_arena, entries, &big_frame_parsed).unwrap_err();
+        assert!(err.contains("stackless minimum"), "got: {err}");
+
+        // (c) Stackful service with stack_bytes < stack_pages * 4096 rejected.
+        let small_stack = base_toml.replacen(
+            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536",
+            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 4096",
+            1,
+        );
+        let err = compile_topology_toml(&small_stack, entries, parsed).unwrap_err();
+        assert!(err.contains("stackful ELF"), "got: {err}");
+
+        // (d) Service with max_regions < segment_count + synthesized rejected.
+        let small_regions = base_toml.replacen(
+            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536\nmax_regions = 12",
+            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536\nmax_regions = 1",
+            1,
+        );
+        let err = compile_topology_toml(&small_regions, entries, parsed).unwrap_err();
+        assert!(err.contains("max_regions"), "got: {err}");
+
+        // 9. [NIT-1] Reject mutually exclusive keys on DeviceBinding and TraceSession.
+        let iommu_with_queue = base_toml.replacen(
+            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]",
+            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]\nqueue_index = 0",
+            1,
+        );
+        let err = compile_topology_toml(&iommu_with_queue, entries, parsed).unwrap_err();
+        assert!(err.contains("unknown key 'queue_index'"), "got: {err}");
+
+        let pv_with_iommu = base_toml.replacen(
+            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]",
+            "isolation = \"ParavirtIoQueue\"\nmax_descriptors = 128\niommu_domain = 10",
+            1,
+        );
+        let err = compile_topology_toml(&pv_with_iommu, entries, parsed).unwrap_err();
+        assert!(err.contains("unknown key 'iommu_domain'"), "got: {err}");
+
+        let trace_sys_with_domain = base_toml.replacen(
+            "scope = \"System\", rights = [\"READ_RING\", \"CONFIGURE\"]",
+            "scope = \"System\", domain = 12, rights = [\"READ_RING\", \"CONFIGURE\"]",
+            1,
+        );
+        let err = compile_topology_toml(&trace_sys_with_domain, entries, parsed).unwrap_err();
+        assert!(err.contains("unknown key 'domain'"), "got: {err}");
+
+        let trace_dom_with_pid = base_toml.replacen(
+            "scope = \"System\", rights = [\"READ_RING\", \"CONFIGURE\"]",
+            "scope = \"Domain\", domain = 12, pid = 1, rights = [\"READ_RING\", \"CONFIGURE\"]",
+            1,
+        );
+        let err = compile_topology_toml(&trace_dom_with_pid, entries, parsed).unwrap_err();
+        assert!(err.contains("unknown key 'pid'"), "got: {err}");
     }
 
     #[test]
@@ -1093,84 +1174,6 @@ mod tests {
         let err = compile_topology_toml(&cyclic, &entries, &parsed).unwrap_err();
         assert!(err.contains("DependencyCycle"), "got: {err}");
 
-        // 8. Budget cross-checks against `.note.halos` ABI & segments:
-        // (a) Stackless service with non-zero stack_bytes rejected.
-        let bad_stackless_stack = base_toml.replacen(
-            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072\nstack_bytes = 0",
-            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072\nstack_bytes = 4096",
-            1,
-        );
-        let err = compile_topology_toml(&bad_stackless_stack, &entries, &parsed).unwrap_err();
-        assert!(err.contains("stack_bytes = 0"), "got: {err}");
-
-        // (b) Stackless service whose arena_bytes < align_up(sizeof(StartRecord), 16) + align_up(frame_bytes, 16) rejected.
-        let mut big_frame_parsed = parsed.clone();
-        for (name, mf) in &mut big_frame_parsed {
-            if name == "echo-stackless.elf" {
-                mf.abi.flavour = ExecFlavour::Stackless {
-                    frame_bytes: 4096,
-                    initial_state: 0,
-                    schema_hash: [0x5A; 32],
-                };
-            }
-        }
-        let small_arena = base_toml.replacen(
-            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 131072",
-            "name = \"echo-stackless\"\nelf = \"echo-stackless.elf\"\ndomain = 3\ngroup = 1\nentry_endpoint = 30\nboot_wave = 2\npriority = 32\narena_bytes = 4096",
-            1,
-        );
-        let err = compile_topology_toml(&small_arena, &entries, &big_frame_parsed).unwrap_err();
-        assert!(err.contains("stackless minimum"), "got: {err}");
-
-        // (c) Stackful service with stack_bytes < stack_pages * 4096 rejected.
-        let small_stack = base_toml.replacen(
-            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536",
-            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 4096",
-            1,
-        );
-        let err = compile_topology_toml(&small_stack, &entries, &parsed).unwrap_err();
-        assert!(err.contains("stackful ELF"), "got: {err}");
-
-        // (d) Service with max_regions < segment_count + synthesized rejected.
-        let small_regions = base_toml.replacen(
-            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536\nmax_regions = 12",
-            "name = \"berth\"\nelf = \"berth.elf\"\ndomain = 2\nentry_endpoint = 20\nboot_wave = 0\npriority = 16\narena_bytes = 262144\nstack_bytes = 65536\nmax_regions = 1",
-            1,
-        );
-        let err = compile_topology_toml(&small_regions, &entries, &parsed).unwrap_err();
-        assert!(err.contains("max_regions"), "got: {err}");
-
-        // 9. [NIT-1] Reject mutually exclusive keys on DeviceBinding and TraceSession.
-        let iommu_with_queue = base_toml.replacen(
-            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]",
-            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]\nqueue_index = 0",
-            1,
-        );
-        let err = compile_topology_toml(&iommu_with_queue, &entries, &parsed).unwrap_err();
-        assert!(err.contains("unknown key 'queue_index'"), "got: {err}");
-
-        let pv_with_iommu = base_toml.replacen(
-            "isolation = \"HardwareIommu\"\niommu_domain = 10\nio_rights = [\"MMIO\", \"DMA\", \"IRQ\"]",
-            "isolation = \"ParavirtIoQueue\"\nmax_descriptors = 128\niommu_domain = 10",
-            1,
-        );
-        let err = compile_topology_toml(&pv_with_iommu, &entries, &parsed).unwrap_err();
-        assert!(err.contains("unknown key 'iommu_domain'"), "got: {err}");
-
-        let trace_sys_with_domain = base_toml.replacen(
-            "scope = \"System\", rights = [\"READ_RING\", \"CONFIGURE\"]",
-            "scope = \"System\", domain = 12, rights = [\"READ_RING\", \"CONFIGURE\"]",
-            1,
-        );
-        let err = compile_topology_toml(&trace_sys_with_domain, &entries, &parsed).unwrap_err();
-        assert!(err.contains("unknown key 'domain'"), "got: {err}");
-
-        let trace_dom_with_pid = base_toml.replacen(
-            "scope = \"System\", rights = [\"READ_RING\", \"CONFIGURE\"]",
-            "scope = \"Domain\", domain = 12, pid = 1, rights = [\"READ_RING\", \"CONFIGURE\"]",
-            1,
-        );
-        let err = compile_topology_toml(&trace_dom_with_pid, &entries, &parsed).unwrap_err();
-        assert!(err.contains("unknown key 'pid'"), "got: {err}");
+        assert_adversarial_budget_and_key_rejections(base_toml, &entries, &parsed);
     }
 }

@@ -14,7 +14,7 @@
 //! - [`align_up`]: overflow-checked power-of-two alignment helper.
 
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_op_in_unsafe_fn)]
 
 pub mod align;
 pub mod frame;

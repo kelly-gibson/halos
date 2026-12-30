@@ -47,14 +47,12 @@ pub fn copy_from_validated(
             return Ok(());
         }
         let phys = frame_phys_checked(frame, off, out.len())?;
+        let src_va = usize::try_from(paging::phys_to_virt(phys))
+            .map_err(|_| MemError::AddressOverflow)?;
         // SAFETY: `phys..phys+out.len()` is a validated `RegionBacking::Ram` frame
         // within `direct_map_limit()`, mapped RW+NX in `PHYS_MAP_BASE`, disjoint from kernel `out`.
         unsafe {
-            ptr::copy_nonoverlapping(
-                paging::phys_to_virt(phys) as usize as *const u8,
-                out.as_mut_ptr(),
-                out.len(),
-            );
+            ptr::copy_nonoverlapping(src_va as *const u8, out.as_mut_ptr(), out.len());
         }
         Ok(())
     })
@@ -71,14 +69,12 @@ pub fn copy_to_validated(
             return Ok(());
         }
         let phys = frame_phys_checked(frame, off, data.len())?;
+        let dst_va = usize::try_from(paging::phys_to_virt(phys))
+            .map_err(|_| MemError::AddressOverflow)?;
         // SAFETY: `phys..phys+data.len()` is a validated writable `RegionBacking::Ram`
         // frame within `direct_map_limit()`, mapped RW+NX in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                paging::phys_to_virt(phys) as usize as *mut u8,
-                data.len(),
-            );
+            ptr::copy_nonoverlapping(data.as_ptr(), dst_va as *mut u8, data.len());
         }
         Ok(())
     })
@@ -116,14 +112,13 @@ pub fn copy_to_validated_at(
         let avail = chunk_len - skip;
         let step = avail.min(src.len() - written);
         let phys = frame_phys_checked(chunk.frame, (chunk.offset as usize) + skip, step)?;
+        let dst_va = usize::try_from(paging::phys_to_virt(phys))
+            .map_err(|_| MemError::AddressOverflow)?;
+        let src_slice = &src[written..written + step];
         // SAFETY: `phys..phys+step` lies within a validated writable `RegionBacking::Ram`
-        // frame covered by `PHYS_MAP_BASE`.
+        // frame covered by `PHYS_MAP_BASE`, disjoint from kernel `src_slice`.
         unsafe {
-            ptr::copy_nonoverlapping(
-                src.as_ptr().add(written),
-                paging::phys_to_virt(phys) as usize as *mut u8,
-                step,
-            );
+            ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_va as *mut u8, step);
         }
         skip = 0;
         written += step;
@@ -138,14 +133,12 @@ pub fn copy_to_parked(dst: &ParkedUserSliceMut, src: &[u8]) -> Result<usize, Mem
             return Ok(());
         }
         let phys = frame_phys_checked(frame, off, data.len())?;
+        let dst_va = usize::try_from(paging::phys_to_virt(phys))
+            .map_err(|_| MemError::AddressOverflow)?;
         // SAFETY: `phys..phys+data.len()` lies inside a pinned parked process's
         // validated writable `RegionBacking::Ram` frame mapped in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::copy_nonoverlapping(
-                data.as_ptr(),
-                paging::phys_to_virt(phys) as usize as *mut u8,
-                data.len(),
-            );
+            ptr::copy_nonoverlapping(data.as_ptr(), dst_va as *mut u8, data.len());
         }
         Ok(())
     })

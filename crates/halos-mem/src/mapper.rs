@@ -34,7 +34,7 @@ pub enum CacheMode {
     /// Standard write-back cacheable RAM (`RegionBacking::{Ram, DmaPinned, IoQueuePool, TopologyState}`).
     #[default]
     WriteBack,
-    /// Strongly uncacheable (`PCD | PWT`) for PCIe MMIO BARs (`RegionBacking::MmioBar`).
+    /// Strongly uncacheable (`PCD | PWT`) for `PCIe` MMIO BARs (`RegionBacking::MmioBar`).
     StrongUncacheable,
 }
 
@@ -754,14 +754,18 @@ impl<const MAX_FRAMES: usize, const MAX_MAPPINGS: usize> PageMapper
         if len == 0 {
             return Ok(());
         }
-        if src_idx == dst_idx {
-            self.frames[src_idx].copy_within(src_offset..src_end, dst_offset);
-        } else if src_idx < dst_idx {
-            let (left, right) = self.frames.split_at_mut(dst_idx);
-            right[0][dst_offset..dst_end].copy_from_slice(&left[src_idx][src_offset..src_end]);
-        } else {
-            let (left, right) = self.frames.split_at_mut(src_idx);
-            left[dst_idx][dst_offset..dst_end].copy_from_slice(&right[0][src_offset..src_end]);
+        match src_idx.cmp(&dst_idx) {
+            core::cmp::Ordering::Equal => {
+                self.frames[src_idx].copy_within(src_offset..src_end, dst_offset);
+            }
+            core::cmp::Ordering::Less => {
+                let (left, right) = self.frames.split_at_mut(dst_idx);
+                right[0][dst_offset..dst_end].copy_from_slice(&left[src_idx][src_offset..src_end]);
+            }
+            core::cmp::Ordering::Greater => {
+                let (left, right) = self.frames.split_at_mut(src_idx);
+                left[dst_idx][dst_offset..dst_end].copy_from_slice(&right[0][src_offset..src_end]);
+            }
         }
         Ok(())
     }
@@ -824,12 +828,14 @@ pub fn write_staging_virt_bytes<M: PageMapper>(
     let mut src_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(data.len() - src_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (_frame, prot) = mapper
             .lookup_staging(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         if !prot.permits_write() {
             return Err(MemError::WriteToNonWritablePage(virt));
         }
@@ -842,12 +848,14 @@ pub fn write_staging_virt_bytes<M: PageMapper>(
     let mut src_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(data.len() - src_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (frame, _prot) = mapper
             .lookup_staging(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         mapper.write_frame(frame, page_off, &data[src_off..src_off + span_len])?;
         cursor += span_len as u64;
         src_off += span_len;
@@ -876,12 +884,14 @@ pub fn write_virt_bytes<M: PageMapper>(
     let mut src_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(data.len() - src_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (_frame, prot) = mapper
             .lookup_published(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         if !prot.permits_write() {
             return Err(MemError::WriteToNonWritablePage(virt));
         }
@@ -893,12 +903,14 @@ pub fn write_virt_bytes<M: PageMapper>(
     let mut src_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(data.len() - src_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (frame, _prot) = mapper
             .lookup_published(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         mapper.write_frame(frame, page_off, &data[src_off..src_off + span_len])?;
         cursor += span_len as u64;
         src_off += span_len;
@@ -927,12 +939,14 @@ pub fn read_virt_bytes<M: PageMapper>(
     let mut dst_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(out.len() - dst_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let _ = mapper
             .lookup_published(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         cursor += span_len as u64;
         dst_off += span_len;
     }
@@ -941,12 +955,14 @@ pub fn read_virt_bytes<M: PageMapper>(
     let mut dst_off = 0usize;
     while cursor < end {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(out.len() - dst_off);
         let virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (frame, _prot) = mapper
             .lookup_published(root, virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
         mapper.read_frame(frame, page_off, &mut out[dst_off..dst_off + span_len])?;
         cursor += span_len as u64;
         dst_off += span_len;

@@ -15,15 +15,18 @@
 //! on the RFC 8032 / test-seed blocklist (zero default or fallback key exists in
 //! this module), and unsigned bundles or missing initrds fail closed.
 
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU8, Ordering};
+
 use halos_abi::{
     BUNDLE_HEADER_SIZE, BUNDLE_NAME_SIZE, BundleError, BundleKind, BundleView, MAX_BUNDLE_ENTRIES,
     ModuleId, NonZeroEpoch, SYSTEM_TOPOLOGY_ENTRY_NAME, SystemBootManifest, parse_bundle_header,
 };
 use halos_cap::{BootImageHandle, BootImageTag, TableMinter};
-use halos_kmem::OnceInit;
 use halos_sign::{
-    ARCH_FLAG_QUALIFICATION_IMAGE, ARCH_FLAG_REQ_HARDWARE_IOMMU, SIG_TRAILER_MAGIC_V2,
-    SIG_TRAILER_SIZE, SignError, has_sig_trailer, verify_bundle_digests, verify_signed_bundle_v2,
+    ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE, ARCH_FLAG_QUALIFICATION_IMAGE, ARCH_FLAG_REQ_HARDWARE_IOMMU,
+    SIG_TRAILER_MAGIC_V2, SIG_TRAILER_SIZE, SignError, has_sig_trailer, verify_bundle_digests,
+    verify_signed_bundle_v2_into,
 };
 
 pub use halos_sign::ct_eq_32;
@@ -49,6 +52,11 @@ static TOPOLOGY_VERIFY_SCRATCH: IrqSpinLock<SystemBootManifest> = IrqSpinLock::n
         },
     ),
 );
+
+/// Static `.bss` scratch buffer for `BundleView<'static>` during boot-time
+/// `HALOS_BUNDLE` v2 parsing and signature verification (keeps ~3 KiB `BundleView`
+/// off `pvh_rust_entry` boot stacks).
+static BUNDLE_VIEW_SCRATCH: IrqSpinLock<BundleView<'static>> = IrqSpinLock::new(BundleView::EMPTY);
 
 /// Returns the compile-time pinned Ed25519 boot trust anchor (`HALOS_BOOT_PUBKEY_HEX`),
 /// guaranteed `Some` when compiled with `--features require-signed-boot` and `None`
@@ -76,6 +84,9 @@ pub enum BootModuleError {
     /// `HLOSSIG2.target_arch_flags` requires active hardware IOMMU (`DMAR`/`IVRS`/`virtio-iommu`),
     /// which is not active on this host (`BOOT-SUPPLY-CHAIN-SPEC §2.2` Step 5, `QA-024 §3`).
     HardwareIommuRequired,
+    /// Signed bundle declared `DeviceIsolationMode::ParavirtIoQueue` inside `"system.topology"`
+    /// without `ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE` set in `HLOSSIG2` (`QA-037 §3`).
+    ParavirtIoQueueNotAllowed,
     /// Production (`!ARCH_FLAG_QUALIFICATION_IMAGE`) bundle declared `allow_shutdown` or
     /// `BootGrantKind::SystemShutdown` inside `"system.topology"` (`QA-024 §3`).
     QualificationGrantInProductionBundle,
@@ -154,7 +165,7 @@ impl core::fmt::Debug for BootModuleRegistry {
             .field("signed", &self.signed)
             .field("rollback_svn", &self.rollback_svn)
             .field("target_arch_flags", &self.target_arch_flags)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -189,6 +200,13 @@ impl BootModuleRegistry {
     #[inline]
     pub const fn is_qualification_image(&self) -> bool {
         self.signed && (self.target_arch_flags & ARCH_FLAG_QUALIFICATION_IMAGE) != 0
+    }
+
+    /// Returns `true` iff this registry was cryptographically verified via 136-byte
+    /// `HLOSSIG2` AND carries `ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE` (`QA-037 §3`).
+    #[inline]
+    pub const fn allows_paravirt_ioqueue(&self) -> bool {
+        self.signed && (self.target_arch_flags & ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE) != 0
     }
 
     /// Parse and cryptographically verify a `'static` `HALOS_BUNDLE` v2 slice with
@@ -257,11 +275,16 @@ impl BootModuleRegistry {
         min_rollback_svn: u64,
         require_bootable: bool,
     ) -> Result<(), BootModuleError> {
-        let (view, signed, trailer_meta) = if has_sig_trailer(bytes) {
-            let (view, trailer) =
-                verify_signed_bundle_v2(bytes, expected_pubkey, min_rollback_svn)
-                    .map_err(BootModuleError::InvalidSignature)?;
-            (view, true, Some(trailer))
+        let mut view = BUNDLE_VIEW_SCRATCH.lock();
+        let (signed, trailer_meta) = if has_sig_trailer(bytes) {
+            let trailer = verify_signed_bundle_v2_into(
+                bytes,
+                expected_pubkey,
+                min_rollback_svn,
+                &mut view,
+            )
+            .map_err(BootModuleError::InvalidSignature)?;
+            (true, Some(trailer))
         } else {
             // Detect truncated `HLOSSIG2` or legacy signature trailer appended after a valid v2 header.
             if bytes.len() >= BUNDLE_HEADER_SIZE
@@ -300,9 +323,9 @@ impl BootModuleRegistry {
                 if expected_pubkey.is_some() {
                     return Err(BootModuleError::UnsignedBundleRejected);
                 }
-                let view = BundleView::parse(bytes)?;
+                view.parse_into(bytes)?;
                 verify_bundle_blake3(&view)?;
-                (view, false, None)
+                (false, None)
             }
         };
 
@@ -322,9 +345,11 @@ impl BootModuleRegistry {
         for (idx, entry) in view.entries().iter().enumerate() {
             let name_str = entry.name_str()?;
             let data = view.entry_data(entry);
-            let module_id = ModuleId::new((idx as u32) + 1)
-                .expect("1-based boot module id must be non-zero");
-            let handle = self.minter.mint(idx as u16, NonZeroEpoch::INITIAL);
+            let idx_u16 = u16::try_from(idx)
+                .map_err(|_| BootModuleError::Parse(BundleError::TooManyEntries(u32::MAX)))?;
+            let module_id = ModuleId::new(u32::from(idx_u16) + 1)
+                .ok_or(BootModuleError::Parse(BundleError::TooManyEntries(u32::MAX)))?;
+            let handle = self.minter.mint(idx_u16, NonZeroEpoch::INITIAL);
             self.records[idx] = Some(BootModuleRecord {
                 module_id,
                 handle,
@@ -369,6 +394,12 @@ impl BootModuleRegistry {
         {
             return Err(BootModuleError::QualificationGrantInProductionBundle);
         }
+        if self.signed
+            && !self.allows_paravirt_ioqueue()
+            && scratch.has_paravirt_ioqueue_binding()
+        {
+            return Err(BootModuleError::ParavirtIoQueueNotAllowed);
+        }
         Ok(())
     }
 
@@ -391,14 +422,10 @@ impl BootModuleRegistry {
         Self::parse_from_slice(bytes, None)
     }
 
-    /// Load and verify the first PVH boot module (if present) via `PHYS_MAP_BASE`.
-    ///
-    /// Enforces `parse_bootable_from_slice` (`HLOSSIG2` + `validate_bootable_v2` +
-    /// Step-5 profile checks) against [`pinned_boot_pubkey()`] and
-    /// [`TRUSTED_MIN_ROLLBACK_SVN`]. Under `--features require-signed-boot`
-    /// (non-test builds), a missing PVH boot module fails closed with
-    /// [`BootModuleError::UnsignedBundleRejected`].
-    pub fn load_from_boot_info(boot: &BootInfo) -> Result<Self, BootModuleError> {
+    /// Load and verify the first PVH boot module (if present) directly into `self`
+    /// in place (zero 3.5 KiB `BootModuleRegistry` stack copy during boot).
+    #[inline(never)]
+    pub fn load_from_boot_info_into(&mut self, boot: &BootInfo) -> Result<(), BootModuleError> {
         #[cfg(feature = "insecure-ci-test-signing-key")]
         let _ = core::hint::black_box(&__HALOS_INSECURE_CI_TEST_KEY_ACTIVE);
 
@@ -409,7 +436,8 @@ impl BootModuleRegistry {
             }
             #[cfg(not(all(feature = "require-signed-boot", not(test))))]
             {
-                return Ok(Self::empty());
+                *self = Self::empty();
+                return Ok(());
             }
         };
         if first.phys_start == 0 || first.len == 0 {
@@ -424,11 +452,31 @@ impl BootModuleRegistry {
         }
         let len_usize = usize::try_from(first.len)
             .map_err(|_| BootModuleError::OutOfDirectMap(first.phys_start))?;
-        let ptr = phys_to_virt(first.phys_start) as usize as *const u8;
+        let va = usize::try_from(phys_to_virt(first.phys_start))
+            .map_err(|_| BootModuleError::OutOfDirectMap(first.phys_start))?;
+        let ptr = va as *const u8;
         // SAFETY: `init_phys_memory` sealed all PVH boot module physical frames so
         // they remain immutable for the lifetime of the kernel.
         let slice = unsafe { core::slice::from_raw_parts(ptr, len_usize) };
-        Self::parse_bootable_from_slice(slice, pinned_boot_pubkey(), TRUSTED_MIN_ROLLBACK_SVN)
+        let boot_min_svn = boot.min_rollback_svn();
+        if boot_min_svn > 0 && !has_sig_trailer(slice) {
+            return Err(BootModuleError::UnsignedBundleRejected);
+        }
+        let effective_min_svn = TRUSTED_MIN_ROLLBACK_SVN.max(boot_min_svn);
+        self.parse_into(slice, pinned_boot_pubkey(), effective_min_svn, true)
+    }
+
+    /// Load and verify the first PVH boot module (if present) via `PHYS_MAP_BASE`.
+    ///
+    /// Enforces `parse_bootable_from_slice` (`HLOSSIG2` + `validate_bootable_v2` +
+    /// Step-5 profile checks) against [`pinned_boot_pubkey()`] and
+    /// [`TRUSTED_MIN_ROLLBACK_SVN`]. Under `--features require-signed-boot`
+    /// (non-test builds), a missing PVH boot module fails closed with
+    /// [`BootModuleError::UnsignedBundleRejected`].
+    pub fn load_from_boot_info(boot: &BootInfo) -> Result<Self, BootModuleError> {
+        let mut reg = Self::empty();
+        reg.load_from_boot_info_into(boot)?;
+        Ok(reg)
     }
 
     /// Number of verified modules registered.
@@ -520,24 +568,64 @@ impl BootModuleRegistry {
     }
 }
 
-static BOOT_MODULES: OnceInit<BootModuleRegistry> = OnceInit::new();
+struct BootModulesCell {
+    state: AtomicU8,
+    inner: UnsafeCell<BootModuleRegistry>,
+}
 
-/// Parse, BLAKE3-verify, and publish the immutable global [`BootModuleRegistry`] once at boot.
+// SAFETY: `inner` is mutated at most once during single-threaded boot when `state`
+// transitions `0 -> 1`, and read immutably only after `state == 2` (`Acquire`/`Release`).
+unsafe impl Sync for BootModulesCell {}
+
+const BOOT_MOD_UNINIT: u8 = 0;
+const BOOT_MOD_INITING: u8 = 1;
+const BOOT_MOD_READY: u8 = 2;
+
+static BOOT_MODULES: BootModulesCell = BootModulesCell {
+    state: AtomicU8::new(BOOT_MOD_UNINIT),
+    inner: UnsafeCell::new(BootModuleRegistry::empty()),
+};
+
+/// Parse, BLAKE3-verify, and publish the immutable global [`BootModuleRegistry`] once at boot
+/// directly in `.bss` storage (zero stack-copy of `BootModuleRegistry`).
+#[inline(never)]
 pub fn init_boot_modules(boot: &BootInfo) -> Result<&'static BootModuleRegistry, BootModuleError> {
-    if let Some(existing) = BOOT_MODULES.get() {
-        return Ok(existing);
+    if BOOT_MODULES.state.load(Ordering::Acquire) == BOOT_MOD_READY {
+        // SAFETY: `state == BOOT_MOD_READY` guarantees immutable, fully initialized `.bss` storage.
+        return Ok(unsafe { &*BOOT_MODULES.inner.get() });
     }
-    let reg = BootModuleRegistry::load_from_boot_info(boot)?;
-    Ok(match BOOT_MODULES.try_init(reg) {
-        Ok(r) => r,
-        Err(_) => BOOT_MODULES.get().expect("OnceInit already initialized"),
-    })
+    if BOOT_MODULES
+        .state
+        .compare_exchange(
+            BOOT_MOD_UNINIT,
+            BOOT_MOD_INITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return boot_modules().ok_or(BootModuleError::InvalidSystemTopology);
+    }
+    // SAFETY: Exclusive owner of `BOOT_MODULES.inner` while `state == BOOT_MOD_INITING`.
+    let slot = unsafe { &mut *BOOT_MODULES.inner.get() };
+    if let Err(err) = slot.load_from_boot_info_into(boot) {
+        BOOT_MODULES.state.store(BOOT_MOD_UNINIT, Ordering::Release);
+        return Err(err);
+    }
+    BOOT_MODULES.state.store(BOOT_MOD_READY, Ordering::Release);
+    // SAFETY: Initialization is permanently sealed (`state == BOOT_MOD_READY`).
+    Ok(unsafe { &*BOOT_MODULES.inner.get() })
 }
 
 /// Access the globally published immutable [`BootModuleRegistry`], if initialized.
 #[inline]
 pub fn boot_modules() -> Option<&'static BootModuleRegistry> {
-    BOOT_MODULES.get()
+    if BOOT_MODULES.state.load(Ordering::Acquire) == BOOT_MOD_READY {
+        // SAFETY: `state == BOOT_MOD_READY` guarantees immutable, fully initialized `.bss` storage.
+        Some(unsafe { &*BOOT_MODULES.inner.get() })
+    } else {
+        None
+    }
 }
 
 /// Authenticated `HLOSSIG2.target_arch_flags` of the booted `HALOS_BUNDLE` v2 (`0` if unsigned/unloaded).
@@ -551,4 +639,219 @@ pub fn boot_bundle_arch_flags() -> u32 {
 #[inline]
 pub fn is_qualification_image() -> bool {
     boot_modules().is_some_and(BootModuleRegistry::is_qualification_image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::paging::{phys_frame_allocator, phys_to_virt};
+    use crate::{serial_print, serial_println};
+    use halos_abi::wire::{WireCodec, WireWriter};
+    use halos_abi::{
+        BUNDLE_ENTRY_SIZE, BUNDLE_HASH_DOMAIN, BUNDLE_MAGIC, BUNDLE_VERSION, BundleEntry,
+        BundleHeader, DomainBootSpec, DomainId, DomainPolicy, EndpointBootSpec, EndpointId,
+        FRAME_SIZE, PlacementHint, ResourceBudget, SENTINEL_CORE_ELF_ENTRY_NAME,
+        SENTINEL_CORE_MANIFEST_ENTRY_NAME, ServiceBootSpec, encode_boot_name, encode_name,
+        write_entry, write_header,
+    };
+    use halos_kmem::FrameState;
+    use halos_sign::{ARCH_FLAG_X86_64, SignBundleParams, SigningKey, sign_bundle_trailer_v2};
+
+    static TEST_REG_SCRATCH: IrqSpinLock<BootModuleRegistry> =
+        IrqSpinLock::new(BootModuleRegistry::empty());
+    static TEST_BOOT_SCRATCH: IrqSpinLock<BootInfo> =
+        IrqSpinLock::new(BootInfo::empty_for_test());
+    static TEST_TOPO_SCRATCH: IrqSpinLock<SystemBootManifest> = IrqSpinLock::new(
+        SystemBootManifest::empty(
+            match ModuleId::new(1) {
+                Some(id) => id,
+                None => unreachable!(),
+            },
+            match ModuleId::new(1) {
+                Some(id) => id,
+                None => unreachable!(),
+            },
+        ),
+    );
+
+    fn encode_minimal_topology(out: &mut [u8]) -> usize {
+        let m1 = ModuleId::new(1).unwrap();
+        let m2 = ModuleId::new(2).unwrap();
+        let d1 = DomainId::new(1).unwrap();
+        let d2 = DomainId::new(2).unwrap();
+        let ep20 = EndpointId::new(20).unwrap();
+
+        let mut topo = TEST_TOPO_SCRATCH.lock();
+        *topo = SystemBootManifest::empty(m1, m2);
+        let mut root_pol = DomainPolicy::SENTINEL_CORE_ROOT;
+        root_pol.allow_shutdown = false;
+        topo.push_domain(DomainBootSpec {
+            id: d1,
+            parent: None,
+            name: encode_boot_name("sentinel-core").unwrap(),
+            policy: root_pol,
+        })
+        .unwrap();
+        topo.push_domain(DomainBootSpec {
+            id: d2,
+            parent: Some(d1),
+            name: encode_boot_name("berth").unwrap(),
+            policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
+        })
+        .unwrap();
+        topo.push_endpoint(EndpointBootSpec {
+            id: ep20,
+            owner_domain: d2,
+            peer_domain: Some(d1),
+            tier_b_bulk_quota: 4,
+        })
+        .unwrap();
+        topo.push_service(ServiceBootSpec {
+            name: encode_boot_name("berth").unwrap(),
+            elf_module: m1,
+            domain: d2,
+            group: None,
+            budget: ResourceBudget {
+                arena_bytes: 64 * 1024,
+                stack_bytes: 64 * 1024,
+                max_regions: 12,
+                poll_quota_tsc: 1_000_000,
+            },
+            priority: 16,
+            placement: PlacementHint {
+                preferred_core: None,
+            },
+            entry_endpoint: ep20,
+            boot_wave: 0,
+        })
+        .unwrap();
+        topo.validate().unwrap();
+        let mut w = WireWriter::new(out);
+        topo.encode(&mut w).unwrap();
+        w.written().len()
+    }
+
+    fn write_test_bundle(buf: &mut [u8], topo_bytes: &[u8]) -> (usize, [u8; 32]) {
+        let core_elf = b"\x7fELF-test-core";
+        let core_man = b"test-manifest";
+        let data_start = BUNDLE_HEADER_SIZE + 3 * BUNDLE_ENTRY_SIZE;
+        let off0 = data_start;
+        let off1 = off0 + core_elf.len();
+        let off2 = off1 + core_man.len();
+        let total = off2 + topo_bytes.len();
+        assert!(total + SIG_TRAILER_SIZE <= buf.len());
+
+        let mut hdr = BundleHeader {
+            magic: BUNDLE_MAGIC,
+            version: BUNDLE_VERSION,
+            entry_count: 3,
+            total_size: total as u64,
+            bundle_blake3: [0u8; 32],
+        };
+        let entries = [
+            BundleEntry {
+                name: encode_name(SENTINEL_CORE_ELF_ENTRY_NAME).unwrap(),
+                kind: BundleKind::ElfImage,
+                offset: off0 as u64,
+                len: core_elf.len() as u64,
+                entry_blake3: halos_hash::hash(core_elf),
+            },
+            BundleEntry {
+                name: encode_name(SENTINEL_CORE_MANIFEST_ENTRY_NAME).unwrap(),
+                kind: BundleKind::BootManifest,
+                offset: off1 as u64,
+                len: core_man.len() as u64,
+                entry_blake3: halos_hash::hash(core_man),
+            },
+            BundleEntry {
+                name: encode_name(SYSTEM_TOPOLOGY_ENTRY_NAME).unwrap(),
+                kind: BundleKind::SystemTopology,
+                offset: off2 as u64,
+                len: topo_bytes.len() as u64,
+                entry_blake3: halos_hash::hash(topo_bytes),
+            },
+        ];
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        for (i, e) in entries.iter().enumerate() {
+            let start = BUNDLE_HEADER_SIZE + i * BUNDLE_ENTRY_SIZE;
+            write_entry(&mut buf[start..start + BUNDLE_ENTRY_SIZE], e).unwrap();
+        }
+        buf[off0..off1].copy_from_slice(core_elf);
+        buf[off1..off2].copy_from_slice(core_man);
+        buf[off2..total].copy_from_slice(topo_bytes);
+
+        let mut h = halos_hash::Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
+        h.update(&buf[0..24]);
+        h.update(&buf[BUNDLE_HEADER_SIZE..total]);
+        hdr.bundle_blake3 = h.finalize();
+        write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
+        (total, hdr.bundle_blake3)
+    }
+
+    #[test_case]
+    fn boot_modules_enforces_uefi_min_rollback_svn_floor() {
+        serial_print!("boot_modules_enforces_uefi_min_rollback_svn_floor... ");
+        let phys_alloc = phys_frame_allocator().expect("PVH physical FrameAllocator");
+        let free_before = phys_alloc.free_frame_count();
+        let frame = phys_alloc
+            .alloc_frame(FrameState::UserRam)
+            .expect("alloc test bundle frame");
+        let frame_phys = frame.phys_addr();
+        let frame_va = usize::try_from(phys_to_virt(frame_phys)).unwrap();
+
+        let mut topo_buf = [0u8; 512];
+        let topo_len = encode_minimal_topology(&mut topo_buf);
+
+        // SAFETY: `frame` is a uniquely owned 4 KiB physical page mapped via `PHYS_MAP_BASE`.
+        let frame_slice = unsafe {
+            core::slice::from_raw_parts_mut(
+                core::ptr::with_exposed_provenance_mut::<u8>(frame_va),
+                FRAME_SIZE,
+            )
+        };
+        frame_slice.fill(0);
+        let (unsigned_len, blake3) = write_test_bundle(frame_slice, &topo_buf[..topo_len]);
+
+        let sk = SigningKey::from_bytes([0x5A; 32]);
+        let params = SignBundleParams {
+            rollback_svn: 2,
+            target_arch_flags: ARCH_FLAG_X86_64,
+            build_epoch: 1_700_000_000,
+        };
+        let trailer = sign_bundle_trailer_v2(&sk, &blake3, params).unwrap();
+        let signed_len = unsigned_len + SIG_TRAILER_SIZE;
+        frame_slice[unsigned_len..signed_len].copy_from_slice(&trailer);
+
+        let mut boot = TEST_BOOT_SCRATCH.lock();
+        let mut reg = TEST_REG_SCRATCH.lock();
+
+        // UEFI NVRAM floor = 3 MUST reject a validly signed rollback_svn = 2 bundle.
+        boot.set_test_bundle_and_min_svn(frame_phys, signed_len as u64, 3);
+        assert_eq!(
+            reg.load_from_boot_info_into(&boot),
+            Err(BootModuleError::InvalidSignature(
+                SignError::RollbackSvnTooLow
+            ))
+        );
+
+        // UEFI NVRAM floor = 2 MUST accept rollback_svn = 2.
+        boot.set_test_bundle_and_min_svn(frame_phys, signed_len as u64, 2);
+        assert_eq!(reg.load_from_boot_info_into(&boot), Ok(()));
+        assert!(reg.signed);
+        assert_eq!(reg.rollback_svn, 2);
+
+        // Unsigned slice under UEFI NVRAM floor = 2 MUST fail closed.
+        boot.set_test_bundle_and_min_svn(frame_phys, unsigned_len as u64, 2);
+        assert_eq!(
+            reg.load_from_boot_info_into(&boot),
+            Err(BootModuleError::UnsignedBundleRejected)
+        );
+
+        *reg = BootModuleRegistry::empty();
+        drop(reg);
+        drop(boot);
+        phys_alloc.free_frame(frame, FrameState::UserRam);
+        assert_eq!(phys_alloc.free_frame_count(), free_before);
+        serial_println!("[ok]");
+    }
 }

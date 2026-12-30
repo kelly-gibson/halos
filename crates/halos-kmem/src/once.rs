@@ -79,23 +79,40 @@ impl<T> OnceInit<T> {
     #[inline]
     unsafe fn write_value(&self, val: T) {
         #[cfg(not(loom))]
-        unsafe {
-            (*self.value.get()).write(val);
+        {
+            let ptr = self.value.get();
+            // SAFETY: Caller won `STATE_UNINIT -> STATE_RUNNING`, granting
+            // exclusive write access to `self.value` before `STATE_READY`.
+            let slot = unsafe { &mut *ptr };
+            slot.write(val);
         }
         #[cfg(loom)]
-        self.value.with_mut(|ptr| unsafe {
-            (*ptr).write(val);
+        self.value.with_mut(|ptr| {
+            // SAFETY: Caller won `STATE_UNINIT -> STATE_RUNNING`, granting
+            // exclusive write access to `self.value`.
+            let slot = unsafe { &mut *ptr };
+            slot.write(val);
         });
     }
 
     #[inline]
     unsafe fn assume_init_ref(&self) -> &T {
         #[cfg(not(loom))]
-        unsafe {
-            (*self.value.get()).assume_init_ref()
+        {
+            let ptr = self.value.get();
+            // SAFETY: `STATE_READY` has been observed with `Ordering::Acquire`
+            // and `self.value` is never mutated after publication.
+            let slot = unsafe { &*ptr };
+            // SAFETY: `self.value` was initialized prior to publishing `STATE_READY`.
+            unsafe { slot.assume_init_ref() }
         }
         #[cfg(loom)]
-        self.value.with(|ptr| unsafe { (*ptr).assume_init_ref() })
+        self.value.with(|ptr| {
+            // SAFETY: `STATE_READY` has been observed with `Ordering::Acquire`.
+            let slot = unsafe { &*ptr };
+            // SAFETY: `self.value` was initialized prior to publishing `STATE_READY`.
+            unsafe { slot.assume_init_ref() }
+        })
     }
 
     /// Returns `true` if the value has been fully initialized and published.
@@ -210,8 +227,13 @@ impl<T> Drop for OnceInit<T> {
         }
         #[cfg(loom)]
         if self.state.with_mut(|s| *s == STATE_READY) {
-            self.value.with_mut(|ptr| unsafe {
-                (*ptr).assume_init_drop();
+            self.value.with_mut(|ptr| {
+                // SAFETY: `&mut self` guarantees exclusive access during `Drop`.
+                let slot = unsafe { &mut *ptr };
+                // SAFETY: `STATE_READY` guarantees `self.value` was initialized.
+                unsafe {
+                    slot.assume_init_drop();
+                }
             });
         }
     }
@@ -298,15 +320,18 @@ impl<T: 'static> ClaimOnceStatic<T> {
     /// call sites and zero `#[allow(clippy::mut_from_ref)]` suppressions!
     #[inline]
     pub fn claim(&'static self) -> Option<ClaimedStatic<T>> {
-        if !self.claimed.swap(true, Ordering::Acquire) {
+        if self.claimed.swap(true, Ordering::Acquire) {
+            None
+        } else {
             // SAFETY: Guaranteed unique across the entire lifetime of `'static`.
             #[cfg(not(loom))]
             let r = unsafe { &mut *self.value.get() };
             #[cfg(loom)]
-            let r = self.value.with_mut(|ptr| unsafe { &mut *ptr });
+            let r = self.value.with_mut(|ptr| {
+                // SAFETY: Guaranteed unique across the entire lifetime of `'static`.
+                unsafe { &mut *ptr }
+            });
             Some(ClaimedStatic(r))
-        } else {
-            None
         }
     }
 
@@ -314,8 +339,10 @@ impl<T: 'static> ClaimOnceStatic<T> {
     /// already claimed.
     #[inline]
     pub fn claim_or_abort(&'static self) -> ClaimedStatic<T> {
-        self.claim()
-            .expect("ClaimOnceStatic claimed more than once")
+        let Some(claimed) = self.claim() else {
+            panic!("ClaimOnceStatic claimed more than once");
+        };
+        claimed
     }
 }
 

@@ -20,13 +20,84 @@ use halos_trace::{
     probe_id,
 };
 
+fn build_sample_agg_table() -> AggregationTableV2 {
+    let mut tbl = AggregationTableV2::new();
+    let Some(step) = NonZeroU64::new(100) else {
+        panic!("step is non-zero");
+    };
+    assert!(tbl.record_count(0, AggKey::new(10, 0), 5));
+    assert!(tbl.record_scalar(1, AggKey::new(10, 1), 100));
+    assert!(tbl.record_scalar(1, AggKey::new(10, 1), 300));
+    assert!(tbl.record_quantize(2, AggKey::new(10, 0), 250));
+    assert!(tbl.record_quantize(2, AggKey::new(10, 0), 1000));
+    assert!(tbl.record_lquantize(3, AggKey::new(10, 0), 250, 0, step, 10));
+    tbl
+}
+
+struct SixFrameExpectations {
+    start: Htrace02SessionStart,
+    ev0: ProbeEvent,
+    ev1: ProbeEvent,
+    agg_hdr: Htrace02AggBatchHeader,
+    tbl: AggregationTableV2,
+    audit: Htrace02DropAudit,
+    s0: HtraceSymbolRecord,
+    s1: HtraceSymbolRecord,
+    swap: Htrace02UnitHotSwap,
+}
+
+fn verify_six_frame_payload(
+    exp: &SixFrameExpectations,
+    payload: &Htrace02PayloadRef<'_>,
+) {
+    let Some(dom4) = DomainId::new(4) else {
+        panic!("dom4");
+    };
+    match payload {
+        Htrace02PayloadRef::SessionStart(ss) => {
+            assert_eq!(*ss, exp.start);
+            assert_eq!(ss.to_scope(), Some(TraceScope::Domain(dom4)));
+        }
+        Htrace02PayloadRef::ProbeEventBatch(raw) => {
+            let mut it = Htrace02ProbeEventIter::new(raw);
+            assert_eq!(it.next(), Some(Ok(exp.ev0)));
+            assert_eq!(it.next(), Some(Ok(exp.ev1)));
+            assert!(it.next().is_none());
+        }
+        Htrace02PayloadRef::AggSnapshotBatch {
+            header,
+            entries_wire,
+            entry_count,
+        } => {
+            assert_eq!(*header, exp.agg_hdr);
+            assert_eq!(*entry_count, 4);
+            let mut decoded_count = 0usize;
+            for item in Htrace02AggEntryIter::new(entries_wire) {
+                let Ok(e) = item else {
+                    panic!("agg entry decode failed");
+                };
+                assert_eq!(exp.tbl.get(e.agg_id, e.key), Some(&e));
+                decoded_count += 1;
+            }
+            assert_eq!(decoded_count, 4);
+        }
+        Htrace02PayloadRef::DropAudit(a) => assert_eq!(*a, exp.audit),
+        Htrace02PayloadRef::TopologySymbolBatch(raw) => {
+            let mut it = Htrace02SymbolIter::new(raw);
+            assert_eq!(it.next(), Some(Ok(exp.s0)));
+            assert_eq!(it.next(), Some(Ok(exp.s1)));
+            assert!(it.next().is_none());
+        }
+        Htrace02PayloadRef::UnitHotSwap(sw) => assert_eq!(*sw, exp.swap),
+    }
+}
+
 #[test]
 fn htrace02_all_six_frame_kinds_round_trip_and_stream_verify() {
     let ep = Epoch::new(0x0001_0000_0007).unwrap();
     let mut stream = [0u8; 8192];
     let mut pos = 0usize;
 
-    // 0: SessionStart (56 B)
     let start = Htrace02SessionStart::from_scope(
         TraceScope::Domain(DomainId::new(4).unwrap()),
         ProbeProvider::ALL.bits(),
@@ -38,42 +109,17 @@ fn htrace02_all_six_frame_kinds_round_trip_and_stream_verify() {
     assert_eq!(n0, HTRACE02_HEADER_SIZE + HTRACE02_SESSION_START_SIZE);
     pos += n0;
 
-    // 1: ProbeEventBatch (2 x 64 B)
-    let mut ev0 = ProbeEvent::new(
-        ProbeProvider::SYSCALL,
-        probe_id::SYSCALL_ENTRY,
-        ProcessId::new(10).unwrap(),
-        DomainId::new(4).unwrap(),
-        [0x00, 1, 2, 3],
-    );
+    let pid10 = ProcessId::new(10).unwrap();
+    let dom4 = DomainId::new(4).unwrap();
+    let mut ev0 = ProbeEvent::new(ProbeProvider::SYSCALL, probe_id::SYSCALL_ENTRY, pid10, dom4, [0x00, 1, 2, 3]);
     ev0.timestamp_tsc = 10_000;
-    let mut ev1 = ProbeEvent::new(
-        ProbeProvider::SYSCALL,
-        probe_id::SYSCALL_EXIT,
-        ProcessId::new(10).unwrap(),
-        DomainId::new(4).unwrap(),
-        [0x00, 0, 250, 64],
-    );
+    let mut ev1 = ProbeEvent::new(ProbeProvider::SYSCALL, probe_id::SYSCALL_EXIT, pid10, dom4, [0x00, 0, 250, 64]);
     ev1.timestamp_tsc = 10_250;
     let n1 = encode_probe_event_batch_frame(ep, 1, &[ev0, ev1], &mut stream[pos..]).unwrap();
     assert_eq!(n1, HTRACE02_HEADER_SIZE + 128);
     pos += n1;
 
-    // 2: AggSnapshotBatch mixing Count (80 B), ScalarStats (80 B), QuantizeLog2 (592 B), LquantizeLinear (592 B)
-    let mut tbl = AggregationTableV2::new();
-    assert!(tbl.record_count(0, AggKey::new(10, 0), 5));
-    assert!(tbl.record_scalar(1, AggKey::new(10, 1), 100));
-    assert!(tbl.record_scalar(1, AggKey::new(10, 1), 300));
-    assert!(tbl.record_quantize(2, AggKey::new(10, 0), 250));
-    assert!(tbl.record_quantize(2, AggKey::new(10, 0), 1000));
-    assert!(tbl.record_lquantize(
-        3,
-        AggKey::new(10, 0),
-        250,
-        0,
-        NonZeroU64::new(100).unwrap(),
-        10,
-    ));
+    let tbl = build_sample_agg_table();
     let agg_hdr = Htrace02AggBatchHeader {
         window_start_tsc: 10_000,
         window_end_tsc: 20_000,
@@ -90,86 +136,32 @@ fn htrace02_all_six_frame_kinds_round_trip_and_stream_verify() {
     );
     pos += n2;
 
-    // 3: DropAudit (24 B)
     let audit = Htrace02DropAudit {
         ring_overwritten_missed: 12,
         agg_dropped_keys: 1,
         vm_trap_drops: 2,
     };
-    let n3 = encode_drop_audit_frame(ep, 3, &audit, &mut stream[pos..]).unwrap();
-    pos += n3;
+    pos += encode_drop_audit_frame(ep, 3, &audit, &mut stream[pos..]).unwrap();
 
-    // 4: TopologySymbolBatch (2 x 96 B)
-    let s0 = HtraceSymbolRecord::new(
-        ProcessId::new(1).unwrap(),
-        Epoch::INITIAL,
-        DomainId::new(1).unwrap(),
-        "sentinel-core",
-        [0xAA; 32],
-    )
-    .unwrap();
-    let s1 = HtraceSymbolRecord::new(
-        ProcessId::new(10).unwrap(),
-        Epoch::new(2).unwrap(),
-        DomainId::new(4).unwrap(),
-        "vfs-svc",
-        [0xBB; 32],
-    )
-    .unwrap();
-    let n4 = encode_topology_symbol_batch_frame(ep, 4, &[s0, s1], &mut stream[pos..]).unwrap();
-    pos += n4;
+    let s0 = HtraceSymbolRecord::new(ProcessId::new(1).unwrap(), Epoch::INITIAL, DomainId::new(1).unwrap(), "sentinel-core", [0xAA; 32]).unwrap();
+    let s1 = HtraceSymbolRecord::new(pid10, Epoch::new(2).unwrap(), dom4, "vfs-svc", [0xBB; 32]).unwrap();
+    pos += encode_topology_symbol_batch_frame(ep, 4, &[s0, s1], &mut stream[pos..]).unwrap();
 
-    // 5: UnitHotSwap (72 B)
     let swap = Htrace02UnitHotSwap {
         old_unit_blake3: [0x11; 32],
         new_unit_blake3: [0x22; 32],
         swap_tsc: 25_000,
     };
-    let n5 = encode_unit_hot_swap_frame(ep, 5, &swap, &mut stream[pos..]).unwrap();
-    pos += n5;
+    pos += encode_unit_hot_swap_frame(ep, 5, &swap, &mut stream[pos..]).unwrap();
 
-    // Stream-verify the entire 6-frame capture.
+    let exp = SixFrameExpectations { start, ev0, ev1, agg_hdr, tbl, audit, s0, s1, swap };
     let mut verifier = Htrace02StreamVerifier::new();
     let mut seen_kinds = [0u8; 6];
     let mut idx = 0usize;
     let total_frames = verifier
         .verify_stream(&stream[..pos], |hdr, payload| {
             seen_kinds[idx] = hdr.frame_kind as u8;
-            match payload {
-                Htrace02PayloadRef::SessionStart(ss) => {
-                    assert_eq!(*ss, start);
-                    assert_eq!(ss.to_scope(), Some(TraceScope::Domain(DomainId::new(4).unwrap())));
-                }
-                Htrace02PayloadRef::ProbeEventBatch(raw) => {
-                    let mut it = Htrace02ProbeEventIter::new(raw);
-                    assert_eq!(it.next().unwrap().unwrap(), ev0);
-                    assert_eq!(it.next().unwrap().unwrap(), ev1);
-                    assert!(it.next().is_none());
-                }
-                Htrace02PayloadRef::AggSnapshotBatch {
-                    header,
-                    entries_wire,
-                    entry_count,
-                } => {
-                    assert_eq!(*header, agg_hdr);
-                    assert_eq!(*entry_count, 4);
-                    let mut decoded_count = 0usize;
-                    for item in Htrace02AggEntryIter::new(entries_wire) {
-                        let e = item.unwrap();
-                        assert_eq!(tbl.get(e.agg_id, e.key), Some(&e));
-                        decoded_count += 1;
-                    }
-                    assert_eq!(decoded_count, 4);
-                }
-                Htrace02PayloadRef::DropAudit(a) => assert_eq!(*a, audit),
-                Htrace02PayloadRef::TopologySymbolBatch(raw) => {
-                    let mut it = Htrace02SymbolIter::new(raw);
-                    assert_eq!(it.next().unwrap().unwrap(), s0);
-                    assert_eq!(it.next().unwrap().unwrap(), s1);
-                    assert!(it.next().is_none());
-                }
-                Htrace02PayloadRef::UnitHotSwap(sw) => assert_eq!(*sw, swap),
-            }
+            verify_six_frame_payload(&exp, payload);
             idx += 1;
         })
         .unwrap();
@@ -270,9 +262,10 @@ fn htrace02_rejects_sequence_gaps_epoch_mismatch_and_forged_agg_histograms() {
     raw_payload[b0_off..b0_off + 8].copy_from_slice(&1u64.to_le_bytes());
 
     let mut forged_frame = [0u8; HTRACE02_HEADER_SIZE + HTRACE02_AGG_BATCH_HEADER_SIZE + AGG_V2_FULL_WIRE_SIZE];
+    let raw_payload_len = u32::try_from(raw_payload.len()).expect("payload fits u32");
     let prefix = Htrace02FrameHeader::prefix_bytes(
         Htrace02FrameKind::AggSnapshotBatch,
-        raw_payload.len() as u32,
+        raw_payload_len,
         ep1,
         1,
     );
@@ -334,7 +327,7 @@ fn htrace02_decode_frame_exact_rejects_trailing_bytes() {
 
     buf[len] = 0xAA;
     assert_eq!(
-        decode_htrace02_frame_exact(&buf[..len + 1]),
+        decode_htrace02_frame_exact(&buf[..=len]),
         Err(Htrace02Error::TrailingBytes(1))
     );
     assert_eq!(

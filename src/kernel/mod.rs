@@ -2,6 +2,7 @@
 
 pub mod core_recovery;
 pub mod htrace;
+#[cfg(not(test))]
 pub mod init;
 pub mod io_caps;
 pub mod io_queue;

@@ -148,110 +148,32 @@ fn cspace_basic_slot_lifecycle_and_bounds() {
 
     let pid = ProcessId::new(10).unwrap();
     let ep1 = Epoch::new(1).unwrap();
+    let max_slots = u32::try_from(MAX_CSPACE_SLOTS).unwrap();
 
-    cspace
-        .install_self_heap(&domains, root, root, pid, RegionId(0), ep1)
-        .unwrap();
+    cspace.install_self_heap(&domains, root, root, pid, RegionId(0), ep1).unwrap();
     assert_eq!(cspace.len(), 1);
 
     let ep_h = ep_minter.mint(1, ep1);
-    cspace
-        .install_at(
-            &domains,
-            root,
-            CapSlot(1),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Endpoint {
-                    ep: ep_h,
-                    rights: EpRights::SendRecv,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
-    cspace
-        .install_at(
-            &domains,
-            root,
-            CapSlot(5),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Authority {
-                    scope: AuthorityScope::System,
-                    rights: CapClass::OBSERVE,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
+    let ep_entry = CSpaceSlotEntry::new(root, KernelCap::Endpoint { ep: ep_h, rights: EpRights::SendRecv });
+    let obs_entry = || CSpaceSlotEntry::new(root, KernelCap::Authority { scope: AuthorityScope::System, rights: CapClass::OBSERVE });
+    cspace.install_at(&domains, root, CapSlot(1), ep_entry, &mut rec).unwrap();
+    cspace.install_at(&domains, root, CapSlot(5), obs_entry(), &mut rec).unwrap();
 
-    // Collision and out-of-range checks
-    assert_eq!(
-        cspace.install_at(
-            &domains,
-            root,
-            CapSlot(5),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Authority {
-                    scope: AuthorityScope::System,
-                    rights: CapClass::OBSERVE,
-                },
-            ),
-            &mut rec,
-        ),
-        Err(CapError::SlotOccupied)
-    );
-    assert_eq!(
-        cspace.install_at(
-            &domains,
-            root,
-            CapSlot(MAX_CSPACE_SLOTS as u32),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Authority {
-                    scope: AuthorityScope::System,
-                    rights: CapClass::OBSERVE,
-                },
-            ),
-            &mut rec,
-        ),
-        Err(CapError::InvalidSlot)
-    );
+    assert_eq!(cspace.install_at(&domains, root, CapSlot(5), obs_entry(), &mut rec), Err(CapError::SlotOccupied));
+    assert_eq!(cspace.install_at(&domains, root, CapSlot(max_slots), obs_entry(), &mut rec), Err(CapError::InvalidSlot));
     assert_eq!(cspace.get_live(&domains, CapSlot(2)), Err(CapError::SlotEmpty));
-    assert_eq!(
-        cspace.get_live(&domains, CapSlot(MAX_CSPACE_SLOTS as u32)),
-        Err(CapError::InvalidSlot)
-    );
+    assert_eq!(cspace.get_live(&domains, CapSlot(max_slots)), Err(CapError::InvalidSlot));
 
-    // Typed validations and kind mismatches
-    let grant = cspace
-        .validate_memory(&domains, CAP_SLOT_HEAP, pid, RegionId(0), ep1, Protection::ReadWrite)
-        .unwrap();
+    let grant = cspace.validate_memory(&domains, CAP_SLOT_HEAP, pid, RegionId(0), ep1, Protection::ReadWrite).unwrap();
     assert_eq!(grant.region, RegionId(0));
     assert_eq!(grant.rights, Protection::ReadWrite);
-    assert_eq!(
-        cspace.validate_endpoint(&domains, CAP_SLOT_HEAP, EpRights::Send),
-        Err(CapError::KindMismatch)
-    );
-    assert_eq!(
-        cspace.validate_endpoint(&domains, CapSlot(1), EpRights::Recv),
-        Ok((ep_h, EpRights::SendRecv))
-    );
-    assert_eq!(
-        cspace.validate_authority(&domains, CapSlot(5), CapClass::OBSERVE),
-        Ok((AuthorityScope::System, CapClass::OBSERVE))
-    );
+    assert_eq!(cspace.validate_endpoint(&domains, CAP_SLOT_HEAP, EpRights::Send), Err(CapError::KindMismatch));
+    assert_eq!(cspace.validate_endpoint(&domains, CapSlot(1), EpRights::Recv), Ok((ep_h, EpRights::SendRecv)));
+    assert_eq!(cspace.validate_authority(&domains, CapSlot(5), CapClass::OBSERVE), Ok((AuthorityScope::System, CapClass::OBSERVE)));
 
-    // CapSlot(0) HEAP is unconditionally immutable across install_at and revoke_slot
-    assert_eq!(
-        cspace.revoke_slot(CAP_SLOT_HEAP, &mut rec),
-        Err(CapError::HeapSlotImmutable)
-    );
+    assert_eq!(cspace.revoke_slot(CAP_SLOT_HEAP, &mut rec), Err(CapError::HeapSlotImmutable));
     assert_eq!(cspace.revoke_slot(CapSlot(5), &mut rec), Ok(()));
     assert_eq!(cspace.len(), 2);
-
     assert_eq!(cspace.drain_all(&mut rec), 2);
     assert!(cspace.is_empty());
 }

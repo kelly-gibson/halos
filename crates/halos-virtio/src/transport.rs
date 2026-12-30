@@ -1,10 +1,10 @@
-//! Unified `#![forbid(unsafe_code)]` VirtIO 1.2 Transport Abstraction
+//! Unified `#![forbid(unsafe_code)]` `VirtIO` 1.2 Transport Abstraction
 //! (`IOMMU-IO-SPEC-v0_6_0.md §4, §7`, `ARCH-QA-LOG QA-027 §3`).
 //!
-//! Both [`DeviceIoTransport`] (direct IOMMU PCIe MMIO + opaque `IoVa` Split
+//! Both [`DeviceIoTransport`] (direct IOMMU `PCIe` MMIO + opaque `IoVa` Split
 //! Virtqueues) and [`IoQueueTransport`] (Firecracker kernel-mediated
 //! `IO_QUEUE_SETUP`/`SUBMIT`/`COMPLETE` + `CAP_IRQ`) implement the identical
-//! [`VirtqueueTransport`] trait so all VirtIO 1.2 drivers (`blk`, `console`,
+//! [`VirtqueueTransport`] trait so all `VirtIO` 1.2 drivers (`blk`, `console`,
 //! `rng`, `net`) run unmodified across VT-d/AMD-Vi/virtio-iommu and Firecracker.
 
 use core::sync::atomic::{Ordering, fence};
@@ -18,8 +18,8 @@ use halos_abi::{
 
 use crate::split_vq::{MAX_SPLIT_VQ_SIZE, SplitVirtqueue, SplitVqBuffer, SplitVqLayout};
 
-/// Maximum number of VirtIO 1.2 split virtqueues managed by direct PCIe
-/// [`DeviceIoTransport`] (supports multiport VirtIO Console up to port 2:
+/// Maximum number of `VirtIO` 1.2 split virtqueues managed by direct `PCIe`
+/// [`DeviceIoTransport`] (supports multiport `VirtIO` Console up to port 2:
 /// `(0,1)` port 0, `(2,3)` control, `(4,5)` port 1 `"halos.htrace.v2"`, `(6,7)` port 2).
 pub const MAX_VIRTIO_PCI_QUEUES: usize = 8;
 
@@ -58,7 +58,7 @@ pub const COMMON_QUEUE_DESC_LO: usize = 0x20;
 pub const COMMON_QUEUE_DRIVER_LO: usize = 0x28;
 pub const COMMON_QUEUE_DEVICE_LO: usize = 0x30;
 
-/// Unified error type across VirtIO 1.2 transports, split virtqueues, and drivers.
+/// Unified error type across `VirtIO` 1.2 transports, split virtqueues, and drivers.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum VirtioError {
     InvalidArgument,
@@ -94,7 +94,7 @@ pub enum BufDir {
     DevWrite,
 }
 
-/// One buffer segment referenced by a transport-agnostic VirtIO driver.
+/// One buffer segment referenced by a transport-agnostic `VirtIO` driver.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct TransportBuf {
     pub dir: BufDir,
@@ -275,16 +275,16 @@ pub trait IoQueueOps {
     fn write_pool(&mut self, offset: usize, src: &[u8]) -> Result<(), VirtioError>;
 }
 
-/// Unified transport trait consumed by all VirtIO 1.2 device drivers (`blk`,
+/// Unified transport trait consumed by all `VirtIO` 1.2 device drivers (`blk`,
 /// `console`, `rng`, `net`) across both IOMMU `DeviceIo` and Firecracker `IoQueue`.
 pub trait VirtqueueTransport {
-    /// Final negotiated 64-bit VirtIO 1.2 feature set.
+    /// Final negotiated 64-bit `VirtIO` 1.2 feature set.
     fn negotiated_features(&self) -> u64;
     /// Active queue count (`1..=MAX_IO_QUEUES_PER_DEV`).
     fn queue_count(&self) -> u16;
     /// Negotiated descriptor ring size for `queue_idx`, or `None` if absent.
     fn queue_size(&self, queue_idx: u16) -> Option<u16>;
-    /// Read read-only VirtIO `DEVICE_CFG` bytes starting at `offset`.
+    /// Read read-only `VirtIO` `DEVICE_CFG` bytes starting at `offset`.
     fn read_device_cfg(&self, offset: u16, dst: &mut [u8]) -> Result<(), VirtioError>;
     /// Available byte capacity of the `DevRead` or `DevWrite` data region.
     fn buf_capacity(&self, dir: BufDir) -> u32;
@@ -358,7 +358,7 @@ pub struct DeviceIoConfig {
     pub queue_count: u16,
     /// Desired maximum ring size per queue (clamped down to device max & `MAX_SPLIT_VQ_SIZE`).
     pub max_queue_sizes: [u16; MAX_VIRTIO_PCI_QUEUES],
-    /// MSI-X vector index per queue (`VIRTIO_MSI_NO_VECTOR` for INTx fallback).
+    /// MSI-X vector index per queue (`VIRTIO_MSI_NO_VECTOR` for `INTx` fallback).
     pub queue_msix_vectors: [u16; MAX_VIRTIO_PCI_QUEUES],
     /// MSI-X vector index for config change notifications (`VIRTIO_MSI_NO_VECTOR` if unused).
     pub config_msix_vector: u16,
@@ -370,11 +370,11 @@ impl DeviceIoConfig {
     pub const fn standard(requested_features: u64, queue_count: u16, queue_size: u16) -> Self {
         let mut sizes = [0u16; MAX_VIRTIO_PCI_QUEUES];
         let mut vecs = [VIRTIO_MSI_NO_VECTOR; MAX_VIRTIO_PCI_QUEUES];
-        let mut i = 0usize;
-        while i < MAX_VIRTIO_PCI_QUEUES {
-            if (i as u16) < queue_count {
-                sizes[i] = queue_size;
-                vecs[i] = i as u16;
+        let mut i: u16 = 0;
+        while (i as usize) < MAX_VIRTIO_PCI_QUEUES {
+            if i < queue_count {
+                sizes[i as usize] = queue_size;
+                vecs[i as usize] = i;
             }
             i += 1;
         }
@@ -389,7 +389,208 @@ impl DeviceIoConfig {
     }
 }
 
-/// Direct VirtIO 1.2 Modern PCIe MMIO + Hardware IOMMU `IoVa` Split Virtqueue
+#[derive(Debug)]
+struct PciQueueBank {
+    q0: Option<SplitVirtqueue>,
+    q1: Option<SplitVirtqueue>,
+    q2: Option<SplitVirtqueue>,
+    q3: Option<SplitVirtqueue>,
+    q4: Option<SplitVirtqueue>,
+    q5: Option<SplitVirtqueue>,
+    q6: Option<SplitVirtqueue>,
+    q7: Option<SplitVirtqueue>,
+}
+
+impl PciQueueBank {
+    const fn empty() -> Self {
+        Self {
+            q0: None,
+            q1: None,
+            q2: None,
+            q3: None,
+            q4: None,
+            q5: None,
+            q6: None,
+            q7: None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&SplitVirtqueue> {
+        match idx {
+            0 => self.q0.as_ref(),
+            1 => self.q1.as_ref(),
+            2 => self.q2.as_ref(),
+            3 => self.q3.as_ref(),
+            4 => self.q4.as_ref(),
+            5 => self.q5.as_ref(),
+            6 => self.q6.as_ref(),
+            7 => self.q7.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, idx: usize) -> Option<&mut SplitVirtqueue> {
+        match idx {
+            0 => self.q0.as_mut(),
+            1 => self.q1.as_mut(),
+            2 => self.q2.as_mut(),
+            3 => self.q3.as_mut(),
+            4 => self.q4.as_mut(),
+            5 => self.q5.as_mut(),
+            6 => self.q6.as_mut(),
+            7 => self.q7.as_mut(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, idx: usize, vq: SplitVirtqueue) -> Result<(), VirtioError> {
+        match idx {
+            0 => self.q0 = Some(vq),
+            1 => self.q1 = Some(vq),
+            2 => self.q2 = Some(vq),
+            3 => self.q3 = Some(vq),
+            4 => self.q4 = Some(vq),
+            5 => self.q5 = Some(vq),
+            6 => self.q6 = Some(vq),
+            7 => self.q7 = Some(vq),
+            _ => return Err(VirtioError::InvalidArgument),
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn mark_device_failed<M: VirtioMmioOps>(mmio: &mut M, common: usize, status: u8) {
+    if mmio
+        .write_u8(common + COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED)
+        .is_err()
+    {}
+}
+
+#[inline]
+const fn u64_lo_hi(v: u64) -> (u32, u32) {
+    let le = v.to_le_bytes();
+    (
+        u32::from_le_bytes([le[0], le[1], le[2], le[3]]),
+        u32::from_le_bytes([le[4], le[5], le[6], le[7]]),
+    )
+}
+
+fn negotiate_pci_features<M: VirtioMmioOps>(
+    common_mmio: &mut M,
+    common: usize,
+    cfg: &DeviceIoConfig,
+) -> Result<(u8, u64), VirtioError> {
+    common_mmio.write_u8(common + COMMON_DEVICE_STATUS, 0)?;
+    common_mmio.fence_io();
+    if common_mmio.read_u8(common + COMMON_DEVICE_STATUS)? != 0 {
+        return Err(VirtioError::DeviceNeedsReset);
+    }
+    let mut status = VIRTIO_STATUS_ACKNOWLEDGE;
+    common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
+    status |= VIRTIO_STATUS_DRIVER;
+    common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
+
+    common_mmio.write_u32(common + COMMON_DEV_FEAT_SEL, 0)?;
+    let dev_feat_lo = common_mmio.read_u32(common + COMMON_DEV_FEAT)?;
+    common_mmio.write_u32(common + COMMON_DEV_FEAT_SEL, 1)?;
+    let dev_feat_hi = common_mmio.read_u32(common + COMMON_DEV_FEAT)?;
+    let dev_features = (u64::from(dev_feat_hi) << 32) | u64::from(dev_feat_lo);
+
+    if (dev_features & VIRTIO_F_VERSION_1) == 0 {
+        mark_device_failed(common_mmio, common, status);
+        return Err(VirtioError::UnsupportedFeature);
+    }
+    if cfg.require_access_platform && (dev_features & VIRTIO_F_ACCESS_PLATFORM) == 0 {
+        mark_device_failed(common_mmio, common, status);
+        return Err(VirtioError::UnsupportedFeature);
+    }
+
+    let desired = cfg.requested_features | VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM;
+    let negotiated = dev_features & desired;
+    let (neg_lo, neg_hi) = u64_lo_hi(negotiated);
+
+    common_mmio.write_u32(common + COMMON_DRV_FEAT_SEL, 0)?;
+    common_mmio.write_u32(common + COMMON_DRV_FEAT, neg_lo)?;
+    common_mmio.write_u32(common + COMMON_DRV_FEAT_SEL, 1)?;
+    common_mmio.write_u32(common + COMMON_DRV_FEAT, neg_hi)?;
+
+    status |= VIRTIO_STATUS_FEATURES_OK;
+    common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
+    common_mmio.fence_io();
+    let readback = common_mmio.read_u8(common + COMMON_DEVICE_STATUS)?;
+    if (readback & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        mark_device_failed(common_mmio, common, status);
+        return Err(VirtioError::FeaturesRejected);
+    }
+    Ok((status, negotiated))
+}
+
+fn configure_pci_queues<M: VirtioMmioOps, R: DmaBufferOps>(
+    common_mmio: &mut M,
+    common: usize,
+    ring_dma: &mut R,
+    cfg: &DeviceIoConfig,
+    negotiated: u64,
+) -> Result<PciQueueBank, VirtioError> {
+    if cfg.config_msix_vector != VIRTIO_MSI_NO_VECTOR {
+        common_mmio.write_u16(common + COMMON_MSIX_CONFIG, cfg.config_msix_vector)?;
+        if common_mmio.read_u16(common + COMMON_MSIX_CONFIG)? == VIRTIO_MSI_NO_VECTOR {
+            return Err(VirtioError::TransportFault);
+        }
+    }
+
+    let device_num_queues = common_mmio.read_u16(common + COMMON_NUM_QUEUES)?;
+    if device_num_queues < cfg.queue_count {
+        return Err(VirtioError::InvalidConfig);
+    }
+
+    let event_idx = (negotiated & VIRTIO_RING_F_EVENT_IDX) != 0;
+    let max_vq_u16 = u16::try_from(MAX_SPLIT_VQ_SIZE).map_err(|_| VirtioError::InvalidQueueSize)?;
+    let mut queues = PciQueueBank::empty();
+    let mut ring_cursor = 0usize;
+
+    for q_idx in 0..usize::from(cfg.queue_count) {
+        let q_idx_u16 = u16::try_from(q_idx).map_err(|_| VirtioError::InvalidArgument)?;
+        common_mmio.write_u16(common + COMMON_QUEUE_SELECT, q_idx_u16)?;
+        let hw_max = common_mmio.read_u16(common + COMMON_QUEUE_SIZE)?;
+        if hw_max < 2 {
+            return Err(VirtioError::InvalidQueueSize);
+        }
+        let req_max = cfg.max_queue_sizes[q_idx].min(hw_max).min(max_vq_u16);
+        let q_size = largest_power_of_two_le(req_max).ok_or(VirtioError::InvalidQueueSize)?;
+        let layout = SplitVqLayout::compute(q_size)?;
+        let notify_off = common_mmio.read_u16(common + COMMON_QUEUE_NOTIFY_OFF)?;
+
+        let vq = SplitVirtqueue::new(q_size, ring_cursor, notify_off, event_idx)?;
+        vq.init_ring_memory(ring_dma)?;
+        let (desc_iova, avail_iova, used_iova) = vq.ring_iovas(ring_dma)?;
+
+        common_mmio.write_u16(common + COMMON_QUEUE_SIZE, q_size)?;
+        if cfg.queue_msix_vectors[q_idx] != VIRTIO_MSI_NO_VECTOR {
+            common_mmio.write_u16(common + COMMON_QUEUE_MSIX_VEC, cfg.queue_msix_vectors[q_idx])?;
+            if common_mmio.read_u16(common + COMMON_QUEUE_MSIX_VEC)? == VIRTIO_MSI_NO_VECTOR {
+                return Err(VirtioError::TransportFault);
+            }
+        }
+        common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DESC_LO, desc_iova.0)?;
+        common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DRIVER_LO, avail_iova.0)?;
+        common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DEVICE_LO, used_iova.0)?;
+        common_mmio.fence_io();
+        common_mmio.write_u16(common + COMMON_QUEUE_ENABLE, 1)?;
+
+        ring_cursor = ring_cursor
+            .checked_add(layout.total_bytes)
+            .ok_or(VirtioError::OutOfBounds)?;
+        queues.set(q_idx, vq)?;
+    }
+    Ok(queues)
+}
+
+/// Direct `VirtIO` 1.2 Modern `PCIe` MMIO + Hardware IOMMU `IoVa` Split Virtqueue
 /// transport (`IOMMU-IO-SPEC §3, §7`), supporting up to 2 mapped Memory BARs
 /// and up to [`MAX_VIRTIO_PCI_QUEUES`] (8) split virtqueues.
 ///
@@ -414,7 +615,7 @@ pub struct DeviceIoTransport<M, R, DR, DW, W> {
     waiter: W,
     negotiated_features: u64,
     queue_count: u16,
-    queues: [Option<SplitVirtqueue>; MAX_VIRTIO_PCI_QUEUES],
+    queues: PciQueueBank,
 }
 
 impl<M, R, DR, DW, W> DeviceIoTransport<M, R, DR, DW, W>
@@ -437,21 +638,8 @@ where
         Self::init_multi_bar(bar0, None, ring_dma, dev_read_dma, dev_write_dma, waiter, cfg)
     }
 
-    /// Perform full VirtIO 1.2 §3.1.1 initialization across 1 or 2 mapped PCIe
-    /// Memory BARs (`bar0` + optional `bar1`):
-    /// 1. Verify DMA grant permissions (`ring_dma` = `Bidirectional`, non-empty
-    ///    `dev_read_dma` = `DevRead`, non-empty `dev_write_dma` = `DevWrite`) and
-    ///    resolve `COMMON_CFG`, `NOTIFY_CFG`, `ISR_CFG`, and `DEVICE_CFG` across BAR 0/1.
-    /// 2. Reset (`status = 0`), set `ACKNOWLEDGE | DRIVER`.
-    /// 3. Read 64-bit device features; require `VIRTIO_F_VERSION_1 (bit 32)` and
-    ///    negotiate `VIRTIO_F_ACCESS_PLATFORM (bit 33)` whenever offered (or
-    ///    fail closed if `cfg.require_access_platform` is set and bit 33 absent).
-    /// 4. Write driver features, set `FEATURES_OK`, read back and fail closed
-    ///    with [`VirtioError::FeaturesRejected`] if device cleared `FEATURES_OK`.
-    /// 5. Configure MSI-X vectors and `1..=MAX_VIRTIO_PCI_QUEUES` split virtqueues
-    ///    with opaque `IoVa` ring addresses and `QUEUE_ENABLE = 1` (writing
-    ///    `status | VIRTIO_STATUS_FAILED` on any setup failure).
-    /// 6. Set `DRIVER_OK`.
+    /// Perform full `VirtIO` 1.2 §3.1.1 initialization across 1 or 2 mapped `PCIe`
+    /// Memory BARs (`bar0` + optional `bar1`).
     pub fn init_multi_bar(
         bar0: (PciBarMapInfo, M),
         bar1: Option<(PciBarMapInfo, M)>,
@@ -466,7 +654,6 @@ where
             return Err(VirtioError::InvalidArgument);
         }
 
-        // Enforce strict directional hardware IOMMU permissions before touching MMIO.
         if ring_dma.is_empty() || ring_dma.perm() != DmaPerm::Bidirectional {
             return Err(VirtioError::InvalidConfig);
         }
@@ -505,127 +692,16 @@ where
             bar1_mmio.as_mut().ok_or(VirtioError::InvalidConfig)?
         };
 
-        // 1. Reset device and advertise ACKNOWLEDGE | DRIVER.
-        common_mmio.write_u8(common + COMMON_DEVICE_STATUS, 0)?;
-        common_mmio.fence_io();
-        if common_mmio.read_u8(common + COMMON_DEVICE_STATUS)? != 0 {
-            return Err(VirtioError::DeviceNeedsReset);
-        }
-        let mut status = VIRTIO_STATUS_ACKNOWLEDGE;
-        common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
-        status |= VIRTIO_STATUS_DRIVER;
-        common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
-
-        // 2. Read 64-bit offered device features.
-        common_mmio.write_u32(common + COMMON_DEV_FEAT_SEL, 0)?;
-        let dev_feat_lo = common_mmio.read_u32(common + COMMON_DEV_FEAT)?;
-        common_mmio.write_u32(common + COMMON_DEV_FEAT_SEL, 1)?;
-        let dev_feat_hi = common_mmio.read_u32(common + COMMON_DEV_FEAT)?;
-        let dev_features = (u64::from(dev_feat_hi) << 32) | u64::from(dev_feat_lo);
-
-        if (dev_features & VIRTIO_F_VERSION_1) == 0 {
-            let _ = common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(VirtioError::UnsupportedFeature);
-        }
-        if cfg.require_access_platform && (dev_features & VIRTIO_F_ACCESS_PLATFORM) == 0 {
-            let _ = common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(VirtioError::UnsupportedFeature);
-        }
-
-        // Always accept VIRTIO_F_VERSION_1 and VIRTIO_F_ACCESS_PLATFORM whenever offered.
-        let desired = cfg.requested_features | VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM;
-        let negotiated = dev_features & desired;
-
-        // 3. Write negotiated 64-bit driver features and verify FEATURES_OK read-back.
-        common_mmio.write_u32(common + COMMON_DRV_FEAT_SEL, 0)?;
-        common_mmio.write_u32(common + COMMON_DRV_FEAT, negotiated as u32)?;
-        common_mmio.write_u32(common + COMMON_DRV_FEAT_SEL, 1)?;
-        common_mmio.write_u32(common + COMMON_DRV_FEAT, (negotiated >> 32) as u32)?;
-
-        status |= VIRTIO_STATUS_FEATURES_OK;
-        common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
-        common_mmio.fence_io();
-        let readback = common_mmio.read_u8(common + COMMON_DEVICE_STATUS)?;
-        if (readback & VIRTIO_STATUS_FEATURES_OK) == 0 {
-            let _ = common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(VirtioError::FeaturesRejected);
-        }
-
-        // 4. Configure MSI-X and each split virtqueue; write VIRTIO_STATUS_FAILED on any error.
-        let setup_res: Result<[Option<SplitVirtqueue>; MAX_VIRTIO_PCI_QUEUES], VirtioError> =
-            (|| {
-                if cfg.config_msix_vector != VIRTIO_MSI_NO_VECTOR {
-                    common_mmio.write_u16(common + COMMON_MSIX_CONFIG, cfg.config_msix_vector)?;
-                    let got = common_mmio.read_u16(common + COMMON_MSIX_CONFIG)?;
-                    if got == VIRTIO_MSI_NO_VECTOR {
-                        return Err(VirtioError::TransportFault);
-                    }
-                }
-
-                let device_num_queues = common_mmio.read_u16(common + COMMON_NUM_QUEUES)?;
-                if device_num_queues < cfg.queue_count {
-                    return Err(VirtioError::InvalidConfig);
-                }
-
-                let event_idx = (negotiated & VIRTIO_RING_F_EVENT_IDX) != 0;
-                let mut queues: [Option<SplitVirtqueue>; MAX_VIRTIO_PCI_QUEUES] =
-                    [const { None }; MAX_VIRTIO_PCI_QUEUES];
-                let mut ring_cursor = 0usize;
-
-                for (q_idx, slot) in queues.iter_mut().enumerate().take(qcount) {
-                    common_mmio.write_u16(common + COMMON_QUEUE_SELECT, q_idx as u16)?;
-                    let hw_max = common_mmio.read_u16(common + COMMON_QUEUE_SIZE)?;
-                    if hw_max < 2 {
-                        return Err(VirtioError::InvalidQueueSize);
-                    }
-                    let req_max = cfg.max_queue_sizes[q_idx]
-                        .min(hw_max)
-                        .min(MAX_SPLIT_VQ_SIZE as u16);
-                    let q_size =
-                        largest_power_of_two_le(req_max).ok_or(VirtioError::InvalidQueueSize)?;
-                    let layout = SplitVqLayout::compute(q_size)?;
-                    let notify_off = common_mmio.read_u16(common + COMMON_QUEUE_NOTIFY_OFF)?;
-
-                    let vq = SplitVirtqueue::new(q_size, ring_cursor, notify_off, event_idx)?;
-                    vq.init_ring_memory(&mut ring_dma)?;
-                    let (desc_iova, avail_iova, used_iova) = vq.ring_iovas(&ring_dma)?;
-
-                    common_mmio.write_u16(common + COMMON_QUEUE_SIZE, q_size)?;
-                    if cfg.queue_msix_vectors[q_idx] != VIRTIO_MSI_NO_VECTOR {
-                        common_mmio.write_u16(
-                            common + COMMON_QUEUE_MSIX_VEC,
-                            cfg.queue_msix_vectors[q_idx],
-                        )?;
-                        if common_mmio.read_u16(common + COMMON_QUEUE_MSIX_VEC)?
-                            == VIRTIO_MSI_NO_VECTOR
-                        {
-                            return Err(VirtioError::TransportFault);
-                        }
-                    }
-                    common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DESC_LO, desc_iova.0)?;
-                    common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DRIVER_LO, avail_iova.0)?;
-                    common_mmio.write_u64_lo_hi(common + COMMON_QUEUE_DEVICE_LO, used_iova.0)?;
-                    common_mmio.fence_io();
-                    common_mmio.write_u16(common + COMMON_QUEUE_ENABLE, 1)?;
-
-                    ring_cursor = ring_cursor
-                        .checked_add(layout.total_bytes)
-                        .ok_or(VirtioError::OutOfBounds)?;
-                    *slot = Some(vq);
-                }
-                Ok(queues)
-            })();
-
-        let queues = match setup_res {
+        let (mut status, negotiated) = negotiate_pci_features(common_mmio, common, &cfg)?;
+        let queues = match configure_pci_queues(common_mmio, common, &mut ring_dma, &cfg, negotiated)
+        {
             Ok(q) => q,
             Err(err) => {
-                let _ = common_mmio
-                    .write_u8(common + COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
+                mark_device_failed(common_mmio, common, status);
                 return Err(err);
             }
         };
 
-        // 5. Device live: set DRIVER_OK.
         status |= VIRTIO_STATUS_DRIVER_OK;
         common_mmio.write_u8(common + COMMON_DEVICE_STATUS, status)?;
         common_mmio.fence_io();
@@ -704,14 +780,14 @@ where
         &mut self.waiter
     }
 
-    /// Read the VirtIO `DEVICE_STATUS` register.
+    /// Read the `VirtIO` `DEVICE_STATUS` register.
     #[inline]
     pub fn device_status(&self) -> Result<u8, VirtioError> {
         let bar = self.bar_ref(self.common_win.bar_idx)?;
         bar.read_u8(self.common_win.offset + COMMON_DEVICE_STATUS)
     }
 
-    /// Read the VirtIO `ISR_CFG` status byte (clears legacy INTx line on read).
+    /// Read the `VirtIO` `ISR_CFG` status byte (clears legacy `INTx` line on read).
     #[inline]
     pub fn read_isr_status(&self) -> Result<u8, VirtioError> {
         let win = self.isr_win.ok_or(VirtioError::InvalidConfig)?;
@@ -784,7 +860,7 @@ where
     #[inline]
     fn queue_size(&self, queue_idx: u16) -> Option<u16> {
         let idx = usize::from(queue_idx);
-        self.queues.get(idx)?.as_ref().map(SplitVirtqueue::queue_size)
+        self.queues.get(idx).map(SplitVirtqueue::queue_size)
     }
 
     fn read_device_cfg(&self, offset: u16, dst: &mut [u8]) -> Result<(), VirtioError> {
@@ -868,8 +944,9 @@ where
             *dst = self.resolve_iova(b)?;
         }
 
-        let vq = self.queues[q_idx]
-            .as_mut()
+        let vq = self
+            .queues
+            .get_mut(q_idx)
             .ok_or(VirtioError::InvalidConfig)?;
         let (_head, old_avail) = vq.push_chain(&mut self.ring_dma, cookie, &vq_bufs[..bufs.len()])?;
         if vq.needs_notify(&self.ring_dma, old_avail)? {
@@ -897,7 +974,6 @@ where
         let vq = self
             .queues
             .get_mut(q_idx)
-            .and_then(Option::as_mut)
             .ok_or(VirtioError::InvalidArgument)?;
         let mut count = 0usize;
         while count < out.len() {
@@ -972,7 +1048,8 @@ where
         if (info.negotiated_features & VIRTIO_F_VERSION_1) == 0 {
             return Err(VirtioError::UnsupportedFeature);
         }
-        let max_pool_bytes = (MAX_IO_QUEUE_POOL_PAGES * FRAME_SIZE) as u32;
+        let max_pool_bytes = u32::try_from(MAX_IO_QUEUE_POOL_PAGES * FRAME_SIZE)
+            .map_err(|_| VirtioError::InvalidConfig)?;
         let pool_len = info.pool_byte_len;
         if pool_len == 0
             || pool_len > max_pool_bytes
@@ -1148,9 +1225,8 @@ where
 // ── Runtime-Selectable Unified Transport Enum ─────────────────────────────
 
 /// Runtime-selectable transport wrapper enabling a single Ring-3 driver ELF
-/// to choose [`DeviceIoTransport`] (IOMMU PCIe) or [`IoQueueTransport`]
+/// to choose [`DeviceIoTransport`] (IOMMU `PCIe`) or [`IoQueueTransport`]
 /// (Firecracker paravirtual) at startup without monomorphization duplication.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum AnyVirtioTransport<D, Q> {
     DeviceIo(D),

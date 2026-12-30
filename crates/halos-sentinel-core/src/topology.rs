@@ -187,17 +187,17 @@ pub enum InvariantViolation {
 /// - Any non-`Dead` state -> `Dead`
 #[inline]
 pub const fn is_valid_transition(from: LifecycleState, to: LifecycleState) -> bool {
-    use LifecycleState::*;
+    use LifecycleState::{
+        Active, Constructed, Crashed, Dead, Loading, Parsing, Restarting, Running, Validated,
+    };
     match (from, to) {
         (Loading, Parsing)
         | (Parsing, Validated)
-        | (Validated, Constructed)
+        | (Validated | Restarting, Constructed)
         | (Constructed, Active)
         | (Active, Running)
-        | (Running, Crashed)
-        | (Active, Crashed)
-        | (Crashed, Restarting)
-        | (Restarting, Constructed) => true,
+        | (Running | Active, Crashed)
+        | (Crashed, Restarting) => true,
         (state, Dead) if !matches!(state, Dead) => true,
         _ => false,
     }
@@ -438,7 +438,7 @@ impl Topology {
         let free = self
             .domains
             .iter()
-            .position(|slot| slot.is_none())
+            .position(Option::is_none)
             .ok_or(TopologyError::DomainCapacityExceeded)?;
         self.domains[free] = Some(Domain {
             id,
@@ -492,7 +492,7 @@ impl Topology {
         let free = self
             .groups
             .iter()
-            .position(|slot| slot.is_none())
+            .position(Option::is_none)
             .ok_or(TopologyError::GroupCapacityExceeded)?;
         self.groups[free] = Some(Group {
             id,
@@ -535,7 +535,7 @@ impl Topology {
         let free = self
             .nodes
             .iter()
-            .position(|slot| slot.is_none())
+            .position(Option::is_none)
             .ok_or(TopologyError::NodeCapacityExceeded)?;
         self.nodes[free] = Some(Node {
             pid,
@@ -727,7 +727,7 @@ impl Topology {
         let free = self
             .edges
             .iter()
-            .position(|slot| slot.is_none())
+            .position(Option::is_none)
             .ok_or(TopologyError::EdgeCapacityExceeded)?;
         self.edges[free] = Some(edge);
         self.edge_count += 1;
@@ -849,12 +849,12 @@ impl Topology {
     }
 
     #[inline]
-    pub(crate) fn push_raw_group(&mut self, group: Group) -> Result<(), TopologyError> {
+    pub(crate) fn push_raw_group(&mut self, group: &Group) -> Result<(), TopologyError> {
         let idx = self.group_count;
         if idx >= MAX_GROUPS {
             return Err(TopologyError::GroupCapacityExceeded);
         }
-        self.groups[idx] = Some(group);
+        self.groups[idx] = Some(*group);
         self.group_count += 1;
         Ok(())
     }
@@ -913,9 +913,8 @@ impl Topology {
                 }
             }
         }
-        let (s1, s2) = match (first_slot, second_slot) {
-            (Some(s1), Some(s2)) => (s1, s2),
-            _ => return Err(TopologyError::EdgeCapacityExceeded),
+        let (Some(s1), Some(s2)) = (first_slot, second_slot) else {
+            return Err(TopologyError::EdgeCapacityExceeded);
         };
 
         self.edges[s1] = Some(ab);
@@ -947,7 +946,7 @@ impl Topology {
         let free_group_slot = self
             .groups
             .iter()
-            .position(|slot| slot.is_none())
+            .position(Option::is_none)
             .ok_or(TopologyError::GroupCapacityExceeded)?;
 
         // Validate every member before mutating anything.
@@ -989,7 +988,8 @@ impl Topology {
             id: gid,
             domain,
             members: group_members,
-            member_count: members.len() as u32,
+            member_count: u32::try_from(members.len())
+                .map_err(|_| TopologyError::InvalidScopeCount)?,
         });
         self.group_count += 1;
 
@@ -1131,8 +1131,7 @@ impl Topology {
     /// Audit every cross-reference between domains, groups, nodes, and edges in both
     /// directions, plus count conservation, cross-domain isolation, and `DependsOn`
     /// acyclicity.
-    pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
-        // 1. Audit domains: count conservation + uniqueness.
+    fn verify_domains_and_groups(&self) -> Result<usize, InvariantViolation> {
         let mut active_domains = 0usize;
         for (i, slot) in self.domains.iter().enumerate() {
             let Some(dom) = slot else {
@@ -1149,7 +1148,6 @@ impl Topology {
             return Err(InvariantViolation::DomainCountDrift);
         }
 
-        // 2. Audit groups (forward: Group -> Domain, Group -> Node).
         let mut active_groups = 0usize;
         let mut total_group_members = 0usize;
         for (i, slot) in self.groups.iter().enumerate() {
@@ -1206,8 +1204,10 @@ impl Topology {
         if active_groups != self.group_count {
             return Err(InvariantViolation::GroupCountDrift);
         }
+        Ok(total_group_members)
+    }
 
-        // 3. Audit nodes (backward: Node -> Domain, Node -> Group).
+    fn verify_nodes_and_edges(&self, total_group_members: usize) -> Result<(), InvariantViolation> {
         let mut active_nodes = 0usize;
         let mut grouped_nodes = 0usize;
         for (i, slot) in self.nodes.iter().enumerate() {
@@ -1255,7 +1255,6 @@ impl Topology {
             return Err(InvariantViolation::GroupMembershipCountDrift);
         }
 
-        // 4. Audit edges (dangling endpoints, self-edges, duplicates, isolation).
         let mut active_edges = 0usize;
         for (i, slot) in self.edges.iter().enumerate() {
             let Some(edge) = *slot else {
@@ -1298,14 +1297,17 @@ impl Topology {
         if active_edges != self.edge_count {
             return Err(InvariantViolation::EdgeCountDrift);
         }
+        Ok(())
+    }
 
-        // 5. Audit `DependsOn` subgraph acyclicity across all active nodes.
+    pub fn verify_invariants(&self) -> Result<(), InvariantViolation> {
+        let total_group_members = self.verify_domains_and_groups()?;
+        self.verify_nodes_and_edges(total_group_members)?;
         for node in self.nodes.iter().flatten() {
             if self.depends_on_reaches(node.pid, node.pid) {
                 return Err(InvariantViolation::DependencyCycleDetected(node.pid));
             }
         }
-
         Ok(())
     }
 }
@@ -1316,6 +1318,6 @@ fn remove_pid_from_group_buf(group: &mut Group, pid: ProcessId) {
         let last = count - 1;
         group.members[pos] = group.members[last];
         group.members[last] = None;
-        group.member_count = last as u32;
+        group.member_count = u32::try_from(last).unwrap_or(0);
     }
 }

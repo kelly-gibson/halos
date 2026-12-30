@@ -65,7 +65,7 @@ pub enum HostLoadError {
     Unit(UnitError),
     /// Host ELF's declared [`CSpaceLayout`] itself failed `is_valid()`.
     InvalidHostCSpaceLayout,
-    /// Unit declared a CSpace slot incompatible with or absent from the host's [`CSpaceLayout`].
+    /// Unit declared a `CSpace` slot incompatible with or absent from the host's [`CSpaceLayout`].
     CSpaceSchemaMismatch { slot: u8 },
 }
 
@@ -180,7 +180,7 @@ pub fn verify_unit_cspace_against_host(
         let Some(unit_spec) = unit.cspace_slot(i) else {
             return Err(HostLoadError::Unit(UnitError::InvalidCSpaceLayout));
         };
-        let Some(host_spec) = host_layout.find_slot(CapSlot(unit_spec.slot as u32)) else {
+        let Some(host_spec) = host_layout.find_slot(CapSlot(u32::from(unit_spec.slot))) else {
             return Err(HostLoadError::CSpaceSchemaMismatch {
                 slot: unit_spec.slot,
             });
@@ -256,7 +256,7 @@ fn unit_slot_satisfied_by_host(unit_spec: CSpaceSlotSpec, host_spec: CSpaceSlotS
     }
 }
 
-/// Validate a runtime CSpace slot index against a process's [`CSpace`] and live
+/// Validate a runtime `CSpace` slot index against a process's [`CSpace`] and live
 /// [`DomainTable`] before forwarding a capability invocation.
 #[inline]
 pub fn check_cspace_slot(
@@ -549,7 +549,7 @@ impl<B: StacklessHostBridge> CapInvokeHost for TransactionalStacklessHost<'_, B>
     #[inline]
     fn try_recv_endpoint(&mut self, ep_slot: u16) -> Option<StagedIpcMsg> {
         if let Some((buffered_slot, msg)) = *self.pending {
-            return if buffered_slot.0 == ep_slot as u32 && msg.ep_slot == ep_slot {
+            return if buffered_slot.0 == u32::from(ep_slot) && msg.ep_slot == ep_slot {
                 Some(msg)
             } else {
                 None
@@ -557,7 +557,7 @@ impl<B: StacklessHostBridge> CapInvokeHost for TransactionalStacklessHost<'_, B>
         }
         if let Some(msg) = self.bridge.try_recv_nonblocking(ep_slot) {
             let normalized = StagedIpcMsg { ep_slot, ..msg };
-            *self.pending = Some((CapSlot(ep_slot as u32), normalized));
+            *self.pending = Some((CapSlot(u32::from(ep_slot)), normalized));
             Some(normalized)
         } else {
             None

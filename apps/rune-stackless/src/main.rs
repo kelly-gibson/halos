@@ -86,6 +86,7 @@ static LOAD_SCRATCH: PollScopedStatic<[u8; MAX_UNIT_BYTES]> =
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // SAFETY: Ring-3 panic terminates this isolated stackless Rune actor via `#UD`.
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
@@ -107,12 +108,12 @@ impl RuneCapInvokeHost for Ring3StacklessBridge {
                 None,
                 0,
             ) {
-                Ok(sent) => (sent as i64, SyscallStatus::Ok as u32),
+                Ok(sent) => (i64::try_from(sent).unwrap_or(i64::MAX), SyscallStatus::Ok as u32),
                 Err(status) => (0, status as u32),
             };
         }
         let (val_u64, status) = syscall_bound_cap_invoke(u32::from(slot), selector, args);
-        (val_u64 as i64, status)
+        (val_u64.cast_signed(), status)
     }
 }
 
@@ -147,7 +148,7 @@ impl StacklessHostBridge for Ring3StacklessBridge {
         Some(HostStagedIpcMsg {
             ep_slot,
             sender_pid: meta.sender_pid.get(),
-            msg_tag: meta.tag as u64,
+            msg_tag: u64::from(meta.tag),
             words,
         })
     }

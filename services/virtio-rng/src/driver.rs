@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `#![forbid(unsafe_code)]` Ring-3 VirtIO 1.2 Entropy CSPRNG Driver
+//! `#![forbid(unsafe_code)]` Ring-3 `VirtIO` 1.2 Entropy CSPRNG Driver
 //! (`0x1AF4:0x1044`, `IOMMU-IO-SPEC-v0_6_0.md §7.3`, `QA-029 §1–§3`).
 //!
 //! - Uses **`Option::<RtDma>::None` for `dev_read_dma`** under `DeviceIo` —
@@ -186,12 +186,66 @@ fn send_err(reply_ep: TypedSlot<EndpointSendRole>, req_id: u64, status: u32) {
         byte_len: 0,
     };
     if resp.encode_to_slice(&mut hdr_buf).is_ok() {
-        let _ = syscall_send(reply_ep.slot(), RNG_RESP_TAG, &hdr_buf, None, 0);
+        let _sent = syscall_send(reply_ep.slot(), RNG_RESP_TAG, &hdr_buf, None, 0);
     }
 }
 
-pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
-    let (transport, irq_meta) = init_transport(&start_info);
+fn handle_rng_request(
+    meta: &halos_abi::RecvMeta,
+    req_bytes: &[u8],
+    rng: &mut VirtioRng<RngTransport>,
+    sponge: &mut SpongeState<'_>,
+    resp_buf: &mut [u8; RNG_RESP_HEADER_WIRE_SIZE + MAX_RNG_ENTROPY_BYTES],
+) {
+    if meta.tag != RNG_REQ_TAG || req_bytes.len() != RNG_REQ_HEADER_WIRE_SIZE {
+        send_err(SLOT_RNG_REPLY, 0, 1);
+        return;
+    }
+    let Ok(req) = RngReqHeader::decode_exact(req_bytes) else {
+        send_err(SLOT_RNG_REPLY, 0, 2);
+        return;
+    };
+    match req.op {
+        RngOp::GetEntropy => {
+            let ask = usize::from(req.byte_len);
+            if ask == 0 || ask > MAX_RNG_ENTROPY_BYTES {
+                send_err(SLOT_RNG_REPLY, req.req_id, 3);
+                return;
+            }
+            if sponge
+                .derive_for_domain(
+                    rng,
+                    meta.sender_domain.get(),
+                    &mut resp_buf[RNG_RESP_HEADER_WIRE_SIZE..RNG_RESP_HEADER_WIRE_SIZE + ask],
+                )
+                .is_err()
+            {
+                send_err(SLOT_RNG_REPLY, req.req_id, 4);
+                return;
+            }
+            let hdr = RngRespHeader {
+                req_id: req.req_id,
+                status: 0,
+                byte_len: u32::from(req.byte_len),
+            };
+            if hdr
+                .encode_to_slice(&mut resp_buf[..RNG_RESP_HEADER_WIRE_SIZE])
+                .is_ok()
+            {
+                let _sent = syscall_send(
+                    SLOT_RNG_REPLY.slot(),
+                    RNG_RESP_TAG,
+                    &resp_buf[..RNG_RESP_HEADER_WIRE_SIZE + ask],
+                    None,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn run(start_info: &StackfulStartInfo) -> ! {
+    let (transport, irq_meta) = init_transport(start_info);
     let mut rng = VirtioRng::new(transport).unwrap_or_else(|_| trap_invalid_poll());
 
     let pool = ENTROPY_POOL.claim_or_abort().into_mut();
@@ -206,7 +260,7 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         trap_invalid_poll();
     }
 
-    let _ = syscall_trace(&TraceRecord::new(
+    let _traced = syscall_trace(&TraceRecord::new(
         TRACE_VRNG_READY,
         TraceLevel::Info,
         0,
@@ -236,56 +290,9 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         match syscall_recv(SLOT_RNG_REQ.slot(), RecvMode::NonBlocking, &mut req_buf) {
             Ok(meta) => {
                 let len = meta.len as usize;
-                if meta.tag != RNG_REQ_TAG || len != RNG_REQ_HEADER_WIRE_SIZE {
-                    send_err(SLOT_RNG_REPLY, 0, 1);
-                    continue;
-                }
-                let Ok(req) = RngReqHeader::decode_exact(&req_buf[..RNG_REQ_HEADER_WIRE_SIZE])
-                else {
-                    send_err(SLOT_RNG_REPLY, 0, 2);
-                    continue;
-                };
-                match req.op {
-                    RngOp::GetEntropy => {
-                        let ask = usize::from(req.byte_len);
-                        if ask == 0 || ask > MAX_RNG_ENTROPY_BYTES {
-                            send_err(SLOT_RNG_REPLY, req.req_id, 3);
-                            continue;
-                        }
-                        if sponge
-                            .derive_for_domain(
-                                &mut rng,
-                                meta.sender_domain.get(),
-                                &mut resp_buf
-                                    [RNG_RESP_HEADER_WIRE_SIZE..RNG_RESP_HEADER_WIRE_SIZE + ask],
-                            )
-                            .is_err()
-                        {
-                            send_err(SLOT_RNG_REPLY, req.req_id, 4);
-                            continue;
-                        }
-                        let hdr = RngRespHeader {
-                            req_id: req.req_id,
-                            status: 0,
-                            byte_len: ask as u32,
-                        };
-                        if hdr
-                            .encode_to_slice(&mut resp_buf[..RNG_RESP_HEADER_WIRE_SIZE])
-                            .is_ok()
-                        {
-                            let _ = syscall_send(
-                                SLOT_RNG_REPLY.slot(),
-                                RNG_RESP_TAG,
-                                &resp_buf[..RNG_RESP_HEADER_WIRE_SIZE + ask],
-                                None,
-                                0,
-                            );
-                        }
-                    }
-                }
+                handle_rng_request(&meta, &req_buf[..len], &mut rng, &mut sponge, &mut resp_buf);
                 continue;
             }
-            Err(SyscallStatus::WouldBlock) => {}
             Err(
                 SyscallStatus::NotFound
                 | SyscallStatus::StaleEpoch
@@ -298,7 +305,7 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         match syscall_endpoint_wait(wait_mask, u64::MAX) {
             Ok(ready) => {
                 if (ready & irq_bit) != 0 {
-                    let _ = rng.transport_mut().ack_irq(0);
+                    let _acked = rng.transport_mut().ack_irq(0);
                 }
             }
             Err(

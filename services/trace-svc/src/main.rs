@@ -1,4 +1,4 @@
-//! Autonomous Unprivileged Ring-3 HALOS **HTrace** Observability Daemon
+//! Autonomous Unprivileged Ring-3 HALOS **`HTrace`** Observability Daemon
 //! (`services/trace-svc`, `HTRACE-SPEC-v0_6_0.md §6`, `ARCH-QA-LOG QA-031, QA-033 §2`).
 //!
 //! - Runs strictly in Ring 3 inside its own isolated `CR3` and `DomainId` with
@@ -94,6 +94,15 @@ const PROBE_EVAL_FUEL: u32 = 1_024;
 const RING_WAKE_WATERMARK: u32 = 64;
 const FLUSH_INTERVAL_NS: u64 = 50_000_000; // 50 ms periodic autonomous flush
 
+// Transparent `virtio-console` `DependsOn` rebind recovery constants (`NIT-3`, `QA-034 §3b`).
+const PROBE_REQ_ID: u64 = u64::MAX;
+const CASE_A_PARK_NS: u64 = 2_000_000;
+const CASE_A_MAX_SLICES: usize = 256;
+const CONSOLE_WAIT_SLICE_NS: u64 = 5_000_000;
+const CONSOLE_MAX_WAIT_SLICES: usize = 400;
+const CONSOLE_PROBE_REARM_SLICES: usize = 20;
+const CONSOLE_MAX_RECOVERY_ATTEMPTS: usize = 16;
+
 static PROBE_ENGINE: ClaimOnceStatic<TraceProbeEngine<MAX_UNIT_BYTES>> =
     ClaimOnceStatic::new(TraceProbeEngine::new());
 static SCRATCH_MAPS: ClaimOnceStatic<[ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS]> =
@@ -144,11 +153,27 @@ impl TraceSink for NoopTraceSink {
     fn emit_trace(&mut self, _record: &TraceRecord) {}
 }
 
+#[inline]
+const fn is_stale_ep_error(st: SyscallStatus) -> bool {
+    matches!(
+        st,
+        SyscallStatus::NotFound | SyscallStatus::StaleEpoch | SyscallStatus::InvalidCapability
+    )
+}
+
+enum FrameWaitOutcome {
+    Committed,
+    Retransmit,
+    Failed,
+}
+
 struct StreamState<'a> {
     session_epoch: Epoch,
     frame_seq: u64,
     frames_flushed: u64,
     console_req_id: u64,
+    known_console_epoch: Option<Epoch>,
+    htrace_port_id: Option<u32>,
     console_tx: &'a mut [u8; CONSOLE_TX_BUF_SIZE],
     agg_scratch: &'a mut [u8; MAX_HTRACE_FRAME_PAYLOAD],
 }
@@ -157,15 +182,30 @@ impl StreamState<'_> {
     #[inline]
     fn next_console_req_id(&mut self) -> u64 {
         let id = self.console_req_id;
-        self.console_req_id = id.wrapping_add(1).max(1);
+        let next = id.wrapping_add(1);
+        self.console_req_id = if next == 0 || next == PROBE_REQ_ID {
+            1
+        } else {
+            next
+        };
         id
     }
 
-    /// Wait until `services/virtio-console` completes multiport discovery of `"halos.htrace.v2"`.
-    fn wait_htrace_port_ready(&mut self) {
+    /// Case A backoff park (`QA-034 §3b`): waits on self-owned `SLOT_RING_WAKE`
+    /// for 2 ms (NEVER watching stale `SLOT_STREAM_REPLY` or `SLOT_CTRL_EP`
+    /// which may hold a queued `FlushNow`; ZERO `syscall_yield`).
+    #[inline]
+    fn park_for_rebind() {
+        let _waited = syscall_endpoint_wait(SLOT_RING_WAKE.slot_bit(), CASE_A_PARK_NS);
+    }
+
+    /// Wait until `services/virtio-console` completes multiport discovery of `"halos.htrace.v2"`,
+    /// handling in-place `DependsOn` `StaleEpoch` rebinds transparently without touching
+    /// any encoded frame payload in `self.console_tx` (`QA-034 §3b`).
+    fn wait_htrace_port_ready(&mut self) -> bool {
         let mut req_wire = [0u8; CONSOLE_REQ_HEADER_WIRE_SIZE];
         let mut resp_wire = [0u8; CONSOLE_RESP_HEADER_WIRE_SIZE];
-        for _ in 0..200 {
+        for _ in 0..CASE_A_MAX_SLICES {
             let req_id = self.next_console_req_id();
             let req = ConsoleReqHeader {
                 req_id,
@@ -174,28 +214,50 @@ impl StreamState<'_> {
                 flags: 0,
             };
             if req.encode_to_slice(&mut req_wire).is_err() {
-                return;
+                return false;
             }
-            if syscall_send(SLOT_STREAM_SINK.slot(), CONSOLE_REQ_TAG, &req_wire, None, 0).is_err() {
-                let _ = syscall_endpoint_wait(SLOT_RING_WAKE.slot_bit(), 5_000_000);
-                continue;
-            }
-            if let Some(resp) = self.recv_console_reply(req_id, &mut resp_wire) {
-                let (is_multiport, htrace_port) = ConsoleRespHeader::unpack_query_aux(resp.aux);
-                if resp.status == 0 && is_multiport && htrace_port.is_some() {
-                    return;
+            match syscall_send(SLOT_STREAM_SINK.slot(), CONSOLE_REQ_TAG, &req_wire, None, 0) {
+                Ok(_) => {}
+                Err(st) if is_stale_ep_error(st) => {
+                    Self::park_for_rebind();
+                    continue;
+                }
+                Err(SyscallStatus::WouldBlock) => {
+                    if let Err(st) =
+                        syscall_endpoint_wait(SLOT_STREAM_REPLY.slot_bit(), CASE_A_PARK_NS)
+                        && is_stale_ep_error(st)
+                    {
+                        Self::park_for_rebind();
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    Self::park_for_rebind();
+                    continue;
                 }
             }
-            let _ = syscall_endpoint_wait(SLOT_RING_WAKE.slot_bit(), 5_000_000);
+            if let Some((resp, sender_epoch)) =
+                Self::recv_query_reply(req_id, &mut resp_wire)
+            {
+                self.known_console_epoch = Some(sender_epoch);
+                let (_is_multiport, htrace_port) = ConsoleRespHeader::unpack_query_aux(resp.aux);
+                if resp.status == 0
+                    && let Some(pid) = htrace_port
+                {
+                    self.htrace_port_id = Some(pid);
+                    return true;
+                }
+            }
+            Self::park_for_rebind();
         }
+        false
     }
 
-    fn recv_console_reply(
-        &self,
+    fn recv_query_reply(
         expected_req_id: u64,
         resp_wire: &mut [u8; CONSOLE_RESP_HEADER_WIRE_SIZE],
-    ) -> Option<ConsoleRespHeader> {
-        for _ in 0..250 {
+    ) -> Option<(ConsoleRespHeader, Epoch)> {
+        for _ in 0..40 {
             match syscall_recv(SLOT_STREAM_REPLY.slot(), RecvMode::NonBlocking, resp_wire) {
                 Ok(meta) => {
                     if meta.tag == CONSOLE_RESP_TAG
@@ -203,11 +265,25 @@ impl StreamState<'_> {
                         && let Ok(resp) = ConsoleRespHeader::decode_exact(resp_wire)
                         && resp.req_id == expected_req_id
                     {
-                        return Some(resp);
+                        return Some((resp, meta.sender_epoch));
                     }
                 }
                 Err(SyscallStatus::WouldBlock) => {
-                    let _ = syscall_endpoint_wait(SLOT_STREAM_REPLY.slot_bit(), 10_000_000);
+                    match syscall_endpoint_wait(
+                        SLOT_STREAM_REPLY.slot_bit(),
+                        CONSOLE_WAIT_SLICE_NS,
+                    ) {
+                        Ok(_) => {}
+                        Err(st) if is_stale_ep_error(st) => {
+                            Self::park_for_rebind();
+                            return None;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+                Err(st) if is_stale_ep_error(st) => {
+                    Self::park_for_rebind();
+                    return None;
                 }
                 Err(_) => return None,
             }
@@ -215,29 +291,23 @@ impl StreamState<'_> {
         None
     }
 
-    /// Transmit an already-encoded `HTRACE02` frame sitting at
-    /// `self.console_tx[CONSOLE_REQ_HEADER_WIRE_SIZE..CONSOLE_REQ_HEADER_WIRE_SIZE + frame_len]`
-    /// over `ConsoleOp::WriteHtrace`, awaiting `ConsoleRespHeader` for lossless backpressure.
-    fn send_encoded_frame(&mut self, frame_len: usize) -> bool {
-        if frame_len == 0 || frame_len > MAX_CONSOLE_WRITE_BYTES {
-            return false;
+    /// Transmit `ConsoleOp::WriteHtrace` header + intact frame payload, recovering from
+    /// Case A stale-endpoint rebinds cleanly (`QA-034 §3b`).
+    fn transmit_write_htrace(&mut self, req_id: u64, frame_len: usize) -> Result<bool, ()> {
+        let req = ConsoleReqHeader {
+            req_id,
+            op: ConsoleOp::WriteHtrace,
+            port_id: self.htrace_port_id.unwrap_or(0),
+            flags: 0,
+        };
+        if req
+            .encode_to_slice(&mut self.console_tx[..CONSOLE_REQ_HEADER_WIRE_SIZE])
+            .is_err()
+        {
+            return Err(());
         }
-        let mut resp_wire = [0u8; CONSOLE_RESP_HEADER_WIRE_SIZE];
-        for _retry in 0..64 {
-            let req_id = self.next_console_req_id();
-            let req = ConsoleReqHeader {
-                req_id,
-                op: ConsoleOp::WriteHtrace,
-                port_id: 0,
-                flags: 0,
-            };
-            if req
-                .encode_to_slice(&mut self.console_tx[..CONSOLE_REQ_HEADER_WIRE_SIZE])
-                .is_err()
-            {
-                return false;
-            }
-            let total = CONSOLE_REQ_HEADER_WIRE_SIZE + frame_len;
+        let total = CONSOLE_REQ_HEADER_WIRE_SIZE + frame_len;
+        for _ in 0..CASE_A_MAX_SLICES {
             match syscall_send(
                 SLOT_STREAM_SINK.slot(),
                 CONSOLE_REQ_TAG,
@@ -245,27 +315,206 @@ impl StreamState<'_> {
                 None,
                 0,
             ) {
-                Ok(_) => {}
+                Ok(_) => return Ok(true),
+                Err(st) if is_stale_ep_error(st) => {
+                    Self::park_for_rebind();
+                    if self.wait_htrace_port_ready() {
+                        return Ok(false);
+                    }
+                    return Err(());
+                }
                 Err(SyscallStatus::WouldBlock) => {
-                    let _ = syscall_endpoint_wait(SLOT_STREAM_REPLY.slot_bit(), 2_000_000);
-                    continue;
+                    if let Err(st) =
+                        syscall_endpoint_wait(SLOT_STREAM_REPLY.slot_bit(), CASE_A_PARK_NS)
+                        && is_stale_ep_error(st)
+                    {
+                        Self::park_for_rebind();
+                        if self.wait_htrace_port_ready() {
+                            return Ok(false);
+                        }
+                        return Err(());
+                    }
                 }
-                Err(_) => return false,
+                Err(_) => return Err(()),
             }
-            if let Some(resp) = self.recv_console_reply(req_id, &mut resp_wire) {
-                if resp.status == 0 && resp.aux as usize == frame_len {
-                    self.frame_seq = self.frame_seq.wrapping_add(1);
-                    self.frames_flushed = self.frames_flushed.saturating_add(1);
-                    return true;
+        }
+        Err(())
+    }
+
+    /// Send a zero-side-effect `ConsoleOp::QueryPorts` probe (`PROBE_REQ_ID = u64::MAX`)
+    /// using a separate local buffer so `self.console_tx` is never clobbered (`QA-034 §3b`).
+    fn send_console_epoch_probe() -> Result<(), SyscallStatus> {
+        let probe = ConsoleReqHeader {
+            req_id: PROBE_REQ_ID,
+            op: ConsoleOp::QueryPorts,
+            port_id: 0,
+            flags: 0,
+        };
+        let mut probe_wire = [0u8; CONSOLE_REQ_HEADER_WIRE_SIZE];
+        if probe.encode_to_slice(&mut probe_wire).is_err() {
+            return Err(SyscallStatus::InvalidArgument);
+        }
+        syscall_send(SLOT_STREAM_SINK.slot(), CONSOLE_REQ_TAG, &probe_wire, None, 0).map(|_| ())
+    }
+
+    fn drain_write_htrace_replies(
+        &mut self,
+        req_id: u64,
+        frame_len: usize,
+        resp_wire: &mut [u8; CONSOLE_RESP_HEADER_WIRE_SIZE],
+        probe_in_flight: &mut bool,
+        probe_wait_slices: &mut usize,
+    ) -> Option<FrameWaitOutcome> {
+        for _ in 0..64 {
+            match syscall_recv(SLOT_STREAM_REPLY.slot(), RecvMode::NonBlocking, resp_wire) {
+                Ok(meta) => {
+                    if meta.tag != CONSOLE_RESP_TAG
+                        || (meta.len as usize) < CONSOLE_RESP_HEADER_WIRE_SIZE
+                    {
+                        continue;
+                    }
+                    let Ok(resp) = ConsoleRespHeader::decode_exact(resp_wire) else {
+                        continue;
+                    };
+                    if resp.req_id == PROBE_REQ_ID {
+                        *probe_in_flight = false;
+                        *probe_wait_slices = 0;
+                        let prev = self.known_console_epoch;
+                        self.known_console_epoch = Some(meta.sender_epoch);
+                        let (_is_multiport, htrace_port) =
+                            ConsoleRespHeader::unpack_query_aux(resp.aux);
+                        let port_ready = resp.status == 0 && htrace_port.is_some();
+                        if prev != Some(meta.sender_epoch) {
+                            if port_ready {
+                                self.htrace_port_id = htrace_port;
+                            } else if !self.wait_htrace_port_ready() {
+                                Self::park_for_rebind();
+                            }
+                            return Some(FrameWaitOutcome::Retransmit);
+                        }
+                        if !port_ready {
+                            if !self.wait_htrace_port_ready() {
+                                Self::park_for_rebind();
+                            }
+                            return Some(FrameWaitOutcome::Retransmit);
+                        }
+                        self.htrace_port_id = htrace_port;
+                        continue;
+                    }
+                    if resp.req_id == req_id {
+                        self.known_console_epoch = Some(meta.sender_epoch);
+                        if resp.status == 0 && resp.aux as usize == frame_len {
+                            self.frame_seq = self.frame_seq.wrapping_add(1);
+                            self.frames_flushed = self.frames_flushed.saturating_add(1);
+                            return Some(FrameWaitOutcome::Committed);
+                        }
+                        if resp.status == 5 {
+                            if !self.wait_htrace_port_ready() {
+                                Self::park_for_rebind();
+                            }
+                            return Some(FrameWaitOutcome::Retransmit);
+                        }
+                        return Some(FrameWaitOutcome::Failed);
+                    }
+                    if self.known_console_epoch.is_some_and(|e| e != meta.sender_epoch) {
+                        self.known_console_epoch = Some(meta.sender_epoch);
+                        if !self.wait_htrace_port_ready() {
+                            Self::park_for_rebind();
+                        }
+                        return Some(FrameWaitOutcome::Retransmit);
+                    }
                 }
-                if resp.status == 5 {
-                    // Port discovery still finishing; back off briefly and retry.
-                    let _ = syscall_endpoint_wait(SLOT_RING_WAKE.slot_bit(), 5_000_000);
-                    continue;
+                Err(SyscallStatus::WouldBlock) => return None,
+                Err(st) if is_stale_ep_error(st) => {
+                    Self::park_for_rebind();
+                    if !self.wait_htrace_port_ready() {
+                        Self::park_for_rebind();
+                    }
+                    return Some(FrameWaitOutcome::Retransmit);
                 }
-                return false;
+                Err(_) => return Some(FrameWaitOutcome::Failed),
             }
+        }
+        None
+    }
+
+    /// Await the matching `WriteHtrace` reply with full Case A (`StaleEpoch`) + Case B
+    /// (`RecvMeta.sender_epoch` jump via `QueryPorts` probe) detection (`QA-034 §3b`).
+    fn await_write_htrace_reply(&mut self, req_id: u64, frame_len: usize) -> FrameWaitOutcome {
+        let mut resp_wire = [0u8; CONSOLE_RESP_HEADER_WIRE_SIZE];
+        let mut probe_in_flight = false;
+        let mut probe_wait_slices = 0usize;
+
+        for _ in 0..CONSOLE_MAX_WAIT_SLICES {
+            if let Some(outcome) = self.drain_write_htrace_replies(
+                req_id,
+                frame_len,
+                &mut resp_wire,
+                &mut probe_in_flight,
+                &mut probe_wait_slices,
+            ) {
+                return outcome;
+            }
+
+            match syscall_endpoint_wait(SLOT_STREAM_REPLY.slot_bit(), CONSOLE_WAIT_SLICE_NS) {
+                Ok(_) => {}
+                Err(st) if is_stale_ep_error(st) => {
+                    Self::park_for_rebind();
+                    if !self.wait_htrace_port_ready() {
+                        Self::park_for_rebind();
+                    }
+                    return FrameWaitOutcome::Retransmit;
+                }
+                Err(SyscallStatus::WouldBlock) => {
+                    if probe_in_flight {
+                        probe_wait_slices += 1;
+                        if probe_wait_slices < CONSOLE_PROBE_REARM_SLICES {
+                            continue;
+                        }
+                        probe_in_flight = false;
+                        probe_wait_slices = 0;
+                    }
+                    match Self::send_console_epoch_probe() {
+                        Ok(()) => {
+                            probe_in_flight = true;
+                            probe_wait_slices = 0;
+                        }
+                        Err(st) if is_stale_ep_error(st) => {
+                            Self::park_for_rebind();
+                            if !self.wait_htrace_port_ready() {
+                                Self::park_for_rebind();
+                            }
+                            return FrameWaitOutcome::Retransmit;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => return FrameWaitOutcome::Failed,
+            }
+        }
+        FrameWaitOutcome::Failed
+    }
+
+    /// Transmit an already-encoded `HTRACE02` frame sitting at
+    /// `self.console_tx[CONSOLE_REQ_HEADER_WIRE_SIZE..CONSOLE_REQ_HEADER_WIRE_SIZE + frame_len]`
+    /// over `ConsoleOp::WriteHtrace`, transparently surviving `virtio-console` crashes and
+    /// `DependsOn` `epoch + 1` in-place rebinds with zero dropped frames (`NIT-3`, `QA-034 §3b`).
+    fn send_encoded_frame(&mut self, frame_len: usize) -> bool {
+        if frame_len == 0 || frame_len > MAX_CONSOLE_WRITE_BYTES {
             return false;
+        }
+        for _attempt in 0..CONSOLE_MAX_RECOVERY_ATTEMPTS {
+            let req_id = self.next_console_req_id();
+            match self.transmit_write_htrace(req_id, frame_len) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(()) => return false,
+            }
+            match self.await_write_htrace_reply(req_id, frame_len) {
+                FrameWaitOutcome::Committed => return true,
+                FrameWaitOutcome::Retransmit => {}
+                FrameWaitOutcome::Failed => return false,
+            }
         }
         false
     }
@@ -562,7 +811,7 @@ impl DaemonState {
 
 fn send_ctrl_reply(reply: &TraceCtrlReply, tx: &mut [u8; 128]) {
     if let Ok(len) = reply.encode_to_slice(&mut tx[..TRACE_CTRL_REPLY_WIRE_SIZE]) {
-        let _ = syscall_send(
+        let _sent = syscall_send(
             SLOT_CTRL_REPLY.slot(),
             TRACE_CTRL_REPLY_TAG,
             &tx[..len],
@@ -572,7 +821,130 @@ fn send_ctrl_reply(reply: &TraceCtrlReply, tx: &mut [u8; 128]) {
     }
 }
 
-fn trace_svc_main(_start_info: StackfulStartInfo) -> ! {
+fn dispatch_ctrl_cmd(
+    cmd: TraceCtrlCmd,
+    state: &mut DaemonState,
+    stream: &mut StreamState<'_>,
+    eval_rt: &mut EvalRuntime<'_>,
+    load_scratch: &mut [u8; MAX_UNIT_BYTES],
+) -> u32 {
+    match cmd {
+        TraceCtrlCmd::RegisterSymbol(rec) => {
+            if stream.emit_symbol(&rec) {
+                0
+            } else {
+                SyscallStatus::InvalidState as u32
+            }
+        }
+        TraceCtrlCmd::FlushNow => {
+            state.drain_and_eval(64, stream, eval_rt);
+            state.flush_epoch_snapshot(
+                stream,
+                eval_rt.raw_events,
+                eval_rt.scratch_maps,
+                eval_rt.agg_table,
+            );
+            0
+        }
+        TraceCtrlCmd::SetProviderMask { provider_mask } => {
+            match syscall_trace_session_configure(
+                SLOT_TRACE_SESSION,
+                u64::from(provider_mask),
+                TraceNotifyBindOp::Keep,
+            ) {
+                Ok(st) => {
+                    state.active_provider_mask = st.session_provider_mask;
+                    0
+                }
+                Err(st) => {
+                    if is_stale_ep_error(st) {
+                        state.session_alive = false;
+                        state.active_provider_mask = 0;
+                    }
+                    st as u32
+                }
+            }
+        }
+        TraceCtrlCmd::HotSwapUnit { unit_cap_slot } => {
+            match read_image_cap(unit_cap_slot, load_scratch) {
+                Ok(new_len) => {
+                    state.drain_and_eval(64, stream, eval_rt);
+                    state.flush_epoch_snapshot(
+                        stream,
+                        eval_rt.raw_events,
+                        eval_rt.scratch_maps,
+                        eval_rt.agg_table,
+                    );
+                    match eval_rt.probe_engine.load_unit(&load_scratch[..new_len]) {
+                        Ok(new_hdr) => {
+                            let old_blake3 = state.active_unit_blake3;
+                            state.active_unit_blake3 = new_hdr.unit_blake3;
+                            for m in eval_rt.scratch_maps.iter_mut() {
+                                m.reset();
+                            }
+                            eval_rt.agg_table.reset();
+                            state.vm_trap_drops = 0;
+                            state.window_start_tsc = state.last_seen_tsc;
+                            state.dirty_since_snapshot = false;
+                            let swap = Htrace02UnitHotSwap {
+                                old_unit_blake3: old_blake3,
+                                new_unit_blake3: new_hdr.unit_blake3,
+                                swap_tsc: state.last_seen_tsc,
+                            };
+                            if stream.emit_unit_hot_swap(&swap) {
+                                0
+                            } else {
+                                SyscallStatus::InvalidState as u32
+                            }
+                        }
+                        Err(_) => SyscallStatus::IntegrityError as u32,
+                    }
+                }
+                Err(st) => st as u32,
+            }
+        }
+    }
+}
+
+fn drain_ctrl_queue(
+    state: &mut DaemonState,
+    stream: &mut StreamState<'_>,
+    eval_rt: &mut EvalRuntime<'_>,
+    load_scratch: &mut [u8; MAX_UNIT_BYTES],
+    ctrl_rx: &mut [u8; 256],
+    ctrl_tx: &mut [u8; 128],
+) -> bool {
+    let mut handled_ctrl = false;
+    for _ in 0..64 {
+        match syscall_recv(SLOT_CTRL_EP.slot(), RecvMode::NonBlocking, ctrl_rx) {
+            Ok(meta) => {
+                handled_ctrl = true;
+                let len = meta.len as usize;
+                let status_code = if meta.sender_domain != CORE_DOMAIN {
+                    SyscallStatus::PermissionDenied as u32
+                } else if meta.tag != TRACE_CTRL_TAG || len > ctrl_rx.len() {
+                    SyscallStatus::InvalidArgument as u32
+                } else if let Ok(cmd) = TraceCtrlCmd::decode_exact(&ctrl_rx[..len]) {
+                    dispatch_ctrl_cmd(cmd, state, stream, eval_rt, load_scratch)
+                } else {
+                    SyscallStatus::InvalidArgument as u32
+                };
+                let reply = TraceCtrlReply {
+                    status: status_code,
+                    active_provider_mask: state.active_provider_mask,
+                    frames_flushed: stream.frames_flushed,
+                    active_unit_blake3: state.active_unit_blake3,
+                };
+                send_ctrl_reply(&reply, ctrl_tx);
+            }
+            Err(st) if is_stale_ep_error(st) => syscall_exit(0),
+            Err(_) => break,
+        }
+    }
+    handled_ctrl
+}
+
+fn trace_svc_main(_start_info: &StackfulStartInfo) -> ! {
     let probe_engine = PROBE_ENGINE.claim_or_abort().into_mut();
     let scratch_maps = SCRATCH_MAPS.claim_or_abort().into_mut();
     let agg_table = AGG_TABLE.claim_or_abort().into_mut();
@@ -584,15 +956,12 @@ fn trace_svc_main(_start_info: StackfulStartInfo) -> ! {
     let ctrl_rx = CTRL_RX_BUF.claim_or_abort().into_mut();
     let ctrl_tx = CTRL_TX_BUF.claim_or_abort().into_mut();
 
-    // 1. Load & BLAKE3-verify initial `UnitKind::TraceProbe` unit (`CapSlot(5)`).
     let unit_len = read_image_cap(SLOT_UNIT_V1.slot(), load_scratch)
         .unwrap_or_else(|_| trap_invalid_poll());
     let init_hdr = probe_engine
         .load_unit(&load_scratch[..unit_len])
         .unwrap_or_else(|_| trap_invalid_poll());
 
-    // 2. Configure owned Ring-0 `TraceSession` (`CapSlot(1)`) with `ProbeProvider::ALL`
-    //    and bind watermark notifications to self-owned `SLOT_RING_WAKE` (`CapSlot(2)`).
     let sess_status = syscall_trace_session_configure(
         SLOT_TRACE_SESSION,
         u64::from(ProbeProvider::ALL.bits()),
@@ -611,16 +980,20 @@ fn trace_svc_main(_start_info: StackfulStartInfo) -> ! {
         frame_seq: 0,
         frames_flushed: 0,
         console_req_id: 1,
+        known_console_epoch: None,
+        htrace_port_id: None,
         console_tx,
         agg_scratch,
     };
 
-    // 3. Wait for `virtio-console` `"halos.htrace.v2"` multiport readiness & emit `SessionStart`.
-    stream.wait_htrace_port_ready();
+    if !stream.wait_htrace_port_ready() {
+        trap_invalid_poll();
+    }
+    let online_cpus = u16::try_from(sess_status.online_cpus.clamp(1, 64)).unwrap_or(1);
     let session_start = Htrace02SessionStart::from_scope(
         TraceScope::System,
         sess_status.session_provider_mask,
-        sess_status.online_cpus.clamp(1, 64) as u16,
+        online_cpus,
         sess_status.ring_slots_per_cpu,
         init_hdr.unit_blake3,
     );
@@ -651,156 +1024,21 @@ fn trace_svc_main(_start_info: StackfulStartInfo) -> ! {
     let wait_mask = SLOT_RING_WAKE.slot_bit() | SLOT_CTRL_EP.slot_bit();
 
     loop {
-        // 1. Drain any pending trace ring batches first.
         state.drain_and_eval(8, &mut stream, &mut eval_rt);
 
-        // 2. Drain `CORE_DOMAIN`-authenticated `TraceCtrlCmd` requests on `SLOT_CTRL_EP`.
-        let mut handled_ctrl = false;
-        loop {
-            match syscall_recv(SLOT_CTRL_EP.slot(), RecvMode::NonBlocking, ctrl_rx) {
-                Ok(meta) => {
-                    handled_ctrl = true;
-                    let len = meta.len as usize;
-                    if meta.sender_domain != CORE_DOMAIN {
-                        let reply = TraceCtrlReply {
-                            status: SyscallStatus::PermissionDenied as u32,
-                            active_provider_mask: state.active_provider_mask,
-                            frames_flushed: stream.frames_flushed,
-                            active_unit_blake3: state.active_unit_blake3,
-                        };
-                        send_ctrl_reply(&reply, ctrl_tx);
-                        continue;
-                    }
-                    if meta.tag != TRACE_CTRL_TAG || len > ctrl_rx.len() {
-                        let reply = TraceCtrlReply {
-                            status: SyscallStatus::InvalidArgument as u32,
-                            active_provider_mask: state.active_provider_mask,
-                            frames_flushed: stream.frames_flushed,
-                            active_unit_blake3: state.active_unit_blake3,
-                        };
-                        send_ctrl_reply(&reply, ctrl_tx);
-                        continue;
-                    }
-                    let Ok(cmd) = TraceCtrlCmd::decode_exact(&ctrl_rx[..len]) else {
-                        let reply = TraceCtrlReply {
-                            status: SyscallStatus::InvalidArgument as u32,
-                            active_provider_mask: state.active_provider_mask,
-                            frames_flushed: stream.frames_flushed,
-                            active_unit_blake3: state.active_unit_blake3,
-                        };
-                        send_ctrl_reply(&reply, ctrl_tx);
-                        continue;
-                    };
-
-                    let status_code: u32 = match cmd {
-                        TraceCtrlCmd::RegisterSymbol(rec) => {
-                            if stream.emit_symbol(&rec) {
-                                0
-                            } else {
-                                SyscallStatus::InvalidState as u32
-                            }
-                        }
-                        TraceCtrlCmd::FlushNow => {
-                            state.drain_and_eval(64, &mut stream, &mut eval_rt);
-                            state.flush_epoch_snapshot(
-                                &mut stream,
-                                eval_rt.raw_events,
-                                eval_rt.scratch_maps,
-                                eval_rt.agg_table,
-                            );
-                            0
-                        }
-                        TraceCtrlCmd::SetProviderMask { provider_mask } => {
-                            match syscall_trace_session_configure(
-                                SLOT_TRACE_SESSION,
-                                u64::from(provider_mask),
-                                TraceNotifyBindOp::Keep,
-                            ) {
-                                Ok(st) => {
-                                    state.active_provider_mask = st.session_provider_mask;
-                                    0
-                                }
-                                Err(st) => {
-                                    if matches!(
-                                        st,
-                                        SyscallStatus::InvalidCapability
-                                            | SyscallStatus::StaleEpoch
-                                            | SyscallStatus::NotFound
-                                    ) {
-                                        state.session_alive = false;
-                                        state.active_provider_mask = 0;
-                                    }
-                                    st as u32
-                                }
-                            }
-                        }
-                        TraceCtrlCmd::HotSwapUnit { unit_cap_slot } => {
-                            match read_image_cap(unit_cap_slot, load_scratch) {
-                                Ok(new_len) => {
-                                    // Drain & flush the outgoing unit epoch completely BEFORE swap!
-                                    state.drain_and_eval(64, &mut stream, &mut eval_rt);
-                                    state.flush_epoch_snapshot(
-                                        &mut stream,
-                                        eval_rt.raw_events,
-                                        eval_rt.scratch_maps,
-                                        eval_rt.agg_table,
-                                    );
-                                    match eval_rt.probe_engine.load_unit(&load_scratch[..new_len]) {
-                                        Ok(new_hdr) => {
-                                            let old_blake3 = state.active_unit_blake3;
-                                            state.active_unit_blake3 = new_hdr.unit_blake3;
-                                            for m in eval_rt.scratch_maps.iter_mut() {
-                                                m.reset();
-                                            }
-                                            eval_rt.agg_table.reset();
-                                            state.vm_trap_drops = 0;
-                                            state.window_start_tsc = state.last_seen_tsc;
-                                            state.dirty_since_snapshot = false;
-                                            let swap = Htrace02UnitHotSwap {
-                                                old_unit_blake3: old_blake3,
-                                                new_unit_blake3: new_hdr.unit_blake3,
-                                                swap_tsc: state.last_seen_tsc,
-                                            };
-                                            if stream.emit_unit_hot_swap(&swap) {
-                                                0
-                                            } else {
-                                                SyscallStatus::InvalidState as u32
-                                            }
-                                        }
-                                        Err(_) => SyscallStatus::IntegrityError as u32,
-                                    }
-                                }
-                                Err(st) => st as u32,
-                            }
-                        }
-                    };
-
-                    let reply = TraceCtrlReply {
-                        status: status_code,
-                        active_provider_mask: state.active_provider_mask,
-                        frames_flushed: stream.frames_flushed,
-                        active_unit_blake3: state.active_unit_blake3,
-                    };
-                    send_ctrl_reply(&reply, ctrl_tx);
-                }
-                Err(SyscallStatus::WouldBlock) => break,
-                Err(
-                    SyscallStatus::NotFound
-                    | SyscallStatus::StaleEpoch
-                    | SyscallStatus::InvalidCapability,
-                ) => syscall_exit(0),
-                Err(_) => break,
-            }
-        }
-        if handled_ctrl {
+        if drain_ctrl_queue(
+            &mut state,
+            &mut stream,
+            &mut eval_rt,
+            load_scratch,
+            ctrl_rx,
+            ctrl_tx,
+        ) {
             continue;
         }
 
-        // 3. Park strictly in `OpSelector::EndpointWait (0x006)` with periodic 50 ms flush.
         match syscall_endpoint_wait(wait_mask, FLUSH_INTERVAL_NS) {
-            Ok(_) => {}
             Err(SyscallStatus::WouldBlock) => {
-                // Periodic autonomous flush window fired.
                 state.drain_and_eval(16, &mut stream, &mut eval_rt);
                 if state.dirty_since_snapshot {
                     state.flush_epoch_snapshot(
@@ -811,12 +1049,8 @@ fn trace_svc_main(_start_info: StackfulStartInfo) -> ! {
                     );
                 }
             }
-            Err(
-                SyscallStatus::NotFound
-                | SyscallStatus::StaleEpoch
-                | SyscallStatus::InvalidCapability,
-            ) => syscall_exit(0),
-            Err(_) => {}
+            Err(st) if is_stale_ep_error(st) => syscall_exit(0),
+            Ok(_) | Err(_) => {}
         }
     }
 }

@@ -29,7 +29,7 @@ pub(crate) struct ParsedHalosNotes {
 }
 
 /// Walk a slice of 4-byte-aligned ELF64 note records (from `PT_NOTE` or
-/// `SHT_NOTE`), decoding `.note.halos` v2 ABI (`0x4841_0002`) and CSpace schema
+/// `SHT_NOTE`), decoding `.note.halos` v2 ABI (`0x4841_0002`) and `CSpace` schema
 /// (`0x4841_0003`) notes into `notes`.
 ///
 /// - Rejects legacy v0.5.0 `0x4841_0001` notes fail-closed with [`ParseError::UnsupportedAbi`].

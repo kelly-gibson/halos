@@ -19,7 +19,7 @@ pub const MAX_REGIONS: usize = 32;
 /// (`HALOS-MEMORY §6.3`, `ARCH-QA-LOG QA-026`).
 pub const MAX_START_HANDLES: usize = 32;
 
-/// System upper bound on CSpace capability slots per process (`SENTINEL §3.2`).
+/// System upper bound on `CSpace` capability slots per process (`SENTINEL §3.2`).
 pub const MAX_CSPACE_SLOTS: usize = 64;
 
 /// Slot 0 is universally reserved for a process's synthesized `HEAP` grant and
@@ -152,7 +152,7 @@ impl ProcessId {
     /// Zero-based slot index `(self.get() - 1) as usize`.
     #[inline]
     pub const fn slot_index(self) -> usize {
-        (self.0.get() - 1) as usize
+        usize::from_le_bytes((self.0.get() - 1).to_le_bytes())
     }
 }
 
@@ -183,7 +183,7 @@ impl DomainId {
     /// Zero-based slot index `(self.get() - 1) as usize`.
     #[inline]
     pub const fn slot_index(self) -> usize {
-        (self.0.get() - 1) as usize
+        usize::from_le_bytes((self.0.get() - 1).to_le_bytes())
     }
 }
 
@@ -289,7 +289,8 @@ impl RegionId {
     #[inline]
     pub const fn from_raw_u64(raw: u64) -> Option<Self> {
         if raw < MAX_REGIONS as u64 {
-            Some(Self(raw as u16))
+            let b = raw.to_le_bytes();
+            Some(Self(u16::from_le_bytes([b[0], b[1]])))
         } else {
             None
         }
@@ -299,8 +300,11 @@ impl RegionId {
     /// returning `None` if `raw >= MAX_REGIONS`.
     #[inline]
     pub const fn from_raw_u32(raw: u32) -> Option<Self> {
-        if raw < MAX_REGIONS as u32 {
-            Some(Self(raw as u16))
+        const MAX_U32: u32 = 32;
+        const _: () = assert!(MAX_U32 as usize == MAX_REGIONS);
+        if raw < MAX_U32 {
+            let b = raw.to_le_bytes();
+            Some(Self(u16::from_le_bytes([b[0], b[1]])))
         } else {
             None
         }

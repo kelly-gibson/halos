@@ -113,6 +113,55 @@ const fn ranges_overlap(va_a: usize, len_a: usize, va_b: usize, len_b: usize) ->
     va_a < end_b && va_b < end_a
 }
 
+fn resolve_poll_stack_chunks<R>(
+    mem: &ProcessMemory<R>,
+    va_u64: u64,
+    end_u64: u64,
+    len: usize,
+    poll_stack: Option<&ActivePollStackFrames>,
+) -> Result<([PhysSliceChunk; MAX_VALIDATED_SLICE_PAGES], u8, bool), MemError> {
+    let mut chunks = [PhysSliceChunk::default(); MAX_VALIDATED_SLICE_PAGES];
+    let Some(active_ps) = poll_stack else {
+        return Err(MemError::InvalidVirtualAddress(va_u64));
+    };
+    if !mem.is_stackless() {
+        return Err(MemError::InvalidVirtualAddress(va_u64));
+    }
+    let ps_start = CORE_POLL_STACK_VA as u64;
+    let ps_top = CORE_POLL_STACK_TOP_VA as u64;
+    if len == 0 {
+        if va_u64 >= ps_start && va_u64 < ps_top {
+            return Ok((chunks, 0, true));
+        }
+        return Err(MemError::InvalidVirtualAddress(va_u64));
+    }
+    if va_u64 < ps_start || end_u64 > ps_top {
+        return Err(MemError::InvalidVirtualAddress(va_u64));
+    }
+
+    let mut cursor = va_u64;
+    let mut remaining = len;
+    let mut count = 0usize;
+    while remaining > 0 {
+        let page_va = page_floor_u64(cursor);
+        let page_idx = usize::try_from((page_va - ps_start) / FRAME_SIZE as u64)
+            .map_err(|_| MemError::AddressOverflow)?;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
+        let span_len = (FRAME_SIZE - page_off).min(remaining);
+        chunks[count] = PhysSliceChunk {
+            frame: active_ps.frames[page_idx],
+            offset: u16::try_from(page_off).map_err(|_| MemError::AddressOverflow)?,
+            len: u16::try_from(span_len).map_err(|_| MemError::AddressOverflow)?,
+        };
+        count += 1;
+        cursor += span_len as u64;
+        remaining -= span_len;
+    }
+    let count_u8 = u8::try_from(count).map_err(|_| MemError::SliceTooLarge)?;
+    Ok((chunks, count_u8, true))
+}
+
 fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
     mem: &ProcessMemory<R>,
     mapper: &M,
@@ -126,8 +175,6 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
     let len_u64 = u64::try_from(len).map_err(|_| MemError::AddressOverflow)?;
     let end_u64 = va_u64.checked_add(len_u64).ok_or(MemError::AddressOverflow)?;
 
-    let mut chunks = [PhysSliceChunk::default(); MAX_VALIDATED_SLICE_PAGES];
-
     // Option B `CorePollStack` synchronous slice resolution (`HALOS-MEMORY §4.5`, `QA-018` §4):
     // Any VA touching `>= USER_SPACE_VA_LIMIT` (`PML4[255]`) is valid IF AND ONLY IF:
     // 1. `poll_stack.is_some()` (caller is actively executing a stackless poll on this core),
@@ -136,43 +183,10 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
     //    (rejecting lower guard `0x7F80_0000_0000..0x1000`, upper guard `>= 0x5000`,
     //    cross-boundary straddles, and `len == 0` inside either guard page!).
     if va_u64 >= USER_SPACE_VA_LIMIT as u64 || end_u64 > USER_SPACE_VA_LIMIT as u64 {
-        let Some(active_ps) = poll_stack else {
-            return Err(MemError::InvalidVirtualAddress(va_u64));
-        };
-        if !mem.is_stackless() {
-            return Err(MemError::InvalidVirtualAddress(va_u64));
-        }
-        let ps_start = CORE_POLL_STACK_VA as u64;
-        let ps_top = CORE_POLL_STACK_TOP_VA as u64;
-        if len == 0 {
-            if va_u64 >= ps_start && va_u64 < ps_top {
-                return Ok((chunks, 0, true));
-            }
-            return Err(MemError::InvalidVirtualAddress(va_u64));
-        }
-        if va_u64 < ps_start || end_u64 > ps_top {
-            return Err(MemError::InvalidVirtualAddress(va_u64));
-        }
-
-        let mut cursor = va_u64;
-        let mut remaining = len;
-        let mut count = 0usize;
-        while remaining > 0 {
-            let page_va = page_floor_u64(cursor);
-            let page_idx = ((page_va - ps_start) / FRAME_SIZE as u64) as usize;
-            let page_off = (cursor - page_va) as usize;
-            let span_len = (FRAME_SIZE - page_off).min(remaining);
-            chunks[count] = PhysSliceChunk {
-                frame: active_ps.frames[page_idx],
-                offset: page_off as u16,
-                len: span_len as u16,
-            };
-            count += 1;
-            cursor += span_len as u64;
-            remaining -= span_len;
-        }
-        return Ok((chunks, count as u8, true));
+        return resolve_poll_stack_chunks(mem, va_u64, end_u64, len, poll_stack);
     }
+
+    let mut chunks = [PhysSliceChunk::default(); MAX_VALIDATED_SLICE_PAGES];
 
     // `QA-013` rule 3: `len == 0` succeeds with 0 chunks (allowing Rust `&[]`
     // dangling pointers like `0x1` or `0x0`) provided `va` does not point into
@@ -247,12 +261,14 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
     let mut count = 0usize;
     while remaining > 0 {
         let page_va = page_floor_u64(cursor);
-        let page_off = (cursor - page_va) as usize;
+        let page_off =
+            usize::try_from(cursor - page_va).map_err(|_| MemError::AddressOverflow)?;
         let span_len = (FRAME_SIZE - page_off).min(remaining);
         let page_virt = VirtAddr(usize::try_from(page_va).map_err(|_| MemError::AddressOverflow)?);
+        let cursor_va = VirtAddr(usize::try_from(cursor).map_err(|_| MemError::AddressOverflow)?);
         let (frame, pte_prot) = mapper
             .lookup_published(&mem.space.root, page_virt)
-            .ok_or(MemError::UnmappedAddress(VirtAddr(cursor as usize)))?;
+            .ok_or(MemError::UnmappedAddress(cursor_va))?;
 
         if require_write {
             if !pte_prot.permits_write() {
@@ -264,15 +280,16 @@ fn resolve_ram_chunks<R, M: PageMapper<PublishedRoot = R>>(
 
         chunks[count] = PhysSliceChunk {
             frame,
-            offset: page_off as u16,
-            len: span_len as u16,
+            offset: u16::try_from(page_off).map_err(|_| MemError::AddressOverflow)?,
+            len: u16::try_from(span_len).map_err(|_| MemError::AddressOverflow)?,
         };
         count += 1;
         cursor += span_len as u64;
         remaining -= span_len;
     }
 
-    Ok((chunks, count as u8, false))
+    let count_u8 = u8::try_from(count).map_err(|_| MemError::SliceTooLarge)?;
+    Ok((chunks, count_u8, false))
 }
 
 impl<'space> ValidatedUserSlice<'space> {

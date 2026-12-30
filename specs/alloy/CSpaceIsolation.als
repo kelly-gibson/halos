@@ -1,206 +1,301 @@
-// HALOS v0.5.0 Formal Alloy 6 Model: Capability Space Isolation, Domain
-// Separation, Zero-Authority Berth, and Revocation Subtree Closure
-// (SENTINEL-SPEC v0.5.0 §2.2, §5.2; HALOS-MEMORY-SPEC v0.5.0 §6).
+// HALOS v0.6.0 Formal Alloy 6 Model: Pure MAC-Free Slot Capabilities,
+// `.note.halos` v2 CSpaceLayout (Mandatory vs Optional TypedSlots),
+// Ring-0 DomainPolicy Ceilings (BERTH_ZERO_PRIVILEGE under Byzantine CoreMint),
+// LeaseUntilReply Auto-Revocation, and DomainTable Subtree Revocation Closure
+// (`HALOS-MEMORY-SPEC-v0_6_0.md §5.1-§5.4`, `SENTINEL-SPEC-v0_6_0.md §3, §7`).
 //
-// Uses explicit state-predicate invariants `Inv[s]` and relational transition
-// predicates `Step[s, s']` to verify inductive preservation and non-vacuity.
+// Uses explicit state-predicate invariants `Inv[s]` and first-order relational
+// transitions `Step[s, sNext]` (Alloy 6 syntax) with both exhaustive `check`
+// assertions (all UNSAT / 0 counterexamples) and non-vacuous `run` witnesses
+// (all SAT).
 
 module CSpaceIsolation
 
-// Disjoint security domains (each process belongs to exactly one Domain).
+// --- Domain Hierarchy & Ring-0 DomainPolicy Ceilings ---
+
+abstract sig CapKind {}
+one sig
+    HeapGrantKind,
+    EndpointKind,
+    ImageReadKind,
+    CoreControlKind,
+    DeviceIoKind,
+    IoQueueKind,
+    VfsMountKind,
+    TraceSessionKind
+    extends CapKind {}
+
+abstract sig TransferMode {}
+one sig PersistentMode, LeaseUntilReplyMode extends TransferMode {}
+
 sig Domain {
+    domParent: lone Domain,
+    allowedPersistent: set CapKind,
+    allowedLease: set CapKind,
     bridgedTo: set Domain
 }
 
-// Three mutually disjoint, domain-separated capability token classes.
-abstract sig CapKind {}
-one sig MemoryKind, AuthorityKind, DeviceIoKind extends CapKind {}
+one sig CoreDomain, BerthDomain extends Domain {}
 
-// Kernel-privileged rights vs unprivileged data/IPC rights.
-abstract sig Right {}
-one sig
-    RRead, RWrite, RExec,
-    RImageRead, REndpointSend, REndpointRecv,
-    RConstruct, RProcLifecycle, RSandbox,
-    RMmio, RDma
-    extends Right {}
+// --- `.note.halos` v2 TypedSlot & CSpaceLayout Schema ---
 
-fun kernelAuthorityRights: set Right {
-    RConstruct + RProcLifecycle + RSandbox
+sig SlotIndex {}
+one sig Slot0Heap extends SlotIndex {}
+
+sig TypedSlot {
+    slotIdx: one SlotIndex,
+    expectedKind: one CapKind,
+    optional: one Bool
 }
 
-fun memoryRights: set Right {
-    RRead + RWrite + RExec
+abstract sig Bool {}
+one sig True, False extends Bool {}
+
+sig CSpaceLayout {
+    specs: set TypedSlot
 }
 
-fun deviceIoRights: set Right {
-    RMmio + RDma
-}
+// --- Processes & KernelCap Slot Entries ---
 
-// Unprivileged & privileged processes with isolated CSpaces.
 sig Process {
-    domain: one Domain
+    domain: one Domain,
+    layout: one CSpaceLayout
 }
 
-one sig SentinelCore extends Process {}
-one sig Berth extends Process {}
+one sig SentinelCore, Berth extends Process {}
 
-// Opaque kernel-minted capability token descriptors.
-sig Capability {
+sig CapEntry {
     kind: one CapKind,
-    targetDomain: one Domain,
-    rights: set Right,
-    parent: lone Capability
+    mode: one TransferMode,
+    grantDomain: one Domain,
+    targetDomain: one Domain
 }
 
-// Explicit kernel CSpace + revocation snapshot state.
+// Explicit kernel CSpace + DomainTable + Berth lease snapshot state.
 sig State {
-    cspace: Process -> set Capability,
-    revoked: set Capability
+    activeDomains: set Domain,
+    cspace: Process -> SlotIndex -> lone CapEntry,
+    parseInFlight: one Bool
 }
 
-// --- Minimal Domain-of-Discourse Typing (non-security structural facts) ---
+// --- Minimal Structural Typing (non-security axioms) ---
 
 fact StructuralTyping {
-    // Sentinel-Core and Berth always reside in strictly disjoint security domains.
-    SentinelCore.domain != Berth.domain
-    // Explicit cross-domain bridges are irreflexive.
+    // Domain hierarchy is acyclic; CoreDomain is the unique root.
+    no d: Domain | d in d.^domParent
+    no CoreDomain.domParent
+    all d: Domain - CoreDomain | CoreDomain in d.^domParent
     no iden & bridgedTo
-    // Capability derivation graph is acyclic.
-    no c: Capability | c in c.^parent
+
+    // Every domain allows its mandatory Slot 0 HeapGrantKind.
+    all d: Domain | HeapGrantKind in d.allowedPersistent
+
+    // SentinelCore and Berth reside in their canonical domains.
+    SentinelCore.domain = CoreDomain
+    Berth.domain = BerthDomain
+
+    // Ring-0 DomainPolicy::BERTH_ZERO_PRIVILEGE ceiling definition (`HALOS-MEMORY §5.4`).
+    BerthDomain.allowedPersistent = HeapGrantKind + EndpointKind
+    BerthDomain.allowedLease = ImageReadKind
+
+    // Non-Core domains can never hold CoreControlKind.
+    all d: Domain - CoreDomain {
+        CoreControlKind not in d.allowedPersistent
+        CoreControlKind not in d.allowedLease
+    }
+
+    // Well-formed `.note.halos` v2 CSpaceLayout: unique slot indices, mandatory Slot 0 HeapGrant.
+    all l: CSpaceLayout {
+        all disj t1, t2: l.specs | t1.slotIdx != t2.slotIdx
+        one t: l.specs | t.slotIdx = Slot0Heap and t.expectedKind = HeapGrantKind and t.optional = False
+    }
 }
 
 // --- Helper Predicates ---
 
-pred capTypedValid[c: Capability] {
-    some c.rights
-    c.kind = MemoryKind    => (c.rights in memoryRights and not ((RWrite + RExec) in c.rights))
-    c.kind = DeviceIoKind  => (c.rights in deviceIoRights)
-    c.kind = AuthorityKind => no (c.rights & (memoryRights + deviceIoRights))
+pred domainPolicyAllows[d: Domain, k: CapKind, m: TransferMode] {
+    (m = PersistentMode => k in d.allowedPersistent)
+    and (m = LeaseUntilReplyMode => k in d.allowedLease)
 }
 
-pred capAllowedForHolder[p: Process, c: Capability] {
-    (p != SentinelCore) => {
-        no (c.rights & kernelAuthorityRights)
-        c.kind in (MemoryKind + DeviceIoKind) => c.targetDomain = p.domain
-        c.kind = AuthorityKind =>
-            (c.targetDomain = p.domain or c.targetDomain in p.domain.bridgedTo)
-    }
-    (p = Berth) => {
-        c.kind != DeviceIoKind
-        no (c.rights & (kernelAuthorityRights + deviceIoRights))
-    }
+pred slotMatchesLayout[p: Process, idx: SlotIndex, e: CapEntry] {
+    some t: p.layout.specs | t.slotIdx = idx and t.expectedKind = e.kind
 }
 
-// --- Explicit Security State Invariant (NOT assumed as global facts!) ---
+pred capEntryLive[s: State, p: Process, e: CapEntry] {
+    p.domain in s.activeDomains
+    e.grantDomain in s.activeDomains
+    e.targetDomain in s.activeDomains
+}
+
+// --- Explicit HALOS v0.6.0 Security Invariant (NOT assumed as global facts!) ---
 
 pred Inv[s: State] {
-    // 1. Disjoint CSpace ownership: no capability slot token is shared across two processes.
-    all disj p1, p2: Process | no (p1.(s.cspace) & p2.(s.cspace))
+    // 1. Active domain tree closure: active child requires active parent.
+    all d: s.activeDomains | some d.domParent => d.domParent in s.activeDomains
 
-    // 2. Every held capability satisfies domain-separated kind/W^X typing and holder confinement.
-    all p: Process, c: p.(s.cspace) {
-        capTypedValid[c]
-        capAllowedForHolder[p, c]
+    // 2. Inactive domains hold empty CSpaces.
+    all p: Process | p.domain not in s.activeDomains => no p.(s.cspace)
+
+    // 3. Every installed capability entry obeys Ring-0 DomainPolicy & `.note.halos` v2 CSpaceLayout.
+    all p: Process, idx: SlotIndex, e: CapEntry | (idx -> e) in p.(s.cspace) => {
+        domainPolicyAllows[p.domain, e.kind, e.mode]
+        slotMatchesLayout[p, idx, e]
+        // Non-Core holders cannot hold capabilities targeting unbridged foreign domains
+        // except Berth's single-use ImageRead lease from Core.
+        (p != SentinelCore and e.kind != ImageReadKind) =>
+            (e.targetDomain = p.domain or e.targetDomain in p.domain.bridgedTo)
     }
 
-    // 3. Derivation lineage closure & strict attenuation from non-Core parents.
-    all c: Process.(s.cspace) | some c.parent => {
-        c.parent in Process.(s.cspace)
-        (c.parent not in SentinelCore.(s.cspace)) => {
-            c.kind = c.parent.kind
-            c.rights in c.parent.rights
-            c.targetDomain = c.parent.targetDomain
-        }
+    // 4. Mandatory Slot 0 HeapGrant invariant for every process in an active domain.
+    all p: Process | p.domain in s.activeDomains => {
+        some e: CapEntry | (Slot0Heap -> e) in p.(s.cspace) and e.kind = HeapGrantKind
     }
 
-    // 4. Generational BFS revocation subtree closure: no live capability has a revoked ancestor.
-    all c: Process.(s.cspace) | (some a: c.^parent | a in s.revoked) => c in s.revoked
+    // 5. Single-use LeaseUntilReply invariant: when no ParseImage is in-flight, Berth holds 0 leases.
+    (s.parseInFlight = False) => {
+        no idx: SlotIndex, e: CapEntry |
+            (idx -> e) in Berth.(s.cspace) and (e.mode = LeaseUntilReplyMode or e.kind = ImageReadKind)
+    }
 }
 
 // --- Initial State & Relational Transitions ---
 
 pred Init[s: State] {
-    some root: Capability {
-        no root.parent
-        root.kind = AuthorityKind
-        root.targetDomain = SentinelCore.domain
-        RConstruct in root.rights
-        capTypedValid[root]
-        s.cspace = SentinelCore -> root
+    s.activeDomains = Domain
+    s.parseInFlight = False
+    // Every process starts with its mandatory Slot 0 HeapGrant entry.
+    all p: Process {
+        one e: CapEntry {
+            p.(s.cspace) = Slot0Heap -> e
+            e.kind = HeapGrantKind
+            e.mode = PersistentMode
+            e.grantDomain = CoreDomain
+            e.targetDomain = p.domain
+        }
     }
-    no s.revoked
 }
 
-// Core mints a fresh capability for `target` under its active CONSTRUCT root.
-pred CoreMint[s, s': State, target: Process, root, c: Capability] {
-    root in SentinelCore.(s.cspace)
-    root not in s.revoked
-    RConstruct in root.rights
-    c not in Process.(s.cspace)
-    c not in s.revoked
-    c.parent = root
-    capTypedValid[c]
-    capAllowedForHolder[target, c]
-    s'.cspace = s.cspace + (target -> c)
-    s'.revoked = s.revoked
+// Byzantine CoreMint / SlotMutation: Core may attempt ANY (target, idx, e).
+// Ring-0 DomainTable + CSpaceLayout validation accepts ONLY compliant mutations
+// and rejects violations without modifying CSpace!
+pred ByzantineCoreMint[s, sNext: State, target: Process, idx: SlotIndex, e: CapEntry] {
+    CoreDomain in s.activeDomains
+    target.domain in s.activeDomains
+    idx != Slot0Heap
+    e.grantDomain = CoreDomain
+    e.targetDomain in s.activeDomains
+
+    (domainPolicyAllows[target.domain, e.kind, e.mode]
+     and slotMatchesLayout[target, idx, e]
+     and (target != SentinelCore and e.kind != ImageReadKind =>
+            (e.targetDomain = target.domain or e.targetDomain in target.domain.bridgedTo))
+     and (e.mode = LeaseUntilReplyMode => (target = Berth and s.parseInFlight = False)))
+    => {
+        sNext.activeDomains = s.activeDomains
+        sNext.cspace = (s.cspace - (target -> idx -> CapEntry)) + (target -> idx -> e)
+        sNext.parseInFlight = (e.mode = LeaseUntilReplyMode implies True else s.parseInFlight)
+    } else {
+        // Rejected fail-closed by Ring-0 DomainPolicy / CSpaceLayout!
+        sNext.activeDomains = s.activeDomains
+        sNext.cspace = s.cspace
+        sNext.parseInFlight = s.parseInFlight
+    }
 }
 
-// Strictly attenuated derivation from an active capability `srcCap` to `newCap`.
-pred Delegate[s, s': State, srcProc, dstProc: Process, srcCap, newCap: Capability] {
-    srcCap in srcProc.(s.cspace)
-    srcCap not in s.revoked
-    newCap not in Process.(s.cspace)
-    newCap not in s.revoked
-    newCap.parent = srcCap
-    newCap.kind = srcCap.kind
-    newCap.targetDomain = srcCap.targetDomain
-    some newCap.rights
-    newCap.rights in srcCap.rights
-    capTypedValid[newCap]
-    capAllowedForHolder[dstProc, newCap]
-    s'.cspace = s.cspace + (dstProc -> newCap)
-    s'.revoked = s.revoked
+// Berth completes ParseImage or faults: Ring 0 auto-revokes all LeaseUntilReply slots!
+pred BerthReplyOrFault[s, sNext: State] {
+    s.parseInFlight = True
+    sNext.activeDomains = s.activeDomains
+    sNext.parseInFlight = False
+    sNext.cspace = s.cspace - { p: Process, idx: SlotIndex, e: CapEntry |
+        p = Berth and idx != Slot0Heap and (idx -> e) in Berth.(s.cspace) and
+        (e.mode = LeaseUntilReplyMode or e.kind = ImageReadKind)
+    }
 }
 
-// Generational BFS subtree revocation starting at `root`.
-pred RevokeSubtree[s, s': State, root: Capability] {
-    root in Process.(s.cspace)
-    s'.cspace = s.cspace
-    s'.revoked = s.revoked + (root.*(~parent))
+// Ring-0 DomainTable::revoke_subtree(root): deactivates root and all descendants,
+// clearing their CSpaces (and clearing Berth's lease if BerthDomain is in subtree).
+pred RevokeSubtree[s, sNext: State, root: Domain] {
+    root in s.activeDomains
+    root != CoreDomain
+    let sub = root.*(~domParent) {
+        sNext.activeDomains = s.activeDomains - sub
+        sNext.cspace = s.cspace - { p: Process, idx: SlotIndex, e: CapEntry |
+            p.domain in sub and (idx -> e) in p.(s.cspace)
+        }
+        sNext.parseInFlight = (BerthDomain in sub implies False else s.parseInFlight)
+    }
 }
 
-pred Step[s, s': State] {
-    (some target: Process, root, c: Capability | CoreMint[s, s', target, root, c])
-    or (some sp, dp: Process, sc, nc: Capability | Delegate[s, s', sp, dp, sc, nc])
-    or (some root: Capability | RevokeSubtree[s, s', root])
+pred Step[s, sNext: State] {
+    (some t: Process, idx: SlotIndex, e: CapEntry | ByzantineCoreMint[s, sNext, t, idx, e])
+    or BerthReplyOrFault[s, sNext]
+    or (some root: Domain | RevokeSubtree[s, sNext, root])
 }
 
-// --- Non-Vacuity Witness & Inductive Preservation Checks ---
+// --- Non-Vacuity Witnesses (ALL MUST BE SAT!) ---
 
-run Witness {
-    some s0, s1, s2: State |
+run WitnessLeaseAndRevoke {
+    some s0, s1, s2, s3: State, idx: SlotIndex, eLease: CapEntry, dRev: Domain |
         Init[s0]
-        and Step[s0, s1]
-        and Step[s1, s2]
-        and some Berth.(s1.cspace)
-        and some s2.revoked
+        and ByzantineCoreMint[s0, s1, Berth, idx, eLease]
+        and s1.parseInFlight = True
+        and (idx -> eLease) in Berth.(s1.cspace)
+        and BerthReplyOrFault[s1, s2]
+        and s2.parseInFlight = False
+        and RevokeSubtree[s2, s3, dRev]
+        and dRev not in s3.activeDomains
 } for 5
+
+run WitnessByzantineCoreMintBlocked {
+    some s0, s1: State, idx: SlotIndex, eEvil: CapEntry |
+        Init[s0]
+        and eEvil.kind = DeviceIoKind
+        and ByzantineCoreMint[s0, s1, Berth, idx, eEvil]
+        and s1.cspace = s0.cspace
+} for 5
+
+// --- Exhaustive Soundness Assertions (ALL MUST BE UNSAT / 0 Counterexamples!) ---
 
 assert InitEstablishesInv {
     all s: State | Init[s] implies Inv[s]
 }
 
-assert InductivePreservation {
-    all s, s': State | Inv[s] and Step[s, s'] implies Inv[s']
+assert PreservesByzantineCoreMint {
+    all s, sNext: State, t: Process, idx: SlotIndex, e: CapEntry |
+        (Inv[s] and ByzantineCoreMint[s, sNext, t, idx, e]) implies Inv[sNext]
 }
 
-assert BerthHasNoKernelAuthority {
+assert PreservesBerthReplyOrFault {
+    all s, sNext: State |
+        (Inv[s] and BerthReplyOrFault[s, sNext]) implies Inv[sNext]
+}
+
+assert PreservesRevokeSubtree {
+    all s, sNext: State, root: Domain |
+        (Inv[s] and RevokeSubtree[s, sNext, root]) implies Inv[sNext]
+}
+
+assert BerthZeroPrivilege {
     all s: State | Inv[s] implies
-        all c: Berth.(s.cspace) |
-            c.kind != DeviceIoKind and no (c.rights & (kernelAuthorityRights + deviceIoRights))
+        all idx: SlotIndex, e: CapEntry | (idx -> e) in Berth.(s.cspace) =>
+            (e.kind not in (CoreControlKind + DeviceIoKind + IoQueueKind + VfsMountKind + TraceSessionKind)
+             and (e.kind = ImageReadKind => e.mode = LeaseUntilReplyMode))
 }
 
-check InitEstablishesInv for 12
-check InductivePreservation for 12
-check BerthHasNoKernelAuthority for 12
+assert RevokedSubtreeHasNoLiveCaps {
+    all s, sNext: State, root: Domain |
+        (Inv[s] and RevokeSubtree[s, sNext, root]) implies
+            all p: Process, idx: SlotIndex, e: CapEntry |
+                ((idx -> e) in p.(sNext.cspace) and
+                 (p.domain in root.*(~domParent) or e.grantDomain in root.*(~domParent) or e.targetDomain in root.*(~domParent)))
+                implies not capEntryLive[sNext, p, e]
+}
+
+check InitEstablishesInv for 7 but 1 State
+check PreservesByzantineCoreMint for 6 but 2 State
+check PreservesBerthReplyOrFault for 6 but 2 State
+check PreservesRevokeSubtree for 6 but 2 State
+check BerthZeroPrivilege for 7 but 1 State
+check RevokedSubtreeHasNoLiveCaps for 6 but 2 State

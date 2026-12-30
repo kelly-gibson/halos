@@ -59,6 +59,7 @@ static WIRE_OUT_BUF: ClaimOnceStatic<[u8; MAX_WIRE_OUT_BYTES]> =
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // SAFETY: Ring-3 panic terminates this isolated Berth process via hardware `#UD` trap.
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
@@ -72,34 +73,131 @@ fn send_parse_failed(
     let mut w = WireWriter::new(&mut buf);
     let ev = ParseFailed { pid, epoch, reason };
     if BerthEvent::encode_parse_failed(&mut w, &ev).is_ok() {
-        let _ = syscall_send(reply_ep.slot(), BERTH_PARSE_REPLY_TAG, w.written(), None, 0);
+        let _sent = syscall_send(reply_ep.slot(), BERTH_PARSE_REPLY_TAG, w.written(), None, 0);
     }
 }
 
+fn handle_parse_request(
+    meta: &halos_abi::RecvMeta,
+    req_bytes: &[u8],
+    default_reply_ep: TypedSlot<EndpointSendRole>,
+    img_buf_full: &mut [u8; MAX_ELF_IMAGE_BYTES],
+    wire_out: &mut [u8; MAX_WIRE_OUT_BYTES],
+) {
+    if meta.tag != BERTH_PARSE_REQ_TAG {
+        if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
+            send_parse_failed(
+                default_reply_ep,
+                meta.sender_pid,
+                meta.sender_epoch,
+                ParseError::InvalidElf,
+            );
+        }
+        return;
+    }
+    let Ok(req) = BerthParseReq::decode_exact(req_bytes) else {
+        if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
+            send_parse_failed(
+                default_reply_ep,
+                meta.sender_pid,
+                meta.sender_epoch,
+                ParseError::InvalidElf,
+            );
+        }
+        return;
+    };
+
+    #[cfg(feature = "fault-injection")]
+    if req.flags == BERTH_FLAG_TRIGGER_CRASH {
+        halos_abi::mark_fault_injection_active();
+        let _traced = syscall_trace(&TraceRecord::new(
+            TRACE_BERTH_CRASH_TRIGGER,
+            TraceLevel::Warn,
+            0,
+            &[req.pid.get(), req.epoch.get(), u64::from(req.flags), 0],
+        ));
+        // SAFETY: Fault-injection Gate 3 deliberately triggers `#UD` to prove Ring-3 crash containment.
+        unsafe { asm!("ud2", options(noreturn)) }
+    }
+
+    let reply_ep = if req.reply_ep_slot == 0 || req.reply_ep_slot == default_reply_ep.raw() {
+        default_reply_ep
+    } else {
+        return;
+    };
+
+    let img_slot = if meta.leased_cap_slot == SLOT_BERTH_LEASE.raw() {
+        SLOT_BERTH_LEASE.slot()
+    } else if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
+        CapSlot(meta.leased_cap_slot)
+    } else {
+        req.img_cap_slot
+    };
+
+    let img_len = match read_image_cap(img_slot, img_buf_full) {
+        Ok(n) => n,
+        Err(SyscallStatus::CapacityExceeded) => {
+            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
+            return;
+        }
+        Err(_) => {
+            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::InvalidElf);
+            return;
+        }
+    };
+    let img_buf = &img_buf_full[..img_len];
+
+    let Ok(wire_len) = halos_berth::parse_image_to_wire(req.pid, req.epoch, img_buf, wire_out)
+    else {
+        send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
+        return;
+    };
+
+    let _traced = syscall_trace(&TraceRecord::new(
+        TRACE_BERTH_PARSED,
+        TraceLevel::Info,
+        0,
+        &[req.pid.get(), req.epoch.get(), img_len as u64, wire_len as u64],
+    ));
+
+    let _sent = syscall_send(
+        reply_ep.slot(),
+        BERTH_PARSE_REPLY_TAG,
+        &wire_out[..wire_len],
+        None,
+        0,
+    );
+}
+
 extern "C" fn berth_main(initial_sp: *const u64) -> ! {
+    // SAFETY: The kernel constructs a valid System V stackful auxv block at `initial_sp`.
     let Some(start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
+        // SAFETY: Missing start info is an unrecoverable startup contract violation; trap via `#UD`.
         unsafe { asm!("ud2", options(noreturn)) }
     };
 
     let Some(cmd_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 0) else {
+        // SAFETY: Missing required command endpoint handle is unrecoverable; trap via `#UD`.
         unsafe { asm!("ud2", options(noreturn)) }
     };
     let Some(reply_ep_raw) = find_handle_nth(start_info.handles(), HandleKind::Endpoint, 1) else {
+        // SAFETY: Missing required reply endpoint handle is unrecoverable; trap via `#UD`.
         unsafe { asm!("ud2", options(noreturn)) }
     };
     if cmd_ep_raw != SLOT_BERTH_CMD.slot() || reply_ep_raw != SLOT_BERTH_REPLY.slot() {
+        // SAFETY: Startup CSpace handle mismatch violates `.note.halos` contract; trap via `#UD`.
         unsafe { asm!("ud2", options(noreturn)) }
     }
     let cmd_ep = SLOT_BERTH_CMD;
     let default_reply_ep = SLOT_BERTH_REPLY;
 
-    let _ = syscall_trace(&TraceRecord::new(
+    let _traced = syscall_trace(&TraceRecord::new(
         TRACE_BERTH_READY,
         TraceLevel::Info,
         0,
         &[
-            cmd_ep.raw() as u64,
-            default_reply_ep.raw() as u64,
+            u64::from(cmd_ep.raw()),
+            u64::from(default_reply_ep.raw()),
             start_info.heap_start,
             start_info.heap_len,
         ],
@@ -118,96 +216,11 @@ extern "C" fn berth_main(initial_sp: *const u64) -> ! {
                 | SyscallStatus::InvalidCapability,
             ) => syscall_exit(0),
             Err(_) => {
-                let _ = syscall_yield();
+                let _yielded = syscall_yield();
                 continue;
             }
         };
         let len = meta.len as usize;
-        if meta.tag != BERTH_PARSE_REQ_TAG {
-            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
-                send_parse_failed(
-                    default_reply_ep,
-                    meta.sender_pid,
-                    meta.sender_epoch,
-                    ParseError::InvalidElf,
-                );
-            }
-            continue;
-        }
-        let Ok(req) = BerthParseReq::decode_exact(&req_buf[..len]) else {
-            if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
-                send_parse_failed(
-                    default_reply_ep,
-                    meta.sender_pid,
-                    meta.sender_epoch,
-                    ParseError::InvalidElf,
-                );
-            }
-            continue;
-        };
-
-        #[cfg(feature = "fault-injection")]
-        if req.flags == BERTH_FLAG_TRIGGER_CRASH {
-            halos_abi::mark_fault_injection_active();
-            let _ = syscall_trace(&TraceRecord::new(
-                TRACE_BERTH_CRASH_TRIGGER,
-                TraceLevel::Warn,
-                0,
-                &[req.pid.get(), req.epoch.get(), req.flags as u64, 0],
-            ));
-            // Gate 3: Deliberate `#UD` proving Ring-3 Berth crash containment.
-            unsafe { asm!("ud2", options(noreturn)) }
-        }
-
-        let reply_ep = if req.reply_ep_slot == 0 || req.reply_ep_slot == default_reply_ep.raw() {
-            default_reply_ep
-        } else {
-            continue;
-        };
-
-        // Prefer the kernel-leased `ImageRead` slot attached via `LeaseUntilReply`
-        // (`SLOT_BERTH_LEASE`, auto-revoked atomically when Berth replies!).
-        let img_slot = if meta.leased_cap_slot == SLOT_BERTH_LEASE.raw() {
-            SLOT_BERTH_LEASE.slot()
-        } else if meta.leased_cap_slot != RECV_NO_LEASED_SLOT {
-            CapSlot(meta.leased_cap_slot)
-        } else {
-            req.img_cap_slot
-        };
-
-        // Read immutable ELF image strictly via shared `halos_rt::read_image_cap`.
-        let img_len = match read_image_cap(img_slot, img_buf_full) {
-            Ok(n) => n,
-            Err(SyscallStatus::CapacityExceeded) => {
-                send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
-                continue;
-            }
-            Err(_) => {
-                send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::InvalidElf);
-                continue;
-            }
-        };
-        let img_buf = &img_buf_full[..img_len];
-
-        let Ok(wire_len) = halos_berth::parse_image_to_wire(req.pid, req.epoch, img_buf, wire_out)
-        else {
-            send_parse_failed(reply_ep, req.pid, req.epoch, ParseError::ResourceExhaustion);
-            continue;
-        };
-
-        let _ = syscall_trace(&TraceRecord::new(
-            TRACE_BERTH_PARSED,
-            TraceLevel::Info,
-            0,
-            &[req.pid.get(), req.epoch.get(), img_len as u64, wire_len as u64],
-        ));
-
-        let _ = syscall_send(
-            reply_ep.slot(),
-            BERTH_PARSE_REPLY_TAG,
-            &wire_out[..wire_len],
-            None,
-            0,
-        );
+        handle_parse_request(&meta, &req_buf[..len], default_reply_ep, img_buf_full, wire_out);
     }
 }

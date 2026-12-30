@@ -1,4 +1,4 @@
-//! Hardware I/O, PCIe BDF, opaque IOMMU `IoVa`, directional `DmaPerm`, and
+//! Hardware I/O, `PCIe` BDF, opaque IOMMU `IoVa`, directional `DmaPerm`, and
 //! mediated `IoQueue` wire ABI types (`IOMMU-IO-SPEC-v0_6_0.md §2.1, §3.2, §6.3`).
 //!
 //! Ring 3 NEVER receives host physical addresses (`PhysAddr` / `PhysFrameId`).
@@ -43,13 +43,13 @@ pub const IOVA_ARENA_BASE: u64 = 0x0000_0001_0000_0000;
 /// Exclusive upper bound of each `IommuDomain`'s guarded second-level IOVA arena.
 pub const IOVA_ARENA_END: u64 = 0x0000_007F_FFFF_F000;
 
-/// Maximum valid PCIe Memory BAR byte span (`64 MiB`, `IOMMU-IO-SPEC §2.4`).
+/// Maximum valid `PCIe` Memory BAR byte span (`64 MiB`, `IOMMU-IO-SPEC §2.4`).
 pub const MAX_PCI_BAR_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Bounded capacity of the Ring-0 `PciDeviceRegistry` (`IOMMU-IO-SPEC §2.3`).
 pub const MAX_PCI_FUNCTIONS: usize = 64;
 
-/// Maximum number of VirtIO queues managed per `IoQueue` device grant (`IOMMU-IO-SPEC §4.2`).
+/// Maximum number of `VirtIO` queues managed per `IoQueue` device grant (`IOMMU-IO-SPEC §4.2`).
 pub const MAX_IO_QUEUES_PER_DEV: usize = 4;
 
 /// Maximum power-of-two ring descriptor count per `IoQueue` queue (`IOMMU-IO-SPEC §4.2`).
@@ -83,7 +83,7 @@ pub const IO_IRQ_VECTOR_MIN: u8 = 0x50;
 /// Maximum allocated hardware IRQ IDT vector (`IOMMU-IO-SPEC §5.1`).
 pub const IO_IRQ_VECTOR_MAX: u8 = 0xDF;
 
-/// Canonical VirtIO 1.2 feature bits shared across Ring 0 (`IoQueue` allowlist)
+/// Canonical `VirtIO` 1.2 feature bits shared across Ring 0 (`IoQueue` allowlist)
 /// and Ring 3 (`halos-virtio`, `IOMMU-IO-SPEC §4.2, §7`).
 pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1u64 << 28;
 pub const VIRTIO_RING_F_EVENT_IDX: u64 = 1u64 << 29;
@@ -91,7 +91,7 @@ pub const VIRTIO_F_VERSION_1: u64 = 1u64 << 32;
 pub const VIRTIO_F_ACCESS_PLATFORM: u64 = 1u64 << 33;
 pub const VIRTIO_F_IN_ORDER: u64 = 1u64 << 35;
 
-/// Canonical VirtIO 1.2 PCIe Vendor & Modern Device IDs (`IOMMU-IO-SPEC §7`).
+/// Canonical `VirtIO` 1.2 `PCIe` Vendor & Modern Device IDs (`IOMMU-IO-SPEC §7`).
 pub const VIRTIO_PCI_VENDOR_ID: u16 = 0x1AF4;
 pub const VIRTIO_PCI_DEV_NET_MODERN: u16 = 0x1041;
 pub const VIRTIO_PCI_DEV_BLK_MODERN: u16 = 0x1042;
@@ -136,14 +136,14 @@ pub const NET_REQ_HEADER_WIRE_SIZE: usize = 16;
 /// Canonical LE wire byte size of [`NetRespHeader`].
 pub const NET_RESP_HEADER_WIRE_SIZE: usize = 24;
 
-/// Canonical PCIe Segment / Bus / Device / Function hardware address
+/// Canonical `PCIe` Segment / Bus / Device / Function hardware address
 /// (`IOMMU-IO-SPEC §2.1`).
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct PciBdf {
-    /// PCIe Segment Group (`0..=65535`, from ACPI `MCFG` / `DMAR` / `IVRS`).
+    /// `PCIe` Segment Group (`0..=65535`, from ACPI `MCFG` / `DMAR` / `IVRS`).
     pub segment: u16,
-    /// PCIe Bus number (`0..=255`).
+    /// `PCIe` Bus number (`0..=255`).
     pub bus: u8,
     /// Packed `(dev << 3) | (func & 0x07)` (`dev` in `0..32`, `func` in `0..8`).
     pub dev_func: u8,
@@ -164,13 +164,13 @@ impl PciBdf {
         })
     }
 
-    /// PCIe device number (`0..32`).
+    /// `PCIe` device number (`0..32`).
     #[inline]
     pub const fn dev(self) -> u8 {
         self.dev_func >> 3
     }
 
-    /// PCIe function number (`0..8`).
+    /// `PCIe` function number (`0..8`).
     #[inline]
     pub const fn func(self) -> u8 {
         self.dev_func & 0x07
@@ -234,7 +234,7 @@ impl DmaPerm {
     }
 }
 
-/// 48-byte LE PCIe MMIO BAR mapping descriptor returned by `cap_invoke::IO_MAP_MMIO`
+/// 48-byte LE `PCIe` MMIO BAR mapping descriptor returned by `cap_invoke::IO_MAP_MMIO`
 /// (`IOMMU-IO-SPEC §6.3`; replaces v0.5.0's `VirtioPciInfo`).
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
@@ -372,10 +372,11 @@ impl IoQueueChainWire {
             }
             *dst = *seg;
         }
+        let seg_count = u16::try_from(segs.len()).ok()?;
         Some(Self {
             header: IoQueueChainHeader {
                 req_cookie,
-                seg_count: segs.len() as u16,
+                seg_count,
                 flags: 0,
                 reserved: 0,
             },
@@ -421,9 +422,9 @@ const _: () = assert!(core::mem::size_of::<IoQueueCqe>() == IO_QUEUE_CQE_WIRE_SI
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum IoIrqTriggerMode {
-    /// Edge-triggered (PCIe MSI-X / MSI; `IO_ACK_IRQ` is an O(1) no-op).
+    /// Edge-triggered (`PCIe` MSI-X / MSI; `IO_ACK_IRQ` is an O(1) no-op).
     Edge = 0,
-    /// Level-triggered (legacy IOAPIC GSI / PCI INTx; masked in ISR, unmasked by `IO_ACK_IRQ`).
+    /// Level-triggered (legacy IOAPIC GSI / PCI `INTx`; masked in ISR, unmasked by `IO_ACK_IRQ`).
     Level = 1,
 }
 
@@ -455,7 +456,7 @@ pub struct IrqBindInfo {
     pub vector: u8,
     pub signal_bit: u8,
     pub trigger: IoIrqTriggerMode,
-    pub _pad: [u8; 3],
+    pub pad: [u8; 3],
     pub notify_ep_slot: CapSlot,
 }
 
@@ -727,8 +728,8 @@ impl WireCodec for IoQueueChainWire {
         let count = usize::from(self.header.seg_count);
         if count == 0 || count > MAX_IO_QUEUE_CHAIN_SEGS {
             return Err(WireError::CountExceedsMax {
-                count: count as u32,
-                max: MAX_IO_QUEUE_CHAIN_SEGS as u32,
+                count: u32::from(self.header.seg_count),
+                max: u32::try_from(MAX_IO_QUEUE_CHAIN_SEGS).unwrap_or(u32::MAX),
             });
         }
         self.header.encode(w)?;
@@ -744,8 +745,8 @@ impl WireCodec for IoQueueChainWire {
         let count = usize::from(header.seg_count);
         if count == 0 || count > MAX_IO_QUEUE_CHAIN_SEGS {
             return Err(WireError::CountExceedsMax {
-                count: count as u32,
-                max: MAX_IO_QUEUE_CHAIN_SEGS as u32,
+                count: u32::from(header.seg_count),
+                max: u32::try_from(MAX_IO_QUEUE_CHAIN_SEGS).unwrap_or(u32::MAX),
             });
         }
         let mut segs = [IoQueueBufSeg::default(); MAX_IO_QUEUE_CHAIN_SEGS];
@@ -777,11 +778,11 @@ impl WireCodec for IrqBindInfo {
         if self.signal_bit >= 64 {
             return Err(WireError::InvalidFlags(u32::from(self.signal_bit)));
         }
-        if self._pad != [0; 3] {
+        if self.pad != [0; 3] {
             return Err(WireError::InvalidFlags(
-                u32::from(self._pad[0])
-                    | (u32::from(self._pad[1]) << 8)
-                    | (u32::from(self._pad[2]) << 16),
+                u32::from(self.pad[0])
+                    | (u32::from(self.pad[1]) << 8)
+                    | (u32::from(self.pad[2]) << 16),
             ));
         }
         if !self.notify_ep_slot.is_valid() {
@@ -792,7 +793,7 @@ impl WireCodec for IrqBindInfo {
         w.write_u8(self.vector)?;
         w.write_u8(self.signal_bit)?;
         self.trigger.encode(w)?;
-        w.write_bytes(&self._pad)?;
+        w.write_bytes(&self.pad)?;
         self.notify_ep_slot.encode(w)
     }
 
@@ -824,7 +825,7 @@ impl WireCodec for IrqBindInfo {
             vector,
             signal_bit,
             trigger,
-            _pad: pad,
+            pad,
             notify_ep_slot,
         })
     }
@@ -840,6 +841,9 @@ pub enum ConsoleOp {
     WritePort = 2,
     WriteHtrace = 3,
     ReadPort = 4,
+    /// Qualification-only synthetic crash trigger (`QA-034 §3b`).
+    #[cfg(feature = "fault-injection")]
+    FaultTrigger = 0xFF,
 }
 
 impl ConsoleOp {
@@ -850,6 +854,8 @@ impl ConsoleOp {
             2 => Some(Self::WritePort),
             3 => Some(Self::WriteHtrace),
             4 => Some(Self::ReadPort),
+            #[cfg(feature = "fault-injection")]
+            0xFF => Some(Self::FaultTrigger),
             _ => None,
         }
     }

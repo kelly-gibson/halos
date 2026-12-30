@@ -22,7 +22,7 @@ pub struct DomainSlot {
     pub active: bool,
     pub parent: Option<DomainHandle>,
     pub policy: DomainPolicy,
-    /// Active physical memory frames (UserRam + PageTable + DmaPinned) currently
+    /// Active physical memory frames (`UserRam` + `PageTable` + `DmaPinned`) currently
     /// charged against `policy.max_memory_frames`.
     pub used_memory_frames: u32,
 }
@@ -82,9 +82,15 @@ impl DomainTable {
 
     /// Reset all domain slots to empty in-place (zero stack allocation; for test resets).
     pub fn reset_in_place(&mut self) {
+        self.reset_with_initial_epoch(NonZeroEpoch::INITIAL);
+    }
+
+    /// Reset all domain slots to empty in-place with an explicit starting monotonic
+    /// 64-bit `NonZeroEpoch` (zero stack allocation).
+    pub fn reset_with_initial_epoch(&mut self, initial_epoch: NonZeroEpoch) {
         self.slots.fill(DomainSlot::EMPTY);
         self.count = 0;
-        self.next_epoch = NonZeroEpoch::INITIAL;
+        self.next_epoch = initial_epoch;
     }
 
     /// Static domain slot capacity (`MAX_DOMAINS = 64`).
@@ -129,7 +135,8 @@ impl DomainTable {
     pub fn lookup_by_id(&self, id: DomainId) -> Option<DomainHandle> {
         for (idx, slot) in self.slots.iter().enumerate() {
             if slot.active && slot.id == Some(id) {
-                return Some(GenHandle::mint_internal(idx as u16, slot.epoch));
+                let slot_u16 = u16::try_from(idx).ok()?;
+                return Some(GenHandle::mint_internal(slot_u16, slot.epoch));
             }
         }
         None
@@ -174,7 +181,7 @@ impl DomainTable {
         Ok(self.slots[handle.slot_index()].used_memory_frames)
     }
 
-    /// Charge `count` physical frames (UserRam, PageTable, or DmaPinned) against
+    /// Charge `count` physical frames (`UserRam`, `PageTable`, or `DmaPinned`) against
     /// `handle`'s `DomainPolicy.max_memory_frames` ceiling, failing closed with
     /// [`CapError::MemoryBudgetExceeded`] (`SyscallStatus::OutOfMemory`) if
     /// `used + count > policy.max_memory_frames` or on `u32` overflow.
@@ -244,7 +251,8 @@ impl DomainTable {
             used_memory_frames: 0,
         };
         self.count += 1;
-        Ok(GenHandle::mint_internal(idx as u16, new_epoch))
+        let slot_u16 = u16::try_from(idx).map_err(|_| CapError::DomainTableFull)?;
+        Ok(GenHandle::mint_internal(slot_u16, new_epoch))
     }
 
     /// Derive a child domain from a live `parent` handle with strictly
@@ -286,7 +294,8 @@ impl DomainTable {
             used_memory_frames: 0,
         };
         self.count += 1;
-        Ok(GenHandle::mint_internal(idx as u16, new_epoch))
+        let slot_u16 = u16::try_from(idx).map_err(|_| CapError::DomainTableFull)?;
+        Ok(GenHandle::mint_internal(slot_u16, new_epoch))
     }
 
     /// Enforce point (a) of the Two-Point Domain Ceiling Contract: verify that
@@ -370,7 +379,7 @@ impl DomainTable {
                         return Err(CapError::QueueOverflow);
                     }
                     visited[idx] = true;
-                    queue[tail] = idx as u16;
+                    queue[tail] = u16::try_from(idx).map_err(|_| CapError::QueueOverflow)?;
                     tail += 1;
                 }
             }

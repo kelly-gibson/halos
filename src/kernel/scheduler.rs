@@ -40,7 +40,7 @@ use crate::arch::percpu::{self, PerCpu};
 use crate::arch::{apic, gdt, security, smp, tlb};
 use crate::boot::modules::BootModuleRegistry;
 use crate::kernel::core_recovery::{
-    CoreRecoveryContext, MeasuredCoreImage, recover_sentinel_core_into,
+    CoreRecoveryContext, MeasuredCoreImage, recover_sentinel_core_with_scratch,
 };
 use crate::kernel::htrace;
 use crate::kernel::io_caps::DeferredIoReclaim;
@@ -74,16 +74,21 @@ pub struct SmpRunConfig {
     pub single_core_only: bool,
 }
 
+impl SmpRunConfig {
+    /// Const default configuration for static `.bss` initialization.
+    pub const DEFAULT_CONST: Self = Self {
+        timer_quantum: DEFAULT_SMP_TIMER_QUANTUM,
+        stop_on_fault: false,
+        max_preempt_ticks: 0,
+        stop_when_idle: false,
+        #[cfg(test)]
+        single_core_only: false,
+    };
+}
+
 impl Default for SmpRunConfig {
     fn default() -> Self {
-        Self {
-            timer_quantum: DEFAULT_SMP_TIMER_QUANTUM,
-            stop_on_fault: false,
-            max_preempt_ticks: 0,
-            stop_when_idle: false,
-            #[cfg(test)]
-            single_core_only: false,
-        }
+        Self::DEFAULT_CONST
     }
 }
 
@@ -122,10 +127,7 @@ pub struct GlobalKernelState {
     pub faults_handled: u64,
     pub preemptions: u64,
     pub slices: u64,
-    pub timer_quantum: u32,
-    pub stop_on_fault: bool,
-    pub max_preempt_ticks: u64,
-    pub stop_when_idle: bool,
+    pub run_cfg: SmpRunConfig,
     #[cfg(test)]
     pub single_core_only: bool,
     pub preempt_history_active: bool,
@@ -133,37 +135,11 @@ pub struct GlobalKernelState {
     pub preempt_history_len: usize,
     pub per_proc_preempts: [u64; MAX_PROCESSES],
     pub pending_async_faults: [Option<PendingAsyncFault>; MAX_PROCESSES],
+    /// In-lock `.bss` scratch keeping `WokenWaiters` (`2 KiB`) off IRQ/timer/htrace stacks.
+    pub irq_woken: WokenWaiters,
 }
 
 impl GlobalKernelState {
-    #[allow(clippy::large_unopt_stack_frames)]
-    /// Const initializer for the single `'static` `KERNEL_STATE` in `.bss` (never call on stack).
-    pub const fn new_static() -> Self {
-        Self {
-            coord: KernelCoordinator::new_per_cpu(),
-            modules: None,
-            trace_logging: false,
-            shutdown_requested: None,
-            last_fault: None,
-            core_recovery_image: None,
-            core_recoveries: 0,
-            faults_handled: 0,
-            preemptions: 0,
-            slices: 0,
-            timer_quantum: DEFAULT_SMP_TIMER_QUANTUM,
-            stop_on_fault: false,
-            max_preempt_ticks: 0,
-            stop_when_idle: false,
-            #[cfg(test)]
-            single_core_only: false,
-            preempt_history_active: false,
-            preempt_history: [None; 32],
-            preempt_history_len: 0,
-            per_proc_preempts: [0; MAX_PROCESSES],
-            pending_async_faults: [None; MAX_PROCESSES],
-        }
-    }
-
     pub fn reset_run_metadata(&mut self) {
         self.trace_logging = false;
         self.shutdown_requested = None;
@@ -173,10 +149,7 @@ impl GlobalKernelState {
         self.faults_handled = 0;
         self.preemptions = 0;
         self.slices = 0;
-        self.timer_quantum = DEFAULT_SMP_TIMER_QUANTUM;
-        self.stop_on_fault = false;
-        self.max_preempt_ticks = 0;
-        self.stop_when_idle = false;
+        self.run_cfg = SmpRunConfig::DEFAULT_CONST;
         #[cfg(test)]
         {
             self.single_core_only = false;
@@ -244,7 +217,7 @@ impl GlobalKernelState {
                         return Err(InvariantError::RunQueueCountDrift);
                     }
                     slot_meta[slot_idx] = Some(meta);
-                    slot_core[slot_idx] = Some(c as u8);
+                    slot_core[slot_idx] = u8::try_from(c).ok();
                 }
             }
         }
@@ -263,9 +236,29 @@ impl GlobalKernelState {
     }
 }
 
-/// Global authoritative `'static` Ring-0 kernel state (`KERNEL_STATE`).
-pub static KERNEL_STATE: IrqSpinLock<GlobalKernelState> =
-    IrqSpinLock::new(GlobalKernelState::new_static());
+/// Global authoritative `'static` Ring-0 kernel state (`KERNEL_STATE`), initialized
+/// directly in `.bss` (`QA-035`).
+pub static KERNEL_STATE: IrqSpinLock<GlobalKernelState> = IrqSpinLock::new(GlobalKernelState {
+    coord: KernelCoordinator::EMPTY_PER_CPU,
+    modules: None,
+    trace_logging: false,
+    shutdown_requested: None,
+    last_fault: None,
+    core_recovery_image: None,
+    core_recoveries: 0,
+    faults_handled: 0,
+    preemptions: 0,
+    slices: 0,
+    run_cfg: SmpRunConfig::DEFAULT_CONST,
+    #[cfg(test)]
+    single_core_only: false,
+    preempt_history_active: false,
+    preempt_history: [None; 32],
+    preempt_history_len: 0,
+    per_proc_preempts: [0; MAX_PROCESSES],
+    pending_async_faults: [None; MAX_PROCESSES],
+    irq_woken: WokenWaiters::new(),
+});
 
 static SMP_SCHEDULER_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SMP_SCHEDULER_STOP: AtomicBool = AtomicBool::new(false);
@@ -328,7 +321,7 @@ pub fn enqueue_runnable_under_lock(
         if !cpu0.is_in_stackless_poll() {
             let running_prio = ProcessId::new(cpu0.current_pid.load(Ordering::Acquire))
                 .and_then(|p| state.coord.runtime().processes().get(p))
-                .and_then(|s| s.priority());
+                .and_then(ProcessSlotState::priority);
             if let Some(rp) = running_prio
                 && rp > priority
             {
@@ -381,15 +374,13 @@ pub fn enqueue_runnable_under_lock(
         let res = rq.enqueue_with_epoch(slot_idx, epoch, priority);
         assert!(
             res.is_ok(),
-            "enqueue_runnable_under_lock duplicate slot {} on core {}",
-            slot_idx,
-            target
+            "enqueue_runnable_under_lock duplicate slot {slot_idx} on core {target}"
         );
     }
     state
         .coord
         .runtime_mut()
-        .set_enqueued_core(slot_idx, Some(target as u8));
+        .set_enqueued_core(slot_idx, u8::try_from(target).ok());
     if preempt_target {
         percpu::by_id(target)
             .resched_pending
@@ -498,27 +489,44 @@ pub fn ungraft_stackless_if_active(
 ) {
     if cpu.in_stackless_poll.swap(false, Ordering::AcqRel) {
         let kdirty = cpu.take_poll_stack_kernel_dirty();
+        // SAFETY: `cpu` owns its per-CPU `CorePollStack` exclusively while `IF = 0` under
+        // `KERNEL_STATE`, and `root` is the published root currently grafted on this core.
         unsafe {
             let _ = cpu.core_poll_stack().ungraft_and_scrub(root, kdirty);
         }
     }
 }
 
+/// Enqueue all woken waiters currently staged inside `st.irq_woken` onto per-CPU
+/// run queues, clearing `st.irq_woken` and returning the remote wake IPI bitmask.
+#[inline(never)]
+pub fn enqueue_irq_woken_under_lock(st: &mut GlobalKernelState) -> u64 {
+    let mut wake_mask = 0u64;
+    let count = st.irq_woken.len();
+    for i in 0..count {
+        if let Some(w) = st.irq_woken.get(i) {
+            wake_mask |= enqueue_runnable_under_lock(st, w.pid.slot_index(), w.epoch, w.priority);
+        }
+    }
+    st.irq_woken.clear();
+    wake_mask
+}
+
 /// Under `KERNEL_STATE`, check whether `(pid, epoch)` has a latched asynchronous
 /// hardware fault (`IDT 0x42` Case B) and, if so, immediately isolate `(pid, epoch)`
-/// into `ProcessSlotState::Faulted` via `report_fault_deferred` (`MF-3`).
+/// into `ProcessSlotState::Faulted` via `report_fault_deferred_into` (`MF-3`).
 ///
 /// Precondition: `(pid, epoch)` has already left its published root and `cpu.current_proc()`
 /// has been cleared (or it is not currently `Running` on any core).
+#[inline(never)]
 pub fn isolate_pending_async_fault_under_lock(
     st: &mut GlobalKernelState,
-    pid: ProcessId,
-    epoch: Epoch,
-    ip: u64,
-    core: usize,
+    target: (ProcessId, Epoch, u64, usize),
     phys_alloc: &'static FrameAllocator,
     deferred: &mut DeferredMemSlot,
+    woken_scratch: &mut WokenWaiters,
 ) -> (u64, bool) {
+    let (pid, epoch, ip, core) = target;
     let Some(af) = st.take_pending_async_fault(pid, epoch) else {
         return (0, false);
     };
@@ -526,18 +534,24 @@ pub fn isolate_pending_async_fault_under_lock(
     let ts = idt::read_tsc();
     let mut mapper = X86PageMapper::new(phys_alloc, core);
     let mut wake_mask = 0u64;
-    if let Ok((_, woken)) = st.coord.report_fault_deferred(
-        halos_ipc::FaultReport {
-            pid,
-            epoch,
-            fault_kind: af.kind,
-            ip,
-            timestamp: ts,
-        },
-        (&mut mapper, phys_alloc),
-        deferred,
-    ) {
-        wake_mask |= enqueue_woken_under_lock(st, &woken);
+    woken_scratch.clear();
+    if st
+        .coord
+        .report_fault_deferred_into(
+            halos_ipc::FaultReport {
+                pid,
+                epoch,
+                fault_kind: af.kind,
+                ip,
+                timestamp: ts,
+            },
+            (&mut mapper, phys_alloc),
+            deferred,
+            woken_scratch,
+        )
+        .is_ok()
+    {
+        wake_mask |= enqueue_woken_under_lock(st, woken_scratch);
         st.faults_handled = st.faults_handled.saturating_add(1);
         st.last_fault = Some(HardwareFaultRecord {
             notification: FaultNotification {
@@ -551,7 +565,7 @@ pub fn isolate_pending_async_fault_under_lock(
             error_code: af.error_code,
             from_ring3: false,
         });
-        if st.stop_on_fault {
+        if st.run_cfg.stop_on_fault {
             request_scheduler_stop();
             wake_mask |= smp::online_cpu_mask();
         }
@@ -589,28 +603,31 @@ pub fn latch_pending_async_fault_for_test(
 /// multi-KiB [`DeferredMemSlot`] on its idle loop stack (`MF-3`).
 #[inline(never)]
 fn isolate_non_running_async_fault_out_of_line(
+    cpu: &'static PerCpu,
     pid: ProcessId,
     epoch: Epoch,
     ip: u64,
     core: usize,
 ) {
-    let phys_alloc = paging::phys_frame_allocator().expect("FrameAllocator initialized");
-    let mut deferred = DeferredMemSlot::EMPTY;
+    let Some(phys_alloc) = paging::phys_frame_allocator() else {
+        panic!("FrameAllocator initialized");
+    };
+    let mut fscratch = cpu.borrow_fault_scratch();
+    let fscratch_ref = &mut *fscratch;
     let (wake_mask, isolated) = {
         let mut st = KERNEL_STATE.lock();
         isolate_pending_async_fault_under_lock(
             &mut st,
-            pid,
-            epoch,
-            ip,
-            core,
+            (pid, epoch, ip, core),
             phys_alloc,
-            &mut deferred,
+            &mut fscratch_ref.deferred,
+            &mut fscratch_ref.woken,
         )
     };
     if isolated {
-        finish_deferred_reclaim(&mut deferred, phys_alloc);
+        finish_deferred_reclaim(&mut fscratch_ref.deferred, phys_alloc);
     }
+    drop(fscratch);
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -626,8 +643,11 @@ pub fn isolate_running_async_fault_out_of_line(
     epoch: Epoch,
     tf: &TrapFrame,
 ) -> bool {
-    let phys_alloc = paging::phys_frame_allocator().expect("FrameAllocator initialized");
-    let mut deferred = DeferredMemSlot::EMPTY;
+    let Some(phys_alloc) = paging::phys_frame_allocator() else {
+        panic!("FrameAllocator initialized");
+    };
+    let mut fscratch = cpu.borrow_fault_scratch();
+    let fscratch_ref = &mut *fscratch;
     let (wake_mask, isolated) = {
         let mut st = KERNEL_STATE.lock();
         if !st.has_pending_async_fault(pid, epoch) {
@@ -645,17 +665,16 @@ pub fn isolate_running_async_fault_out_of_line(
         cpu.async_fault_pending.store(false, Ordering::Release);
         isolate_pending_async_fault_under_lock(
             &mut st,
-            pid,
-            epoch,
-            tf.rip,
-            cpu.core_id as usize,
+            (pid, epoch, tf.rip, cpu.core_id as usize),
             phys_alloc,
-            &mut deferred,
+            &mut fscratch_ref.deferred,
+            &mut fscratch_ref.woken,
         )
     };
     if isolated {
-        finish_deferred_reclaim(&mut deferred, phys_alloc);
+        finish_deferred_reclaim(&mut fscratch_ref.deferred, phys_alloc);
     }
+    drop(fscratch);
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
@@ -693,26 +712,30 @@ pub fn save_and_leave_running_under_lock(
     regs.r11 = 0;
     // Mask CS/SS/RFLAGS while preserving raw user RIP/RSP (non-canonical RSP
     // faults cleanly as CapabilityViolation on next dispatch).
-    let _ = regs.sanitize_for_ring3();
+    let _canonical_valid = regs.sanitize_for_ring3();
 
     if let Ok(slot) = st.coord.runtime_mut().processes_mut().get_live_mut(pid, epoch)
         && let Some(body) = slot.body_mut()
     {
         if !cpu.is_in_stackless_poll() {
             body.ctx.regs = regs;
+            // SAFETY: `body.ctx.fpu` is 16-byte aligned and uniquely borrowed under `KERNEL_STATE`.
             unsafe {
                 context::fxsave(&mut body.ctx.fpu);
             }
         }
         ungraft_stackless_if_active(cpu, &body.mem.space.root);
+        // SAFETY: Leaving the currently active Ring-3 address space on `my_core` under
+        // `KERNEL_STATE` (`IF = 0`) before switching back to master kernel CR3.
         unsafe {
             body.mem.space.root.leave_published_root(my_core);
         }
     } else {
         cpu.in_stackless_poll.store(false, Ordering::Release);
         let master = paging::boot_cr3_phys();
-        unsafe {
-            if paging::active_cr3_phys() != master {
+        if paging::active_cr3_phys() != master {
+            // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+            unsafe {
                 paging::write_cr3_kernel(master);
             }
         }
@@ -754,6 +777,7 @@ pub fn ap_join_smp_scheduler() {
     }
     AP_LAST_SCHED_EPOCH[cid].store(epoch, Ordering::Release);
 
+    // SAFETY: Masking local IRQs on this AP before transitioning onto its scheduler stack.
     unsafe {
         asm!("cli", options(nostack));
     }
@@ -770,6 +794,7 @@ pub fn ap_join_smp_scheduler() {
         core::hint::spin_loop();
     }
 
+    // SAFETY: `cpu` is this AP's `'static PerCpu` with an initialized guarded `kernel_rsp`.
     unsafe {
         context::enter_scheduler_loop(cpu, scheduler_loop_entry);
     }
@@ -779,6 +804,7 @@ pub fn ap_join_smp_scheduler() {
     cpu.clear_current_proc();
     cpu.in_scheduler.store(false, Ordering::Release);
     ACTIVE_SCHED_APS.fetch_sub(1, Ordering::AcqRel);
+    // SAFETY: Re-enabling IRQs on this AP after leaving the scheduler loop cleanly.
     unsafe {
         asm!("sti", options(nostack));
     }
@@ -801,10 +827,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
 
     {
         let mut st = KERNEL_STATE.lock();
-        st.timer_quantum = cfg.timer_quantum;
-        st.stop_on_fault = cfg.stop_on_fault;
-        st.max_preempt_ticks = cfg.max_preempt_ticks;
-        st.stop_when_idle = cfg.stop_when_idle;
+        st.run_cfg = cfg;
         #[cfg(test)]
         {
             st.single_core_only = cfg.single_core_only;
@@ -817,8 +840,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
         st.last_fault = None;
     }
 
-    let caller_if = x86_64::instructions::interrupts::are_enabled();
-    x86_64::instructions::interrupts::disable();
+    let irq_guard = crate::arch::IrqSavedGuard::new();
 
     let online = smp::online_cpu_count().clamp(1, MAX_CPUS);
     let single_core_only = {
@@ -855,6 +877,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
     }
 
     bsp.in_scheduler.store(true, Ordering::Release);
+    // SAFETY: `bsp` is core 0's `'static PerCpu` with an initialized guarded `kernel_rsp`.
     unsafe {
         context::enter_scheduler_loop(bsp, scheduler_loop_entry);
     }
@@ -864,8 +887,9 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
 
     // Ensure master kernel CR3 is active on BSP.
     let master = paging::boot_cr3_phys();
-    unsafe {
-        if paging::active_cr3_phys() != master {
+    if paging::active_cr3_phys() != master {
+        // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+        unsafe {
             paging::write_cr3_kernel(master);
         }
     }
@@ -886,9 +910,7 @@ pub fn run_smp_scheduler(cfg: SmpRunConfig) -> SmpRunStats {
         }
     }
 
-    if caller_if {
-        x86_64::instructions::interrupts::enable();
-    }
+    drop(irq_guard);
 
     let mut per_cpu_dispatches = [0u64; MAX_CPUS];
     for (c, dst) in per_cpu_dispatches.iter_mut().enumerate().take(online) {
@@ -952,6 +974,213 @@ fn pop_or_steal_under_lock(
     None
 }
 
+struct DispatchedSlice {
+    pid: ProcessId,
+    epoch: Epoch,
+    domain: DomainId,
+    cr3_phys: u64,
+    ctx: SavedProcessCtx,
+    quantum: u32,
+    is_state0: bool,
+    regs_valid: bool,
+}
+
+struct SchedPickOutcome {
+    dispatch: Option<DispatchedSlice>,
+    async_fault_target: Option<(ProcessId, Epoch)>,
+    wake_mask: u64,
+    has_finite_waiter: bool,
+}
+
+fn prepare_dispatched_slice(
+    cpu: &'static PerCpu,
+    my_core: usize,
+    st: &mut GlobalKernelState,
+    entry: halos_ipc::RunEntry,
+) -> Option<DispatchedSlice> {
+    let (is_stackless_cand, watchdog_lapic_ticks, deadline_tsc) = st
+        .coord
+        .runtime()
+        .processes()
+        .slots()
+        .get(entry.slot)
+        .and_then(|s| s.body())
+        .map_or((false, 0u32, 0u64), |b| match b.exec {
+            ExecState::Stackless(_) => {
+                let (lapic_ticks, slice_tsc) =
+                    crate::arch::compute_poll_watchdog(b.poll_quota_tsc);
+                let deadline = idt::read_tsc().saturating_add(slice_tsc);
+                (true, lapic_ticks, deadline)
+            }
+            ExecState::Stackful { .. } => (false, 0, 0),
+        });
+
+    let core_u32 = u32::try_from(my_core).unwrap_or(0);
+    let (pid, epoch, exec, is_state0) =
+        st.coord
+            .dispatch_slot_on_core(entry.slot, entry.epoch, core_u32, deadline_tsc)?;
+    let slot = st.coord.runtime().processes().get_live(pid, epoch).ok()?;
+    let body = slot.body()?;
+    let domain = body.domain;
+    let cr3_phys = body.mem.space.root.pml4_phys();
+    let (mut ctx, quantum, is_stackless) = match exec {
+        ExecState::Stackless(meta) => {
+            let Some(poll_disp) = body.last_poll_dispatch() else {
+                panic!("stackless dispatch must latch StacklessPollDispatch");
+            };
+            let mut regs = SavedRegs::new_user(
+                meta.poll_entry.as_usize() as u64,
+                (CORE_POLL_STACK_TOP_VA - 8) as u64,
+            );
+            regs.rdi = body.mem.heap_range.start.as_usize() as u64;
+            regs.rsi = meta.frame_va.as_usize() as u64;
+            regs.rdx = poll_disp.packed_rdx();
+            regs.r8 = poll_disp.ready_ep_mask;
+            let c = SavedProcessCtx {
+                regs,
+                fpu: FxSaveArea::new_clean(),
+            };
+            let ticks = if is_stackless_cand {
+                watchdog_lapic_ticks
+            } else {
+                crate::arch::compute_poll_watchdog(body.poll_quota_tsc).0
+            };
+            (c, ticks, true)
+        }
+        ExecState::Stackful { .. } => (body.ctx, st.run_cfg.timer_quantum, false),
+    };
+    let regs_valid = ctx.regs.sanitize_for_ring3();
+    if regs_valid {
+        cpu.resched_pending.store(false, Ordering::Release);
+        cpu.async_fault_pending.store(false, Ordering::Release);
+        cpu.poll_stack_kernel_dirty.store(0, Ordering::Release);
+        cpu.in_stackless_poll.store(is_stackless, Ordering::Release);
+        cpu.set_current_proc(pid, epoch, Some(domain));
+        if is_stackless {
+            // SAFETY: `cpu` owns its per-CPU `CorePollStack` exclusively under `KERNEL_STATE`
+            // (`IF = 0`) and `body.mem.space.root` is valid for this dispatched process.
+            unsafe {
+                cpu.core_poll_stack().graft(&body.mem.space.root);
+            }
+        }
+        // SAFETY: Entering `body.mem.space.root`'s published CR3 on `my_core` under
+        // `KERNEL_STATE` (`IF = 0`) atomically with `LivePhase::Running` and `current_proc`.
+        unsafe {
+            body.mem.space.root.enter_published_root(my_core);
+        }
+    } else {
+        cpu.in_stackless_poll.store(false, Ordering::Release);
+        cpu.set_current_proc(pid, epoch, Some(domain));
+    }
+    st.slices = st.slices.saturating_add(1);
+    Some(DispatchedSlice {
+        pid,
+        epoch,
+        domain,
+        cr3_phys,
+        ctx,
+        quantum,
+        is_state0,
+        regs_valid,
+    })
+}
+
+#[inline(never)]
+fn select_next_dispatch_under_lock(cpu: &'static PerCpu, my_core: usize) -> SchedPickOutcome {
+    let mut st = KERNEL_STATE.lock();
+    if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
+        return SchedPickOutcome {
+            dispatch: None,
+            async_fault_target: None,
+            wake_mask: 0,
+            has_finite_waiter: false,
+        };
+    }
+
+    {
+        let GlobalKernelState {
+            coord, irq_woken, ..
+        } = &mut *st;
+        irq_woken.clear();
+        coord.tick_deadlines_into(idt::read_tsc(), irq_woken);
+    }
+    let mut wake_mask = enqueue_irq_woken_under_lock(&mut st);
+    wake_mask |= htrace::flush_pending_wakes_under_lock(&mut st);
+
+    let single_core_only = {
+        #[cfg(test)]
+        {
+            st.single_core_only
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    };
+    let mut dispatch = None;
+    let mut async_fault_target = None;
+    while let Some(entry) = pop_or_steal_under_lock(cpu, single_core_only) {
+        if let Some(af) = st.pending_async_faults.get(entry.slot).copied().flatten()
+            && af.epoch == entry.epoch
+        {
+            let _ = st.coord.runtime_mut().take_enqueued_core(entry.slot);
+            async_fault_target = Some((af.pid, af.epoch));
+            break;
+        }
+        if let Some(slice) = prepare_dispatched_slice(cpu, my_core, &mut st, entry) {
+            dispatch = Some(slice);
+            break;
+        }
+    }
+    if dispatch.is_none() && st.run_cfg.stop_when_idle && system_is_completely_idle(&st) {
+        request_scheduler_stop();
+        wake_mask |= smp::online_cpu_mask();
+    }
+    let has_finite_waiter = st.coord.runtime().has_pending_finite_waiter();
+    SchedPickOutcome {
+        dispatch,
+        async_fault_target,
+        wake_mask,
+        has_finite_waiter,
+    }
+}
+
+#[inline(never)]
+fn enter_idle_halt(cpu: &'static PerCpu, has_finite_waiter: bool) {
+    if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
+        return;
+    }
+    if htrace::has_pending_wakes() {
+        let trace_wake = {
+            let mut st = KERNEL_STATE.lock();
+            htrace::flush_pending_wakes_under_lock(&mut st)
+        };
+        if trace_wake != 0 {
+            send_wake_ipis(trace_wake);
+            return;
+        }
+    }
+    if !cpu.local_runq.lock().is_empty() {
+        return;
+    }
+    if has_finite_waiter {
+        apic::arm_timer_oneshot(IDLE_DEADLINE_POLL_TICKS);
+    }
+    cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
+    security::mds_clear_buffers();
+    // Intel SDM Vol. 2B: `sti` shadow guarantees the next `hlt` executes atomically
+    // before any pending interrupt (IPI 0x41 / timer 0x20 / TLB 0x40) is delivered.
+    // SAFETY: Running in Ring 0 with `IF = 0`; atomically enables IRQs and halts until wake.
+    unsafe {
+        asm!("sti; hlt", options(nostack));
+    }
+    // SAFETY: Masking local IRQs immediately after waking from `hlt` before re-entering loop.
+    unsafe {
+        asm!("cli", options(nostack));
+    }
+    apic::stop_timer();
+}
+
 /// Symmetric per-CPU Ring-0 scheduling loop executed identically by BSP and ALL online APs
 /// on their dedicated 64 KiB guarded `PerCpu.kernel_rsp` stack!
 pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
@@ -960,6 +1189,7 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
     let my_core = cpu.core_id as usize;
 
     loop {
+        // SAFETY: Masking local IRQs at top of the Ring-0 scheduling loop.
         unsafe {
             asm!("cli", options(nostack));
         }
@@ -968,193 +1198,48 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
             apic::stop_timer();
             send_wake_ipis(smp::online_cpu_mask());
             let caller_rsp = cpu.sched_caller_rsp.load(Ordering::Acquire);
+            // SAFETY: `caller_rsp` was saved by `enter_scheduler_loop` on this CPU.
             unsafe {
                 context::exit_scheduler_loop(caller_rsp);
             }
         }
 
-        // Critical section under KERNEL_STATE (strictly outer to PerCpu.local_runq).
-        // Keep `DeferredMemSlot` strictly OFF `scheduler_loop_entry`'s stack (out-of-line helper)!
-        let mut async_fault_target: Option<(ProcessId, Epoch)> = None;
-        let (dispatch_opt, wake_mask, has_finite_waiter) = 'sched: {
-            let mut st = KERNEL_STATE.lock();
+        let pick = select_next_dispatch_under_lock(cpu, my_core);
 
-            // Re-check stop latch under `KERNEL_STATE` so a peer CPU that entered
-            // this critical section concurrently with `request_scheduler_stop()`
-            // (e.g., `CapInvoke::SYSTEM_SHUTDOWN`) never dispatches another slice.
-            if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
-                break 'sched (None, 0, false);
+        if let Some((fpid, fepoch)) = pick.async_fault_target {
+            if pick.wake_mask != 0 {
+                send_wake_ipis(pick.wake_mask);
             }
-
-            // 1. Wake any expired finite `EndpointWait` deadlines & pending HTrace watermark notifications.
-            let expired = st.coord.tick_deadlines(idt::read_tsc());
-            let mut wake_mask = enqueue_woken_under_lock(&mut st, &expired);
-            wake_mask |= htrace::flush_pending_wakes_under_lock(&mut st);
-
-            // 2. Pop local_runq or try_lock-steal from a peer core, skipping any entry
-            //    whose `pending_teardown` just transitioned it cleanly to `Suspended`,
-            //    and isolating any entry carrying a latched async DMA fault (`MF-3`).
-            let single_core_only = {
-                #[cfg(test)]
-                {
-                    st.single_core_only
-                }
-                #[cfg(not(test))]
-                {
-                    false
-                }
-            };
-            let mut dispatch = None;
-            while let Some(entry) = pop_or_steal_under_lock(cpu, single_core_only) {
-                // MF-3 Barrier 2: Never enter `LivePhase::Running` or resume Ring 3 if a
-                // pending asynchronous hardware fault is latched for this slot/epoch!
-                if let Some(af) = st.pending_async_faults.get(entry.slot).copied().flatten()
-                    && af.epoch == entry.epoch
-                {
-                    let _ = st.coord.runtime_mut().take_enqueued_core(entry.slot);
-                    async_fault_target = Some((af.pid, af.epoch));
-                    break;
-                }
-
-                // Compute calibrated LAPIC PollTimeout watchdog parameters for stackless
-                // actors BEFORE transitioning into `RunningMode::StacklessPolling` (`QA-020`).
-                let (is_stackless_cand, watchdog_lapic_ticks, deadline_tsc) = st
-                    .coord
-                    .runtime()
-                    .processes()
-                    .slots()
-                    .get(entry.slot)
-                    .and_then(|s| s.body())
-                    .map_or((false, 0u32, 0u64), |b| match b.exec {
-                        ExecState::Stackless(_) => {
-                            let (lapic_ticks, slice_tsc) =
-                                crate::arch::compute_poll_watchdog(b.poll_quota_tsc);
-                            let deadline = idt::read_tsc().saturating_add(slice_tsc);
-                            (true, lapic_ticks, deadline)
-                        }
-                        ExecState::Stackful { .. } => (false, 0, 0),
-                    });
-
-                if let Some((pid, epoch, exec, is_state0)) = st.coord.dispatch_slot_on_core(
-                    entry.slot,
-                    entry.epoch,
-                    my_core as u32,
-                    deadline_tsc,
-                ) {
-                    if let Ok(slot) = st.coord.runtime().processes().get_live(pid, epoch)
-                        && let Some(body) = slot.body()
-                    {
-                        let domain = body.domain;
-                        let cr3_phys = body.mem.space.root.pml4_phys();
-                        let (mut ctx, timer_ticks, is_stackless) = match exec {
-                            ExecState::Stackless(meta) => {
-                                let poll_disp = body
-                                    .last_poll_dispatch()
-                                    .expect("stackless dispatch must latch StacklessPollDispatch");
-                                // Synthesize fresh `_halos_poll_entry` registers on EVERY poll
-                                // (`EXEC-MODEL-SPEC §4.3`, `QA-018 §2`) — never resume past `syscall`.
-                                let mut regs = SavedRegs::new_user(
-                                    meta.poll_entry.as_usize() as u64,
-                                    (CORE_POLL_STACK_TOP_VA - 8) as u64,
-                                );
-                                regs.rdi = body.mem.heap_range.start.as_usize() as u64;
-                                regs.rsi = meta.frame_va.as_usize() as u64;
-                                regs.rdx = poll_disp.packed_rdx();
-                                regs.r8 = poll_disp.ready_ep_mask;
-                                let c = SavedProcessCtx {
-                                    regs,
-                                    fpu: FxSaveArea::new_clean(),
-                                };
-                                let ticks = if is_stackless_cand {
-                                    watchdog_lapic_ticks
-                                } else {
-                                    crate::arch::compute_poll_watchdog(body.poll_quota_tsc).0
-                                };
-                                (c, ticks, true)
-                            }
-                            ExecState::Stackful { .. } => (body.ctx, st.timer_quantum, false),
-                        };
-                        let regs_valid = ctx.regs.sanitize_for_ring3();
-                        if regs_valid {
-                            // Golden SMP invariant: set `current_proc`, graft `CorePollStack`
-                            // (if stackless), and `enter_published_root` atomically BEFORE
-                            // releasing `KERNEL_STATE`!
-                            cpu.resched_pending.store(false, Ordering::Release);
-                            cpu.async_fault_pending.store(false, Ordering::Release);
-                            cpu.poll_stack_kernel_dirty.store(0, Ordering::Release);
-                            cpu.in_stackless_poll.store(is_stackless, Ordering::Release);
-                            cpu.set_current_proc(pid, epoch, Some(domain));
-                            unsafe {
-                                if is_stackless {
-                                    cpu.core_poll_stack().graft(&body.mem.space.root);
-                                }
-                                body.mem.space.root.enter_published_root(my_core);
-                            }
-                        } else {
-                            cpu.in_stackless_poll.store(false, Ordering::Release);
-                            cpu.set_current_proc(pid, epoch, Some(domain));
-                        }
-                        st.slices = st.slices.saturating_add(1);
-                        dispatch = Some((
-                            pid,
-                            epoch,
-                            domain,
-                            cr3_phys,
-                            ctx,
-                            timer_ticks,
-                            is_state0,
-                            regs_valid,
-                        ));
-                    }
-                    break;
-                }
-            }
-            if dispatch.is_none() && st.stop_when_idle && system_is_completely_idle(&st) {
-                request_scheduler_stop();
-                wake_mask |= smp::online_cpu_mask();
-            }
-
-            let has_finite = st.coord.runtime().has_pending_finite_waiter();
-            (dispatch, wake_mask, has_finite)
-        };
-
-        if let Some((fpid, fepoch)) = async_fault_target {
-            if wake_mask != 0 {
-                send_wake_ipis(wake_mask);
-            }
-            isolate_non_running_async_fault_out_of_line(fpid, fepoch, 0, my_core);
+            isolate_non_running_async_fault_out_of_line(cpu, fpid, fepoch, 0, my_core);
             continue;
         }
 
-        if wake_mask != 0 {
-            send_wake_ipis(wake_mask);
+        if pick.wake_mask != 0 {
+            send_wake_ipis(pick.wake_mask);
         }
 
-        if let Some((pid, epoch, domain, cr3_phys, mut ctx, quantum, is_state0, regs_valid)) =
-            dispatch_opt
-        {
+        if let Some(mut slice) = pick.dispatch {
             #[cfg(not(test))]
-            if is_state0 {
+            if slice.is_state0 {
                 serial_println!(
                     "[SCHED c={}] Dispatching stackless proactive state-0: pid={} epoch={} cr3={:#x} rip={:#x}",
                     my_core,
-                    pid.get(),
-                    epoch.get(),
-                    cr3_phys,
-                    ctx.regs.rip,
+                    slice.pid.get(),
+                    slice.epoch.get(),
+                    slice.cr3_phys,
+                    slice.ctx.regs.rip,
                 );
             }
             #[cfg(test)]
-            let _ = (is_state0, cr3_phys);
+            let _ = (slice.is_state0, slice.cr3_phys);
 
-            if !regs_valid {
-                // Non-canonical RIP/RSP detected before CR3 load / IRETQ: isolate cleanly!
-                let bad_rip = ctx.regs.rip;
+            if !slice.regs_valid {
+                let bad_rip = slice.ctx.regs.rip;
                 handle_ring3_fault_common(
                     cpu,
-                    pid,
-                    epoch,
-                    Some(domain),
+                    slice.pid,
+                    slice.epoch,
+                    Some(slice.domain),
                     Ring3FaultInfo {
                         kind: FaultKind::CapabilityViolation,
                         rip: bad_rip,
@@ -1166,46 +1251,21 @@ pub extern "C" fn scheduler_loop_entry(raw_cpu: *const ()) -> ! {
 
             cpu.dispatch_count.fetch_add(1, Ordering::AcqRel);
 
+            // SAFETY: `slice.ctx.fpu` is a 16-byte aligned sanitized `FxSaveArea`.
             unsafe {
-                context::fxrstor(&mut ctx.fpu);
+                context::fxrstor(&mut slice.ctx.fpu);
             }
-            if quantum > 0 {
-                apic::arm_timer_oneshot(quantum);
+            if slice.quantum > 0 {
+                apic::arm_timer_oneshot(slice.quantum);
             }
+            // SAFETY: Published Ring-3 CR3 is loaded, `slice.ctx.regs` is sanitized, and
+            // `cpu` is this core's `'static PerCpu`.
             unsafe {
-                context::return_to_ring3(cpu, &ctx.regs);
+                context::return_to_ring3(cpu, &slice.ctx.regs);
             }
         }
 
-        // No runnable work right now: enter lost-wakeup-free `sti; hlt` idle sleep!
-        if SMP_SCHEDULER_STOP.load(Ordering::Acquire) {
-            continue;
-        }
-        if htrace::has_pending_wakes() {
-            let trace_wake = {
-                let mut st = KERNEL_STATE.lock();
-                htrace::flush_pending_wakes_under_lock(&mut st)
-            };
-            if trace_wake != 0 {
-                send_wake_ipis(trace_wake);
-                continue;
-            }
-        }
-        if !cpu.local_runq.lock().is_empty() {
-            continue;
-        }
-        if has_finite_waiter {
-            apic::arm_timer_oneshot(IDLE_DEADLINE_POLL_TICKS);
-        }
-        cpu.idle_ticks.fetch_add(1, Ordering::Relaxed);
-        security::mds_clear_buffers();
-        // Intel SDM Vol. 2B: `sti` shadow guarantees the next `hlt` executes atomically
-        // before any pending interrupt (IPI 0x41 / timer 0x20 / TLB 0x40) is delivered.
-        unsafe {
-            asm!("sti; hlt", options(nostack));
-            asm!("cli", options(nostack));
-        }
-        apic::stop_timer();
+        enter_idle_halt(cpu, pick.has_finite_waiter);
     }
 }
 
@@ -1232,10 +1292,14 @@ pub fn handle_syscall_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
             // and cleared `cpu.current_proc` atomically inside `KERNEL_STATE`!
             apic::stop_timer();
             let master = paging::boot_cr3_phys();
-            unsafe {
-                if paging::active_cr3_phys() != master {
+            if paging::active_cr3_phys() != master {
+                // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+                unsafe {
                     paging::write_cr3_kernel(master);
                 }
+            }
+            // SAFETY: `cpu` is this core's `'static PerCpu`; resets stack to `kernel_rsp`.
+            unsafe {
                 context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
             }
         }
@@ -1303,6 +1367,7 @@ pub fn handle_syscall_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
                     send_wake_ipis(wake_mask);
                 }
             }
+            // SAFETY: Process has left Ring-3 CR3 and `cpu` is this core's `'static PerCpu`.
             unsafe {
                 context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
             }
@@ -1316,16 +1381,21 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
     let my_core = cpu.core_id as usize;
     let Some((pid, epoch, _domain)) = cpu.current_proc() else {
         let master = paging::boot_cr3_phys();
-        unsafe {
-            if paging::active_cr3_phys() != master {
+        if paging::active_cr3_phys() != master {
+            // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+            unsafe {
                 paging::write_cr3_kernel(master);
             }
+        }
+        // SAFETY: `cpu` is this core's `'static PerCpu`; resets stack to `kernel_rsp`.
+        unsafe {
             context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
         }
     };
 
     let regs = tf.to_saved_regs();
     let mut fpu = FxSaveArea::new_clean();
+    // SAFETY: `fpu` is a 16-byte aligned local `FxSaveArea`.
     unsafe {
         context::fxsave(&mut fpu);
     }
@@ -1334,7 +1404,7 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
     let wake_mask = {
         let mut st = KERNEL_STATE.lock();
         let mut wm = htrace::flush_pending_wakes_under_lock(&mut st);
-        if tf.vector == apic::TIMER_IRQ_VECTOR as u64 {
+        if tf.vector == u64::from(apic::TIMER_IRQ_VECTOR) {
             st.preemptions = st.preemptions.saturating_add(1);
             let slot_idx = pid.slot_index();
             if slot_idx < MAX_PROCESSES {
@@ -1345,7 +1415,7 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
                 st.preempt_history[pos] = Some(pid);
                 st.preempt_history_len += 1;
             }
-            if st.max_preempt_ticks > 0 && st.preemptions >= st.max_preempt_ticks {
+            if st.run_cfg.max_preempt_ticks > 0 && st.preemptions >= st.run_cfg.max_preempt_ticks {
                 request_scheduler_stop();
                 wm |= smp::online_cpu_mask();
             }
@@ -1359,6 +1429,8 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
             if let Ok(slot) = st.coord.runtime_mut().processes_mut().get_live_mut(pid, epoch)
                 && let Some(body) = slot.body_mut()
             {
+                // SAFETY: Leaving preempted Ring-3 address space on `my_core` under
+                // `KERNEL_STATE` (`IF = 0`) before jumping back to `scheduler_loop_entry`.
                 unsafe {
                     body.mem.space.root.leave_published_root(my_core);
                 }
@@ -1382,6 +1454,7 @@ pub fn handle_preempt_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) -> ! {
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
+    // SAFETY: Process has left Ring-3 CR3 and `cpu` is this core's `'static PerCpu`.
     unsafe {
         context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
     }
@@ -1402,10 +1475,14 @@ pub fn handle_stackless_poll_timeout_trap(cpu: &'static PerCpu, tf: &mut TrapFra
     let Some((pid, epoch, domain)) = cpu.current_proc() else {
         cpu.in_stackless_poll.store(false, Ordering::Release);
         let master = paging::boot_cr3_phys();
-        unsafe {
-            if paging::active_cr3_phys() != master {
+        if paging::active_cr3_phys() != master {
+            // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+            unsafe {
                 paging::write_cr3_kernel(master);
             }
+        }
+        // SAFETY: `cpu` is this core's `'static PerCpu`; resets stack to `kernel_rsp`.
+        unsafe {
             context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
         }
     };
@@ -1485,8 +1562,227 @@ pub fn handle_pending_async_fault_trap(cpu: &'static PerCpu, tf: &mut TrapFrame)
     }
 }
 
+fn emit_iommu_fault_probes(
+    rec: iommu::DmaFaultEvent,
+    ts: u64,
+    owner_for_trace: Option<(ProcessId, Option<DomainId>)>,
+    case_c_faulted: Option<(ProcessId, Epoch, Option<DomainId>)>,
+) {
+    if !htrace::is_provider_enabled(ProbeProvider::FAULT) {
+        return;
+    }
+    let (pid_opt, dom_opt) = match owner_for_trace {
+        Some((p, d)) => (Some(p), d),
+        None => (None, None),
+    };
+    let mut evt = ProbeEvent::new_optional(
+        ProbeProvider::FAULT,
+        probe_id::FAULT_IOMMU_DMA,
+        pid_opt,
+        dom_opt,
+        [
+            u64::from(rec.bdf.to_u32()),
+            rec.fault_iova,
+            u64::from(rec.is_write),
+            u64::from(rec.reason_code),
+        ],
+    );
+    evt.timestamp_tsc = ts;
+    htrace::emit_probe(evt);
+
+    if let Some((pid, _epoch, dom_opt)) = case_c_faulted {
+        let mut f_evt = ProbeEvent::new_optional(
+            ProbeProvider::FAULT,
+            probe_id::FAULT_RING3,
+            Some(pid),
+            dom_opt,
+            [
+                FaultKind::DmaViolation as u64,
+                0,
+                rec.fault_iova,
+                u64::from(rec.reason_code),
+            ],
+        );
+        f_evt.timestamp_tsc = ts;
+        htrace::emit_probe(f_evt);
+    }
+}
+
+fn isolate_iommu_case_c_under_lock(
+    st: &mut GlobalKernelState,
+    owner: (ProcessId, Epoch, Option<DomainId>),
+    fault_ctx: (usize, &'static FrameAllocator, u64, iommu::DmaFaultEvent),
+    fscratch: &mut crate::arch::percpu::FaultScratchArena,
+) -> (u64, Option<(ProcessId, Epoch, Option<DomainId>)>) {
+    let (owner_pid, owner_epoch, owner_domain) = owner;
+    let (my_core, phys_alloc, ts, rec) = fault_ctx;
+    remove_from_runq_under_lock(st, owner_pid.slot_index());
+    let mut mapper = X86PageMapper::new(phys_alloc, my_core);
+    fscratch.woken.clear();
+    if st
+        .coord
+        .report_fault_deferred_into(
+            halos_ipc::FaultReport {
+                pid: owner_pid,
+                epoch: owner_epoch,
+                fault_kind: FaultKind::DmaViolation,
+                ip: 0,
+                timestamp: ts,
+            },
+            (&mut mapper, phys_alloc),
+            &mut fscratch.deferred,
+            &mut fscratch.woken,
+        )
+        .is_err()
+    {
+        return (0, None);
+    }
+    let mut wake_mask = enqueue_woken_under_lock(st, &fscratch.woken);
+    st.faults_handled = st.faults_handled.saturating_add(1);
+    st.last_fault = Some(HardwareFaultRecord {
+        notification: FaultNotification {
+            pid: owner_pid,
+            epoch: owner_epoch,
+            fault: FaultKind::DmaViolation,
+            instruction_pointer: 0,
+            timestamp: ts,
+        },
+        cr2: rec.fault_iova,
+        error_code: u64::from(rec.reason_code),
+        from_ring3: false,
+    });
+    if st.run_cfg.stop_on_fault {
+        request_scheduler_stop();
+        wake_mask |= smp::online_cpu_mask();
+    }
+    (wake_mask, Some((owner_pid, owner_epoch, owner_domain)))
+}
+
+#[inline(never)]
+fn process_iommu_fault_record(
+    cpu: &'static PerCpu,
+    from_ring3: bool,
+    my_core: usize,
+    phys_alloc: &'static FrameAllocator,
+    ts: u64,
+    rec: iommu::DmaFaultEvent,
+) -> Option<(ProcessId, Epoch, Option<DomainId>, u64, u64)> {
+    let mut fscratch = cpu.borrow_fault_scratch();
+    let fscratch_ref = &mut *fscratch;
+    let mut wake_mask = 0u64;
+    let mut owner_for_trace: Option<(ProcessId, Option<DomainId>)> = None;
+    let mut case_c_faulted: Option<(ProcessId, Epoch, Option<DomainId>)> = None;
+    let mut case_a_target = None;
+
+    {
+        let mut st = KERNEL_STATE.lock();
+        let owner = st
+            .coord
+            .io_tracker()
+            .owner_of_bdf(rec.bdf)
+            .or_else(|| io_queue::owner_of_bdf(rec.bdf));
+
+        if let Some((owner_pid, owner_epoch)) = owner
+            && let Ok(slot) = st.coord.runtime().processes().get_live(owner_pid, owner_epoch)
+            && let Some((body, phase)) = slot.live_parts()
+        {
+            let owner_domain = Some(body.domain);
+            owner_for_trace = Some((owner_pid, owner_domain));
+
+            if let LivePhase::Running {
+                core: running_core, ..
+            } = *phase
+            {
+                let running_c = running_core as usize;
+                let is_case_a = running_c == my_core
+                    && from_ring3
+                    && matches!(
+                        cpu.current_proc(),
+                        Some((cur_pid, cur_ep, _))
+                            if cur_pid == owner_pid && cur_ep == owner_epoch
+                    );
+                if is_case_a {
+                    case_a_target = Some((
+                        owner_pid,
+                        owner_epoch,
+                        owner_domain,
+                        rec.fault_iova,
+                        u64::from(rec.reason_code),
+                    ));
+                } else if running_c < MAX_CPUS {
+                    let slot_idx = owner_pid.slot_index();
+                    if slot_idx < MAX_PROCESSES {
+                        st.pending_async_faults[slot_idx] = Some(PendingAsyncFault {
+                            pid: owner_pid,
+                            epoch: owner_epoch,
+                            kind: FaultKind::DmaViolation,
+                            cr2: rec.fault_iova,
+                            error_code: u64::from(rec.reason_code),
+                        });
+                    }
+                    let target_cpu = percpu::by_id(running_c);
+                    target_cpu.async_fault_pending.store(true, Ordering::Release);
+                    target_cpu.resched_pending.store(true, Ordering::Release);
+                    if running_c != my_core {
+                        wake_mask |= 1u64 << running_c;
+                    }
+                }
+            } else {
+                let (wm, faulted) = isolate_iommu_case_c_under_lock(
+                    &mut st,
+                    (owner_pid, owner_epoch, owner_domain),
+                    (my_core, phys_alloc, ts, rec),
+                    fscratch_ref,
+                );
+                wake_mask |= wm;
+                case_c_faulted = faulted;
+            }
+        }
+    }
+
+    emit_iommu_fault_probes(rec, ts, owner_for_trace, case_c_faulted);
+    finish_deferred_reclaim(&mut fscratch_ref.deferred, phys_alloc);
+    drop(fscratch);
+    if wake_mask != 0 {
+        send_wake_ipis(wake_mask);
+    }
+    case_a_target
+}
+
+#[inline(never)]
+fn drain_and_process_iommu_faults(
+    cpu: &'static PerCpu,
+    from_ring3: bool,
+) -> Option<(ProcessId, Epoch, Option<DomainId>, u64, u64)> {
+    let mut records = [None; 16];
+    let count = iommu::drain_and_quiesce_faults(&mut records);
+    // Always acknowledge LAPIC before any possible Case A divergence to `scheduler_loop_entry`.
+    apic::eoi();
+
+    if count == 0 {
+        return None;
+    }
+
+    let my_core = cpu.core_id as usize;
+    let Some(phys_alloc) = paging::phys_frame_allocator() else {
+        panic!("FrameAllocator initialized");
+    };
+    let ts = idt::read_tsc();
+    let mut case_a_target: Option<(ProcessId, Epoch, Option<DomainId>, u64, u64)> = None;
+
+    for rec in records[..count].iter().flatten().copied() {
+        if let Some(target) =
+            process_iommu_fault_record(cpu, from_ring3, my_core, phys_alloc, ts, rec)
+        {
+            case_a_target = Some(target);
+        }
+    }
+    case_a_target
+}
+
 /// Handle hardware IOMMU DMA/IR fault interrupt (`IDT 0x42` = `IOMMU_FAULT_VECTOR`)
-/// following the binding 3-way SMP isolation state machine (`IOMMU-IO-SPEC §7`, `QA-028 §3`).
+/// arriving from Ring 3 following the binding 3-way SMP isolation state machine
+/// (`IOMMU-IO-SPEC §7`, `QA-028 §3`).
 ///
 /// - **Case A:** Offending device owner is `Running` on THIS core AND `tf.is_from_ring3()`
 ///   AND `cpu.current_proc()` matches `(owner_pid, owner_epoch)` -> diverge directly into
@@ -1499,169 +1795,9 @@ pub fn handle_pending_async_fault_trap(cpu: &'static PerCpu, tf: &mut TrapFrame)
 ///   `report_fault_deferred(FaultKind::DmaViolation)`, drop `KERNEL_STATE`,
 ///   `finish_deferred_reclaim`, send `wake_mask` IPIs.
 pub fn handle_iommu_fault_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
-    let mut records = [None; 16];
-    let count = iommu::drain_and_quiesce_faults(&mut records);
-    // Always acknowledge LAPIC before any possible Case A divergence to `scheduler_loop_entry`.
-    apic::eoi();
-
-    if count == 0 {
-        return;
-    }
-
-    let my_core = cpu.core_id as usize;
-    let phys_alloc = paging::phys_frame_allocator().expect("FrameAllocator initialized");
-    let ts = idt::read_tsc();
-    let mut case_a_target: Option<(ProcessId, Epoch, Option<DomainId>, u64, u64)> = None;
-
-    for rec in records[..count].iter().flatten().copied() {
-        let mut deferred = DeferredMemSlot::EMPTY;
-        let mut wake_mask = 0u64;
-        let mut owner_for_trace: Option<(ProcessId, Option<DomainId>)> = None;
-        let mut case_c_faulted: Option<(ProcessId, Epoch, Option<DomainId>)> = None;
-
-        {
-            let mut st = KERNEL_STATE.lock();
-            let owner = st
-                .coord
-                .io_tracker()
-                .owner_of_bdf(rec.bdf)
-                .or_else(|| io_queue::owner_of_bdf(rec.bdf));
-
-            if let Some((owner_pid, owner_epoch)) = owner
-                && let Ok(ProcessSlotState::Live { body, phase }) =
-                    st.coord.runtime().processes().get_live(owner_pid, owner_epoch)
-            {
-                let owner_domain = Some(body.domain);
-                owner_for_trace = Some((owner_pid, owner_domain));
-
-                match *phase {
-                    LivePhase::Running { core: running_core, .. } => {
-                        let running_c = running_core as usize;
-                        // Case A: owner IS actively executing Ring 3 on THIS core right now
-                        // (bystander guard: MUST match `cpu.current_proc()` AND `tf.is_from_ring3()`!).
-                        let is_case_a = running_c == my_core
-                            && tf.is_from_ring3()
-                            && matches!(
-                                cpu.current_proc(),
-                                Some((cur_pid, cur_ep, _))
-                                    if cur_pid == owner_pid && cur_ep == owner_epoch
-                            );
-                        if is_case_a {
-                            case_a_target = Some((
-                                owner_pid,
-                                owner_epoch,
-                                owner_domain,
-                                rec.fault_iova,
-                                rec.reason_code as u64,
-                            ));
-                        } else if running_c < MAX_CPUS {
-                            // Case B: owner is Running on remote core `B` or in Ring-0 syscall on this core.
-                            let slot_idx = owner_pid.slot_index();
-                            if slot_idx < MAX_PROCESSES {
-                                st.pending_async_faults[slot_idx] = Some(PendingAsyncFault {
-                                    pid: owner_pid,
-                                    epoch: owner_epoch,
-                                    kind: FaultKind::DmaViolation,
-                                    cr2: rec.fault_iova,
-                                    error_code: rec.reason_code as u64,
-                                });
-                            }
-                            let target_cpu = percpu::by_id(running_c);
-                            target_cpu.async_fault_pending.store(true, Ordering::Release);
-                            target_cpu.resched_pending.store(true, Ordering::Release);
-                            if running_c != my_core {
-                                wake_mask |= 1u64 << running_c;
-                            }
-                        }
-                    }
-                    _ => {
-                        // Case C: owner is NOT `Running` (Runnable, ParkedOnEndpoint, QuiescentAwait, etc.).
-                        remove_from_runq_under_lock(&mut st, owner_pid.slot_index());
-                        let mut mapper = X86PageMapper::new(phys_alloc, my_core);
-                        if let Ok((_, woken)) = st.coord.report_fault_deferred(
-                            halos_ipc::FaultReport {
-                                pid: owner_pid,
-                                epoch: owner_epoch,
-                                fault_kind: FaultKind::DmaViolation,
-                                ip: 0,
-                                timestamp: ts,
-                            },
-                            (&mut mapper, phys_alloc),
-                            &mut deferred,
-                        ) {
-                            wake_mask |= enqueue_woken_under_lock(&mut st, &woken);
-                            st.faults_handled = st.faults_handled.saturating_add(1);
-                            st.last_fault = Some(HardwareFaultRecord {
-                                notification: FaultNotification {
-                                    pid: owner_pid,
-                                    epoch: owner_epoch,
-                                    fault: FaultKind::DmaViolation,
-                                    instruction_pointer: 0,
-                                    timestamp: ts,
-                                },
-                                cr2: rec.fault_iova,
-                                error_code: rec.reason_code as u64,
-                                from_ring3: false,
-                            });
-                            if st.stop_on_fault {
-                                request_scheduler_stop();
-                                wake_mask |= smp::online_cpu_mask();
-                            }
-                            case_c_faulted = Some((owner_pid, owner_epoch, owner_domain));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Emit canonical `fault:iommu_dma (0x0502)` probe for every drained hardware DMA fault.
-        if htrace::is_provider_enabled(ProbeProvider::FAULT) {
-            let (pid_opt, dom_opt) = match owner_for_trace {
-                Some((p, d)) => (Some(p), d),
-                None => (None, None),
-            };
-            let mut evt = ProbeEvent::new_optional(
-                ProbeProvider::FAULT,
-                probe_id::FAULT_IOMMU_DMA,
-                pid_opt,
-                dom_opt,
-                [
-                    rec.bdf.to_u32() as u64,
-                    rec.fault_iova,
-                    u64::from(rec.is_write),
-                    rec.reason_code as u64,
-                ],
-            );
-            evt.timestamp_tsc = ts;
-            htrace::emit_probe(evt);
-
-            if let Some((pid, _epoch, dom_opt)) = case_c_faulted {
-                let mut f_evt = ProbeEvent::new_optional(
-                    ProbeProvider::FAULT,
-                    probe_id::FAULT_RING3,
-                    Some(pid),
-                    dom_opt,
-                    [
-                        FaultKind::DmaViolation as u64,
-                        0,
-                        rec.fault_iova,
-                        rec.reason_code as u64,
-                    ],
-                );
-                f_evt.timestamp_tsc = ts;
-                htrace::emit_probe(f_evt);
-            }
-        }
-
-        // Complete Case C deferred IOTLB flush + CPU TLB shootdown + frame reclamation outside lock.
-        finish_deferred_reclaim(&mut deferred, phys_alloc);
-        if wake_mask != 0 {
-            send_wake_ipis(wake_mask);
-        }
-    }
-
-    // Finally, if Case A matched THIS core's currently executing Ring-3 driver, diverge now!
-    if let Some((pid, epoch, domain, fault_iova, reason)) = case_a_target {
+    if let Some((pid, epoch, domain, fault_iova, reason)) =
+        drain_and_process_iommu_faults(cpu, tf.is_from_ring3())
+    {
         handle_ring3_fault_common(
             cpu,
             pid,
@@ -1675,6 +1811,13 @@ pub fn handle_iommu_fault_trap(cpu: &'static PerCpu, tf: &mut TrapFrame) {
             },
         );
     }
+}
+
+/// Handle hardware IOMMU DMA/IR fault interrupt (`IDT 0x42`) arriving while executing
+/// in Ring 0 (`CPL == 0`). Structurally handles Cases B and C only (Case A is impossible
+/// at `CPL == 0`) without pulling Ring-3 fault/CoreRecovery paths into `handle_ring0_trap`.
+pub fn handle_iommu_fault_trap_ring0(cpu: &'static PerCpu) {
+    let _ = drain_and_process_iommu_faults(cpu, false);
 }
 
 #[inline(never)]
@@ -1694,7 +1837,7 @@ fn run_core_recovery_phase(
     let mut wake_mask = 0u64;
     let recovery_res = {
         let mut st = KERNEL_STATE.lock();
-        let mut rec_woken = WokenWaiters::new();
+        scratch_ref.woken.clear();
         let mut ctx = CoreRecoveryContext {
             mapper: &mut mapper,
             frame_alloc: phys_alloc,
@@ -1702,29 +1845,34 @@ fn run_core_recovery_phase(
             topology_frames: topo_frames,
             deferred: &mut scratch_ref.deferred,
         };
-        let res = recover_sentinel_core_into(
+        let res = recover_sentinel_core_with_scratch(
             &mut st.coord,
             &measured_core,
-            pid,
-            epoch,
-            Priority::DEFAULT,
+            (pid, epoch, Priority::DEFAULT),
             &mut ctx,
-            &mut rec_woken,
+            (&mut scratch_ref.resolved_grants, &mut scratch_ref.evicted),
+            &mut scratch_ref.woken,
         );
         if let Ok(ref recovered) = res {
-            if let Some(topo) = topo_frames {
-                halos_mem::record_core_recovery_header(
+            if let Some(topo) = topo_frames
+                && let Err(err) = halos_mem::record_core_recovery_header(
                     &mut mapper,
                     topo,
                     kind,
                     recovered.new_epoch,
                 )
-                .expect("record_core_recovery_header on Page 0 KernelRecoveryHeader");
+            {
+                panic!("record_core_recovery_header on Page 0 KernelRecoveryHeader: {err:?}");
             }
-            wake_mask |= enqueue_woken_under_lock(&mut st, &rec_woken);
-            let (_sf_ev, sf_woken) =
-                st.coord.latch_sentinel_fault(kind, epoch, recovered.new_epoch);
-            wake_mask |= enqueue_woken_under_lock(&mut st, &sf_woken);
+            wake_mask |= enqueue_woken_under_lock(&mut st, &scratch_ref.woken);
+            scratch_ref.woken.clear();
+            let _sf_ev = st.coord.latch_sentinel_fault_into(
+                kind,
+                epoch,
+                recovered.new_epoch,
+                &mut scratch_ref.woken,
+            );
+            wake_mask |= enqueue_woken_under_lock(&mut st, &scratch_ref.woken);
             st.core_recoveries = st.core_recoveries.saturating_add(1);
             wake_mask |= enqueue_runnable_under_lock(
                 &mut st,
@@ -1767,7 +1915,7 @@ fn run_core_recovery_phase(
                     [epoch.get(), 0, 0, 0],
                 ));
             }
-            panic!("BLAKE3 Sentinel-Core recovery failed: {:?}", err);
+            panic!("BLAKE3 Sentinel-Core recovery failed: {err:?}");
         }
     }
     IN_FLIGHT_CORE_RECOVERIES.fetch_sub(1, Ordering::AcqRel);
@@ -1792,14 +1940,17 @@ fn isolate_ring3_fault_phase(
             && let Some(body) = slot.body()
         {
             ungraft_stackless_if_active(cpu, &body.mem.space.root);
+            // SAFETY: Leaving faulted Ring-3 address space on `my_core` under `KERNEL_STATE`
+            // (`IF = 0`) after ungrafting `CorePollStack`.
             unsafe {
                 body.mem.space.root.leave_published_root(my_core);
             }
         } else {
             cpu.in_stackless_poll.store(false, Ordering::Release);
             let master = paging::boot_cr3_phys();
-            unsafe {
-                if paging::active_cr3_phys() != master {
+            if paging::active_cr3_phys() != master {
+                // SAFETY: `master` is the immutable boot kernel PML4 physical address.
+                unsafe {
                     paging::write_cr3_kernel(master);
                 }
             }
@@ -1809,29 +1960,36 @@ fn isolate_ring3_fault_phase(
 
         let mut mapper = X86PageMapper::new(phys_alloc, my_core);
         let mut f_wake = 0u64;
-        if let Ok((_, woken)) = st.coord.report_fault_deferred(
-            halos_ipc::FaultReport {
-                pid,
-                epoch,
-                fault_kind: kind,
-                ip: rip,
-                timestamp: ts,
-            },
-            (&mut mapper, phys_alloc),
-            &mut scratch.deferred,
-        ) {
-            f_wake = enqueue_woken_under_lock(&mut st, &woken);
+        let scratch_ref = &mut *scratch;
+        scratch_ref.woken.clear();
+        if st
+            .coord
+            .report_fault_deferred_into(
+                halos_ipc::FaultReport {
+                    pid,
+                    epoch,
+                    fault_kind: kind,
+                    ip: rip,
+                    timestamp: ts,
+                },
+                (&mut mapper, phys_alloc),
+                &mut scratch_ref.deferred,
+                &mut scratch_ref.woken,
+            )
+            .is_ok()
+        {
+            f_wake = enqueue_woken_under_lock(&mut st, &scratch_ref.woken);
         }
         st.faults_handled = st.faults_handled.saturating_add(1);
         st.last_fault = Some(fault_record);
 
         let rec_img = st.core_recovery_image.filter(|img| img.core_pid == pid);
-        if st.stop_on_fault {
+        if st.run_cfg.stop_on_fault {
             request_scheduler_stop();
         } else if rec_img.is_some() {
             IN_FLIGHT_CORE_RECOVERIES.fetch_add(1, Ordering::AcqRel);
         }
-        (rec_img, st.trace_logging, st.stop_on_fault, f_wake)
+        (rec_img, st.trace_logging, st.run_cfg.stop_on_fault, f_wake)
     };
 
     cpu.clear_current_proc();
@@ -1840,7 +1998,7 @@ fn isolate_ring3_fault_phase(
     result
 }
 
-#[allow(clippy::too_many_lines)]
+#[inline(never)]
 fn handle_ring3_fault_common(
     cpu: &'static PerCpu,
     pid: ProcessId,
@@ -1856,7 +2014,9 @@ fn handle_ring3_fault_common(
     } = info;
     apic::stop_timer();
     let my_core = cpu.core_id as usize;
-    let phys_alloc = paging::phys_frame_allocator().expect("FrameAllocator initialized");
+    let Some(phys_alloc) = paging::phys_frame_allocator() else {
+        panic!("FrameAllocator initialized");
+    };
     let ts = idt::read_tsc();
 
     let notification = FaultNotification {
@@ -1886,10 +2046,6 @@ fn handle_ring3_fault_common(
         from_ring3: true,
     };
 
-    // Phase 1+2 (out-of-line so its `DeferredMemSlot` stack frame is released BEFORE
-    // `run_core_recovery_phase` runs; `NEW-MF-2`): leave published root, extract dead
-    // ProcessMemory into `DeferredMemSlot`, transition ProcessSlot -> Faulted, and
-    // run shootdown + physical reclamation strictly OUTSIDE `KERNEL_STATE`!
     let (core_recovery_img, should_log, stop_now, fault_wake_mask) = isolate_ring3_fault_phase(
         cpu,
         phys_alloc,
@@ -1910,9 +2066,6 @@ fn handle_ring3_fault_common(
         );
     }
 
-    // Phase 3: BLAKE3-verified Sentinel-Core recovery if SupervisorCore faulted!
-    // NEVER calls `pop_kernel_event()` — preserves 100% of queued worker FIFO events,
-    // updates Page 0 `KernelRecoveryHeader`, and latches `KernelEvent::SentinelFault` (`QA-022 §3`, `QA-024 §3`).
     let mut wake_mask = fault_wake_mask | if stop_now { smp::online_cpu_mask() } else { 0u64 };
     if !stop_now
         && let Some(measured_core) = core_recovery_img
@@ -1923,6 +2076,7 @@ fn handle_ring3_fault_common(
     if wake_mask != 0 {
         send_wake_ipis(wake_mask);
     }
+    // SAFETY: Faulted process has left Ring-3 CR3 and `cpu` is this core's `'static PerCpu`.
     unsafe {
         context::jump_to_scheduler_loop(cpu, scheduler_loop_entry);
     }
@@ -1930,56 +2084,80 @@ fn handle_ring3_fault_common(
 
 #[inline(never)]
 fn teardown_domain_endpoints_once(dom: DomainId, phys_alloc: &'static FrameAllocator) {
-    let mut deferred_io = DeferredIoReclaim::EMPTY;
+    let _irq = crate::arch::IrqSavedGuard::new();
+    let cpu = percpu::by_id(crate::arch::core_id());
+    let mut scratch = cpu.borrow_scratch();
+    let scratch_ref = &mut *scratch;
     {
         let mut st = KERNEL_STATE.lock();
         if let Some(dom_h) = st.coord.domains().lookup_by_id(dom) {
-            let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
+            let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut scratch_ref.deferred.io);
             let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
+            scratch_ref.evicted.clear();
+            scratch_ref.woken.clear();
             {
                 let (rt, io, vfs) = st.coord.split_mut();
                 let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, vfs, &reset_log);
-                let _ = rt.teardown_domain_endpoints_with(dom_h, &mut cap, Some(phys_alloc));
+                rt.teardown_domain_endpoints_into(
+                    dom_h,
+                    &mut cap,
+                    Some(phys_alloc),
+                    &mut scratch_ref.evicted,
+                    &mut scratch_ref.woken,
+                );
             }
             reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
         }
     }
-    finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+    finish_deferred_io_reclaim(&mut scratch_ref.deferred.io, phys_alloc);
+    drop(scratch);
 }
 
 #[inline(never)]
 fn destroy_process_once(pid: ProcessId, epoch: Epoch, phys_alloc: &'static FrameAllocator) {
-    let mut deferred = DeferredMemSlot::EMPTY;
+    let _irq = crate::arch::IrqSavedGuard::new();
+    let cpu = percpu::by_id(crate::arch::core_id());
+    let mut scratch = cpu.borrow_scratch();
     {
         let mut st = KERNEL_STATE.lock();
         remove_from_runq_under_lock(&mut st, pid.slot_index());
         let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
-        let _ = st.coord.destroy_process_deferred(
-            pid,
-            epoch,
-            (&mut mapper, phys_alloc),
-            &mut deferred,
-        );
+        let _destroyed = st
+            .coord
+            .destroy_process_deferred(pid, epoch, (&mut mapper, phys_alloc), &mut scratch.deferred)
+            .is_ok();
     }
-    finish_deferred_reclaim(&mut deferred, phys_alloc);
+    finish_deferred_reclaim(&mut scratch.deferred, phys_alloc);
+    drop(scratch);
 }
 
 /// Cleanly tear down ALL live processes and domains in `KERNEL_STATE` using
 /// deferred shootdowns outside the lock, verifying `0` leaked IO resources
 /// and `verify_invariants_smp() == Ok(())`.
+#[inline(never)]
 pub fn teardown_all_live_state(phys_alloc: &'static FrameAllocator) -> Result<usize, &'static str> {
-    let mut snaps = [None; MAX_PROCESSES];
+    let mut live_procs: [Option<(ProcessId, Epoch, DomainId)>; MAX_PROCESSES] =
+        [None; MAX_PROCESSES];
     let live_count = {
         let st = KERNEL_STATE.lock();
-        st.coord.query_process_table(&mut snaps)
+        let mut n = 0usize;
+        for slot in st.coord.runtime().processes().slots() {
+            if let (Some(pid), Some(epoch), Some(domain)) = (slot.pid(), slot.epoch(), slot.domain())
+                && n < MAX_PROCESSES
+            {
+                live_procs[n] = Some((pid, epoch, domain));
+                n += 1;
+            }
+        }
+        n
     };
 
     // 1. Collect unique live domains and tear down their endpoints.
-    let mut domains: [Option<DomainId>; MAX_PROCESSES] = [None; MAX_PROCESSES];
+    let mut domains: [Option<DomainId>; halos_cap::MAX_DOMAINS] = [None; halos_cap::MAX_DOMAINS];
     let mut domain_count = 0usize;
-    for snap in snaps[..live_count].iter().flatten() {
-        if !domains[..domain_count].contains(&Some(snap.domain)) && domain_count < MAX_PROCESSES {
-            domains[domain_count] = Some(snap.domain);
+    for &(_, _, dom) in live_procs[..live_count].iter().flatten() {
+        if !domains[..domain_count].contains(&Some(dom)) && domain_count < domains.len() {
+            domains[domain_count] = Some(dom);
             domain_count += 1;
         }
     }
@@ -1988,8 +2166,8 @@ pub fn teardown_all_live_state(phys_alloc: &'static FrameAllocator) -> Result<us
     }
 
     // 2. Destroy every live process with deferred shootdowns outside KERNEL_STATE.
-    for snap in snaps[..live_count].iter().flatten() {
-        destroy_process_once(snap.pid, snap.epoch, phys_alloc);
+    for &(pid, epoch, _) in live_procs[..live_count].iter().flatten() {
+        destroy_process_once(pid, epoch, phys_alloc);
     }
 
     percpu::clear_all_run_queues();
@@ -2034,11 +2212,14 @@ pub fn teardown_all_live_state(phys_alloc: &'static FrameAllocator) -> Result<us
 /// `TierBBulk` frames, or linear capabilities in domains with zero live
 /// processes (`QA-025 §5`; invoked strictly on authorized qualification
 /// shutdown or test reset).
+#[inline(never)]
 pub fn drain_remaining_for_shutdown(phys_alloc: &'static FrameAllocator) {
-    let mut deferred_io = DeferredIoReclaim::EMPTY;
+    let _irq = crate::arch::IrqSavedGuard::new();
+    let cpu = percpu::by_id(crate::arch::core_id());
+    let mut scratch = cpu.borrow_scratch();
     {
         let mut st = KERNEL_STATE.lock();
-        let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
+        let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut scratch.deferred.io);
         let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
         {
             let (rt, io, vfs) = st.coord.split_mut();
@@ -2054,7 +2235,8 @@ pub fn drain_remaining_for_shutdown(phys_alloc: &'static FrameAllocator) {
         }
         reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
     }
-    finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+    finish_deferred_io_reclaim(&mut scratch.deferred.io, phys_alloc);
+    drop(scratch);
 }
 
 /// Reset `KERNEL_STATE` completely between bare-metal `#[test_case]` invocations,
@@ -2062,29 +2244,10 @@ pub fn drain_remaining_for_shutdown(phys_alloc: &'static FrameAllocator) {
 /// `KernelCoordinator` in-place with zero stack bloat (`QA-017` rule 4).
 #[cfg(test)]
 pub fn reset_kernel_state_for_test(phys_alloc: &'static FrameAllocator) {
-    let _ = teardown_all_live_state(phys_alloc);
+    let _torn = teardown_all_live_state(phys_alloc).is_ok();
     percpu::clear_all_run_queues();
     percpu::reset_counters();
-    let mut deferred_io = DeferredIoReclaim::EMPTY;
-    {
-        let mut st = KERNEL_STATE.lock();
-        let reset_log = crate::kernel::pcb::ResetOutcomeLog::new(&mut deferred_io);
-        let mut mapper = X86PageMapper::new(phys_alloc, crate::arch::core_id());
-        {
-            let (rt, io, vfs) = st.coord.split_mut();
-            let mut cap = crate::kernel::pcb::Ring0CapReclaimer::new(io, vfs, &reset_log);
-            let mut mem =
-                crate::kernel::pcb::Ring0MemReclaimer::new(&mut mapper, phys_alloc, &reset_log);
-            let mut reclaimers = halos_ipc::KernelReclaimers {
-                cap: &mut cap,
-                mem: &mut mem,
-                frames: Some(phys_alloc),
-            };
-            rt.drain_all_for_teardown_with(&mut reclaimers);
-        }
-        reset_log.flush_live_unpins(st.coord.runtime_mut(), &mut mapper, phys_alloc);
-    }
-    finish_deferred_io_reclaim(&mut deferred_io, phys_alloc);
+    drain_remaining_for_shutdown(phys_alloc);
     assert_eq!(
         htrace::active_session_count(),
         0,
@@ -2104,5 +2267,6 @@ pub fn reset_kernel_state_for_test(phys_alloc: &'static FrameAllocator) {
     }
     irq::reset_all_routes_for_test();
     iommu::reset_fault_stats_for_test();
-    let _ = crate::kernel::pcb::reset_topology_state_frames_for_test(phys_alloc, Epoch::INITIAL);
+    let _topo_frames =
+        crate::kernel::pcb::reset_topology_state_frames_for_test(phys_alloc, Epoch::INITIAL);
 }

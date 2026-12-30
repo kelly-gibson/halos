@@ -88,7 +88,7 @@ pub fn derive_digest(context: &str, parts: &[&[u8]]) -> Digest {
     h.finalize()
 }
 
-/// Compute the canonical BLAKE3 derive-key digest of a 4 KiB CoW data extent block.
+/// Compute the canonical BLAKE3 derive-key digest of a 4 `KiB` `CoW` data extent block.
 #[must_use]
 #[inline]
 pub fn hash_data_block(block: &[u8; 4096]) -> Digest {

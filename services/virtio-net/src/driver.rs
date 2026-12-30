@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `#![forbid(unsafe_code)]` Ring-3 VirtIO 1.2 Network Driver
+//! `#![forbid(unsafe_code)]` Ring-3 `VirtIO` 1.2 Network Driver
 //! (`0x1AF4:0x1041`, `IOMMU-IO-SPEC-v0_6_0.md §7.4`, `QA-029 §1–§3`).
 //!
 //! - Allocates strictly disjoint `DmaPerm::DevWrite` RX (`q0`) and
@@ -126,7 +126,7 @@ fn init_transport(start: &StackfulStartInfo) -> (NetTransport, u64) {
             };
             let cfg = IoQueueConfig {
                 setup_req,
-                dev_read_bytes: (8 * FRAME_SIZE) as u32,
+                dev_read_bytes: u32::try_from(8 * FRAME_SIZE).unwrap_or(u32::MAX),
             };
             let transport =
                 IoQueueTransport::init(ops, waiter, cfg).unwrap_or_else(|_| trap_invalid_poll());
@@ -139,12 +139,145 @@ fn init_transport(start: &StackfulStartInfo) -> (NetTransport, u64) {
 fn send_header_only(reply_ep: TypedSlot<EndpointSendRole>, resp: &NetRespHeader) {
     let mut hdr_buf = [0u8; NET_RESP_HEADER_WIRE_SIZE];
     if resp.encode_to_slice(&mut hdr_buf).is_ok() {
-        let _ = syscall_send(reply_ep.slot(), NET_RESP_TAG, &hdr_buf, None, 0);
+        let _sent = syscall_send(reply_ep.slot(), NET_RESP_TAG, &hdr_buf, None, 0);
     }
 }
 
-pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
-    let (transport, irq_meta) = init_transport(&start_info);
+fn handle_net_poll_rx(
+    req_id: u64,
+    link_now: u8,
+    has_mac_u8: u8,
+    mac: [u8; 6],
+    net: &mut VirtioNet<NetTransport>,
+    resp_buf: &mut [u8; IPC_RESP_MAX],
+) {
+    let dst = &mut resp_buf[NET_RESP_HEADER_WIRE_SIZE..];
+    match net.poll_rx(dst) {
+        Ok(Some((_hdr, n))) => {
+            let _posted = net.post_rx();
+            let resp = NetRespHeader {
+                req_id,
+                status: 0,
+                link_up: link_now,
+                has_mac: has_mac_u8,
+                mac,
+                frame_len: u32::try_from(n).unwrap_or(u32::MAX),
+            };
+            if resp
+                .encode_to_slice(&mut resp_buf[..NET_RESP_HEADER_WIRE_SIZE])
+                .is_ok()
+            {
+                let _sent = syscall_send(
+                    SLOT_NET_REPLY.slot(),
+                    NET_RESP_TAG,
+                    &resp_buf[..NET_RESP_HEADER_WIRE_SIZE + n],
+                    None,
+                    0,
+                );
+            }
+        }
+        Ok(None) => send_header_only(
+            SLOT_NET_REPLY,
+            &NetRespHeader {
+                req_id,
+                status: 0,
+                link_up: link_now,
+                has_mac: has_mac_u8,
+                mac,
+                frame_len: 0,
+            },
+        ),
+        Err(_) => {
+            let _posted = net.post_rx();
+            send_header_only(
+                SLOT_NET_REPLY,
+                &NetRespHeader {
+                    req_id,
+                    status: 5,
+                    link_up: link_now,
+                    has_mac: has_mac_u8,
+                    mac,
+                    frame_len: 0,
+                },
+            );
+        }
+    }
+}
+
+fn handle_net_request(
+    meta: &halos_abi::RecvMeta,
+    req_bytes: &[u8],
+    net: &mut VirtioNet<NetTransport>,
+    mac: [u8; 6],
+    has_mac: bool,
+    resp_buf: &mut [u8; IPC_RESP_MAX],
+) {
+    if meta.tag != NET_REQ_TAG || req_bytes.len() < NET_REQ_HEADER_WIRE_SIZE {
+        send_header_only(
+            SLOT_NET_REPLY,
+            &NetRespHeader {
+                status: 1,
+                ..Default::default()
+            },
+        );
+        return;
+    }
+    let Ok(req) = NetReqHeader::decode_exact(&req_bytes[..NET_REQ_HEADER_WIRE_SIZE]) else {
+        send_header_only(
+            SLOT_NET_REPLY,
+            &NetRespHeader {
+                status: 2,
+                ..Default::default()
+            },
+        );
+        return;
+    };
+    let link_now = u8::from(net.link_up().unwrap_or(false));
+    let has_mac_u8 = u8::from(has_mac);
+
+    match req.op {
+        NetOp::QueryInfo => {
+            send_header_only(
+                SLOT_NET_REPLY,
+                &NetRespHeader {
+                    req_id: req.req_id,
+                    status: 0,
+                    link_up: link_now,
+                    has_mac: has_mac_u8,
+                    mac,
+                    frame_len: 0,
+                },
+            );
+        }
+        NetOp::TxFrame => {
+            let frame = &req_bytes[NET_REQ_HEADER_WIRE_SIZE..];
+            let (status, frame_len) =
+                if frame.len() < MIN_NET_FRAME_BYTES || frame.len() > MAX_NET_FRAME_BYTES {
+                    (3, 0)
+                } else {
+                    match net.send_frame(req.req_id, frame) {
+                        Ok(()) => (0, u32::try_from(frame.len()).unwrap_or(u32::MAX)),
+                        Err(_) => (4, 0),
+                    }
+                };
+            send_header_only(
+                SLOT_NET_REPLY,
+                &NetRespHeader {
+                    req_id: req.req_id,
+                    status,
+                    link_up: link_now,
+                    has_mac: has_mac_u8,
+                    mac,
+                    frame_len,
+                },
+            );
+        }
+        NetOp::PollRx => handle_net_poll_rx(req.req_id, link_now, has_mac_u8, mac, net, resp_buf),
+    }
+}
+
+pub(crate) fn run(start_info: &StackfulStartInfo) -> ! {
+    let (transport, irq_meta) = init_transport(start_info);
     let mut net = VirtioNet::new(transport).unwrap_or_else(|_| trap_invalid_poll());
 
     // Pre-post RX slots (`DevWrite`-only) so incoming frames are received without blocking.
@@ -160,7 +293,7 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
     let mac_u64 = u64::from_le_bytes([mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], 0, 0]);
     let link_up = net.link_up().unwrap_or(false);
 
-    let _ = syscall_trace(&TraceRecord::new(
+    let _traced = syscall_trace(&TraceRecord::new(
         TRACE_VNET_READY,
         TraceLevel::Info,
         0,
@@ -181,144 +314,9 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         match syscall_recv(SLOT_NET_REQ.slot(), RecvMode::NonBlocking, req_buf) {
             Ok(meta) => {
                 let len = meta.len as usize;
-                if meta.tag != NET_REQ_TAG || len < NET_REQ_HEADER_WIRE_SIZE {
-                    send_header_only(
-                        SLOT_NET_REPLY,
-                        &NetRespHeader {
-                            status: 1,
-                            ..Default::default()
-                        },
-                    );
-                    continue;
-                }
-                let Ok(req) = NetReqHeader::decode_exact(&req_buf[..NET_REQ_HEADER_WIRE_SIZE])
-                else {
-                    send_header_only(
-                        SLOT_NET_REPLY,
-                        &NetRespHeader {
-                            status: 2,
-                            ..Default::default()
-                        },
-                    );
-                    continue;
-                };
-                let link_now = u8::from(net.link_up().unwrap_or(false));
-                let has_mac_u8 = u8::from(has_mac);
-
-                match req.op {
-                    NetOp::QueryInfo => {
-                        send_header_only(
-                            SLOT_NET_REPLY,
-                            &NetRespHeader {
-                                req_id: req.req_id,
-                                status: 0,
-                                link_up: link_now,
-                                has_mac: has_mac_u8,
-                                mac,
-                                frame_len: 0,
-                            },
-                        );
-                    }
-                    NetOp::TxFrame => {
-                        let frame = &req_buf[NET_REQ_HEADER_WIRE_SIZE..len];
-                        if frame.len() < MIN_NET_FRAME_BYTES || frame.len() > MAX_NET_FRAME_BYTES {
-                            send_header_only(
-                                SLOT_NET_REPLY,
-                                &NetRespHeader {
-                                    req_id: req.req_id,
-                                    status: 3,
-                                    link_up: link_now,
-                                    has_mac: has_mac_u8,
-                                    mac,
-                                    frame_len: 0,
-                                },
-                            );
-                            continue;
-                        }
-                        match net.send_frame(req.req_id, frame) {
-                            Ok(()) => send_header_only(
-                                SLOT_NET_REPLY,
-                                &NetRespHeader {
-                                    req_id: req.req_id,
-                                    status: 0,
-                                    link_up: link_now,
-                                    has_mac: has_mac_u8,
-                                    mac,
-                                    frame_len: frame.len() as u32,
-                                },
-                            ),
-                            Err(_) => send_header_only(
-                                SLOT_NET_REPLY,
-                                &NetRespHeader {
-                                    req_id: req.req_id,
-                                    status: 4,
-                                    link_up: link_now,
-                                    has_mac: has_mac_u8,
-                                    mac,
-                                    frame_len: 0,
-                                },
-                            ),
-                        }
-                    }
-                    NetOp::PollRx => {
-                        let dst = &mut resp_buf[NET_RESP_HEADER_WIRE_SIZE..];
-                        match net.poll_rx(dst) {
-                            Ok(Some((_hdr, n))) => {
-                                let _ = net.post_rx();
-                                let resp = NetRespHeader {
-                                    req_id: req.req_id,
-                                    status: 0,
-                                    link_up: link_now,
-                                    has_mac: has_mac_u8,
-                                    mac,
-                                    frame_len: n as u32,
-                                };
-                                if resp
-                                    .encode_to_slice(&mut resp_buf[..NET_RESP_HEADER_WIRE_SIZE])
-                                    .is_ok()
-                                {
-                                    let _ = syscall_send(
-                                        SLOT_NET_REPLY.slot(),
-                                        NET_RESP_TAG,
-                                        &resp_buf[..NET_RESP_HEADER_WIRE_SIZE + n],
-                                        None,
-                                        0,
-                                    );
-                                }
-                            }
-                            Ok(None) => {
-                                send_header_only(
-                                    SLOT_NET_REPLY,
-                                    &NetRespHeader {
-                                        req_id: req.req_id,
-                                        status: 0,
-                                        link_up: link_now,
-                                        has_mac: has_mac_u8,
-                                        mac,
-                                        frame_len: 0,
-                                    },
-                                );
-                            }
-                            Err(_) => {
-                                let _ = net.post_rx();
-                                send_header_only(
-                                    SLOT_NET_REPLY,
-                                    &NetRespHeader {
-                                        req_id: req.req_id,
-                                        status: 5,
-                                        link_up: link_now,
-                                        has_mac: has_mac_u8,
-                                        mac,
-                                        frame_len: 0,
-                                    },
-                                );
-                            }
-                        }
-                    }
-                }
+                handle_net_request(&meta, &req_buf[..len], &mut net, mac, has_mac, resp_buf);
                 continue;
             }
-            Err(SyscallStatus::WouldBlock) => {}
             Err(
                 SyscallStatus::NotFound
                 | SyscallStatus::StaleEpoch
@@ -331,8 +329,8 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         match syscall_endpoint_wait(wait_mask, u64::MAX) {
             Ok(ready) => {
                 if (ready & irq_bit) != 0 {
-                    let _ = net.transport_mut().ack_irq(0);
-                    let _ = net.transport_mut().ack_irq(1);
+                    let _acked0 = net.transport_mut().ack_irq(0);
+                    let _acked1 = net.transport_mut().ack_irq(1);
                 }
             }
             Err(

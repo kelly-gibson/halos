@@ -83,15 +83,31 @@ impl CapReclaimer for NoopReclaimer {
 }
 
 fn pid(v: u64) -> ProcessId {
-    ProcessId::new(v).unwrap()
+    let Some(id) = ProcessId::new(v) else {
+        panic!("invalid ProcessId {v}");
+    };
+    id
 }
 
 fn dom(v: u64) -> DomainId {
-    DomainId::new(v).unwrap()
+    let Some(id) = DomainId::new(v) else {
+        panic!("invalid DomainId {v}");
+    };
+    id
 }
 
 fn epoch(v: u64) -> Epoch {
-    Epoch::new(v).unwrap()
+    let Some(ep) = Epoch::new(v) else {
+        panic!("invalid Epoch {v}");
+    };
+    ep
+}
+
+fn u32_of(v: usize) -> u32 {
+    let Ok(n) = u32::try_from(v) else {
+        panic!("usize {v} overflows u32");
+    };
+    n
 }
 
 #[test]
@@ -148,7 +164,7 @@ fn start_record_v2_frame_header_and_auxv_handle_roundtrip() {
     ];
     for (i, kind) in kinds.iter().enumerate() {
         rec.push_handle(StartHandle {
-            slot: i as u32,
+            slot: u32_of(i),
             kind: *kind,
         })
         .unwrap();
@@ -168,28 +184,24 @@ fn start_record_v2_frame_header_and_auxv_handle_roundtrip() {
 
     for (i, &kind) in kinds.iter().enumerate() {
         let h = StartHandle {
-            slot: (i + 1) as u32,
+            slot: u32_of(i + 1),
             kind,
         };
         let raw = encode_auxv_handle(h);
         assert_eq!(decode_auxv_handle(raw), Some(h));
     }
-    assert_eq!(decode_auxv_handle(19u64 | (99u64 << 32)), None);
+    assert_eq!(decode_auxv_handle(0x13u64 | (0x63u64 << 32)), None);
     assert_eq!(MAX_START_HANDLES, 32);
 }
 
-#[test]
-fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_copy() {
-    let mut mapper = SoftwarePageMapper::<8, 8>::new();
-    let mut staging = mapper.create_staging_root().expect("create staging root");
-    assert_eq!(mapper.active_staging_roots(), 1);
-    assert_eq!(mapper.active_published_roots(), 0);
-    assert_eq!(mapper.staging_shootdowns(), 0);
-
+fn assert_staging_rejection_checks(
+    mapper: &mut SoftwarePageMapper<8, 8>,
+    staging: &mut <SoftwarePageMapper<8, 8> as PageMapper>::StagingRoot,
+) {
     // Protection::None MUST be rejected (guards remain strictly NOT PRESENT).
     assert_eq!(
         mapper.map_staging_page(
-            &mut staging,
+            staging,
             VirtAddr(0x2000),
             PhysFrameId(0),
             Protection::None,
@@ -200,7 +212,7 @@ fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_
     // Unaligned VA rejected.
     assert_eq!(
         mapper.map_staging_page(
-            &mut staging,
+            staging,
             VirtAddr(0x1001),
             PhysFrameId(0),
             Protection::ReadWrite,
@@ -211,7 +223,7 @@ fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_
     // Out-of-bounds physical frame rejected.
     assert_eq!(
         mapper.map_staging_page(
-            &mut staging,
+            staging,
             VirtAddr(0x2000),
             PhysFrameId(8),
             Protection::ReadWrite,
@@ -219,6 +231,17 @@ fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_
         ),
         Err(MemError::InvalidFrame(PhysFrameId(8)))
     );
+}
+
+#[test]
+fn software_page_mapper_enforces_alignment_bounds_protection_none_and_two_phase_copy() {
+    let mut mapper = SoftwarePageMapper::<8, 8>::new();
+    let mut staging = mapper.create_staging_root().expect("create staging root");
+    assert_eq!(mapper.active_staging_roots(), 1);
+    assert_eq!(mapper.active_published_roots(), 0);
+    assert_eq!(mapper.staging_shootdowns(), 0);
+
+    assert_staging_rejection_checks(&mut mapper, &mut staging);
 
     mapper
         .map_staging_page(
@@ -390,6 +413,36 @@ fn address_space_reserve_skips_fixed_segments_and_supports_all_6_region_backings
     assert!(!topo.is_ram());
 }
 
+fn make_rx_manifest(p: ProcessId, e: Epoch, abi: ProgramAbi) -> ManifestBuf {
+    let mut m = ManifestBuf::new(p, e, abi, 0x0040_1000);
+    if abi.substrate != halos_abi::memory::RuntimeSubstrate::SystemVAmd64 {
+        m.set_cspace_layout(&CSpaceLayout::heap_only());
+    }
+    let Ok(()) = m.push_segment(Segment {
+        virt_addr: 0x0040_1000,
+        file_size: 64,
+        mem_size: 64,
+        source_offset: 0,
+        perms: SegmentPerms::ReadExecute,
+    }) else {
+        panic!("push_segment failed");
+    };
+    m
+}
+
+fn expect_construct_err(
+    req: &ConstructRequest<'_>,
+    services: &mut ConstructServices<'_, SoftwarePageMapper<16, 16>, NoopReclaimer>,
+    cspace: &mut CSpace,
+) -> MemError {
+    match construct_address_space(req, services, cspace, None, |_, _| {
+        Err(CapError::InvalidGrantSpec)
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("expected construct_address_space to fail"),
+    }
+}
+
 #[test]
 fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
@@ -414,15 +467,9 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     let budget = ResourceBudget {
         arena_bytes: 8192,
         stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
+        max_regions: u32_of(MAX_REGIONS),
         poll_quota_tsc: 0,
     };
-
-    let make_req = |manifest: &'static ManifestBuf| -> ConstructRequest<'static> {
-        let _ = manifest;
-        unreachable!()
-    };
-    let _ = make_req;
 
     let mut services = ConstructServices {
         mapper: &mut mapper,
@@ -432,17 +479,7 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
     };
 
     // 1. Identity mismatch
-    let mut m_bad_id = ManifestBuf::new(pid(99), e, abi_native, 0x0040_1000);
-    m_bad_id.set_cspace_layout(&CSpaceLayout::heap_only());
-    m_bad_id
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
+    let m_bad_id = make_rx_manifest(pid(99), e, abi_native);
     let req = ConstructRequest {
         pid: p,
         epoch: e,
@@ -459,58 +496,25 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
         rehydrated_from_epoch: None,
     };
     assert_eq!(
-        construct_address_space(&req, &mut services, &mut cspace, None, |_, _| {
-            Err(CapError::InvalidGrantSpec)
-        })
-        .unwrap_err(),
+        expect_construct_err(&req, &mut services, &mut cspace),
         MemError::ManifestIdentityMismatch
     );
 
     // 2. PT_TLS on stackless ABI -> TlsForbiddenInStackless (InvalidArgument)
-    let mut m_tls_sl = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
-    m_tls_sl.set_cspace_layout(&CSpaceLayout::heap_only());
-    m_tls_sl
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
+    let mut m_tls_sl = make_rx_manifest(p, e, abi_native);
     m_tls_sl.tls = Some(TlsTemplate {
         source_offset: 0,
         file_size: 16,
         mem_size: 32,
         align: 16,
     });
-    let req_tls = ConstructRequest {
-        manifest: &m_tls_sl,
-        ..req
-    };
-    let err = construct_address_space(
-        &req_tls,
-        &mut services,
-        &mut cspace,
-        None,
-        |_, _| Err(CapError::InvalidGrantSpec),
-    )
-    .unwrap_err();
+    let req_tls = ConstructRequest { manifest: &m_tls_sl, ..req };
+    let err = expect_construct_err(&req_tls, &mut services, &mut cspace);
     assert_eq!(err, MemError::TlsForbiddenInStackless);
     assert_eq!(err.to_syscall_status(), SyscallStatus::InvalidArgument);
 
     // 3. NO-TEXT-RELOC-EVER: Absolute64 into `.text` -> TextRelocationForbidden (PermissionDenied)
-    let mut m_text_reloc = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
-    m_text_reloc.set_cspace_layout(&CSpaceLayout::heap_only());
-    m_text_reloc
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
+    let mut m_text_reloc = make_rx_manifest(p, e, abi_native);
     m_text_reloc
         .push_relocation(Relocation {
             at_virt_addr: 0x0040_1008,
@@ -518,75 +522,26 @@ fn kernel_structural_recheck_rejects_malformed_requests_without_allocating() {
             addend: 0x1000,
         })
         .unwrap();
-    let req_text = ConstructRequest {
-        manifest: &m_text_reloc,
-        ..req
-    };
-    let err_text = construct_address_space(
-        &req_text,
-        &mut services,
-        &mut cspace,
-        None,
-        |_, _| Err(CapError::InvalidGrantSpec),
-    )
-    .unwrap_err();
+    let req_text = ConstructRequest { manifest: &m_text_reloc, ..req };
+    let err_text = expect_construct_err(&req_text, &mut services, &mut cspace);
     assert_eq!(err_text, MemError::TextRelocationForbidden { index: 0 });
     assert_eq!(err_text.to_syscall_status(), SyscallStatus::PermissionDenied);
 
     // 4. Unaligned manifest.load_bias rejected pre-allocation
-    let mut m_unaligned_bias = ManifestBuf::new(p, e, abi_native, 0x0040_1000);
-    m_unaligned_bias.set_cspace_layout(&CSpaceLayout::heap_only());
+    let mut m_unaligned_bias = make_rx_manifest(p, e, abi_native);
     m_unaligned_bias.load_bias = 0x123;
-    m_unaligned_bias
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    let req_bias = ConstructRequest {
-        manifest: &m_unaligned_bias,
-        ..req
-    };
+    let req_bias = ConstructRequest { manifest: &m_unaligned_bias, ..req };
     assert_eq!(
-        construct_address_space(
-            &req_bias,
-            &mut services,
-            &mut cspace,
-            None,
-            |_, _| Err(CapError::InvalidGrantSpec)
-        )
-        .unwrap_err(),
+        expect_construct_err(&req_bias, &mut services, &mut cspace),
         MemError::UnalignedAddress(VirtAddr(0x123))
     );
 
     // 5. Dormant SystemVAmd64 rejected unless explicitly enabled
-    let mut m_sysv = ManifestBuf::new(p, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
+    let mut m_sysv = make_rx_manifest(p, e, ProgramAbi::systemv_amd64(1));
     m_sysv.stack = StackRequest { size: 4096 };
-    m_sysv
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    let req_sysv = ConstructRequest {
-        manifest: &m_sysv,
-        ..req
-    };
+    let req_sysv = ConstructRequest { manifest: &m_sysv, ..req };
     assert_eq!(
-        construct_address_space(
-            &req_sysv,
-            &mut services,
-            &mut cspace,
-            None,
-            |_, _| Err(CapError::InvalidGrantSpec)
-        )
-        .unwrap_err(),
+        expect_construct_err(&req_sysv, &mut services, &mut cspace),
         MemError::UnsupportedAbi
     );
 

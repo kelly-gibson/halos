@@ -1,4 +1,4 @@
-//! Unified `#![forbid(unsafe_code)]` VirtIO 1.2 Block Driver (`0x1AF4:0x1042`,
+//! Unified `#![forbid(unsafe_code)]` `VirtIO` 1.2 Block Driver (`0x1AF4:0x1042`,
 //! `VirtIO 1.2 §5.2`, `IOMMU-IO-SPEC-v0_6_0.md §7.1`).
 //!
 //! Features:
@@ -38,11 +38,12 @@ pub const VIRTIO_BLK_ID_BYTES: usize = 20;
 
 /// Fixed 4 KiB block payload size per slot (`8 × 512`-byte sectors).
 pub const BLK_SLOT_DATA_BYTES: usize = BLK_BLOCK_SIZE;
+const _: () = assert!(BLK_SLOT_DATA_BYTES.is_power_of_two());
 
 const SECTORS_PER_4K_BLOCK: u64 = (BLK_BLOCK_SIZE / 512) as u64;
 const BLK_STATUS_SENTINEL: u8 = 0xFF;
 
-/// VirtIO 1.2 §5.2.6 16-byte little-endian block request header.
+/// `VirtIO` 1.2 §5.2.6 16-byte little-endian block request header.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct VirtioBlkReqHdr {
     pub req_type: u32,
@@ -100,7 +101,7 @@ impl BlkSlot {
     };
 }
 
-/// Transport-agnostic VirtIO 1.2 pipelined block driver (`DeviceIo` & `IoQueue`).
+/// Transport-agnostic `VirtIO` 1.2 pipelined block driver (`DeviceIo` & `IoQueue`).
 #[derive(Debug)]
 pub struct VirtioBlk<T: VirtqueueTransport> {
     transport: T,
@@ -140,18 +141,26 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
 
         // Compute maximum exact pipelined slots from queue descriptor count and
         // directional buffer capacities (each 4 KiB op needs 3 descriptors).
+        // Page-align (`BLK_SLOT_DATA_BYTES == 4096`) both the header and status
+        // tables so every 4 KiB block payload begins at page offset 0 and fits
+        // inside a single physical bounce frame without crossing a 4 KiB
+        // boundary (preventing Ring-0 `IoQueue` physical-mode scatter/gather
+        // from splitting a 4 KiB block into non-512B-aligned descriptors that
+        // Firecracker `virtio-blk` rejects with `InvalidDataLength`).
+        let align_mask = BLK_SLOT_DATA_BYTES - 1;
         let max_by_q = MAX_BLK_INFLIGHT.min(usize::from(qsize) / 3);
-        let dr_cap = transport.buf_capacity(BufDir::DevRead) as usize;
-        let dw_cap = transport.buf_capacity(BufDir::DevWrite) as usize;
+        let dev_read_cap = transport.buf_capacity(BufDir::DevRead) as usize;
+        let dev_write_cap = transport.buf_capacity(BufDir::DevWrite) as usize;
 
         let mut chosen = None;
         for m in (1..=max_by_q).rev() {
-            let hdr_bytes = ((m * VIRTIO_BLK_REQ_HDR_SIZE) + 63) & !63;
-            let status_bytes = (m + 63) & !63;
-            if hdr_bytes + m * BLK_SLOT_DATA_BYTES <= dr_cap
-                && status_bytes + m * BLK_SLOT_DATA_BYTES <= dw_cap
+            let hdr_bytes = ((m * VIRTIO_BLK_REQ_HDR_SIZE) + align_mask) & !align_mask;
+            let status_bytes = (m + align_mask) & !align_mask;
+            if hdr_bytes + m * BLK_SLOT_DATA_BYTES <= dev_read_cap
+                && status_bytes + m * BLK_SLOT_DATA_BYTES <= dev_write_cap
+                && let (Ok(hb), Ok(sb)) = (u32::try_from(hdr_bytes), u32::try_from(status_bytes))
             {
-                chosen = Some((m, hdr_bytes as u32, status_bytes as u32));
+                chosen = Some((m, hb, sb));
                 break;
             }
         }
@@ -219,23 +228,23 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
     }
 
     #[inline]
-    fn hdr_offset(&self, slot_idx: usize) -> u32 {
-        (slot_idx * VIRTIO_BLK_REQ_HDR_SIZE) as u32
+    fn hdr_offset(slot_idx: usize) -> u32 {
+        u32::try_from(slot_idx * VIRTIO_BLK_REQ_HDR_SIZE).unwrap_or(u32::MAX)
     }
 
     #[inline]
     fn write_data_offset(&self, slot_idx: usize) -> u32 {
-        self.hdr_table_bytes + (slot_idx * BLK_SLOT_DATA_BYTES) as u32
+        self.hdr_table_bytes + u32::try_from(slot_idx * BLK_SLOT_DATA_BYTES).unwrap_or(0)
     }
 
     #[inline]
-    fn status_offset(&self, slot_idx: usize) -> u32 {
-        slot_idx as u32
+    fn status_offset(slot_idx: usize) -> u32 {
+        u32::try_from(slot_idx).unwrap_or(u32::MAX)
     }
 
     #[inline]
     fn read_data_offset(&self, slot_idx: usize) -> u32 {
-        self.status_table_bytes + (slot_idx * BLK_SLOT_DATA_BYTES) as u32
+        self.status_table_bytes + u32::try_from(slot_idx * BLK_SLOT_DATA_BYTES).unwrap_or(0)
     }
 
     fn alloc_slot(
@@ -288,9 +297,9 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
             reserved: 0,
             sector,
         };
-        let hdr_off = self.hdr_offset(slot_idx);
+        let hdr_off = Self::hdr_offset(slot_idx);
         let rdata_off = self.read_data_offset(slot_idx);
-        let status_off = self.status_offset(slot_idx);
+        let status_off = Self::status_offset(slot_idx);
 
         let res = self
             .transport
@@ -307,12 +316,12 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
                         TransportBuf {
                             dir: BufDir::DevRead,
                             offset: hdr_off,
-                            len: VIRTIO_BLK_REQ_HDR_SIZE as u32,
+                            len: u32::try_from(VIRTIO_BLK_REQ_HDR_SIZE).unwrap_or(16),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
                             offset: rdata_off,
-                            len: BLK_SLOT_DATA_BYTES as u32,
+                            len: u32::try_from(BLK_SLOT_DATA_BYTES).unwrap_or(4096),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
@@ -351,9 +360,9 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
             reserved: 0,
             sector,
         };
-        let hdr_off = self.hdr_offset(slot_idx);
+        let hdr_off = Self::hdr_offset(slot_idx);
         let wdata_off = self.write_data_offset(slot_idx);
-        let status_off = self.status_offset(slot_idx);
+        let status_off = Self::status_offset(slot_idx);
 
         let res = self
             .transport
@@ -371,12 +380,12 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
                         TransportBuf {
                             dir: BufDir::DevRead,
                             offset: hdr_off,
-                            len: VIRTIO_BLK_REQ_HDR_SIZE as u32,
+                            len: u32::try_from(VIRTIO_BLK_REQ_HDR_SIZE).unwrap_or(16),
                         },
                         TransportBuf {
                             dir: BufDir::DevRead,
                             offset: wdata_off,
-                            len: BLK_SLOT_DATA_BYTES as u32,
+                            len: u32::try_from(BLK_SLOT_DATA_BYTES).unwrap_or(4096),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
@@ -403,8 +412,8 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
             reserved: 0,
             sector: 0,
         };
-        let hdr_off = self.hdr_offset(slot_idx);
-        let status_off = self.status_offset(slot_idx);
+        let hdr_off = Self::hdr_offset(slot_idx);
+        let status_off = Self::status_offset(slot_idx);
 
         let res = self
             .transport
@@ -421,7 +430,7 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
                         TransportBuf {
                             dir: BufDir::DevRead,
                             offset: hdr_off,
-                            len: VIRTIO_BLK_REQ_HDR_SIZE as u32,
+                            len: u32::try_from(VIRTIO_BLK_REQ_HDR_SIZE).unwrap_or(16),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
@@ -445,9 +454,9 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
             reserved: 0,
             sector: 0,
         };
-        let hdr_off = self.hdr_offset(slot_idx);
+        let hdr_off = Self::hdr_offset(slot_idx);
         let rdata_off = self.read_data_offset(slot_idx);
-        let status_off = self.status_offset(slot_idx);
+        let status_off = Self::status_offset(slot_idx);
 
         let res = self
             .transport
@@ -464,12 +473,12 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
                         TransportBuf {
                             dir: BufDir::DevRead,
                             offset: hdr_off,
-                            len: VIRTIO_BLK_REQ_HDR_SIZE as u32,
+                            len: u32::try_from(VIRTIO_BLK_REQ_HDR_SIZE).unwrap_or(16),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
                             offset: rdata_off,
-                            len: VIRTIO_BLK_ID_BYTES as u32,
+                            len: u32::try_from(VIRTIO_BLK_ID_BYTES).unwrap_or(20),
                         },
                         TransportBuf {
                             dir: BufDir::DevWrite,
@@ -499,8 +508,10 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
             return Ok(None);
         }
         let cookie = cqe[0].req_cookie;
-        let slot_idx = (cookie & 0xFFFF) as usize;
-        let gen_tag = (cookie >> 16) as u32;
+        let slot_idx = usize::from_le_bytes((cookie & 0xFFFF).to_le_bytes());
+        let Ok(gen_tag) = u32::try_from(cookie >> 16) else {
+            return Err(VirtioError::InvalidDeviceCompletion);
+        };
         if slot_idx >= self.max_inflight {
             return Err(VirtioError::InvalidDeviceCompletion);
         }
@@ -519,7 +530,7 @@ impl<T: VirtqueueTransport> VirtioBlk<T> {
 
         let mut status_byte = [BLK_STATUS_SENTINEL; 1];
         self.transport
-            .read_buf(BufDir::DevWrite, self.status_offset(slot_idx), &mut status_byte)?;
+            .read_buf(BufDir::DevWrite, Self::status_offset(slot_idx), &mut status_byte)?;
         let status = status_byte[0];
         if status == BLK_STATUS_SENTINEL {
             return Err(VirtioError::InvalidDeviceCompletion);

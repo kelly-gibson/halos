@@ -11,3 +11,6 @@ rt = ["dep:halos-rt", "halos-rt/user-syscall"]
 [dependencies]
 halos-abi = { path = "../halos-abi" }
 halos-rt = { path = "../halos-rt", default-features = false, optional = true }
+
+[lints]
+workspace = true

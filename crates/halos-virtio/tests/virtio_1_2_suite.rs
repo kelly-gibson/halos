@@ -1,9 +1,9 @@
-//! Exhaustive `#![forbid(unsafe_code)]`, Miri-clean VirtIO 1.2 integration test
+//! Exhaustive `#![forbid(unsafe_code)]`, Miri-clean `VirtIO` 1.2 integration test
 //! suite proving:
 //! - Strict feature negotiation (`VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM`),
 //!   fail-closed `FEATURES_OK`, `VIRTIO_STATUS_FAILED` on setup errors, DMA
 //!   directional permission checks, queue size clamping, and `IoQueue` pool caps
-//! - Multi-BAR VirtIO capability resolution (BAR 0 + BAR 1), `COMMON_CONFIG_GENERATION`
+//! - Multi-BAR `VirtIO` capability resolution (BAR 0 + BAR 1), `COMMON_CONFIG_GENERATION`
 //!   atomic multi-byte `DEVICE_CFG` reads, `Option<Dma>` `DevWrite`-only RNG,
 //!   `ack_irq`, and `AnyVirtioTransport` runtime transport selection
 //! - Full `DeviceIoTransport` AND `IoQueueTransport` parity across:
@@ -192,7 +192,147 @@ fn encode_ctrl_event(id: u32, event: u16, value: u16, extra: &[u8]) -> Vec<u8> {
     v
 }
 
+fn must<T, E: core::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
+    match res {
+        Ok(v) => v,
+        Err(err) => panic!("{msg}: {err:?}"),
+    }
+}
+
+fn some<T>(opt: Option<T>, msg: &str) -> T {
+    let Some(v) = opt else {
+        panic!("{msg}");
+    };
+    v
+}
+
+fn u32_of(v: usize) -> u32 {
+    must(u32::try_from(v), "usize fits u32")
+}
+
+fn u16_of(v: usize) -> u16 {
+    must(u16::try_from(v), "usize fits u16")
+}
+
+fn usize_of(v: u64) -> usize {
+    must(usize::try_from(v), "u64 fits usize")
+}
+
 impl MockKind {
+    fn handle_blk_chain(
+        disk: &mut [u8],
+        flush_count: &mut usize,
+        id: &[u8; 20],
+        queue_idx: u16,
+        reads: &[Vec<u8>],
+        writes: &mut [Vec<u8>],
+    ) -> u32 {
+        assert_eq!(queue_idx, 0);
+        let hdr = &reads[0];
+        let req_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let sector = u64::from_le_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
+        match req_type {
+            VIRTIO_BLK_T_IN => {
+                let off = usize_of(sector) * 512;
+                let n = writes[0].len();
+                writes[0].copy_from_slice(&disk[off..off + n]);
+                writes[1][0] = VIRTIO_BLK_S_OK;
+                u32_of(n + 1)
+            }
+            VIRTIO_BLK_T_OUT => {
+                let off = usize_of(sector) * 512;
+                let data = &reads[1];
+                disk[off..off + data.len()].copy_from_slice(data);
+                writes[0][0] = VIRTIO_BLK_S_OK;
+                1
+            }
+            VIRTIO_BLK_T_FLUSH => {
+                *flush_count += 1;
+                writes[0][0] = VIRTIO_BLK_S_OK;
+                1
+            }
+            VIRTIO_BLK_T_GET_ID => {
+                let n = writes[0].len().min(id.len());
+                writes[0][..n].copy_from_slice(&id[..n]);
+                writes[1][0] = VIRTIO_BLK_S_OK;
+                u32_of(n + 1)
+            }
+            other => panic!("unexpected blk req_type {other}"),
+        }
+    }
+
+    fn handle_console_ctrl_tx(
+        ctrl_tx_log: &mut Vec<VirtioConsoleControl>,
+        qemu_multiport: bool,
+        reads: &[Vec<u8>],
+        emit_ctrl: &mut Vec<Vec<u8>>,
+    ) {
+        let raw = &reads[0];
+        let ctrl = VirtioConsoleControl::from_le_bytes([
+            raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+        ]);
+        ctrl_tx_log.push(ctrl);
+        if !qemu_multiport {
+            return;
+        }
+        match ctrl.event {
+            VIRTIO_CONSOLE_DEVICE_READY if ctrl.value == 1 => {
+                emit_ctrl.push(encode_ctrl_event(0, VIRTIO_CONSOLE_DEVICE_ADD, 0, &[]));
+                emit_ctrl.push(encode_ctrl_event(1, VIRTIO_CONSOLE_DEVICE_ADD, 0, &[]));
+            }
+            VIRTIO_CONSOLE_PORT_READY if ctrl.value == 1 => {
+                if ctrl.id == 0 {
+                    emit_ctrl.push(encode_ctrl_event(0, VIRTIO_CONSOLE_CONSOLE_PORT, 1, &[]));
+                    emit_ctrl.push(encode_ctrl_event(0, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]));
+                } else if ctrl.id == 1 {
+                    let mut name = HTRACE_V2_PORT_NAME.to_vec();
+                    name.push(0);
+                    emit_ctrl.push(encode_ctrl_event(1, VIRTIO_CONSOLE_PORT_NAME, 1, &name));
+                    emit_ctrl.push(encode_ctrl_event(1, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_net_chain(
+        tx_frames: &mut Vec<Vec<u8>>,
+        rx_frames: &mut VecDeque<Vec<u8>>,
+        queue_idx: u16,
+        reads: &[Vec<u8>],
+        writes: &mut [Vec<u8>],
+    ) -> u32 {
+        match queue_idx {
+            0 => {
+                assert!(reads.is_empty(), "virtio-net rxq MUST be strictly DevWrite");
+                let frame = some(rx_frames.pop_front(), "rx_frames empty");
+                let hdr = VirtioNetHdrV1 {
+                    flags: 0,
+                    gso_type: 0,
+                    hdr_len: 14,
+                    gso_size: 0,
+                    csum_start: 0,
+                    csum_offset: 0,
+                    num_buffers: 1,
+                };
+                let hdr_bytes = hdr.to_le_bytes();
+                writes[0][..VIRTIO_NET_HDR_V1_SIZE].copy_from_slice(&hdr_bytes);
+                writes[0][VIRTIO_NET_HDR_V1_SIZE..VIRTIO_NET_HDR_V1_SIZE + frame.len()]
+                    .copy_from_slice(&frame);
+                u32_of(VIRTIO_NET_HDR_V1_SIZE + frame.len())
+            }
+            1 => {
+                assert!(writes.is_empty(), "virtio-net txq MUST be strictly DevRead");
+                let pkt = &reads[0];
+                tx_frames.push(pkt[VIRTIO_NET_HDR_V1_SIZE..].to_vec());
+                0
+            }
+            other => panic!("unexpected net queue {other}"),
+        }
+    }
+
     /// Process one request composed of read-only slices (`reads`, from `DevRead`)
     /// and writable slices (`writes`, into `DevWrite`), returning `bytes_written`.
     fn handle_chain(
@@ -203,46 +343,8 @@ impl MockKind {
         emit_ctrl: &mut Vec<Vec<u8>>,
     ) -> u32 {
         match self {
-            Self::Blk {
-                disk,
-                flush_count,
-                id,
-                ..
-            } => {
-                assert_eq!(queue_idx, 0);
-                let hdr = &reads[0];
-                let req_type = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
-                let sector = u64::from_le_bytes([
-                    hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
-                ]);
-                match req_type {
-                    VIRTIO_BLK_T_IN => {
-                        let off = (sector as usize) * 512;
-                        let n = writes[0].len();
-                        writes[0].copy_from_slice(&disk[off..off + n]);
-                        writes[1][0] = VIRTIO_BLK_S_OK;
-                        (n + 1) as u32
-                    }
-                    VIRTIO_BLK_T_OUT => {
-                        let off = (sector as usize) * 512;
-                        let data = &reads[1];
-                        disk[off..off + data.len()].copy_from_slice(data);
-                        writes[0][0] = VIRTIO_BLK_S_OK;
-                        1
-                    }
-                    VIRTIO_BLK_T_FLUSH => {
-                        *flush_count += 1;
-                        writes[0][0] = VIRTIO_BLK_S_OK;
-                        1
-                    }
-                    VIRTIO_BLK_T_GET_ID => {
-                        let n = writes[0].len().min(id.len());
-                        writes[0][..n].copy_from_slice(&id[..n]);
-                        writes[1][0] = VIRTIO_BLK_S_OK;
-                        (n + 1) as u32
-                    }
-                    other => panic!("unexpected blk req_type {other}"),
-                }
+            Self::Blk { disk, flush_count, id, .. } => {
+                Self::handle_blk_chain(disk, flush_count, id, queue_idx, reads, writes)
             }
             Self::Console {
                 port0_tx_log,
@@ -255,10 +357,10 @@ impl MockKind {
                 ..
             } => match queue_idx {
                 0 => {
-                    let msg = port0_rx_inject.pop_front().expect("port0_rx_inject empty");
+                    let msg = some(port0_rx_inject.pop_front(), "port0_rx_inject empty");
                     let n = msg.len().min(writes[0].len());
                     writes[0][..n].copy_from_slice(&msg[..n]);
-                    n as u32
+                    u32_of(n)
                 }
                 1 => {
                     for r in reads {
@@ -267,65 +369,20 @@ impl MockKind {
                     0
                 }
                 2 => {
-                    let msg = ctrl_rx_inject.pop_front().expect("ctrl_rx_inject empty");
+                    let msg = some(ctrl_rx_inject.pop_front(), "ctrl_rx_inject empty");
                     let n = msg.len().min(writes[0].len());
                     writes[0][..n].copy_from_slice(&msg[..n]);
-                    n as u32
+                    u32_of(n)
                 }
                 3 => {
-                    let raw = &reads[0];
-                    let ctrl = VirtioConsoleControl::from_le_bytes([
-                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-                    ]);
-                    ctrl_tx_log.push(ctrl);
-                    if *qemu_multiport {
-                        match ctrl.event {
-                            VIRTIO_CONSOLE_DEVICE_READY if ctrl.value == 1 => {
-                                // QEMU immediately announces ports 0 and 1 via DEVICE_ADD!
-                                emit_ctrl.push(encode_ctrl_event(0, VIRTIO_CONSOLE_DEVICE_ADD, 0, &[]));
-                                emit_ctrl.push(encode_ctrl_event(1, VIRTIO_CONSOLE_DEVICE_ADD, 0, &[]));
-                            }
-                            VIRTIO_CONSOLE_PORT_READY if ctrl.value == 1 => {
-                                if ctrl.id == 0 {
-                                    emit_ctrl.push(encode_ctrl_event(
-                                        0,
-                                        VIRTIO_CONSOLE_CONSOLE_PORT,
-                                        1,
-                                        &[],
-                                    ));
-                                    emit_ctrl.push(encode_ctrl_event(
-                                        0,
-                                        VIRTIO_CONSOLE_PORT_OPEN,
-                                        1,
-                                        &[],
-                                    ));
-                                } else if ctrl.id == 1 {
-                                    let mut name = HTRACE_V2_PORT_NAME.to_vec();
-                                    name.push(0);
-                                    emit_ctrl.push(encode_ctrl_event(
-                                        1,
-                                        VIRTIO_CONSOLE_PORT_NAME,
-                                        1,
-                                        &name,
-                                    ));
-                                    emit_ctrl.push(encode_ctrl_event(
-                                        1,
-                                        VIRTIO_CONSOLE_PORT_OPEN,
-                                        1,
-                                        &[],
-                                    ));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
+                    Self::handle_console_ctrl_tx(ctrl_tx_log, *qemu_multiport, reads, emit_ctrl);
                     0
                 }
                 4 => {
-                    let msg = port1_rx_inject.pop_front().expect("port1_rx_inject empty");
+                    let msg = some(port1_rx_inject.pop_front(), "port1_rx_inject empty");
                     let n = msg.len().min(writes[0].len());
                     writes[0][..n].copy_from_slice(&msg[..n]);
-                    n as u32
+                    u32_of(n)
                 }
                 5 => {
                     for r in reads {
@@ -342,44 +399,17 @@ impl MockKind {
                 for w in writes.iter_mut() {
                     for b in w.iter_mut() {
                         *seed = seed
-                            .wrapping_mul(6364136223846793005)
-                            .wrapping_add(1442695040888963407);
-                        *b = (*seed >> 33) as u8;
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        *b = (*seed >> 33).to_le_bytes()[0];
                     }
                     total += w.len();
                 }
-                total as u32
+                u32_of(total)
             }
-            Self::Net {
-                tx_frames,
-                rx_frames,
-            } => match queue_idx {
-                0 => {
-                    assert!(reads.is_empty(), "virtio-net rxq MUST be strictly DevWrite");
-                    let frame = rx_frames.pop_front().expect("rx_frames empty");
-                    let hdr = VirtioNetHdrV1 {
-                        flags: 0,
-                        gso_type: 0,
-                        hdr_len: 14,
-                        gso_size: 0,
-                        csum_start: 0,
-                        csum_offset: 0,
-                        num_buffers: 1,
-                    };
-                    let hdr_bytes = hdr.to_le_bytes();
-                    writes[0][..VIRTIO_NET_HDR_V1_SIZE].copy_from_slice(&hdr_bytes);
-                    writes[0][VIRTIO_NET_HDR_V1_SIZE..VIRTIO_NET_HDR_V1_SIZE + frame.len()]
-                        .copy_from_slice(&frame);
-                    (VIRTIO_NET_HDR_V1_SIZE + frame.len()) as u32
-                }
-                1 => {
-                    assert!(writes.is_empty(), "virtio-net txq MUST be strictly DevRead");
-                    let pkt = &reads[0];
-                    tx_frames.push(pkt[VIRTIO_NET_HDR_V1_SIZE..].to_vec());
-                    0
-                }
-                other => panic!("unexpected net queue {other}"),
-            },
+            Self::Net { tx_frames, rx_frames } => {
+                Self::handle_net_chain(tx_frames, rx_frames, queue_idx, reads, writes)
+            }
         }
     }
 }
@@ -445,39 +475,80 @@ struct MockPciDeviceState {
     deferred_mode: bool,
 }
 
+type DescChainRead = (Vec<Vec<u8>>, Vec<(usize, usize)>, Vec<Vec<u8>>);
+
 impl MockPciDeviceState {
     fn push_used(&mut self, q_idx: usize, head: u16, written: u32) {
         let q = &mut self.queues[q_idx];
         let ring_base = self.ring_dma.iova.0;
-        let used_off = (q.used_iova - ring_base) as usize;
+        let used_off = usize_of(q.used_iova - ring_base);
         let q_mask = q.size - 1;
         let u_slot = usize::from(q.used_idx & q_mask);
         let elem_off = used_off + 4 + u_slot * 8;
-        self.ring_dma.write_u32(elem_off, u32::from(head)).unwrap();
-        self.ring_dma.write_u32(elem_off + 4, written).unwrap();
+        must(self.ring_dma.write_u32(elem_off, u32::from(head)), "write used id");
+        must(self.ring_dma.write_u32(elem_off + 4, written), "write used len");
         q.used_idx = q.used_idx.wrapping_add(1);
-        self.ring_dma.write_u16(used_off + 2, q.used_idx).unwrap();
+        must(self.ring_dma.write_u16(used_off + 2, q.used_idx), "write used idx");
     }
 
     fn emit_qemu_ctrl_event(&mut self, payload: &[u8]) {
-        // QEMU-faithful: if guest has NOT pre-posted a buffer on control_rxq (q2), DROP IT!
         let Some(buf) = self.queues[2].posted_ctrl_rx.pop_front() else {
-            if let MockKind::Console {
-                dropped_ctrl_events,
-                ..
-            } = &mut self.kind
-            {
+            if let MockKind::Console { dropped_ctrl_events, .. } = &mut self.kind {
                 *dropped_ctrl_events += 1;
             }
             return;
         };
         let n = payload.len().min(buf.len);
-        self.dev_write_dma
-            .as_mut()
-            .unwrap()
-            .write_bytes(buf.dw_offset, &payload[..n])
-            .unwrap();
-        self.push_used(2, buf.head, n as u32);
+        let dw = some(self.dev_write_dma.as_mut(), "dev_write_dma");
+        must(dw.write_bytes(buf.dw_offset, &payload[..n]), "write ctrl rx");
+        self.push_used(2, buf.head, u32_of(n));
+    }
+
+    fn read_desc_chain(&self, desc_off: usize, head: u16) -> DescChainRead {
+        let dev_write_base = self.dev_write_dma.as_ref().map_or(0, |d| d.iova.0);
+        let dev_write_end = self.dev_write_dma.as_ref().map_or(0, |d| d.iova.0 + d.len() as u64);
+        let dev_read_base = self.dev_read_dma.as_ref().map_or(0, |d| d.iova.0);
+        let dev_read_end = self.dev_read_dma.as_ref().map_or(0, |d| d.iova.0 + d.len() as u64);
+
+        let mut reads = Vec::new();
+        let mut write_descs = Vec::new();
+        let mut write_bufs = Vec::new();
+        let mut cur = head;
+        loop {
+            let doff = desc_off + usize::from(cur) * VIRTQ_DESC_SIZE;
+            let addr = must(self.ring_dma.read_u64(doff), "desc addr");
+            let len = must(self.ring_dma.read_u32(doff + 8), "desc len") as usize;
+            let flags = must(self.ring_dma.read_u16(doff + 12), "desc flags");
+            let next = must(self.ring_dma.read_u16(doff + 14), "desc next");
+
+            if (flags & VRING_DESC_F_WRITE) != 0 {
+                assert!(
+                    self.dev_write_dma.is_some()
+                        && addr >= dev_write_base
+                        && addr + len as u64 <= dev_write_end,
+                    "IOMMU SLPT violation: DevWrite descriptor outside dev_write_dma!"
+                );
+                write_descs.push((usize_of(addr - dev_write_base), len));
+                write_bufs.push(vec![0u8; len]);
+            } else {
+                assert!(
+                    self.dev_read_dma.is_some()
+                        && addr >= dev_read_base
+                        && addr + len as u64 <= dev_read_end,
+                    "IOMMU SLPT violation: DevRead descriptor outside dev_read_dma!"
+                );
+                let mut tmp = vec![0u8; len];
+                let dr = some(self.dev_read_dma.as_ref(), "dev_read_dma");
+                must(dr.read_bytes(usize_of(addr - dev_read_base), &mut tmp), "read dev_read");
+                reads.push(tmp);
+            }
+            if (flags & VRING_DESC_F_NEXT) != 0 {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        (reads, write_descs, write_bufs)
     }
 
     fn process_queue(&mut self, q_idx: usize) {
@@ -486,93 +557,28 @@ impl MockPciDeviceState {
             return;
         }
         let ring_base = self.ring_dma.iova.0;
-        let desc_off = (q.desc_iova - ring_base) as usize;
-        let avail_off = (q.avail_iova - ring_base) as usize;
-        let q_size = q.size;
-        let q_mask = q_size - 1;
+        let desc_off = usize_of(q.desc_iova - ring_base);
+        let avail_off = usize_of(q.avail_iova - ring_base);
+        let q_mask = q.size - 1;
 
-        let drv_avail_idx = self.ring_dma.read_u16(avail_off + 2).unwrap();
+        let drv_avail_idx = must(self.ring_dma.read_u16(avail_off + 2), "avail idx");
         let mut heads = Vec::new();
         while q.last_avail_idx != drv_avail_idx {
             let slot = usize::from(q.last_avail_idx & q_mask);
-            let head = self.ring_dma.read_u16(avail_off + 4 + slot * 2).unwrap();
+            let head = must(self.ring_dma.read_u16(avail_off + 4 + slot * 2), "avail head");
             heads.push(head);
             q.last_avail_idx = q.last_avail_idx.wrapping_add(1);
         }
 
-        if matches!(
-            self.kind,
-            MockKind::Blk {
-                reverse_completions: true,
-                ..
-            }
-        ) {
+        if matches!(self.kind, MockKind::Blk { reverse_completions: true, .. }) {
             heads.reverse();
         }
 
-        // For QEMU-faithful multiport console, buffers posted to control_rxq (q2) are
-        // staged until control_txq (q3) triggers device-originated events!
         let is_qemu_ctrl_rx = q_idx == 2
-            && matches!(
-                self.kind,
-                MockKind::Console {
-                    qemu_multiport: true,
-                    ..
-                }
-            );
-
-        let dw_base = self.dev_write_dma.as_ref().map_or(0, |d| d.iova.0);
-        let dw_end = self
-            .dev_write_dma
-            .as_ref()
-            .map_or(0, |d| d.iova.0 + d.len() as u64);
-        let dr_base = self.dev_read_dma.as_ref().map_or(0, |d| d.iova.0);
-        let dr_end = self
-            .dev_read_dma
-            .as_ref()
-            .map_or(0, |d| d.iova.0 + d.len() as u64);
+            && matches!(self.kind, MockKind::Console { qemu_multiport: true, .. });
 
         for head in heads {
-            let mut reads = Vec::new();
-            let mut write_descs = Vec::new();
-            let mut write_bufs = Vec::new();
-
-            let mut cur = head;
-            loop {
-                let doff = desc_off + usize::from(cur) * VIRTQ_DESC_SIZE;
-                let addr = self.ring_dma.read_u64(doff).unwrap();
-                let len = self.ring_dma.read_u32(doff + 8).unwrap() as usize;
-                let flags = self.ring_dma.read_u16(doff + 12).unwrap();
-                let next = self.ring_dma.read_u16(doff + 14).unwrap();
-
-                if (flags & VRING_DESC_F_WRITE) != 0 {
-                    assert!(
-                        self.dev_write_dma.is_some() && addr >= dw_base && addr + len as u64 <= dw_end,
-                        "IOMMU SLPT violation: DevWrite descriptor outside dev_write_dma!"
-                    );
-                    write_descs.push(((addr - dw_base) as usize, len));
-                    write_bufs.push(vec![0u8; len]);
-                } else {
-                    assert!(
-                        self.dev_read_dma.is_some() && addr >= dr_base && addr + len as u64 <= dr_end,
-                        "IOMMU SLPT violation: DevRead descriptor outside dev_read_dma!"
-                    );
-                    let mut tmp = vec![0u8; len];
-                    self.dev_read_dma
-                        .as_ref()
-                        .unwrap()
-                        .read_bytes((addr - dr_base) as usize, &mut tmp)
-                        .unwrap();
-                    reads.push(tmp);
-                }
-
-                if (flags & VRING_DESC_F_NEXT) != 0 {
-                    cur = next;
-                } else {
-                    break;
-                }
-            }
-
+            let (reads, write_descs, mut write_bufs) = self.read_desc_chain(desc_off, head);
             if is_qemu_ctrl_rx {
                 assert_eq!(write_descs.len(), 1);
                 let (dw_offset, len) = write_descs[0];
@@ -585,10 +591,10 @@ impl MockPciDeviceState {
             let mut emitted_ctrl = Vec::new();
             let written =
                 self.kind
-                    .handle_chain(q_idx as u16, &reads, &mut write_bufs, &mut emitted_ctrl);
+                    .handle_chain(u16_of(q_idx), &reads, &mut write_bufs, &mut emitted_ctrl);
             if let Some(dw) = self.dev_write_dma.as_mut() {
                 for ((off, _len), data) in write_descs.into_iter().zip(write_bufs) {
-                    dw.write_bytes(off, &data).unwrap();
+                    must(dw.write_bytes(off, &data), "write dev_write");
                 }
             }
             self.push_used(q_idx, head, written);
@@ -610,7 +616,7 @@ impl MockMmio {
         if self.bar_idx == 0 {
             st.bar0
         } else {
-            st.bar1.expect("BAR 1 configured")
+            some(st.bar1, "BAR 1 configured")
         }
     }
 }
@@ -675,7 +681,7 @@ impl VirtioMmioOps for MockMmio {
         let q = usize::from(st.queue_select);
         match rel {
             COMMON_MSIX_CONFIG => Ok(st.msix_config),
-            COMMON_NUM_QUEUES => Ok(st.queues.len() as u16),
+            COMMON_NUM_QUEUES => Ok(u16_of(st.queues.len())),
             COMMON_QUEUE_SELECT => Ok(st.queue_select),
             COMMON_QUEUE_SIZE => Ok(st.queues.get(q).map_or(0, |r| r.size)),
             COMMON_QUEUE_MSIX_VEC => Ok(st.queues.get(q).map_or(0xFFFF, |r| r.msix_vec)),
@@ -740,11 +746,14 @@ impl VirtioMmioOps for MockMmio {
             .checked_sub(bar.common_cfg_off as usize)
             .ok_or(VirtioError::OutOfBounds)?;
         match rel {
-            COMMON_DEV_FEAT => Ok(if st.dev_feat_sel == 0 {
-                st.offered_features as u32
-            } else {
-                (st.offered_features >> 32) as u32
-            }),
+            COMMON_DEV_FEAT => {
+                let le = st.offered_features.to_le_bytes();
+                Ok(if st.dev_feat_sel == 0 {
+                    u32::from_le_bytes([le[0], le[1], le[2], le[3]])
+                } else {
+                    u32::from_le_bytes([le[4], le[5], le[6], le[7]])
+                })
+            }
             _ => Err(VirtioError::OutOfBounds),
         }
     }
@@ -853,7 +862,7 @@ impl MockIoQueueState {
             let mut reads = Vec::new();
             let mut write_segs = Vec::new();
             let mut write_bufs = Vec::new();
-            for seg in chain.active_segs().unwrap() {
+            for seg in some(chain.active_segs(), "active_segs") {
                 let off = seg.pool_offset as usize;
                 let len = seg.byte_len as usize;
                 if seg.buf_flags == IO_BUF_FLAG_DEV_READ {
@@ -867,7 +876,7 @@ impl MockIoQueueState {
             let mut emitted_ctrl = Vec::new();
             let written =
                 self.kind
-                    .handle_chain(q_idx as u16, &reads, &mut write_bufs, &mut emitted_ctrl);
+                    .handle_chain(u16_of(q_idx), &reads, &mut write_bufs, &mut emitted_ctrl);
             for ((off, _len), data) in write_segs.into_iter().zip(write_bufs) {
                 self.pool[off..off + data.len()].copy_from_slice(&data);
             }
@@ -896,7 +905,7 @@ impl IoQueueOps for MockIoQueueBackend {
         Ok(IoQueueSetupInfo {
             negotiated_features: negotiated,
             pool_user_va: 0x4000_0000,
-            pool_byte_len: st.pool.len() as u32,
+            pool_byte_len: u32_of(st.pool.len()),
             pool_region_id: 7,
             actual_queue_sizes: req.queue_sizes,
         })
@@ -1115,31 +1124,32 @@ fn make_ioqueue_transport(
     let cfg = IoQueueConfig {
         setup_req: IoQueueSetupReq {
             requested_features: offered_features,
-            pool_pages: (dr_bytes + dw_bytes).div_ceil(FRAME_SIZE).max(1) as u32,
+            pool_pages: u32_of((dr_bytes + dw_bytes).div_ceil(FRAME_SIZE).max(1)),
             notify_ep_slot: 2,
             queue_count,
             flags: 0,
             queue_sizes,
             reserved: 0,
         },
-        dev_read_bytes: dr_bytes as u32,
+        dev_read_bytes: u32_of(dr_bytes),
     };
-    let tr = IoQueueTransport::init(
-        MockIoQueueBackend(state.clone()),
-        MockIoQueueWaiter(state.clone()),
-        cfg,
-    )
-    .expect("IoQueueTransport::init");
+    let tr = must(
+        IoQueueTransport::init(
+            MockIoQueueBackend(state.clone()),
+            MockIoQueueWaiter(state.clone()),
+            cfg,
+        ),
+        "IoQueueTransport::init",
+    );
     (state, tr)
 }
 
 // ── Test 1: Feature Negotiation, Permissions, Clamping & Fail-Closed Gates ───
 
 #[test]
-fn feature_negotiation_access_platform_and_fail_closed_gates() {
+fn feature_negotiation_and_features_ok_fail_closed_gates() {
     let blk_cfg = [0u8; 32].to_vec();
 
-    // 1. Negotiates VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM automatically when offered.
     let offered = VIRTIO_F_VERSION_1
         | VIRTIO_F_ACCESS_PLATFORM
         | VIRTIO_BLK_F_FLUSH
@@ -1162,7 +1172,6 @@ fn feature_negotiation_access_platform_and_fail_closed_gates() {
         VIRTIO_STATUS_FEATURES_OK | VIRTIO_STATUS_DRIVER_OK
     );
 
-    // 2. Rejects device lacking VIRTIO_F_VERSION_1 fail-closed & sets VIRTIO_STATUS_FAILED.
     let (st_v1, missing_v1) = make_pci_transport(MockTransportSpec {
         offered_features: VIRTIO_BLK_F_FLUSH,
         reject_features_ok: false,
@@ -1177,13 +1186,12 @@ fn feature_negotiation_access_platform_and_fail_closed_gates() {
     assert_eq!(missing_v1.unwrap_err(), VirtioError::UnsupportedFeature);
     assert_ne!(st_v1.borrow().status & VIRTIO_STATUS_FAILED, 0);
 
-    // 3. Rejects device that clears FEATURES_OK on read-back fail-closed & sets FAILED.
     let (st_rej, rejected) = make_pci_transport(MockTransportSpec {
         offered_features: offered,
         reject_features_ok: true,
         queue_count: 1,
         queue_size: 16,
-        device_cfg: blk_cfg.clone(),
+        device_cfg: blk_cfg,
         dr_bytes: 8192,
         dw_bytes: 8192,
         kind: MockKind::Rng { seed: 1 },
@@ -1191,141 +1199,9 @@ fn feature_negotiation_access_platform_and_fail_closed_gates() {
     });
     assert_eq!(rejected.unwrap_err(), VirtioError::FeaturesRejected);
     assert_ne!(st_rej.borrow().status & VIRTIO_STATUS_FAILED, 0);
+}
 
-    // 4. `require_access_platform = true` rejects device without VIRTIO_F_ACCESS_PLATFORM.
-    let ring_dma = SharedDma::new(0x0000_0001_0001_0000, 16384, DmaPerm::Bidirectional);
-    let dr_dma = SharedDma::new(0x0000_0001_0010_0000, 8192, DmaPerm::DevRead);
-    let dw_dma = SharedDma::new(0x0000_0001_0020_0000, 8192, DmaPerm::DevWrite);
-    let make_state = |offered_f: u64, hw_qsize: u16, num_q: usize| {
-        Rc::new(RefCell::new(MockPciDeviceState {
-            bar0: DEFAULT_SINGLE_BAR,
-            bar1: None,
-            offered_features: offered_f,
-            driver_features: 0,
-            dev_feat_sel: 0,
-            drv_feat_sel: 0,
-            reject_features_ok: false,
-            status: 0,
-            config_gen: 0,
-            bump_gen_remaining: 0,
-            msix_config: 0xFFFF,
-            queue_select: 0,
-            queues: (0..num_q)
-                .map(|i| MockQueueRegs::new(i as u16, hw_qsize))
-                .collect(),
-            device_cfg: blk_cfg.clone(),
-            ring_dma: ring_dma.clone(),
-            dev_read_dma: Some(dr_dma.clone()),
-            dev_write_dma: Some(dw_dma.clone()),
-            kind: MockKind::Rng { seed: 1 },
-            doorbell_count: 0,
-            irq_wait_count: 0,
-            irq_ack_count: 0,
-            deferred_mode: false,
-        }))
-    };
-
-    let state = make_state(VIRTIO_F_VERSION_1, 16, 1);
-    let mut cfg = DeviceIoConfig::standard(0, 1, 16);
-    cfg.require_access_platform = true;
-    let err = DeviceIoTransport::init(
-        (
-            DEFAULT_SINGLE_BAR,
-            MockMmio {
-                bar_idx: 0,
-                state: state.clone(),
-            },
-        ),
-        ring_dma.clone(),
-        dr_dma.clone(),
-        dw_dma.clone(),
-        MockPciWaiter(state),
-        cfg,
-    )
-    .unwrap_err();
-    assert_eq!(err, VirtioError::UnsupportedFeature);
-
-    // 5. Step-4 queue setup error writes `status | VIRTIO_STATUS_FAILED`.
-    let state_q = make_state(VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM, 16, 1);
-    let err_q = DeviceIoTransport::init(
-        (
-            DEFAULT_SINGLE_BAR,
-            MockMmio {
-                bar_idx: 0,
-                state: state_q.clone(),
-            },
-        ),
-        ring_dma.clone(),
-        dr_dma.clone(),
-        dw_dma.clone(),
-        MockPciWaiter(state_q.clone()),
-        DeviceIoConfig::standard(0, 2, 16), // asks for 2 queues, device has 1
-    )
-    .unwrap_err();
-    assert_eq!(err_q, VirtioError::InvalidConfig);
-    assert_ne!(state_q.borrow().status & VIRTIO_STATUS_FAILED, 0);
-
-    // 6. Queue size > MAX_SPLIT_VQ_SIZE (e.g. 512) clamps cleanly to MAX_SPLIT_VQ_SIZE (256).
-    let state_clamp = make_state(VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM, 512, 1);
-    let tr_clamp = DeviceIoTransport::init(
-        (
-            DEFAULT_SINGLE_BAR,
-            MockMmio {
-                bar_idx: 0,
-                state: state_clamp.clone(),
-            },
-        ),
-        ring_dma.clone(),
-        dr_dma.clone(),
-        dw_dma.clone(),
-        MockPciWaiter(state_clamp),
-        DeviceIoConfig::standard(0, 1, 512),
-    )
-    .expect("clamped queue size succeeds");
-    assert_eq!(tr_clamp.queue_size(0), Some(MAX_SPLIT_VQ_SIZE as u16));
-
-    // 7. Directional DMA permission mismatch fails closed!
-    let bad_ring = SharedDma::new(0x0000_0001_0001_0000, 16384, DmaPerm::DevRead);
-    let state_perm = make_state(VIRTIO_F_VERSION_1, 16, 1);
-    assert_eq!(
-        DeviceIoTransport::init(
-            (
-                DEFAULT_SINGLE_BAR,
-                MockMmio {
-                    bar_idx: 0,
-                    state: state_perm.clone(),
-                },
-            ),
-            bad_ring,
-            dr_dma.clone(),
-            dw_dma.clone(),
-            MockPciWaiter(state_perm.clone()),
-            DeviceIoConfig::standard(0, 1, 16),
-        )
-        .unwrap_err(),
-        VirtioError::InvalidConfig
-    );
-    let bad_dr = SharedDma::new(0x0000_0001_0010_0000, 8192, DmaPerm::DevWrite);
-    assert_eq!(
-        DeviceIoTransport::init(
-            (
-                DEFAULT_SINGLE_BAR,
-                MockMmio {
-                    bar_idx: 0,
-                    state: state_perm.clone(),
-                },
-            ),
-            ring_dma,
-            bad_dr,
-            dw_dma,
-            MockPciWaiter(state_perm),
-            DeviceIoConfig::standard(0, 1, 16),
-        )
-        .unwrap_err(),
-        VirtioError::InvalidConfig
-    );
-
-    // 8. IoQueueTransport enforces 1 <= pool_pages <= MAX_IO_QUEUE_POOL_PAGES (64).
+fn assert_ioqueue_pool_page_caps() {
     let iq_state = Rc::new(RefCell::new(MockIoQueueState {
         offered_features: VIRTIO_F_VERSION_1,
         device_cfg: vec![0u8; 8],
@@ -1337,7 +1213,7 @@ fn feature_negotiation_access_platform_and_fail_closed_gates() {
         irq_ack_count: 0,
         deferred_mode: false,
     }));
-    for bad_pages in [0u32, (MAX_IO_QUEUE_POOL_PAGES as u32) + 1] {
+    for bad_pages in [0u32, u32_of(MAX_IO_QUEUE_POOL_PAGES) + 1] {
         let bad_cfg = IoQueueConfig {
             setup_req: IoQueueSetupReq {
                 requested_features: VIRTIO_F_VERSION_1,
@@ -1356,25 +1232,134 @@ fn feature_negotiation_access_platform_and_fail_closed_gates() {
                 MockIoQueueWaiter(iq_state.clone()),
                 bad_cfg,
             )
-            .unwrap_err(),
-            VirtioError::InvalidArgument
+            .err(),
+            Some(VirtioError::InvalidArgument)
         );
     }
 }
 
+#[test]
+fn device_io_access_platform_clamping_dma_perms_and_ioqueue_pool_caps() {
+    let blk_cfg = [0u8; 32].to_vec();
+    let ring_dma = SharedDma::new(0x0000_0001_0001_0000, 16384, DmaPerm::Bidirectional);
+    let dev_read_dma = SharedDma::new(0x0000_0001_0010_0000, 8192, DmaPerm::DevRead);
+    let dev_write_dma = SharedDma::new(0x0000_0001_0020_0000, 8192, DmaPerm::DevWrite);
+    let make_state = |offered_f: u64, hw_qsize: u16, num_q: usize| {
+        Rc::new(RefCell::new(MockPciDeviceState {
+            bar0: DEFAULT_SINGLE_BAR,
+            bar1: None,
+            offered_features: offered_f,
+            driver_features: 0,
+            dev_feat_sel: 0,
+            drv_feat_sel: 0,
+            reject_features_ok: false,
+            status: 0,
+            config_gen: 0,
+            bump_gen_remaining: 0,
+            msix_config: 0xFFFF,
+            queue_select: 0,
+            queues: (0..num_q)
+                .map(|i| MockQueueRegs::new(u16_of(i), hw_qsize))
+                .collect(),
+            device_cfg: blk_cfg.clone(),
+            ring_dma: ring_dma.clone(),
+            dev_read_dma: Some(dev_read_dma.clone()),
+            dev_write_dma: Some(dev_write_dma.clone()),
+            kind: MockKind::Rng { seed: 1 },
+            doorbell_count: 0,
+            irq_wait_count: 0,
+            irq_ack_count: 0,
+            deferred_mode: false,
+        }))
+    };
+
+    let state = make_state(VIRTIO_F_VERSION_1, 16, 1);
+    let mut cfg = DeviceIoConfig::standard(0, 1, 16);
+    cfg.require_access_platform = true;
+    let err = DeviceIoTransport::init(
+        (DEFAULT_SINGLE_BAR, MockMmio { bar_idx: 0, state: state.clone() }),
+        ring_dma.clone(),
+        dev_read_dma.clone(),
+        dev_write_dma.clone(),
+        MockPciWaiter(state),
+        cfg,
+    )
+    .unwrap_err();
+    assert_eq!(err, VirtioError::UnsupportedFeature);
+
+    let state_q = make_state(VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM, 16, 1);
+    let err_q = DeviceIoTransport::init(
+        (DEFAULT_SINGLE_BAR, MockMmio { bar_idx: 0, state: state_q.clone() }),
+        ring_dma.clone(),
+        dev_read_dma.clone(),
+        dev_write_dma.clone(),
+        MockPciWaiter(state_q.clone()),
+        DeviceIoConfig::standard(0, 2, 16),
+    )
+    .unwrap_err();
+    assert_eq!(err_q, VirtioError::InvalidConfig);
+    assert_ne!(state_q.borrow().status & VIRTIO_STATUS_FAILED, 0);
+
+    let state_clamp = make_state(VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM, 512, 1);
+    let tr_clamp = DeviceIoTransport::init(
+        (DEFAULT_SINGLE_BAR, MockMmio { bar_idx: 0, state: state_clamp.clone() }),
+        ring_dma.clone(),
+        dev_read_dma.clone(),
+        dev_write_dma.clone(),
+        MockPciWaiter(state_clamp),
+        DeviceIoConfig::standard(0, 1, 512),
+    )
+    .expect("clamped queue size succeeds");
+    assert_eq!(tr_clamp.queue_size(0), Some(u16_of(MAX_SPLIT_VQ_SIZE)));
+
+    let bad_ring = SharedDma::new(0x0000_0001_0001_0000, 16384, DmaPerm::DevRead);
+    let state_perm = make_state(VIRTIO_F_VERSION_1, 16, 1);
+    assert_eq!(
+        DeviceIoTransport::init(
+            (DEFAULT_SINGLE_BAR, MockMmio { bar_idx: 0, state: state_perm.clone() }),
+            bad_ring,
+            dev_read_dma.clone(),
+            dev_write_dma.clone(),
+            MockPciWaiter(state_perm.clone()),
+            DeviceIoConfig::standard(0, 1, 16),
+        )
+        .unwrap_err(),
+        VirtioError::InvalidConfig
+    );
+    let bad_dr = SharedDma::new(0x0000_0001_0010_0000, 8192, DmaPerm::DevWrite);
+    assert_eq!(
+        DeviceIoTransport::init(
+            (DEFAULT_SINGLE_BAR, MockMmio { bar_idx: 0, state: state_perm.clone() }),
+            ring_dma,
+            bad_dr,
+            dev_write_dma,
+            MockPciWaiter(state_perm),
+            DeviceIoConfig::standard(0, 1, 16),
+        )
+        .unwrap_err(),
+        VirtioError::InvalidConfig
+    );
+    assert_ioqueue_pool_page_caps();
+}
+
 // ── Test 2: Multi-BAR, Config-Gen Retry, Option<Dma>, ack_irq & AnyTransport ─
 
-#[test]
-fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
+fn setup_multi_bar_rng_state() -> (
+    PciBarMapInfo,
+    PciBarMapInfo,
+    SharedDma,
+    SharedDma,
+    Rc<RefCell<MockPciDeviceState>>,
+) {
     let bar0_info = PciBarMapInfo {
         mmio_base_va: 0x1000_0000,
         bar_size: 0x4000,
         region_id: 1,
         common_cfg_off: 0x0000,
-        notify_cfg_off: u32::MAX, // lives in BAR 1!
+        notify_cfg_off: u32::MAX,
         notify_off_multiplier: 0,
         isr_cfg_off: 0x1000,
-        device_cfg_off: u32::MAX, // lives in BAR 1!
+        device_cfg_off: u32::MAX,
         vendor_id: 0x1AF4,
         device_id: 0x1044,
     };
@@ -1390,7 +1375,6 @@ fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
         vendor_id: 0x1AF4,
         device_id: 0x1044,
     };
-
     let ring_dma = SharedDma::new(0x0000_0001_0001_0000, 16384, DmaPerm::Bidirectional);
     let dw_dma = SharedDma::new(0x0000_0001_0020_0000, 1024, DmaPerm::DevWrite);
     let state = Rc::new(RefCell::new(MockPciDeviceState {
@@ -1409,7 +1393,7 @@ fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
         queues: vec![MockQueueRegs::new(0, 8)],
         device_cfg: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
         ring_dma: ring_dma.clone(),
-        dev_read_dma: None, // DevWrite-only virtio-rng wastes ZERO DevRead pages!
+        dev_read_dma: None,
         dev_write_dma: Some(dw_dma.clone()),
         kind: MockKind::Rng { seed: 0x1234_5678 },
         doorbell_count: 0,
@@ -1417,17 +1401,16 @@ fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
         irq_ack_count: 0,
         deferred_mode: false,
     }));
+    (bar0_info, bar1_info, ring_dma, dw_dma, state)
+}
 
-    // Missing bar1 (notify_cfg absent from bar0) MUST fail closed!
+#[test]
+fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
+    let (bar0_info, bar1_info, ring_dma, dw_dma, state) = setup_multi_bar_rng_state();
+
     assert_eq!(
         DeviceIoTransport::init(
-            (
-                bar0_info,
-                MockMmio {
-                    bar_idx: 0,
-                    state: state.clone(),
-                },
-            ),
+            (bar0_info, MockMmio { bar_idx: 0, state: state.clone() }),
             ring_dma.clone(),
             Option::<SharedDma>::None,
             dw_dma.clone(),
@@ -1438,22 +1421,9 @@ fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
         VirtioError::InvalidConfig
     );
 
-    // Multi-BAR init succeeds with Option::None for dev_read_dma!
     let mut tr = DeviceIoTransport::init_multi_bar(
-        (
-            bar0_info,
-            MockMmio {
-                bar_idx: 0,
-                state: state.clone(),
-            },
-        ),
-        Some((
-            bar1_info,
-            MockMmio {
-                bar_idx: 1,
-                state: state.clone(),
-            },
-        )),
+        (bar0_info, MockMmio { bar_idx: 0, state: state.clone() }),
+        Some((bar1_info, MockMmio { bar_idx: 1, state: state.clone() })),
         ring_dma,
         Option::<SharedDma>::None,
         dw_dma,
@@ -1466,34 +1436,25 @@ fn multi_bar_config_gen_retry_option_dma_and_any_transport() {
     assert_eq!(tr.buf_capacity(BufDir::DevRead), 0);
     assert_eq!(tr.buf_capacity(BufDir::DevWrite), 1024);
 
-    // COMMON_CONFIG_GENERATION bumps once -> retries cleanly and succeeds!
     state.borrow_mut().bump_gen_remaining = 1;
     let mut cfg_out = [0u8; 8];
-    tr.read_device_cfg(0, &mut cfg_out)
-        .expect("retries once and stabilizes");
+    tr.read_device_cfg(0, &mut cfg_out).expect("retries once and stabilizes");
     assert_eq!(cfg_out, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
 
-    // COMMON_CONFIG_GENERATION never stabilizes -> fails closed with DeviceFailed!
     state.borrow_mut().bump_gen_remaining = 100;
-    assert_eq!(
-        tr.read_device_cfg(0, &mut cfg_out),
-        Err(VirtioError::DeviceFailed)
-    );
+    assert_eq!(tr.read_device_cfg(0, &mut cfg_out), Err(VirtioError::DeviceFailed));
     state.borrow_mut().bump_gen_remaining = 0;
 
-    // Direct ack_irq for multiplexed event loops works without wait_irq.
     tr.ack_irq(0).unwrap();
     assert_eq!(state.borrow().irq_wait_count, 0);
     assert_eq!(state.borrow().irq_ack_count, 1);
 
-    // Wrap inside AnyVirtioTransport::DeviceIo and run VirtioRng!
     let any_pci: AnyVirtioTransport<_, MockIoQueueTransport> = AnyVirtioTransport::DeviceIo(tr);
     let mut rng_pci = VirtioRng::new(any_pci).unwrap();
     let mut bytes_pci = [0u8; 256];
     rng_pci.fill_bytes(&mut bytes_pci).unwrap();
     assert!(state.borrow().doorbell_count >= 1);
 
-    // Identical seed through AnyVirtioTransport::IoQueue produces identical bytes!
     let (_, iq_tr) = make_ioqueue_transport(MockTransportSpec {
         offered_features: VIRTIO_F_VERSION_1,
         reject_features_ok: false,
@@ -1524,73 +1485,56 @@ fn run_blk_pipelined_suite<T: VirtqueueTransport>(
     assert!(blk.supports_flush());
     assert_eq!(blk.max_inflight(), expected_depth);
 
-    // 1. GetId & Flush event-driven (with deferred completion woken by wait_for_irq!).
-    let id = blk.get_id(100).expect("get_id");
+    let id = must(blk.get_id(100), "get_id");
     assert_eq!(&id[..12], b"HALOS-BLK-01");
-    blk.flush(101).expect("flush");
+    must(blk.flush(101), "flush");
 
-    // 2. Pipeline all `expected_depth` concurrent 4 KiB writes in flight simultaneously!
     for i in 0..expected_depth {
         let mut page = [0u8; BLK_BLOCK_SIZE];
         page[0..8].copy_from_slice(&(i as u64).to_le_bytes());
         page[BLK_BLOCK_SIZE - 8..].copy_from_slice(&((i as u64) ^ 0xA5A5_5A5A).to_le_bytes());
-        blk.submit_write(1000 + i as u64, i as u64, &page)
-            .expect("submit write");
+        must(blk.submit_write(1000 + i as u64, i as u64, &page), "submit write");
     }
     assert_eq!(blk.inflight_count(), expected_depth);
-    // Next concurrent request fails cleanly with QueueFull.
     assert_eq!(blk.submit_read(9999, 0), Err(VirtioError::QueueFull));
 
-    // Pump device -> completions arrive in REVERSE (out-of-order) sequence!
     pump();
 
     let mut seen_write_ids = [false; MAX_BLK_INFLIGHT];
     let mut first_id = None;
     for _ in 0..expected_depth {
-        let comp = blk
-            .poll_next_completion(&mut [])
-            .expect("poll write")
-            .expect("completion ready");
+        let comp = some(must(blk.poll_next_completion(&mut []), "poll write"), "completion ready");
         assert_eq!(comp.op, BlkTransferKind::Write);
         assert_eq!(comp.status, VIRTIO_BLK_S_OK);
         if first_id.is_none() {
             first_id = Some(comp.req_id);
         }
-        let idx = (comp.req_id - 1000) as usize;
+        let idx = usize_of(comp.req_id - 1000);
         assert!(!seen_write_ids[idx], "duplicate req_id");
         seen_write_ids[idx] = true;
     }
     assert_eq!(first_id, Some(1000 + (expected_depth - 1) as u64));
     assert_eq!(blk.inflight_count(), 0);
 
-    // 3. Pipeline all `expected_depth` concurrent 4 KiB reads and verify out-of-order data!
     for i in 0..expected_depth {
-        blk.submit_read(2000 + i as u64, i as u64)
-            .expect("submit read");
+        must(blk.submit_read(2000 + i as u64, i as u64), "submit read");
     }
     pump();
 
     let mut seen_read_ids = [false; MAX_BLK_INFLIGHT];
     let mut out_page = [0u8; BLK_BLOCK_SIZE];
     for _ in 0..expected_depth {
-        let comp = blk
-            .poll_next_completion(&mut out_page)
-            .expect("poll read")
-            .expect("read completion");
+        let comp = some(must(blk.poll_next_completion(&mut out_page), "poll read"), "read completion");
         assert_eq!(comp.op, BlkTransferKind::Read);
         assert_eq!(comp.status, VIRTIO_BLK_S_OK);
         assert_eq!(comp.data_len, BLK_BLOCK_SIZE);
-        let idx = (comp.req_id - 2000) as usize;
+        let idx = usize_of(comp.req_id - 2000);
         assert!(!seen_read_ids[idx]);
         seen_read_ids[idx] = true;
-        assert_eq!(
-            u64::from_le_bytes(out_page[0..8].try_into().unwrap()),
-            idx as u64
-        );
-        assert_eq!(
-            u64::from_le_bytes(out_page[BLK_BLOCK_SIZE - 8..].try_into().unwrap()),
-            (idx as u64) ^ 0xA5A5_5A5A
-        );
+        let head_word = must(out_page[0..8].try_into(), "head word");
+        let tail_word = must(out_page[BLK_BLOCK_SIZE - 8..].try_into(), "tail word");
+        assert_eq!(u64::from_le_bytes(head_word), idx as u64);
+        assert_eq!(u64::from_le_bytes(tail_word), (idx as u64) ^ 0xA5A5_5A5A);
     }
     assert_eq!(blk.inflight_count(), 0);
 }
@@ -1664,18 +1608,14 @@ fn virtio_blk_32_inflight_out_of_order_parity_device_io_and_io_queue() {
 // ── Test 4: QEMU-Faithful Multiport `VirtioConsole` (`"halos.htrace.v2"`) ────
 
 #[test]
-fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
-    // Verify VirtIO 1.2 §5.3.2 port-to-queue mapping.
+fn virtio_console_qemu_faithful_multiport_htrace() {
     assert_eq!(console_port_queues(0), (0, 1));
     assert_eq!(console_port_queues(1), (4, 5));
     assert_eq!(console_port_queues(2), (6, 7));
 
     let mut con_cfg = vec![0u8; 16];
-    con_cfg[4..8].copy_from_slice(&2u32.to_le_bytes()); // max_nr_ports = 2
+    con_cfg[4..8].copy_from_slice(&2u32.to_le_bytes());
 
-    // 1. QEMU-faithful 6-queue DeviceIoTransport:
-    //    q0/q1 = port 0, q2/q3 = control_rxq/txq, q4/q5 = port 1 ("halos.htrace.v2").
-    //    Mock DROPS control events if control_rxq is empty!
     let (pci_st, pci_tr) = make_pci_transport(MockTransportSpec {
         offered_features: VIRTIO_F_VERSION_1
             | VIRTIO_F_ACCESS_PLATFORM
@@ -1683,7 +1623,7 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
         reject_features_ok: false,
         queue_count: 6,
         queue_size: 16,
-        device_cfg: con_cfg.clone(),
+        device_cfg: con_cfg,
         dr_bytes: 4096,
         dw_bytes: 4096,
         kind: MockKind::Console {
@@ -1702,25 +1642,20 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
     assert!(con_pci.is_multiport());
     assert_eq!(con_pci.max_nr_ports(), 2);
 
-    // Pre-posts control_rxq buffers BEFORE sending DEVICE_READY(1), then processes
-    // DEVICE_ADD(0), DEVICE_ADD(1), CONSOLE_PORT(0), PORT_OPEN(0), PORT_NAME(1), PORT_OPEN(1)!
     con_pci.init_multiport().expect("init_multiport");
-    let handled = con_pci.drain_control_events().expect("drain control");
-    assert_eq!(handled, 6);
+    assert_eq!(con_pci.drain_control_events().expect("drain control"), 6);
     assert_eq!(con_pci.htrace_port_id(), Some(1));
 
     let p0 = con_pci.port_state(0).unwrap();
-    assert!(p0.added && p0.ready_sent && p0.guest_open && p0.host_open && p0.is_console);
+    assert!(p0.is_added() && p0.ready_sent() && p0.guest_open() && p0.host_open() && p0.is_console());
     let p1 = con_pci.port_state(1).unwrap();
-    assert!(p1.added && p1.ready_sent && p1.guest_open && p1.host_open);
+    assert!(p1.is_added() && p1.ready_sent() && p1.guest_open() && p1.host_open());
     assert_eq!(p1.name(), HTRACE_V2_PORT_NAME);
 
-    // Stream binary HTRACE02 payload onto port 1 (q5) AND console log onto port 0 (q1)!
     let htrace_payload = [0xA5u8; 400];
     con_pci.write_htrace(&htrace_payload).expect("write_htrace");
     con_pci.write_all(b"HALOS-PORT0-BOOT").expect("port0 write");
 
-    // RX on port 0 (q0) and port 1 (q4) stay completely isolated!
     con_pci.post_rx().unwrap();
     let mut rx0 = [0u8; 64];
     let n0 = con_pci.poll_rx(&mut rx0).unwrap().unwrap();
@@ -1730,12 +1665,7 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
     let mut rx1 = [0u8; 64];
     let n1 = con_pci.poll_port_rx(1, &mut rx1).unwrap().unwrap();
     assert_eq!(&rx1[..n1], b"PORT1-HTRACE-ACK");
-
-    // Port 2 (queues 6, 7) is unconfigured on this 6-queue transport -> fail closed!
-    assert_eq!(
-        con_pci.submit_port_tx(2, 1, b"nope"),
-        Err(VirtioError::InvalidConfig)
-    );
+    assert_eq!(con_pci.submit_port_tx(2, 1, b"nope"), Err(VirtioError::InvalidConfig));
 
     if let MockKind::Console {
         port0_tx_log,
@@ -1748,7 +1678,6 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
         assert_eq!(*dropped_ctrl_events, 0, "control_rxq must never starve!");
         assert_eq!(port0_tx_log.as_slice(), b"HALOS-PORT0-BOOT");
         assert_eq!(port1_tx_log.as_slice(), &htrace_payload);
-        // Verify DEVICE_READY(0,1), PORT_READY(0,1), PORT_OPEN(0,1), PORT_READY(1,1), PORT_OPEN(1,1)!
         assert!(ctrl_tx_log.contains(&VirtioConsoleControl {
             id: 0,
             event: VIRTIO_CONSOLE_DEVICE_READY,
@@ -1765,8 +1694,12 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
             value: 1,
         }));
     }
+}
 
-    // 2. IoQueueTransport 4-queue console parity (port 0 + control queues).
+#[test]
+fn virtio_console_io_queue_multiport_parity() {
+    let mut con_cfg = vec![0u8; 16];
+    con_cfg[4..8].copy_from_slice(&2u32.to_le_bytes());
     let mut port_name_evt = encode_ctrl_event(0, VIRTIO_CONSOLE_PORT_NAME, 1, HTRACE_V2_PORT_NAME);
     port_name_evt.push(0);
     let (iq_st, iq_tr) = make_ioqueue_transport(MockTransportSpec {
@@ -1808,12 +1741,7 @@ fn virtio_console_qemu_faithful_multiport_htrace_and_io_queue_parity() {
     let mut rx_buf = [0u8; 64];
     let rx_len = con_iq.poll_rx(&mut rx_buf).unwrap().unwrap();
     assert_eq!(&rx_buf[..rx_len], b"HALOS-CONSOLE-RX");
-    if let MockKind::Console {
-        port0_tx_log,
-        ctrl_tx_log,
-        ..
-    } = &iq_st.borrow().kind
-    {
+    if let MockKind::Console { port0_tx_log, ctrl_tx_log, .. } = &iq_st.borrow().kind {
         assert_eq!(port0_tx_log.len(), 600);
         assert_eq!(ctrl_tx_log.len(), 1);
     }
@@ -1925,7 +1853,7 @@ fn virtio_rng_and_net_parity_device_io_and_io_queue() {
 // ── Test 6: Split Virtqueue Wrap-Around & Rogue Device Rejections ────────────
 
 #[test]
-fn split_virtqueue_wraparound_1200_chained_ops_and_adversarial_rejection() {
+fn split_virtqueue_wraparound_1200_chained_ops() {
     #[cfg(miri)]
     const TOTAL_OPS: usize = 128;
     #[cfg(not(miri))]
@@ -1937,7 +1865,6 @@ fn split_virtqueue_wraparound_1200_chained_ops_and_adversarial_rejection() {
     let layout = vq.layout();
     let mask = vq.queue_size() - 1;
 
-    // [NIT-3]: Undersized ring fails BEFORE mutating free list (`num_free` unchanged!).
     let mut tiny_ring = SharedDma::new(0x0000_0001_0000_1000, 64, DmaPerm::Bidirectional);
     assert_eq!(
         vq.push_chain(
@@ -1961,21 +1888,9 @@ fn split_virtqueue_wraparound_1200_chained_ops_and_adversarial_rejection() {
                 &mut ring,
                 cookie,
                 &[
-                    SplitVqBuffer {
-                        iova: IoVa(0x0000_0001_0002_0000),
-                        len: 16,
-                        dev_write: false,
-                    },
-                    SplitVqBuffer {
-                        iova: IoVa(0x0000_0001_0003_0000),
-                        len: 512,
-                        dev_write: true,
-                    },
-                    SplitVqBuffer {
-                        iova: IoVa(0x0000_0001_0003_1000),
-                        len: 1,
-                        dev_write: true,
-                    },
+                    SplitVqBuffer { iova: IoVa(0x0000_0001_0002_0000), len: 16, dev_write: false },
+                    SplitVqBuffer { iova: IoVa(0x0000_0001_0003_0000), len: 512, dev_write: true },
+                    SplitVqBuffer { iova: IoVa(0x0000_0001_0003_1000), len: 1, dev_write: true },
                 ],
             )
             .expect("push 3-desc chain");
@@ -1983,10 +1898,8 @@ fn split_virtqueue_wraparound_1200_chained_ops_and_adversarial_rejection() {
         let _ = vq.needs_notify(&ring, old_avail).unwrap();
 
         let slot = usize::from(dev_used_idx & mask);
-        ring.write_u32(layout.used_off + 4 + slot * 8, u32::from(head))
-            .unwrap();
-        ring.write_u32(layout.used_off + 4 + slot * 8 + 4, 513)
-            .unwrap();
+        ring.write_u32(layout.used_off + 4 + slot * 8, u32::from(head)).unwrap();
+        ring.write_u32(layout.used_off + 4 + slot * 8 + 4, 513).unwrap();
         dev_used_idx = dev_used_idx.wrapping_add(1);
         ring.write_u16(layout.used_off + 2, dev_used_idx).unwrap();
 
@@ -1995,75 +1908,49 @@ fn split_virtqueue_wraparound_1200_chained_ops_and_adversarial_rejection() {
         assert_eq!(comp.bytes_written, 513);
         assert_eq!(vq.num_free(), 16);
     }
-    assert_eq!(vq.avail_idx(), TOTAL_OPS as u16);
-    assert_eq!(vq.last_used_idx(), TOTAL_OPS as u16);
+    assert_eq!(vq.avail_idx(), u16_of(TOTAL_OPS));
+    assert_eq!(vq.last_used_idx(), u16_of(TOTAL_OPS));
+}
 
-    // 1. Rogue `used.idx` jump when ZERO chains are outstanding -> rejected fail-closed!
-    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(5))
-        .unwrap();
-    assert_eq!(
-        vq.pop_used(&mut ring),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+#[test]
+fn split_virtqueue_adversarial_used_ring_rejection() {
+    let mut ring = SharedDma::new(0x0000_0001_0000_1000, 4096, DmaPerm::Bidirectional);
+    let mut vq = SplitVirtqueue::new(16, 0, 0, true).expect("16-desc split vq");
+    vq.init_ring_memory(&mut ring).unwrap();
+    let layout = vq.layout();
+    let mask = vq.queue_size() - 1;
+    let dev_used_idx = 0u16;
+
+    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(5)).unwrap();
+    assert_eq!(vq.pop_used(&mut ring), Err(VirtioError::InvalidDeviceCompletion));
     ring.write_u16(layout.used_off + 2, dev_used_idx).unwrap();
 
-    // 2. Push one real chain with 64 writable bytes, then test rogue completions:
     let (head, _) = vq
         .push_chain(
             &mut ring,
             0xBEEF,
-            &[SplitVqBuffer {
-                iova: IoVa(0x0000_0001_0003_0000),
-                len: 64,
-                dev_write: true,
-            }],
+            &[SplitVqBuffer { iova: IoVa(0x0000_0001_0003_0000), len: 64, dev_write: true }],
         )
         .unwrap();
     let bad_slot = usize::from(dev_used_idx & mask);
-    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(1))
-        .unwrap();
+    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(1)).unwrap();
 
-    // 2a. Out-of-bounds descriptor ID (>= 16)
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8, 99)
-        .unwrap();
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 64)
-        .unwrap();
-    assert_eq!(
-        vq.pop_used(&mut ring),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8, 99).unwrap();
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 64).unwrap();
+    assert_eq!(vq.pop_used(&mut ring), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2b. Unissued valid descriptor ID (head ^ 1)
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8, u32::from(head ^ 1))
-        .unwrap();
-    assert_eq!(
-        vq.pop_used(&mut ring),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8, u32::from(head ^ 1)).unwrap();
+    assert_eq!(vq.pop_used(&mut ring), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2c. `bytes_written > writable_bytes` (65 > 64)
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8, u32::from(head))
-        .unwrap();
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 65)
-        .unwrap();
-    assert_eq!(
-        vq.pop_used(&mut ring),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8, u32::from(head)).unwrap();
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 65).unwrap();
+    assert_eq!(vq.pop_used(&mut ring), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2d. `used.idx` jump of 2 when only 1 chain is outstanding
-    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(2))
-        .unwrap();
-    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 64)
-        .unwrap();
-    assert_eq!(
-        vq.pop_used(&mut ring),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(2)).unwrap();
+    ring.write_u32(layout.used_off + 4 + bad_slot * 8 + 4, 64).unwrap();
+    assert_eq!(vq.pop_used(&mut ring), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2e. Restoring valid `used.idx` and `bytes_written == 64` succeeds cleanly!
-    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(1))
-        .unwrap();
+    ring.write_u16(layout.used_off + 2, dev_used_idx.wrapping_add(1)).unwrap();
     let comp = vq.pop_used(&mut ring).unwrap().unwrap();
     assert_eq!(comp.cookie, 0xBEEF);
     assert_eq!(comp.bytes_written, 64);
@@ -2083,14 +1970,20 @@ struct RogueTransport {
 }
 
 impl RogueTransport {
-    fn new(features: u64, queue_sizes: &[u16], dev_cfg: Vec<u8>, dr_len: usize, dw_len: usize) -> Self {
+    fn new(
+        features: u64,
+        queue_sizes: &[u16],
+        dev_cfg: Vec<u8>,
+        dev_read_len: usize,
+        dev_write_len: usize,
+    ) -> Self {
         let qn = queue_sizes.len();
         Self {
             features,
             queue_sizes: queue_sizes.to_vec(),
             dev_cfg,
-            dr: vec![0u8; dr_len],
-            dw: vec![0u8; dw_len],
+            dr: vec![0u8; dev_read_len],
+            dw: vec![0u8; dev_write_len],
             submitted: VecDeque::new(),
             cqes: (0..qn).map(|_| VecDeque::new()).collect(),
         }
@@ -2102,7 +1995,7 @@ impl VirtqueueTransport for RogueTransport {
         self.features
     }
     fn queue_count(&self) -> u16 {
-        self.queue_sizes.len() as u16
+        u16_of(self.queue_sizes.len())
     }
     fn queue_size(&self, queue_idx: u16) -> Option<u16> {
         self.queue_sizes.get(usize::from(queue_idx)).copied()
@@ -2114,8 +2007,8 @@ impl VirtqueueTransport for RogueTransport {
     }
     fn buf_capacity(&self, dir: BufDir) -> u32 {
         match dir {
-            BufDir::DevRead => self.dr.len() as u32,
-            BufDir::DevWrite => self.dw.len() as u32,
+            BufDir::DevRead => u32_of(self.dr.len()),
+            BufDir::DevWrite => u32_of(self.dw.len()),
         }
     }
     fn write_buf(&mut self, dir: BufDir, offset: u32, src: &[u8]) -> Result<(), VirtioError> {
@@ -2151,7 +2044,7 @@ impl VirtqueueTransport for RogueTransport {
         let q = &mut self.cqes[usize::from(queue_idx)];
         let n = out.len().min(q.len());
         for slot in out.iter_mut().take(n) {
-            *slot = q.pop_front().unwrap();
+            *slot = some(q.pop_front(), "cqe queue");
         }
         Ok(n)
     }
@@ -2164,143 +2057,85 @@ impl VirtqueueTransport for RogueTransport {
 }
 
 #[test]
-fn rogue_device_completions_and_buffer_too_small_zero_slot_leaks() {
-    // ── 1. VirtioBlk rogue checks & zero slot leaks ──
+fn rogue_blk_and_rng_completions_zero_slot_leaks() {
     let mut blk_cfg = vec![0u8; 32];
     blk_cfg[0..8].copy_from_slice(&(64u64 * 8).to_le_bytes());
     let rt_blk = RogueTransport::new(VIRTIO_F_VERSION_1, &[16], blk_cfg, 16384, 16384);
     let mut blk = VirtioBlk::new(rt_blk).unwrap();
     assert_eq!(blk.max_inflight(), 3);
+    let blk_written = u32_of(BLK_BLOCK_SIZE + 1);
 
-    // 1a. Rogue cqe.status != 0 -> InvalidDeviceCompletion AND slot released!
     blk.submit_read(1, 0).unwrap();
     let (_, cookie, bufs) = blk.transport_mut().submitted.pop_front().unwrap();
-    blk.transport_mut().dw[bufs[2].offset as usize] = VIRTIO_BLK_S_OK;
-    blk.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: cookie,
-        bytes_written: (BLK_BLOCK_SIZE + 1) as u32,
-        status: 1,
-    });
     assert_eq!(
-        blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]),
-        Err(VirtioError::InvalidDeviceCompletion)
+        usize::try_from(bufs[1].offset).unwrap() % FRAME_SIZE,
+        0,
+        "4 KiB block payload must be page-aligned so IoQueue never splits across physical frames"
     );
+    blk.transport_mut().dw[bufs[2].offset as usize] = VIRTIO_BLK_S_OK;
+    blk.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: cookie, bytes_written: blk_written, status: 1 });
+    assert_eq!(blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]), Err(VirtioError::InvalidDeviceCompletion));
     assert_eq!(blk.inflight_count(), 0);
 
-    // 1b. Untouched BLK_STATUS_SENTINEL (0xFF) -> InvalidDeviceCompletion AND slot released!
     blk.submit_read(2, 0).unwrap();
     let (_, cookie, _) = blk.transport_mut().submitted.pop_front().unwrap();
-    blk.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: cookie,
-        bytes_written: (BLK_BLOCK_SIZE + 1) as u32,
-        status: 0,
-    });
-    assert_eq!(
-        blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    blk.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: cookie, bytes_written: blk_written, status: 0 });
+    assert_eq!(blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]), Err(VirtioError::InvalidDeviceCompletion));
     assert_eq!(blk.inflight_count(), 0);
 
-    // 1c. Truncated Read (bytes_written == 100 != 4097) -> InvalidDeviceCompletion (no stale DMA leak)!
     blk.submit_read(3, 0).unwrap();
     let (_, cookie, bufs) = blk.transport_mut().submitted.pop_front().unwrap();
     blk.transport_mut().dw[bufs[2].offset as usize] = VIRTIO_BLK_S_OK;
-    blk.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: cookie,
-        bytes_written: 100,
-        status: 0,
-    });
-    assert_eq!(
-        blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    blk.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: cookie, bytes_written: 100, status: 0 });
+    assert_eq!(blk.poll_next_completion(&mut [0u8; BLK_BLOCK_SIZE]), Err(VirtioError::InvalidDeviceCompletion));
     assert_eq!(blk.inflight_count(), 0);
 
-    // 1d. BufferTooSmall releases slot cleanly so all 3 slots remain usable!
     blk.submit_read(4, 0).unwrap();
     let (_, cookie, bufs) = blk.transport_mut().submitted.pop_front().unwrap();
     blk.transport_mut().dw[bufs[2].offset as usize] = VIRTIO_BLK_S_OK;
-    blk.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: cookie,
-        bytes_written: (BLK_BLOCK_SIZE + 1) as u32,
-        status: 0,
-    });
-    assert_eq!(
-        blk.poll_next_completion(&mut [0u8; 16]),
-        Err(VirtioError::BufferTooSmall)
-    );
+    blk.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: cookie, bytes_written: blk_written, status: 0 });
+    assert_eq!(blk.poll_next_completion(&mut [0u8; 16]), Err(VirtioError::BufferTooSmall));
     assert_eq!(blk.inflight_count(), 0);
-    // All 3 slots can still be submitted!
     for i in 0..3 {
         blk.submit_read(10 + i, 0).unwrap();
     }
     assert_eq!(blk.inflight_count(), 3);
 
-    // ── 2. VirtioRng rogue checks & zero wedging on BufferTooSmall ──
     let rt_rng = RogueTransport::new(VIRTIO_F_VERSION_1, &[8], vec![0; 8], 0, 256);
     let mut rng = VirtioRng::new(rt_rng).unwrap();
-
-    // 2a. Rogue bytes_written > requested_len (65 > 64) -> InvalidDeviceCompletion, not wedged!
     rng.submit_fill(1, 64).unwrap();
-    rng.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: 1,
-        bytes_written: 65,
-        status: 0,
-    });
-    assert_eq!(
-        rng.poll_fill(&mut [0u8; 64]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    rng.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: 1, bytes_written: 65, status: 0 });
+    assert_eq!(rng.poll_fill(&mut [0u8; 64]), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2b. Rogue cqe.status != 0 -> InvalidDeviceCompletion, not wedged!
     rng.submit_fill(2, 32).unwrap();
-    rng.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: 2,
-        bytes_written: 32,
-        status: 7,
-    });
-    assert_eq!(
-        rng.poll_fill(&mut [0u8; 32]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    rng.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: 2, bytes_written: 32, status: 7 });
+    assert_eq!(rng.poll_fill(&mut [0u8; 32]), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 2c. BufferTooSmall -> NOT wedged, subsequent submit_fill + poll_fill succeeds!
     rng.submit_fill(3, 64).unwrap();
-    rng.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: 3,
-        bytes_written: 64,
-        status: 0,
-    });
+    rng.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: 3, bytes_written: 64, status: 0 });
     assert_eq!(rng.poll_fill(&mut [0u8; 16]), Err(VirtioError::BufferTooSmall));
     rng.submit_fill(4, 16).unwrap();
     rng.transport_mut().dw[..16].fill(0xAB);
-    rng.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: 4,
-        bytes_written: 16,
-        status: 0,
-    });
+    rng.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: 4, bytes_written: 16, status: 0 });
     let mut rng_out = [0u8; 16];
     assert_eq!(rng.poll_fill(&mut rng_out).unwrap(), Some((4, 16)));
     assert_eq!(rng_out, [0xAB; 16]);
+}
 
-    // ── 3. VirtioConsole rogue checks & zero RX slot leaks ──
+#[test]
+fn rogue_console_and_net_completions_zero_slot_leaks() {
     let rt_con = RogueTransport::new(VIRTIO_F_VERSION_1, &[2, 2], vec![0; 16], 1024, 1024);
     let mut con = VirtioConsole::new(rt_con).unwrap();
-    let rx_cap = con.max_rx_chunk() as u32;
+    let rx_cap = u32_of(con.max_rx_chunk());
 
-    // 3a. bytes_written > rx_slot_stride -> InvalidDeviceCompletion (no silent clamp!), slot freed!
     let slot = con.post_rx().unwrap();
     con.transport_mut().cqes[0].push_back(IoQueueCqe {
         req_cookie: u64::from(slot),
         bytes_written: rx_cap + 1,
         status: 0,
     });
-    assert_eq!(
-        con.poll_rx(&mut [0u8; 1024]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    assert_eq!(con.poll_rx(&mut [0u8; 1024]), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 3b. BufferTooSmall frees RX slot so both slots (rx_slot_count == 2) remain usable!
     let slot = con.post_rx().unwrap();
     con.transport_mut().cqes[0].push_back(IoQueueCqe {
         req_cookie: u64::from(slot),
@@ -2311,40 +2146,21 @@ fn rogue_device_completions_and_buffer_too_small_zero_slot_leaks() {
     assert!(con.post_rx().is_ok());
     assert!(con.post_rx().is_ok());
 
-    // ── 4. VirtioNet rogue num_buffers > 1, cqe.status != 0 & zero RX slot leaks ──
     let rt_net = RogueTransport::new(VIRTIO_F_VERSION_1, &[2, 2], vec![0; 16], 4096, 4096);
     let mut net = VirtioNet::new(rt_net).unwrap();
     assert_eq!(net.rx_slot_capacity(), 2);
+    let net_written = u32_of(VIRTIO_NET_HDR_V1_SIZE + 64);
 
-    // 4a. Rogue num_buffers == 2 -> InvalidDeviceCompletion AND slot freed!
     let nslot = net.post_rx().unwrap();
-    let bad_hdr = VirtioNetHdrV1 {
-        num_buffers: 2,
-        ..VirtioNetHdrV1::default()
-    };
+    let bad_hdr = VirtioNetHdrV1 { num_buffers: 2, ..VirtioNetHdrV1::default() };
     net.transport_mut().dw[..VIRTIO_NET_HDR_V1_SIZE].copy_from_slice(&bad_hdr.to_le_bytes());
-    net.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: u64::from(nslot),
-        bytes_written: (VIRTIO_NET_HDR_V1_SIZE + 64) as u32,
-        status: 0,
-    });
-    assert_eq!(
-        net.poll_rx(&mut [0u8; 128]),
-        Err(VirtioError::InvalidDeviceCompletion)
-    );
+    net.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: u64::from(nslot), bytes_written: net_written, status: 0 });
+    assert_eq!(net.poll_rx(&mut [0u8; 128]), Err(VirtioError::InvalidDeviceCompletion));
 
-    // 4b. BufferTooSmall frees RX slot so both RX slots remain usable!
     let nslot = net.post_rx().unwrap();
-    let ok_hdr = VirtioNetHdrV1 {
-        num_buffers: 1,
-        ..VirtioNetHdrV1::default()
-    };
+    let ok_hdr = VirtioNetHdrV1 { num_buffers: 1, ..VirtioNetHdrV1::default() };
     net.transport_mut().dw[..VIRTIO_NET_HDR_V1_SIZE].copy_from_slice(&ok_hdr.to_le_bytes());
-    net.transport_mut().cqes[0].push_back(IoQueueCqe {
-        req_cookie: u64::from(nslot),
-        bytes_written: (VIRTIO_NET_HDR_V1_SIZE + 64) as u32,
-        status: 0,
-    });
+    net.transport_mut().cqes[0].push_back(IoQueueCqe { req_cookie: u64::from(nslot), bytes_written: net_written, status: 0 });
     assert_eq!(net.poll_rx(&mut [0u8; 8]), Err(VirtioError::BufferTooSmall));
     assert!(net.post_rx().is_ok());
     assert!(net.post_rx().is_ok());

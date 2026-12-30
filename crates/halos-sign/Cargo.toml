@@ -7,3 +7,6 @@ description = "Zero-dependency, #![no_std], #![forbid(unsafe_code)] pure-Rust RF
 [dependencies]
 halos-abi = { path = "../halos-abi" }
 halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

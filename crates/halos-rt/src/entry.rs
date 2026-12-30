@@ -127,7 +127,7 @@ impl<'a> ValidatedStartRecord<'a> {
         &self.record.handles[..self.record.handle_count as usize]
     }
 
-    /// Iterate over all CSpace slots of a given [`HandleKind`].
+    /// Iterate over all `CSpace` slots of a given [`HandleKind`].
     #[inline]
     pub fn handles_of_kind(&self, kind: HandleKind) -> impl Iterator<Item = CapSlot> + 'a {
         self.handles()
@@ -241,7 +241,9 @@ mod tests {
         assert_eq!(arena.len(), 1024);
         let p = arena.alloc_raw(Layout::from_size_align(64, 16).unwrap());
         assert!(!p.is_null());
+        // SAFETY: `p` owns 64 writable bytes inside `backing`.
         unsafe { core::ptr::write_bytes(p, 0x42, 64) };
+        // SAFETY: `p` was initialized above.
         assert_eq!(unsafe { *p }, 0x42);
     }
 
@@ -272,12 +274,11 @@ mod tests {
     #[test]
     fn rejects_handle_count_overflow_and_invalid_heap() {
         let mut rec = sample_record();
-        rec.handle_count = (MAX_START_HANDLES + 1) as u16;
+        let too_many = u16::try_from(MAX_START_HANDLES + 1).unwrap();
+        rec.handle_count = too_many;
         assert_eq!(
             parse_start_record(&rec),
-            Err(StartRecordError::TooManyHandles {
-                count: (MAX_START_HANDLES + 1) as u16
-            })
+            Err(StartRecordError::TooManyHandles { count: too_many })
         );
 
         assert_eq!(
@@ -308,18 +309,17 @@ mod tests {
             })
         );
 
-        assert_eq!(
-            unsafe { parsed.init_arena_from_ptr(core::ptr::null_mut()) }.err(),
-            Some(StartRecordError::NullHeapStart)
-        );
+        // SAFETY: Null pointer is explicitly checked and rejected with `NullHeapStart`.
+        let null_res = unsafe { parsed.init_arena_from_ptr(core::ptr::null_mut()) };
+        assert_eq!(null_res.err(), Some(StartRecordError::NullHeapStart));
 
         let high = core::ptr::without_provenance_mut::<u8>(usize::MAX - 64);
-        assert_eq!(
-            unsafe { parsed.init_arena_from_ptr(high) }.err(),
-            Some(StartRecordError::HeapRangeOverflow)
-        );
+        // SAFETY: Overflowing high address is rejected before any dereference.
+        let high_res = unsafe { parsed.init_arena_from_ptr(high) };
+        assert_eq!(high_res.err(), Some(StartRecordError::HeapRangeOverflow));
 
         let mut backing = vec![0u8; 128];
+        // SAFETY: `backing` owns 128 writable bytes matching `parsed.heap_len()`.
         let arena = unsafe { parsed.init_arena_from_ptr(backing.as_mut_ptr()) }
             .expect("valid backing ptr");
         assert_eq!(arena.len(), 128);

@@ -1,4 +1,4 @@
-//! Exact 4,096-byte on-disk CoW Merkle block codecs (`VFS-SPEC-v0_6_0.md §2`,
+//! Exact 4,096-byte on-disk `CoW` Merkle block codecs (`VFS-SPEC-v0_6_0.md §2`,
 //! `ARCH-QA-LOG QA-031 §2, §5`).
 //!
 //! All unused slots and reserved regions are strictly zero-filled on encode and
@@ -60,11 +60,11 @@ pub const ALLOC_LEAF_ENTRIES: usize = 1000;
 pub const FREED_LIST_HEADER_SIZE: usize = 96;
 pub const FREED_LIST_MAX_ADDRS: usize = 500;
 
-/// AllocEntry owner tag for global checkpoint metadata (`CatalogRootBlock`, `AllocTree*`).
+/// `AllocEntry` owner tag for global checkpoint metadata (`CatalogRootBlock`, `AllocTree*`).
 pub const ALLOC_OWNER_FREE: u8 = 0;
 pub const ALLOC_OWNER_SHARED_META: u8 = 0xFF;
 
-/// AllocEntry flags distinguishing live data/indirect vs checkpoint metadata vs snapshot metadata.
+/// `AllocEntry` flags distinguishing live data/indirect vs checkpoint metadata vs snapshot metadata.
 pub const ALLOC_FLAG_DATA: u8 = 0x00;
 pub const ALLOC_FLAG_CHECKPOINT_META: u8 = 0x01;
 pub const ALLOC_FLAG_SNAPSHOT_META: u8 = 0x02;
@@ -147,6 +147,9 @@ pub struct SuperblockV2 {
     pub alloc_merkle_root: Digest,
 }
 
+const BLK_BLOCK_SIZE_U32: u32 = 4096;
+const _: () = assert!(BLK_BLOCK_SIZE_U32 as usize == BLK_BLOCK_SIZE);
+
 impl SuperblockV2 {
     /// Encode this superblock into an exact 4,096-byte little-endian block with
     /// CRC-32C (`0xFDC..0xFE0`) and `CTX_SB_V2` BLAKE3 digest (`0xFE0..0x1000`).
@@ -170,7 +173,7 @@ impl SuperblockV2 {
         dst.fill(0);
         dst[0x000..0x008].copy_from_slice(&SB_MAGIC);
         dst[0x008..0x00C].copy_from_slice(&SB_VERSION.to_le_bytes());
-        dst[0x00C..0x010].copy_from_slice(&(BLK_BLOCK_SIZE as u32).to_le_bytes());
+        dst[0x00C..0x010].copy_from_slice(&BLK_BLOCK_SIZE_U32.to_le_bytes());
         dst[0x010..0x020].copy_from_slice(&self.volume_uuid);
         dst[0x020..0x028].copy_from_slice(&self.total_blocks.to_le_bytes());
         dst[0x028..0x030].copy_from_slice(&WAL_START_BLOCK.to_le_bytes());
@@ -202,7 +205,7 @@ impl SuperblockV2 {
             return Err(StorageError::UnformattedOrCorrupt);
         }
         if read_u32(src, 0x008) != SB_VERSION
-            || read_u32(src, 0x00C) != (BLK_BLOCK_SIZE as u32)
+            || read_u32(src, 0x00C) != BLK_BLOCK_SIZE_U32
             || read_u64(src, 0x028) != WAL_START_BLOCK
             || read_u32(src, 0x030) != WAL_BLOCK_COUNT
             || read_u32(src, 0x034) != 0
@@ -273,15 +276,11 @@ impl SuperblockV2 {
         let sb0 = Self::decode(blk0, disk_capacity_blocks).ok().filter(|s| (s.sb_gen & 1) == 0);
         let sb1 = Self::decode(blk1, disk_capacity_blocks).ok().filter(|s| (s.sb_gen & 1) == 1);
         match (sb0, sb1) {
-            (Some(a), Some(b)) => {
-                if a.sb_gen == b.sb_gen {
-                    Err(StorageError::WalCorrupt)
-                } else if a.sb_gen > b.sb_gen {
-                    Ok(a)
-                } else {
-                    Ok(b)
-                }
-            }
+            (Some(a), Some(b)) => match a.sb_gen.cmp(&b.sb_gen) {
+                core::cmp::Ordering::Equal => Err(StorageError::WalCorrupt),
+                core::cmp::Ordering::Greater => Ok(a),
+                core::cmp::Ordering::Less => Ok(b),
+            },
             (Some(a), None) => Ok(a),
             (None, Some(b)) => Ok(b),
             (None, None) => Err(StorageError::UnformattedOrCorrupt),
@@ -378,7 +377,8 @@ pub fn encode_catalog_root_block(
     dst[0..4].copy_from_slice(&CATALOG_MAGIC);
     dst[4..8].copy_from_slice(&SB_VERSION.to_le_bytes());
     dst[8..16].copy_from_slice(&tx_seq.to_le_bytes());
-    dst[16..20].copy_from_slice(&(domains.len() as u32).to_le_bytes());
+    let domain_len = u32::try_from(domains.len()).map_err(|_| StorageError::VolumeTableFull)?;
+    dst[16..20].copy_from_slice(&domain_len.to_le_bytes());
     for (i, desc) in domains.iter().enumerate() {
         let off = 64 + i * DOMAIN_DESC_SIZE;
         desc.write_to(&mut dst[off..off + DOMAIN_DESC_SIZE]);
@@ -442,7 +442,7 @@ pub struct InodeRecordV2 {
 
 impl InodeRecordV2 {
     /// Required indirect `ExtentIndexBlock` depth (`0` = direct only, `1` = 5..=104 extents,
-    /// `2` = 105..=10_004 extents; `QA-031 §5`).
+    /// `2` = `105..=10_004` extents; `QA-031 §5`).
     #[inline]
     pub const fn indirect_depth(&self) -> u8 {
         let ec = self.extent_count as usize;
@@ -460,7 +460,8 @@ impl InodeRecordV2 {
         if self.flags != 0 || self.byte_len > MAX_FILE_BYTES {
             return Err(StorageError::VolumeCorrupt);
         }
-        let expected_extents = self.byte_len.div_ceil(BLK_BLOCK_SIZE as u64) as u32;
+        let expected_extents = u32::try_from(self.byte_len.div_ceil(BLK_BLOCK_SIZE as u64))
+            .map_err(|_| StorageError::VolumeCorrupt)?;
         if self.extent_count != expected_extents || (self.extent_count as usize) > MAX_FILE_EXTENTS
         {
             return Err(StorageError::VolumeCorrupt);
@@ -537,7 +538,8 @@ pub fn encode_inode_leaf_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&INODE_LEAF_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(inodes.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(inodes.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     for (i, rec) in inodes.iter().enumerate() {
         if i > 0 && rec.file_id <= inodes[i - 1].file_id {
             return Err(StorageError::InvalidArgument);
@@ -606,7 +608,8 @@ pub fn encode_inode_internal_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&INODE_INT_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(children.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(children.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     for (i, ch) in children.iter().enumerate() {
         if i > 0 && ch.min_file_id <= children[i - 1].min_file_id {
             return Err(StorageError::InvalidArgument);
@@ -679,7 +682,8 @@ pub fn encode_extent_index_block(
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
     dst[6] = level;
     dst[7] = 0;
-    dst[8..10].copy_from_slice(&(ptrs.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(ptrs.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[8..10].copy_from_slice(&count_u16.to_le_bytes());
     for (i, ptr) in ptrs.iter().enumerate() {
         let off = EXTENT_IDX_HEADER_SIZE + i * EXTENT_PTR_SIZE;
         ptr.write_to(&mut dst[off..off + EXTENT_PTR_SIZE]);
@@ -786,7 +790,8 @@ pub fn encode_snap_table_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&SNAP_TBL_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(snaps.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(snaps.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     for (i, s) in snaps.iter().enumerate() {
         let off = SNAP_TBL_HEADER_SIZE + i * SNAP_RECORD_SIZE;
         s.write_to(&mut dst[off..off + SNAP_RECORD_SIZE]);
@@ -831,7 +836,7 @@ pub fn decode_snap_table_block(
     Ok(count)
 }
 
-/// Compact 4-byte per-block allocation & CoW refcount record (`QA-031 §5`).
+/// Compact 4-byte per-block allocation & `CoW` refcount record (`QA-031 §5`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct AllocEntry {
     /// `0` = free, `1..=28` = `vol_slot + 1`, `0xFF` = global checkpoint metadata.
@@ -878,7 +883,8 @@ pub fn encode_alloc_leaf_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&ALLOC_LEAF_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(entries.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     dst[8..16].copy_from_slice(&base_block.to_le_bytes());
     for (i, e) in entries.iter().enumerate() {
         let off = ALLOC_LEAF_HEADER_SIZE + i * 4;
@@ -946,7 +952,8 @@ pub fn encode_alloc_root_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&ALLOC_ROOT_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(leaf_ptrs.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(leaf_ptrs.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     dst[8..16].copy_from_slice(&total_blocks.to_le_bytes());
     for (i, ptr) in leaf_ptrs.iter().enumerate() {
         let off = ALLOC_ROOT_HEADER_SIZE + i * EXTENT_PTR_SIZE;
@@ -1009,7 +1016,8 @@ pub fn encode_freed_list_block(
     dst.fill(0);
     dst[0..4].copy_from_slice(&FREED_LIST_MAGIC);
     dst[4..6].copy_from_slice(&2u16.to_le_bytes());
-    dst[6..8].copy_from_slice(&(addrs.len() as u16).to_le_bytes());
+    let count_u16 = u16::try_from(addrs.len()).map_err(|_| StorageError::InvalidArgument)?;
+    dst[6..8].copy_from_slice(&count_u16.to_le_bytes());
     dst[8..16].copy_from_slice(&next_freed.block_addr.to_le_bytes());
     dst[64..96].copy_from_slice(&next_freed.blake3);
     for (i, &addr) in addrs.iter().enumerate() {

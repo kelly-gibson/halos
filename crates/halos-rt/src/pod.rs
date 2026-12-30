@@ -109,12 +109,18 @@ pub unsafe trait PodContinuation: Copy + Sized + 'static {
     fn validate_bytes(bytes: &[u8]) -> bool;
 }
 
+const fn usize_to_u32_le(v: usize) -> [u8; 4] {
+    assert!(v <= u32::MAX as usize, "value exceeds u32::MAX");
+    let le = v.to_le_bytes();
+    [le[0], le[1], le[2], le[3]]
+}
+
 const fn prim_schema_hash(name: &str, size: usize, align: usize) -> [u8; 32] {
     let mut h = Hasher::new_derive_key(POD_SCHEMA_HASH_CONTEXT);
     h.update(b"prim:");
     h.update(name.as_bytes());
-    h.update(&(size as u32).to_le_bytes());
-    h.update(&(align as u32).to_le_bytes());
+    h.update(&usize_to_u32_le(size));
+    h.update(&usize_to_u32_le(align));
     h.finalize()
 }
 
@@ -171,8 +177,8 @@ unsafe impl<T: PodContinuation, const N: usize> PodContinuation for [T; N] {
         let mut h = Hasher::new_derive_key(POD_SCHEMA_HASH_CONTEXT);
         h.update(b"array:");
         h.update(&(N as u64).to_le_bytes());
-        h.update(&(size_of::<[T; N]>() as u32).to_le_bytes());
-        h.update(&(align_of::<[T; N]>() as u32).to_le_bytes());
+        h.update(&usize_to_u32_le(size_of::<[T; N]>()));
+        h.update(&usize_to_u32_le(align_of::<[T; N]>()));
         h.update(&T::SCHEMA_HASH);
         h.finalize()
     };
@@ -262,7 +268,7 @@ impl StartContext {
         &self.handles[..n]
     }
 
-    /// Iterate over all initial CSpace slots of a given [`HandleKind`].
+    /// Iterate over all initial `CSpace` slots of a given [`HandleKind`].
     #[inline]
     pub fn handles_of_kind(&self, kind: HandleKind) -> impl Iterator<Item = CapSlot> + '_ {
         self.handles()
@@ -375,11 +381,14 @@ impl EpochRuntime {
         poll_step: PollStepFn<S>,
     ) -> Result<(PollDisposition, u32), PollDispatchError> {
         if self.ctx.get().is_none() {
+            // SAFETY: Caller guarantees `start_record_ptr` is null or points to
+            // a valid `StartRecord` with exclusively mapped heap on first poll.
             let (ctx, arena) = unsafe { parse_start_and_mapped_arena(start_record_ptr) }?;
             let published_arena = self.arena.init(|| arena);
-            let _ = crate::alloc::init_process_arena(published_arena);
+            let _already_init = crate::alloc::init_process_arena(published_arena);
             let _ = self.ctx.init(|| ctx);
         }
+        // SAFETY: `self.ctx` is initialized above and caller upholds `frame_ptr` invariants.
         unsafe { self.dispatch_initialized(frame_ptr, packed_rdx, ready_ep_mask, poll_step) }
     }
 
@@ -409,13 +418,16 @@ impl EpochRuntime {
         poll_step: PollStepFn<S>,
     ) -> Result<(PollDisposition, u32), PollDispatchError> {
         if self.ctx.get().is_none() {
+            // SAFETY: Caller guarantees `start_record_ptr` is null or valid on first poll.
             let validated = unsafe { validate_start_ptr(start_record_ptr) }?;
             let ctx = StartContext::from_validated(&validated);
+            // SAFETY: Caller guarantees `arena_base` owns at least `heap_len` writable bytes.
             let arena = unsafe { validated.init_arena_from_ptr(arena_base) }
                 .map_err(|_| PollDispatchError::InvalidStartRecord)?;
             let _ = self.arena.init(|| arena);
             let _ = self.ctx.init(|| ctx);
         }
+        // SAFETY: `self.ctx` is initialized above and caller upholds `frame_ptr` invariants.
         unsafe { self.dispatch_initialized(frame_ptr, packed_rdx, ready_ep_mask, poll_step) }
     }
 
@@ -433,7 +445,17 @@ impl EpochRuntime {
         let (kind, resume_state) =
             PollKind::unpack_rdx(packed_rdx).ok_or(PollDispatchError::InvalidPollKind)?;
         let first_done = self.first_poll_completed.load(Ordering::Acquire);
-        let input = if !first_done {
+        let input = if first_done {
+            match kind {
+                PollKind::Ready => PollInput::Ready {
+                    resume_state,
+                    ready_ep_mask,
+                },
+                PollKind::Initial | PollKind::Rehydrated => {
+                    return Err(PollDispatchError::InvalidPollKind);
+                }
+            }
+        } else {
             match (ctx.rehydrated_from_epoch(), kind) {
                 (None, PollKind::Initial) => PollInput::Initial,
                 (Some(prior_epoch), PollKind::Rehydrated) => PollInput::Rehydrated {
@@ -445,16 +467,6 @@ impl EpochRuntime {
                     return Err(PollDispatchError::MissingRehydratedEpoch);
                 }
                 _ => return Err(PollDispatchError::InvalidPollKind),
-            }
-        } else {
-            match kind {
-                PollKind::Ready => PollInput::Ready {
-                    resume_state,
-                    ready_ep_mask,
-                },
-                PollKind::Initial | PollKind::Rehydrated => {
-                    return Err(PollDispatchError::InvalidPollKind);
-                }
             }
         };
 
@@ -505,6 +517,7 @@ unsafe fn validate_start_ptr<'a>(
 unsafe fn parse_start_and_mapped_arena(
     ptr: *const StartRecord,
 ) -> Result<(StartContext, ProcessArena), PollDispatchError> {
+    // SAFETY: Caller guarantees `ptr` is null or points to a valid `StartRecord`.
     let validated = unsafe { validate_start_ptr(ptr) }?;
     let ctx = StartContext::from_validated(&validated);
     // SAFETY: Ring-3 constructor mapped `[heap_start, heap_start + heap_len)`

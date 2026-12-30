@@ -184,7 +184,7 @@ impl<'a> WireWriter<'a> {
         if count_usize > max || count_usize > items.len() {
             return Err(WireError::CountExceedsMax {
                 count,
-                max: max as u32,
+                max: u32::try_from(max).unwrap_or(u32::MAX),
             });
         }
         self.write_u32(count)?;
@@ -283,7 +283,7 @@ impl<'a> WireReader<'a> {
         if (count as usize) > max {
             return Err(WireError::CountExceedsMax {
                 count,
-                max: max as u32,
+                max: u32::try_from(max).unwrap_or(u32::MAX),
             });
         }
         Ok(count)
@@ -589,7 +589,7 @@ impl WireCodec for StartRecord {
         if count > MAX_START_HANDLES {
             return Err(WireError::CountExceedsMax {
                 count: u32::from(self.handle_count),
-                max: MAX_START_HANDLES as u32,
+                max: u32::try_from(MAX_START_HANDLES).unwrap_or(u32::MAX),
             });
         }
         w.write_u32(self.magic)?;
@@ -617,7 +617,7 @@ impl WireCodec for StartRecord {
         if (handle_count as usize) > MAX_START_HANDLES {
             return Err(WireError::CountExceedsMax {
                 count: u32::from(handle_count),
-                max: MAX_START_HANDLES as u32,
+                max: u32::try_from(MAX_START_HANDLES).unwrap_or(u32::MAX),
             });
         }
         let heap_start = r.read_u64()?;
@@ -891,7 +891,7 @@ impl WireCodec for DefineRestartScopeBuf {
         if count > MAX_SCOPE_MEMBERS {
             return Err(WireError::CountExceedsMax {
                 count: self.count,
-                max: MAX_SCOPE_MEMBERS as u32,
+                max: u32::try_from(MAX_SCOPE_MEMBERS).unwrap_or(u32::MAX),
             });
         }
         w.write_u32(self.count)?;
@@ -951,7 +951,12 @@ impl WireCodec for TopologyRequest {
 
 #[cfg(feature = "manifest")]
 mod manifest_codecs {
-    use super::*;
+    use super::{
+        BerthCommand, BerthEvent, BerthParseReq, CapSlot, Epoch, ImageParsed, MAX_CSPACE_SLOTS,
+        MAX_RELOCATIONS, MAX_SEGMENTS, ManifestBuf, ParseError, ParseFailed, ParseImage, ProcessId,
+        ProgramAbi, Relocation, RelocationKind, Segment, SegmentPerms, StackRequest, TlsTemplate,
+        WireCodec, WireError, WireReader, WireWriter,
+    };
 
     impl_u32_enum_codec!(SegmentPerms, RelocationKind, ParseError);
 
@@ -1167,7 +1172,12 @@ mod manifest_codecs {
 
 #[cfg(feature = "kernel-cmd")]
 mod kernel_cmd_codecs {
-    use super::*;
+    use super::{
+        ActivateProcess, CapSlot, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess,
+        DomainId, DomainPolicy, Epoch, KernelCommand, MAX_SLOT_MUTATIONS, ManageDomainCmd,
+        ManageDomainOp, ManifestBuf, ProcessId, RebindCapabilitiesCmd, RehydrationSliceRef,
+        ResourceBudget, SlotMutation, SuspendProcess, WireCodec, WireError, WireReader, WireWriter,
+    };
 
     impl WireCodec for RehydrationSliceRef {
         fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {

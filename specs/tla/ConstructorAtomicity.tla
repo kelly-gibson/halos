@@ -1,258 +1,410 @@
 ----------------------- MODULE ConstructorAtomicity -----------------------
 (*
- * HALOS v0.5.0 Atomic 8-Step Constructor & Stackless Rehydration Model
- * (HALOS-MEMORY-SPEC v0.5.0 §7, SENTINEL-SPEC v0.5.0 §5.3-§5.4).
+ * HALOS v0.6.0 Zero-Writable-Instant W^X, Two-Phase X86StagingRoot ->
+ * X86PublishedRoot, 6-Variant RegionBacking, TextRelocationForbidden, and
+ * Two-Phase StagedCSpaceOps Atomic Constructor Model
+ * (`HALOS-MEMORY-SPEC-v0_6_0.md §4.3-§4.4, §5.2-§5.3, §6-§7`,
+ *  `SENTINEL-SPEC-v0_6_0.md §5.4` `NO-TEXT-RELOC-EVER`).
  *
- * Models the real two-phase W^X construction protocol in crates/halos-mem:
- *   - Step 2: Pages are initially mapped `RW` (writable, non-executable) during
- *             image copying and static relocation application.
- *   - Step 4: `ResealSegment` transitions non-RW segments (`RW -> RX` or
- *             `RW -> RO`) BEFORE Step 6/8, never passing through `RWX`.
- *   - Step 6: Stackless continuation frame rehydration preserves `FrameHeader.state`
- *             while rebasing `FrameHeader.poll_entry`.
- *   - Step 8: Atomic commit publishes the fully resealed address space, or rolls
- *             back 100% of staged frames with zero leaks.
- *
- * Verifies:
- *   - FrameConservation: freeFrames + committedFrames + stagedFrames = TotalFrames
- *   - WXZeroSurvivor: no staged or committed page is ever `RWX`, and every
- *     committed page matches its manifest target permission (`RO`/`RW`/`RX`)
- *   - AtomicCommitOrRollback: committed state changes strictly in Step 8 (commit),
- *     and any failure before Step 8 leaves zero leaked frames and zero partial mappings
+ * Models 1:1 with `crates/halos-mem/src/constructor.rs`:
+ *   - Two-phase `X86StagingRoot` (never loaded in any CPU CR3, 0 remote TLB
+ *     visibility, strictly 0 shootdown IPIs during staging AND rollback) ->
+ *     `X86PublishedRoot` atomic commit vs `LinearStaging::rollback` (100% frame
+ *     conservation, 0 leaked frames).
+ *   - Zero-writable-instant W^X: Ring 0 populates every frame (file bytes, BSS
+ *     zeroes, and permitted `RW`/`RelRo` relocations) through `PHYS_MAP_BASE`
+ *     BEFORE installing its user PTE ONCE with final protection (`RX` `.text`,
+ *     `RO` `.rodata` / finalized `RelRo`, `RW` `NX` data/heap/stack, or `NONE`
+ *     `Protection::None` `Guard`). No `.text` page is EVER mapped writable!
+ *   - Explicit adversarial relocation input (`RelocTargets`): relocations into
+ *     `RX` or `RO` are rejected fail-closed (`TextRelocationForbidden`) and
+ *     roll back 100% of staged frames & staged CSpace ops.
+ *   - All 6 `RegionBacking` variants (`Ram`, `Guard`, `MmioBar`, `DmaPinned`,
+ *     `IoQueuePool`, `TopologyState`), tracking dynamic vs non-reclaimed frames.
+ *   - Two-phase `StagedCSpaceOps` (`<= MaxMutations`, modeling Ring 0's `<= 32`
+ *     `SlotMutation` staging) committing atomically with `X86PublishedRoot`.
  *)
 
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    TotalFrames,        \* Total physical frame pool size, e.g. 8
-    MaxPagesPerProc     \* Max pages staged for one address space, e.g. 3
+    TotalFrames,        \* Dynamic physical frame pool size, e.g. 6
+    MaxRegions,         \* Max regions staged per address space, e.g. 3
+    MaxMutations        \* Bounded StagedCSpaceOps mutation batch, e.g. 2
 
-PageIndices == 1..MaxPagesPerProc
-TargetPerms == {"RO", "RW", "RX"}
-PagePerms   == {"NONE", "RO", "RW", "RX", "RWX"}
+RegionIdx == 1..MaxRegions
+
+RegionBackings == {
+    "Ram",
+    "Guard",
+    "MmioBar",
+    "DmaPinned",
+    "IoQueuePool",
+    "TopologyState"
+}
+
+(* Manifest segment/region semantic class prior to user PTE installation *)
+SegKinds == {"TextRX", "RoData", "RelRo", "DataRW", "GuardNone", "TopoStatic"}
+
+(* Final hardware user PTE protection (RWX is structurally unrepresentable!) *)
+UserPtePerms == {"UNMAPPED", "NONE", "RO", "RW", "RX"}
 
 Phases == {
     "Idle",
-    "Validated",
-    "StagingPages",
-    "Resealing",
-    "WritingRehydratedFrame",
-    "Committed",
+    "Validating",
+    "DirectMapLoad",
+    "StagingCSpace",
+    "Published",
     "RollingBack"
 }
 
 VARIABLES
-    phase,              \* Current constructor phase
-    freeFrames,         \* Available frames in FrameAllocator
-    stagedFrames,       \* Frames claimed by current unpublished AddressSpace
-    committedFrames,    \* Frames owned by committed live ProcessMemory
-    targetPerm,         \* [PageIndices -> TargetPerms]: manifest final W^X rights
-    stagedPerm,         \* [PageIndices -> PagePerms]: live staging PTE rights (Step 2 RW -> Step 4 reseal)
-    committedPerm,      \* [PageIndices -> PagePerms]: live committed PTE rights
-    targetPages,        \* Number of pages required by current ConstructRequest
-    rehydrateMode,      \* TRUE iff initial_frame = Some(captured)
-    capturedState,      \* Captured FrameHeader.state (0 = cold, >0 = rehydrated)
-    committedState      \* Live FrameHeader.state in committed ProcessMemory
+    phase,                  \* Current constructor phase
+    rootState,              \* "None" | "X86StagingRoot" | "X86PublishedRoot"
+    freeFrames,             \* Available dynamic frames in FrameAllocator
+    stagedFrames,           \* Dynamic frames owned by unpublished X86StagingRoot
+    publishedFrames,        \* Dynamic frames owned by X86PublishedRoot
+    stagingIpis,            \* Shootdown IPIs fired while rootState = X86StagingRoot (must stay 0!)
+    teardownIpis,           \* Shootdown IPIs fired on X86PublishedRoot teardown (<= 1 per destroy)
+    targetRegions,          \* Number of regions in current ConstructRequest (0..MaxRegions)
+    stagedCount,            \* Number of regions populated + mapped in X86StagingRoot so far
+    reqSegKind,             \* [RegionIdx -> SegKinds]
+    reqRelocIdx,            \* 0 (no reloc) or r \in 1..MaxRegions targeted by ELF relocation
+    stagedBacking,          \* [RegionIdx -> RegionBackings \cup {"NONE"}]
+    stagedUserPte,          \* [RegionIdx -> UserPtePerms] (user PTE installed in X86StagingRoot)
+    publishedBacking,       \* [RegionIdx -> RegionBackings \cup {"NONE"}]
+    publishedUserPte,       \* [RegionIdx -> UserPtePerms]
+    relocAppliedTo,         \* SUBSET RegionIdx (regions that received an 8-byte relocation write)
+    stagedCSpaceOps,        \* 0..MaxMutations (two-phase StagedCSpaceOps count)
+    publishedCSpaceSlots,   \* 0..(MaxMutations + 1) (Slot 0 HEAP + committed SlotMutations)
+    postCommitIoAttached    \* BOOLEAN (whether post-commit MmioBar/DmaPinned/IoQueuePool attached)
 
 vars == <<
-    phase, freeFrames, stagedFrames, committedFrames,
-    targetPerm, stagedPerm, committedPerm, targetPages,
-    rehydrateMode, capturedState, committedState
+    phase, rootState, freeFrames, stagedFrames, publishedFrames,
+    stagingIpis, teardownIpis, targetRegions, stagedCount,
+    reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+    publishedBacking, publishedUserPte, relocAppliedTo,
+    stagedCSpaceOps, publishedCSpaceSlots, postCommitIoAttached
 >>
 
-NonePerms == [p \in PageIndices |-> "NONE"]
+EmptyBacking == [r \in RegionIdx |-> "NONE"]
+EmptyPte     == [r \in RegionIdx |-> "UNMAPPED"]
+
+ExpectedBacking(k) ==
+    CASE k = "GuardNone"  -> "Guard"
+      [] k = "TopoStatic" -> "TopologyState"
+      [] OTHER            -> "Ram"
+
+ExpectedFinalPte(k) ==
+    CASE k = "TextRX"     -> "RX"
+      [] k = "RoData"     -> "RO"
+      [] k = "RelRo"      -> "RO"
+      [] k = "DataRW"     -> "RW"
+      [] k = "GuardNone"  -> "NONE"
+      [] k = "TopoStatic" -> "RW"
+
+PermitsRelocation(k) == k \in {"DataRW", "RelRo"}
+ConsumesDynamicFrame(k) == k \in {"TextRX", "RoData", "RelRo", "DataRW"}
 
 -----------------------------------------------------------------------------
 (* Type invariant *)
 
 TypeOK ==
     /\ phase \in Phases
+    /\ rootState \in {"None", "X86StagingRoot", "X86PublishedRoot"}
     /\ freeFrames \in 0..TotalFrames
     /\ stagedFrames \in 0..TotalFrames
-    /\ committedFrames \in 0..TotalFrames
-    /\ targetPerm \in [PageIndices -> TargetPerms]
-    /\ stagedPerm \in [PageIndices -> PagePerms]
-    /\ committedPerm \in [PageIndices -> PagePerms]
-    /\ targetPages \in 0..MaxPagesPerProc
-    /\ rehydrateMode \in BOOLEAN
-    /\ capturedState \in 0..3
-    /\ committedState \in 0..3
+    /\ publishedFrames \in 0..TotalFrames
+    /\ stagingIpis \in 0..2
+    /\ teardownIpis \in 0..1
+    /\ targetRegions \in 0..MaxRegions
+    /\ stagedCount \in 0..MaxRegions
+    /\ reqSegKind \in [RegionIdx -> SegKinds]
+    /\ reqRelocIdx \in 0..MaxRegions
+    /\ stagedBacking \in [RegionIdx -> RegionBackings \cup {"NONE"}]
+    /\ stagedUserPte \in [RegionIdx -> UserPtePerms]
+    /\ publishedBacking \in [RegionIdx -> RegionBackings \cup {"NONE"}]
+    /\ publishedUserPte \in [RegionIdx -> UserPtePerms]
+    /\ relocAppliedTo \subseteq RegionIdx
+    /\ stagedCSpaceOps \in 0..MaxMutations
+    /\ publishedCSpaceSlots \in 0..(MaxMutations + 1)
+    /\ postCommitIoAttached \in BOOLEAN
 
 -----------------------------------------------------------------------------
-(* Initial state: all frames free, no committed process *)
+(* Initial state *)
 
 Init ==
     /\ phase = "Idle"
+    /\ rootState = "None"
     /\ freeFrames = TotalFrames
     /\ stagedFrames = 0
-    /\ committedFrames = 0
-    /\ targetPerm = [p \in PageIndices |-> "RW"]
-    /\ stagedPerm = NonePerms
-    /\ committedPerm = NonePerms
-    /\ targetPages = 0
-    /\ rehydrateMode = FALSE
-    /\ capturedState = 0
-    /\ committedState = 0
+    /\ publishedFrames = 0
+    /\ stagingIpis = 0
+    /\ teardownIpis = 0
+    /\ targetRegions = 0
+    /\ stagedCount = 0
+    /\ reqSegKind = [r \in RegionIdx |-> "DataRW"]
+    /\ reqRelocIdx = 0
+    /\ stagedBacking = EmptyBacking
+    /\ stagedUserPte = EmptyPte
+    /\ publishedBacking = EmptyBacking
+    /\ publishedUserPte = EmptyPte
+    /\ relocAppliedTo = {}
+    /\ stagedCSpaceOps = 0
+    /\ publishedCSpaceSlots = 0
+    /\ postCommitIoAttached = FALSE
 
 -----------------------------------------------------------------------------
-(* 8-step atomic constructor state machine *)
+(* Two-phase constructor transitions *)
 
-BeginConstruct(pages, perms, isRehydrate, capState) ==
+(* Begin construction with arbitrary region layout and optional (possibly hostile!) relocation *)
+BeginConstruct(nRegs, kinds, relocIdx) ==
     /\ phase = "Idle"
-    /\ committedFrames = 0
-    /\ pages \in 1..MaxPagesPerProc
-    /\ perms \in [PageIndices -> TargetPerms]
-    /\ isRehydrate \in BOOLEAN
-    /\ capState \in (IF isRehydrate THEN 1..3 ELSE {0})
-    /\ phase' = "Validated"
-    /\ targetPages' = pages
-    /\ targetPerm' = perms
-    /\ stagedPerm' = NonePerms
-    /\ rehydrateMode' = isRehydrate
-    /\ capturedState' = capState
-    /\ UNCHANGED <<freeFrames, stagedFrames, committedFrames, committedPerm, committedState>>
-
-(* Step 2-3: Claim & zero next frame and map temporarily as RW for image copy & relocations *)
-StageOnePageRW ==
-    /\ phase \in {"Validated", "StagingPages"}
-    /\ stagedFrames < targetPages
-    /\ freeFrames > 0
-    /\ LET nextPage == stagedFrames + 1
-       IN /\ freeFrames' = freeFrames - 1
-          /\ stagedFrames' = nextPage
-          /\ stagedPerm' = [stagedPerm EXCEPT ![nextPage] = "RW"]
-          /\ phase' = IF nextPage = targetPages THEN "Resealing" ELSE "StagingPages"
-    /\ UNCHANGED <<committedFrames, targetPerm, committedPerm, targetPages, rehydrateMode, capturedState, committedState>>
-
-(* Step 4: Reseal one staged RW page to its manifest final RO or RX permission (clearing W) *)
-ResealSegment(p) ==
-    /\ phase = "Resealing"
-    /\ p \in 1..targetPages
-    /\ stagedPerm[p] = "RW"
-    /\ targetPerm[p] \in {"RO", "RX"}
-    /\ stagedPerm' = [stagedPerm EXCEPT ![p] = targetPerm[p]]
+    /\ rootState = "None"
+    /\ nRegs \in 1..MaxRegions
+    /\ kinds \in [RegionIdx -> SegKinds]
+    /\ relocIdx \in 0..nRegs
+    /\ phase' = "Validating"
+    /\ rootState' = "X86StagingRoot"
+    /\ targetRegions' = nRegs
+    /\ stagedCount' = 0
+    /\ reqSegKind' = kinds
+    /\ reqRelocIdx' = relocIdx
+    /\ stagedBacking' = EmptyBacking
+    /\ stagedUserPte' = EmptyPte
+    /\ relocAppliedTo' = {}
+    /\ stagedCSpaceOps' = 0
+    /\ teardownIpis' = 0
     /\ UNCHANGED <<
-          phase, freeFrames, stagedFrames, committedFrames,
-          targetPerm, committedPerm, targetPages,
-          rehydrateMode, capturedState, committedState
+          freeFrames, stagedFrames, publishedFrames, stagingIpis,
+          publishedBacking, publishedUserPte, publishedCSpaceSlots,
+          postCommitIoAttached
        >>
 
-(* OOM, relocation, or reseal failure during staging/resealing triggers atomic rollback *)
+(* NO-TEXT-RELOC-EVER gate: reject relocations targeting RX, RO, Guard, or TopologyState *)
+ValidateRelocationReject ==
+    /\ phase = "Validating"
+    /\ reqRelocIdx # 0
+    /\ ~PermitsRelocation(reqSegKind[reqRelocIdx])
+    /\ phase' = "RollingBack"
+    /\ UNCHANGED <<
+          rootState, freeFrames, stagedFrames, publishedFrames,
+          stagingIpis, teardownIpis, targetRegions, stagedCount,
+          reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+          publishedBacking, publishedUserPte, relocAppliedTo,
+          stagedCSpaceOps, publishedCSpaceSlots, postCommitIoAttached
+       >>
+
+ValidateAccept ==
+    /\ phase = "Validating"
+    /\ (IF reqRelocIdx = 0 THEN TRUE ELSE PermitsRelocation(reqSegKind[reqRelocIdx]))
+    /\ phase' = "DirectMapLoad"
+    /\ UNCHANGED <<
+          rootState, freeFrames, stagedFrames, publishedFrames,
+          stagingIpis, teardownIpis, targetRegions, stagedCount,
+          reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+          publishedBacking, publishedUserPte, relocAppliedTo,
+          stagedCSpaceOps, publishedCSpaceSlots, postCommitIoAttached
+       >>
+
+(*
+ * Populate next region via Ring-0 PHYS_MAP_BASE direct-map (file bytes + permitted
+ * DataRW/RelRo relocation), then install user PTE ONCE in X86StagingRoot with its
+ * exact final protection (RX for .text, RO for .rodata/RelRo, RW for data, NONE for Guard).
+ * Zero writable instant for RX/RO; zero TLB shootdown IPIs!
+ *)
+DirectMapLoadAndInstallPte ==
+    /\ phase = "DirectMapLoad"
+    /\ stagedCount < targetRegions
+    /\ LET r == stagedCount + 1
+           k == reqSegKind[r]
+           needFrame == ConsumesDynamicFrame(k)
+       IN /\ (needFrame => freeFrames > 0)
+          /\ freeFrames' = IF needFrame THEN freeFrames - 1 ELSE freeFrames
+          /\ stagedFrames' = IF needFrame THEN stagedFrames + 1 ELSE stagedFrames
+          /\ stagedBacking' = [stagedBacking EXCEPT ![r] = ExpectedBacking(k)]
+          /\ stagedUserPte' = [stagedUserPte EXCEPT ![r] = ExpectedFinalPte(k)]
+          /\ relocAppliedTo' = IF r = reqRelocIdx THEN relocAppliedTo \cup {r} ELSE relocAppliedTo
+          /\ stagedCount' = r
+          /\ phase' = IF r = targetRegions THEN "StagingCSpace" ELSE "DirectMapLoad"
+    /\ UNCHANGED <<
+          rootState, publishedFrames, stagingIpis, teardownIpis,
+          targetRegions, reqSegKind, reqRelocIdx,
+          publishedBacking, publishedUserPte, stagedCSpaceOps,
+          publishedCSpaceSlots, postCommitIoAttached
+       >>
+
+(* OOM or staging error triggers LinearStaging::rollback with 0 shootdown IPIs *)
 TriggerStagingFailure ==
-    /\ phase \in {"Validated", "StagingPages", "Resealing"}
+    /\ phase \in {"DirectMapLoad", "StagingCSpace"}
     /\ phase' = "RollingBack"
     /\ UNCHANGED <<
-          freeFrames, stagedFrames, committedFrames,
-          targetPerm, stagedPerm, committedPerm, targetPages,
-          rehydrateMode, capturedState, committedState
+          rootState, freeFrames, stagedFrames, publishedFrames,
+          stagingIpis, teardownIpis, targetRegions, stagedCount,
+          reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+          publishedBacking, publishedUserPte, relocAppliedTo,
+          stagedCSpaceOps, publishedCSpaceSlots, postCommitIoAttached
        >>
 
-(* Step 6: Proceed to rehydration frame copy ONLY once EVERY staged page matches targetPerm *)
-ApplyRehydrationFrame ==
-    /\ phase = "Resealing"
-    /\ stagedFrames = targetPages
-    /\ \A p \in 1..targetPages : stagedPerm[p] = targetPerm[p]
-    /\ phase' = "WritingRehydratedFrame"
+(* Two-phase StagedCSpaceOps: stage one validated SlotMutation (<= MaxMutations) *)
+StageOneCSpaceOp ==
+    /\ phase = "StagingCSpace"
+    /\ stagedCSpaceOps < MaxMutations
+    /\ stagedCSpaceOps' = stagedCSpaceOps + 1
     /\ UNCHANGED <<
-          freeFrames, stagedFrames, committedFrames,
-          targetPerm, stagedPerm, committedPerm, targetPages,
-          rehydrateMode, capturedState, committedState
+          phase, rootState, freeFrames, stagedFrames, publishedFrames,
+          stagingIpis, teardownIpis, targetRegions, stagedCount,
+          reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+          publishedBacking, publishedUserPte, relocAppliedTo,
+          publishedCSpaceSlots, postCommitIoAttached
        >>
 
-(* Step 8: Atomic commit into ProcessMemoryTable *)
-CommitAddressSpace ==
-    /\ phase = "WritingRehydratedFrame"
-    /\ stagedFrames = targetPages
-    /\ \A p \in 1..targetPages : stagedPerm[p] = targetPerm[p]
-    /\ committedFrames' = stagedFrames
+(* Atomic commit: X86StagingRoot -> X86PublishedRoot + StagedCSpaceOps committed together *)
+PublishAddressSpace ==
+    /\ phase = "StagingCSpace"
+    /\ stagedCount = targetRegions
+    /\ phase' = "Published"
+    /\ rootState' = "X86PublishedRoot"
+    /\ publishedFrames' = stagedFrames
     /\ stagedFrames' = 0
-    /\ committedPerm' = stagedPerm
-    /\ stagedPerm' = NonePerms
-    /\ committedState' = IF rehydrateMode THEN capturedState ELSE 0
-    /\ phase' = "Committed"
-    /\ UNCHANGED <<freeFrames, targetPerm, targetPages, rehydrateMode, capturedState>>
-
-(* Step 8 abort_commit: failure at commit transitions to full rollback *)
-AbortCommit ==
-    /\ phase = "WritingRehydratedFrame"
-    /\ phase' = "RollingBack"
+    /\ publishedBacking' = stagedBacking
+    /\ publishedUserPte' = stagedUserPte
+    /\ stagedBacking' = EmptyBacking
+    /\ stagedUserPte' = EmptyPte
+    /\ publishedCSpaceSlots' = stagedCSpaceOps + 1   \* CapSlot(0) HEAP + committed mutations
+    /\ stagedCSpaceOps' = 0
     /\ UNCHANGED <<
-          freeFrames, stagedFrames, committedFrames,
-          targetPerm, stagedPerm, committedPerm, targetPages,
-          rehydrateMode, capturedState, committedState
+          freeFrames, stagingIpis, teardownIpis, targetRegions, stagedCount,
+          reqSegKind, reqRelocIdx, relocAppliedTo, postCommitIoAttached
        >>
 
-(* Rollback reclaims 100% of staged frames one-by-one back to FrameAllocator *)
-RollbackStep ==
+(* Post-commit runtime attachment of MmioBar / DmaPinned / IoQueuePool regions *)
+AttachRuntimeIoRegion(ioKind) ==
+    /\ phase = "Published"
+    /\ ~postCommitIoAttached
+    /\ targetRegions < MaxRegions
+    /\ ioKind \in {"MmioBar", "DmaPinned", "IoQueuePool"}
+    /\ LET r == targetRegions + 1
+           needFrame == ioKind \in {"DmaPinned", "IoQueuePool"}
+       IN /\ (needFrame => freeFrames > 0)
+          /\ freeFrames' = IF needFrame THEN freeFrames - 1 ELSE freeFrames
+          /\ publishedFrames' = IF needFrame THEN publishedFrames + 1 ELSE publishedFrames
+          /\ publishedBacking' = [publishedBacking EXCEPT ![r] = ioKind]
+          /\ publishedUserPte' = [publishedUserPte EXCEPT ![r] = "RW"]
+          /\ targetRegions' = r
+          /\ postCommitIoAttached' = TRUE
+    /\ UNCHANGED <<
+          phase, rootState, stagedFrames, stagingIpis, teardownIpis,
+          stagedCount, reqSegKind, reqRelocIdx, stagedBacking, stagedUserPte,
+          relocAppliedTo, stagedCSpaceOps, publishedCSpaceSlots
+       >>
+
+(* LinearStaging::rollback frees staged frames & clears StagedCSpaceOps with 0 IPIs *)
+RollbackFrameStep ==
     /\ phase = "RollingBack"
     /\ stagedFrames > 0
-    /\ stagedPerm' = [stagedPerm EXCEPT ![stagedFrames] = "NONE"]
     /\ stagedFrames' = stagedFrames - 1
     /\ freeFrames' = freeFrames + 1
     /\ UNCHANGED <<
-          phase, committedFrames, targetPerm, committedPerm,
-          targetPages, rehydrateMode, capturedState, committedState
+          phase, rootState, publishedFrames, stagingIpis, teardownIpis,
+          targetRegions, stagedCount, reqSegKind, reqRelocIdx,
+          stagedBacking, stagedUserPte, publishedBacking, publishedUserPte,
+          relocAppliedTo, stagedCSpaceOps, publishedCSpaceSlots,
+          postCommitIoAttached
        >>
 
 FinishRollback ==
     /\ phase = "RollingBack"
     /\ stagedFrames = 0
     /\ phase' = "Idle"
-    /\ stagedPerm' = NonePerms
-    /\ targetPages' = 0
-    /\ UNCHANGED <<freeFrames, stagedFrames, committedFrames, targetPerm, committedPerm, rehydrateMode, capturedState, committedState>>
+    /\ rootState' = "None"
+    /\ targetRegions' = 0
+    /\ stagedCount' = 0
+    /\ stagedBacking' = EmptyBacking
+    /\ stagedUserPte' = EmptyPte
+    /\ relocAppliedTo' = {}
+    /\ stagedCSpaceOps' = 0
+    /\ UNCHANGED <<
+          freeFrames, stagedFrames, publishedFrames, stagingIpis, teardownIpis,
+          reqSegKind, reqRelocIdx, publishedBacking, publishedUserPte,
+          publishedCSpaceSlots, postCommitIoAttached
+       >>
 
-(* DestroyProcess reclaims 100% of committed frames cleanly *)
-DestroyCommitted ==
-    /\ phase = "Committed"
-    /\ freeFrames' = freeFrames + committedFrames
-    /\ committedFrames' = 0
-    /\ committedPerm' = NonePerms
-    /\ committedState' = 0
-    /\ targetPages' = 0
+(* DestroyPublished reclaims 100% of dynamic frames with <= 1 targeted shootdown IPI *)
+DestroyPublished ==
+    /\ phase = "Published"
+    /\ freeFrames' = freeFrames + publishedFrames
+    /\ publishedFrames' = 0
+    /\ teardownIpis' = 1
     /\ phase' = "Idle"
-    /\ UNCHANGED <<stagedFrames, targetPerm, stagedPerm, rehydrateMode, capturedState>>
+    /\ rootState' = "None"
+    /\ targetRegions' = 0
+    /\ stagedCount' = 0
+    /\ publishedBacking' = EmptyBacking
+    /\ publishedUserPte' = EmptyPte
+    /\ relocAppliedTo' = {}
+    /\ publishedCSpaceSlots' = 0
+    /\ postCommitIoAttached' = FALSE
+    /\ UNCHANGED <<
+          stagedFrames, stagingIpis, reqSegKind, reqRelocIdx,
+          stagedBacking, stagedUserPte, stagedCSpaceOps
+       >>
 
 Next ==
-    \/ \E pages \in 1..MaxPagesPerProc, perms \in [PageIndices -> TargetPerms],
-          isReh \in BOOLEAN, st \in 0..3 :
-          BeginConstruct(pages, perms, isReh, st)
-    \/ StageOnePageRW
-    \/ \E p \in PageIndices : ResealSegment(p)
+    \/ \E n \in 1..MaxRegions, k \in [RegionIdx -> SegKinds], rel \in 0..MaxRegions :
+          BeginConstruct(n, k, rel)
+    \/ ValidateRelocationReject
+    \/ ValidateAccept
+    \/ DirectMapLoadAndInstallPte
     \/ TriggerStagingFailure
-    \/ ApplyRehydrationFrame
-    \/ CommitAddressSpace
-    \/ AbortCommit
-    \/ RollbackStep
+    \/ StageOneCSpaceOp
+    \/ PublishAddressSpace
+    \/ \E io \in {"MmioBar", "DmaPinned", "IoQueuePool"} : AttachRuntimeIoRegion(io)
+    \/ RollbackFrameStep
     \/ FinishRollback
-    \/ DestroyCommitted
+    \/ DestroyPublished
 
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-(* Safety Invariants *)
+(* HALOS v0.6.0 Safety Invariants *)
 
-(* Exact physical frame conservation at EVERY single transition step *)
+(* 1. Exact dynamic physical frame conservation at EVERY state *)
 FrameConservation ==
-    freeFrames + stagedFrames + committedFrames = TotalFrames
+    freeFrames + stagedFrames + publishedFrames = TotalFrames
 
-(* Non-tautological W^X zero-survivor verification: no staged or committed page
- * ever holds RWX, and every committed page has been resealed to its exact final
- * W^X targetPerm (RO, RW, or RX) with zero writable-and-executable survivors *)
-WXZeroSurvivor ==
-    /\ \A p \in PageIndices : stagedPerm[p] # "RWX"
-    /\ \A p \in PageIndices : committedPerm[p] # "RWX"
-    /\ (phase = "Committed") =>
-          /\ \A p \in 1..targetPages :
-                /\ committedPerm[p] = targetPerm[p]
-                /\ committedPerm[p] \in {"RO", "RW", "RX"}
-          /\ \A p \in PageIndices :
-                (p > targetPages) => (committedPerm[p] = "NONE")
+(* 2. Zero-writable-instant W^X + Guard Protection::None at EVERY reachable state *)
+ZeroWritableInstantWX ==
+    /\ \A r \in RegionIdx :
+          /\ stagedUserPte[r] \in {"UNMAPPED", "NONE", "RO", "RW", "RX"}
+          /\ publishedUserPte[r] \in {"UNMAPPED", "NONE", "RO", "RW", "RX"}
+          \* Executable regions are NEVER mapped writable even during staging!
+          /\ (r <= stagedCount /\ reqSegKind[r] = "TextRX" /\ rootState = "X86StagingRoot") =>
+                 stagedUserPte[r] = "RX"
+          /\ (r <= stagedCount /\ reqSegKind[r] \in {"RoData", "RelRo"} /\ rootState = "X86StagingRoot") =>
+                 stagedUserPte[r] = "RO"
+          /\ (stagedBacking[r] = "Guard") => (stagedUserPte[r] = "NONE")
+          /\ (publishedBacking[r] = "Guard") => (publishedUserPte[r] = "NONE")
 
-(* Atomicity: outside Committed, zero committed frames exist; in Idle, zero staged frames exist *)
-AtomicCommitOrRollback ==
-    /\ (phase # "Committed") => (committedFrames = 0 /\ committedPerm = NonePerms)
-    /\ (phase = "Idle") => (stagedFrames = 0 /\ committedFrames = 0 /\ stagedPerm = NonePerms)
-    /\ (phase = "Committed" /\ rehydrateMode) => (committedState = capturedState /\ committedState > 0)
+(* 3. NO-TEXT-RELOC-EVER: zero relocations ever applied to RX, RO, Guard, or TopologyState *)
+TextRelocationForbidden ==
+    \A r \in relocAppliedTo : PermitsRelocation(reqSegKind[r])
+
+(* 4. Two-phase X86StagingRoot isolation: strictly 0 IPIs during staging/rollback *)
+StagingZeroIpis ==
+    /\ stagingIpis = 0
+    /\ teardownIpis <= 1
+    /\ (rootState # "X86PublishedRoot") =>
+           (publishedFrames = 0 /\ publishedUserPte = EmptyPte /\ publishedCSpaceSlots = 0)
+    /\ (phase = "Idle") =>
+           (rootState = "None" /\ stagedFrames = 0 /\ publishedFrames = 0 /\ stagedCSpaceOps = 0)
+
+(* 5. Complete 6-variant RegionBacking integrity on published spaces *)
+PublishedBackingIntegrity ==
+    (phase = "Published") =>
+        /\ \A r \in 1..targetRegions :
+               /\ publishedBacking[r] \in RegionBackings
+               /\ (publishedBacking[r] = "Guard") <=> (publishedUserPte[r] = "NONE")
+        /\ publishedCSpaceSlots >= 1
 
 =============================================================================

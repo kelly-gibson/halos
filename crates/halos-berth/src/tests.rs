@@ -38,29 +38,29 @@ const TEST_SCHEMA_HASH: [u8; 32] = [0xA5; 32];
 /// Raw ELF64 program header descriptor for synthetic test images.
 #[derive(Clone, Debug)]
 struct PhdrSpec {
-    p_type: u32,
-    p_flags: u32,
-    p_offset: u64,
-    p_vaddr: u64,
-    p_paddr: u64,
-    p_filesz: u64,
-    p_memsz: u64,
-    p_align: u64,
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    vaddr: u64,
+    paddr: u64,
+    filesz: u64,
+    memsz: u64,
+    align: u64,
 }
 
 /// Raw ELF64 section header descriptor for synthetic test images.
 #[derive(Clone, Debug)]
 struct ShdrSpec {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
-    sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
+    name: u32,
+    kind: u32,
+    flags: u64,
+    addr: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    addralign: u64,
+    entsize: u64,
 }
 
 /// Synthetic ELF64 image builder for deterministic happy-path and adversarial tests.
@@ -140,26 +140,30 @@ impl Elf64Builder {
         };
 
         for sh in &self.shdrs {
-            out.extend_from_slice(&sh.sh_name.to_le_bytes());
-            out.extend_from_slice(&sh.sh_type.to_le_bytes());
-            out.extend_from_slice(&sh.sh_flags.to_le_bytes());
-            out.extend_from_slice(&sh.sh_addr.to_le_bytes());
-            out.extend_from_slice(&sh.sh_offset.to_le_bytes());
-            out.extend_from_slice(&sh.sh_size.to_le_bytes());
-            out.extend_from_slice(&sh.sh_link.to_le_bytes());
-            out.extend_from_slice(&sh.sh_info.to_le_bytes());
-            out.extend_from_slice(&sh.sh_addralign.to_le_bytes());
-            out.extend_from_slice(&sh.sh_entsize.to_le_bytes());
+            out.extend_from_slice(&sh.name.to_le_bytes());
+            out.extend_from_slice(&sh.kind.to_le_bytes());
+            out.extend_from_slice(&sh.flags.to_le_bytes());
+            out.extend_from_slice(&sh.addr.to_le_bytes());
+            out.extend_from_slice(&sh.offset.to_le_bytes());
+            out.extend_from_slice(&sh.size.to_le_bytes());
+            out.extend_from_slice(&sh.link.to_le_bytes());
+            out.extend_from_slice(&sh.info.to_le_bytes());
+            out.extend_from_slice(&sh.addralign.to_le_bytes());
+            out.extend_from_slice(&sh.entsize.to_le_bytes());
         }
 
-        let final_phoff = self.e_phoff_override.unwrap_or(if self.phdrs.is_empty() {
+        let phdr_off = self.e_phoff_override.unwrap_or(if self.phdrs.is_empty() {
             0
         } else {
             phoff
         });
-        let final_shoff = self.e_shoff_override.unwrap_or(shoff);
-        let final_phnum = self.e_phnum_override.unwrap_or(self.phdrs.len() as u16);
-        let final_shnum = self.e_shnum_override.unwrap_or(self.shdrs.len() as u16);
+        let sect_off = self.e_shoff_override.unwrap_or(shoff);
+        let phdr_count = self
+            .e_phnum_override
+            .unwrap_or_else(|| u16::try_from(self.phdrs.len()).expect("phdr count"));
+        let sect_count = self
+            .e_shnum_override
+            .unwrap_or_else(|| u16::try_from(self.shdrs.len()).expect("shdr count"));
 
         out[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
         out[4] = self.class;
@@ -170,31 +174,31 @@ impl Elf64Builder {
         out[18..20].copy_from_slice(&self.e_machine.to_le_bytes());
         out[20..24].copy_from_slice(&self.e_version.to_le_bytes());
         out[24..32].copy_from_slice(&self.e_entry.to_le_bytes());
-        out[32..40].copy_from_slice(&final_phoff.to_le_bytes());
-        out[40..48].copy_from_slice(&final_shoff.to_le_bytes());
+        out[32..40].copy_from_slice(&phdr_off.to_le_bytes());
+        out[40..48].copy_from_slice(&sect_off.to_le_bytes());
         out[52..54].copy_from_slice(&self.e_ehsize.to_le_bytes());
         out[54..56].copy_from_slice(&self.e_phentsize.to_le_bytes());
-        out[56..58].copy_from_slice(&final_phnum.to_le_bytes());
+        out[56..58].copy_from_slice(&phdr_count.to_le_bytes());
         out[58..60].copy_from_slice(&self.e_shentsize.to_le_bytes());
-        out[60..62].copy_from_slice(&final_shnum.to_le_bytes());
+        out[60..62].copy_from_slice(&sect_count.to_le_bytes());
 
         for (i, ph) in self.phdrs.iter().enumerate() {
             let base = 64 + i * usize::from(PHDR64_SIZE);
-            out[base..base + 4].copy_from_slice(&ph.p_type.to_le_bytes());
-            out[base + 4..base + 8].copy_from_slice(&ph.p_flags.to_le_bytes());
-            out[base + 8..base + 16].copy_from_slice(&ph.p_offset.to_le_bytes());
-            out[base + 16..base + 24].copy_from_slice(&ph.p_vaddr.to_le_bytes());
-            out[base + 24..base + 32].copy_from_slice(&ph.p_paddr.to_le_bytes());
-            out[base + 32..base + 40].copy_from_slice(&ph.p_filesz.to_le_bytes());
-            out[base + 40..base + 48].copy_from_slice(&ph.p_memsz.to_le_bytes());
-            out[base + 48..base + 56].copy_from_slice(&ph.p_align.to_le_bytes());
+            out[base..base + 4].copy_from_slice(&ph.kind.to_le_bytes());
+            out[base + 4..base + 8].copy_from_slice(&ph.flags.to_le_bytes());
+            out[base + 8..base + 16].copy_from_slice(&ph.offset.to_le_bytes());
+            out[base + 16..base + 24].copy_from_slice(&ph.vaddr.to_le_bytes());
+            out[base + 24..base + 32].copy_from_slice(&ph.paddr.to_le_bytes());
+            out[base + 32..base + 40].copy_from_slice(&ph.filesz.to_le_bytes());
+            out[base + 40..base + 48].copy_from_slice(&ph.memsz.to_le_bytes());
+            out[base + 48..base + 56].copy_from_slice(&ph.align.to_le_bytes());
         }
 
         out
     }
 
     fn add_load(&mut self, vaddr: u64, data: &[u8], memsz: u64, flags: u32, align: u64) -> u64 {
-        let page_off = (vaddr & 0xFFF) as usize;
+        let page_off = usize::from_le_bytes((vaddr & 0xFFF).to_le_bytes());
         let cur_mod = self.payload.len() & 0xFFF;
         let pad = if page_off >= cur_mod {
             page_off - cur_mod
@@ -207,14 +211,14 @@ impl Elf64Builder {
         let file_off = 0x1000u64 + rel as u64;
 
         self.phdrs.push(PhdrSpec {
-            p_type: PT_LOAD,
-            p_flags: flags,
-            p_offset: file_off,
-            p_vaddr: vaddr,
-            p_paddr: vaddr,
-            p_filesz: data.len() as u64,
-            p_memsz: memsz,
-            p_align: align,
+            kind: PT_LOAD,
+            flags,
+            offset: file_off,
+            vaddr,
+            paddr: vaddr,
+            filesz: data.len() as u64,
+            memsz,
+            align,
         });
         file_off
     }
@@ -223,30 +227,30 @@ impl Elf64Builder {
         let rel = self.push_payload_aligned(raw_note, 4);
         let file_off = 0x1000u64 + rel as u64;
         self.phdrs.push(PhdrSpec {
-            p_type: PT_NOTE,
-            p_flags: PF_R,
-            p_offset: file_off,
-            p_vaddr: 0,
-            p_paddr: 0,
-            p_filesz: raw_note.len() as u64,
-            p_memsz: raw_note.len() as u64,
-            p_align: 4,
+            kind: PT_NOTE,
+            flags: PF_R,
+            offset: file_off,
+            vaddr: 0,
+            paddr: 0,
+            filesz: raw_note.len() as u64,
+            memsz: raw_note.len() as u64,
+            align: 4,
         });
         file_off
     }
 
     fn add_sht_note_at(&mut self, file_off: u64, size: u64) {
         self.shdrs.push(ShdrSpec {
-            sh_name: 0,
-            sh_type: SHT_NOTE,
-            sh_flags: 0,
-            sh_addr: 0,
-            sh_offset: file_off,
-            sh_size: size,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 4,
-            sh_entsize: 0,
+            name: 0,
+            kind: SHT_NOTE,
+            flags: 0,
+            addr: 0,
+            offset: file_off,
+            size,
+            link: 0,
+            info: 0,
+            addralign: 4,
+            entsize: 0,
         });
     }
 
@@ -259,27 +263,27 @@ impl Elf64Builder {
 
     fn add_gnu_stack(&mut self, flags: u32, memsz: u64) {
         self.phdrs.push(PhdrSpec {
-            p_type: PT_GNU_STACK,
-            p_flags: flags,
-            p_offset: 0,
-            p_vaddr: 0,
-            p_paddr: 0,
-            p_filesz: 0,
-            p_memsz: memsz,
-            p_align: 16,
+            kind: PT_GNU_STACK,
+            flags,
+            offset: 0,
+            vaddr: 0,
+            paddr: 0,
+            filesz: 0,
+            memsz,
+            align: 16,
         });
     }
 
     fn add_gnu_relro(&mut self, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
         self.phdrs.push(PhdrSpec {
-            p_type: PT_GNU_RELRO,
-            p_flags: PF_R,
-            p_offset: offset,
-            p_vaddr: vaddr,
-            p_paddr: vaddr,
-            p_filesz: filesz,
-            p_memsz: memsz,
-            p_align: 1,
+            kind: PT_GNU_RELRO,
+            flags: PF_R,
+            offset,
+            vaddr,
+            paddr: vaddr,
+            filesz,
+            memsz,
+            align: 1,
         });
     }
 
@@ -287,14 +291,14 @@ impl Elf64Builder {
         let rel = self.push_payload_aligned(data, 16);
         let file_off = 0x1000u64 + rel as u64;
         self.phdrs.push(PhdrSpec {
-            p_type: PT_TLS,
-            p_flags: PF_R,
-            p_offset: file_off,
-            p_vaddr: 0x0050_0000,
-            p_paddr: 0x0050_0000,
-            p_filesz: data.len() as u64,
-            p_memsz: memsz,
-            p_align: align,
+            kind: PT_TLS,
+            flags: PF_R,
+            offset: file_off,
+            vaddr: 0x0050_0000,
+            paddr: 0x0050_0000,
+            filesz: data.len() as u64,
+            memsz,
+            align,
         });
         file_off
     }
@@ -310,16 +314,16 @@ impl Elf64Builder {
         let rel = self.push_payload_aligned(&raw, 8);
         let file_off = 0x1000u64 + rel as u64;
         self.shdrs.push(ShdrSpec {
-            sh_name: 0,
-            sh_type: SHT_RELA,
-            sh_flags: 0,
-            sh_addr: 0,
-            sh_offset: file_off,
-            sh_size: raw.len() as u64,
-            sh_link: 0,
-            sh_info: 0,
-            sh_addralign: 8,
-            sh_entsize: entsize,
+            name: 0,
+            kind: SHT_RELA,
+            flags: 0,
+            addr: 0,
+            offset: file_off,
+            size: raw.len() as u64,
+            link: 0,
+            info: 0,
+            addralign: 8,
+            entsize,
         });
     }
 }
@@ -327,8 +331,10 @@ impl Elf64Builder {
 /// Encode a single 4-byte-aligned ELF64 note record.
 fn encode_note(name: &[u8], n_type: u32, desc: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(desc.len() as u32).to_le_bytes());
+    let name_len = u32::try_from(name.len()).expect("note name fits u32");
+    let desc_len = u32::try_from(desc.len()).expect("note desc fits u32");
+    out.extend_from_slice(&name_len.to_le_bytes());
+    out.extend_from_slice(&desc_len.to_le_bytes());
     out.extend_from_slice(&n_type.to_le_bytes());
     out.extend_from_slice(name);
     while !out.len().is_multiple_of(4) {
@@ -346,7 +352,7 @@ fn encode_abi_v2_note(desc: HalosAbiDescV2) -> Vec<u8> {
     encode_note(HALOS_NOTE_NAME, HALOS_NOTE_TYPE_ABI_V2, &desc.to_le_bytes())
 }
 
-/// Encode a `.note.halos` CSpace schema note record (`0x4841_0003`).
+/// Encode a `.note.halos` `CSpace` schema note record (`0x4841_0003`).
 fn encode_cspace_note(specs: &[CSpaceSlotSpec]) -> Vec<u8> {
     let mut desc = Vec::with_capacity(specs.len() * 4);
     for spec in specs {
@@ -355,7 +361,7 @@ fn encode_cspace_note(specs: &[CSpaceSlotSpec]) -> Vec<u8> {
     encode_note(HALOS_NOTE_NAME, HALOS_NOTE_TYPE_CSPACE_SCHEMA, &desc)
 }
 
-/// Encode a pair of ABI v2 + heap-only CSpace schema notes.
+/// Encode a pair of ABI v2 + heap-only `CSpace` schema notes.
 fn encode_halos_v2_notes(abi: ProgramAbi, specs: &[CSpaceSlotSpec]) -> Vec<u8> {
     let desc = HalosAbiDescV2::from_program_abi(abi);
     let mut out = encode_abi_v2_note(desc);
@@ -428,7 +434,7 @@ fn happy_halos_native_stackless_with_cspace_and_wire_roundtrip() {
             assert_eq!(ev.epoch, EPOCH);
             assert_eq!(ev.manifest, manifest);
         }
-        other => panic!("expected ImageParsed, got {other:?}"),
+        other @ BerthEvent::ParseFailed(_) => panic!("expected ImageParsed, got {other:?}"),
     }
 }
 
@@ -596,7 +602,7 @@ fn wire_encodes_parse_failed_and_detects_small_buffer() {
             assert_eq!(pf.epoch, EPOCH);
             assert_eq!(pf.reason, ParseError::InvalidElf);
         }
-        other => panic!("expected ParseFailed, got {other:?}"),
+        other @ BerthEvent::ImageParsed(_) => panic!("expected ParseFailed, got {other:?}"),
     }
 
     let mut tiny = [0u8; 4];
@@ -646,20 +652,20 @@ fn page_ceil_and_align4_overflow_safety() {
 
 #[test]
 fn synthesized_regions_matches_memory_spec() {
-    let native_sl = ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH);
-    let native_sf = ProgramAbi::halos_native_stackful(16);
-    let rune_sl = ProgramAbi::halos_rune_stackless(64, 0, TEST_SCHEMA_HASH);
-    let rune_sf = ProgramAbi::halos_rune_stackful(16);
+    let native_stackless = ProgramAbi::halos_native_stackless(64, 0, TEST_SCHEMA_HASH);
+    let native_stackful = ProgramAbi::halos_native_stackful(16);
+    let rune_stackless = ProgramAbi::halos_rune_stackless(64, 0, TEST_SCHEMA_HASH);
+    let rune_stackful = ProgramAbi::halos_rune_stackful(16);
     let sysv = ProgramAbi::systemv_amd64(16);
 
-    assert_eq!(synthesized_regions(native_sl, false), 1);
-    assert_eq!(synthesized_regions(native_sl, true), 1);
-    assert_eq!(synthesized_regions(rune_sl, false), 1);
-    assert_eq!(synthesized_regions(rune_sl, true), 1);
-    assert_eq!(synthesized_regions(native_sf, false), 3);
-    assert_eq!(synthesized_regions(native_sf, true), 4);
-    assert_eq!(synthesized_regions(rune_sf, false), 3);
-    assert_eq!(synthesized_regions(rune_sf, true), 4);
+    assert_eq!(synthesized_regions(native_stackless, false), 1);
+    assert_eq!(synthesized_regions(native_stackless, true), 1);
+    assert_eq!(synthesized_regions(rune_stackless, false), 1);
+    assert_eq!(synthesized_regions(rune_stackless, true), 1);
+    assert_eq!(synthesized_regions(native_stackful, false), 3);
+    assert_eq!(synthesized_regions(native_stackful, true), 4);
+    assert_eq!(synthesized_regions(rune_stackful, false), 3);
+    assert_eq!(synthesized_regions(rune_stackful, true), 4);
     assert_eq!(synthesized_regions(sysv, false), 3);
     assert_eq!(synthesized_regions(sysv, true), 4);
 }
@@ -723,7 +729,7 @@ fn reject_systemv_amd64_stackless_combination_fail_closed() {
 }
 
 #[test]
-fn reject_invalid_abi_v2_fields_and_missing_or_malformed_cspace_schema() {
+fn reject_invalid_abi_v2_fields_and_missing_cspace_schema() {
     // 1. HalosNative without mandatory CSpace schema note -> InvalidHalosNote.
     let mut b_no_cs = minimal_sysv_builder();
     b_no_cs.osabi = HALOS_ELF_OSABI;
@@ -736,7 +742,8 @@ fn reject_invalid_abi_v2_fields_and_missing_or_malformed_cspace_schema() {
     );
 
     // 2. Stackless frame_bytes == 0, non-8-byte-aligned, or > MAX_FRAME_BYTES -> InvalidHalosNote.
-    for bad_frame in [0u32, 7, 65, (MAX_FRAME_BYTES as u32) + 8] {
+    let max_frame_u32 = u32::try_from(MAX_FRAME_BYTES).expect("max frame fits u32");
+    for bad_frame in [0u32, 7, 65, max_frame_u32 + 8] {
         let desc = HalosAbiDescV2 {
             substrate: RuntimeSubstrate::HalosNative as u8,
             flavour: HalosAbiDescV2::FLAVOUR_STACKLESS,
@@ -803,7 +810,10 @@ fn reject_invalid_abi_v2_fields_and_missing_or_malformed_cspace_schema() {
             Err(ParseError::InvalidHalosNote)
         );
     }
+}
 
+#[test]
+fn reject_malformed_or_duplicate_cspace_schema_and_verify_stack_precedence() {
     // 4. Malformed CSpace schema notes:
     let valid_abi_desc =
         HalosAbiDescV2::from_program_abi(ProgramAbi::halos_native_stackful(16));
@@ -889,14 +899,14 @@ fn reject_invalid_abi_v2_fields_and_missing_or_malformed_cspace_schema() {
 fn reject_pt_interp_dynamic_linking() {
     let mut b = minimal_sysv_builder();
     b.phdrs.push(PhdrSpec {
-        p_type: PT_INTERP,
-        p_flags: PF_R,
-        p_offset: 0,
-        p_vaddr: 0,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0,
-        p_align: 1,
+        kind: PT_INTERP,
+        flags: PF_R,
+        offset: 0,
+        vaddr: 0,
+        paddr: 0,
+        filesz: 0,
+        memsz: 0,
+        align: 1,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b.build()),
@@ -1073,14 +1083,14 @@ fn reject_wx_xonly_wonly_and_zero_perms_segments() {
 fn reject_offset_and_table_wraparounds() {
     let mut b1 = minimal_sysv_builder();
     b1.phdrs.push(PhdrSpec {
-        p_type: PT_LOAD,
-        p_flags: PF_R,
-        p_offset: u64::MAX - 8,
-        p_vaddr: 0x0040_2000,
-        p_paddr: 0x0040_2000,
-        p_filesz: 16,
-        p_memsz: 16,
-        p_align: 1,
+        kind: PT_LOAD,
+        flags: PF_R,
+        offset: u64::MAX - 8,
+        vaddr: 0x0040_2000,
+        paddr: 0x0040_2000,
+        filesz: 16,
+        memsz: 16,
+        align: 1,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b1.build()),
@@ -1107,14 +1117,14 @@ fn reject_offset_and_table_wraparounds() {
 fn reject_vaddr_memsz_and_page_ceil_overflows() {
     let mut b1 = minimal_sysv_builder();
     b1.phdrs.push(PhdrSpec {
-        p_type: PT_LOAD,
-        p_flags: PF_R,
-        p_offset: 0x1000,
-        p_vaddr: u64::MAX - 0x100,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0x200,
-        p_align: 1,
+        kind: PT_LOAD,
+        flags: PF_R,
+        offset: 0x1000,
+        vaddr: u64::MAX - 0x100,
+        paddr: 0,
+        filesz: 0,
+        memsz: 0x200,
+        align: 1,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b1.build()),
@@ -1123,14 +1133,14 @@ fn reject_vaddr_memsz_and_page_ceil_overflows() {
 
     let mut b2 = minimal_sysv_builder();
     b2.phdrs.push(PhdrSpec {
-        p_type: PT_LOAD,
-        p_flags: PF_R,
-        p_offset: 0x1000,
-        p_vaddr: u64::MAX - 0x200,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0x100,
-        p_align: 1,
+        kind: PT_LOAD,
+        flags: PF_R,
+        offset: 0x1000,
+        vaddr: u64::MAX - 0x200,
+        paddr: 0,
+        filesz: 0,
+        memsz: 0x100,
+        align: 1,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b2.build()),
@@ -1170,19 +1180,19 @@ fn reject_invalid_entry_points_zero_bss_rw_ro() {
         Err(ParseError::MalformedSegments)
     );
 
-    let mut b_rw = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_2000);
-    b_rw.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
-    b_rw.add_load(0x0040_2000, &[0xC3; 64], 64, PF_R | PF_W, 0x1000);
+    let mut b_writable = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_2000);
+    b_writable.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
+    b_writable.add_load(0x0040_2000, &[0xC3; 64], 64, PF_R | PF_W, 0x1000);
     assert_eq!(
-        parse_elf64(PID, EPOCH, &b_rw.build()),
+        parse_elf64(PID, EPOCH, &b_writable.build()),
         Err(ParseError::MalformedSegments)
     );
 
-    let mut b_ro = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_2000);
-    b_ro.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
-    b_ro.add_load(0x0040_2000, &[0xC3; 64], 64, PF_R, 0x1000);
+    let mut b_readonly = Elf64Builder::new(ELFOSABI_SYSV, 0x0040_2000);
+    b_readonly.add_load(0x0040_1000, &[0xC3; 64], 64, PF_R | PF_X, 0x1000);
+    b_readonly.add_load(0x0040_2000, &[0xC3; 64], 64, PF_R, 0x1000);
     assert_eq!(
-        parse_elf64(PID, EPOCH, &b_ro.build()),
+        parse_elf64(PID, EPOCH, &b_readonly.build()),
         Err(ParseError::MalformedSegments)
     );
 }
@@ -1196,17 +1206,17 @@ fn reject_null_page_and_kernel_half_vas() {
         Err(ParseError::MalformedSegments)
     );
 
-    let mut b_kern1 = minimal_sysv_builder();
-    b_kern1.add_load(USER_VA_LIMIT, &[0u8; 32], 32, PF_R, 0x1000);
+    let mut b_at_limit = minimal_sysv_builder();
+    b_at_limit.add_load(USER_VA_LIMIT, &[0u8; 32], 32, PF_R, 0x1000);
     assert_eq!(
-        parse_elf64(PID, EPOCH, &b_kern1.build()),
+        parse_elf64(PID, EPOCH, &b_at_limit.build()),
         Err(ParseError::MalformedSegments)
     );
 
-    let mut b_kern2 = minimal_sysv_builder();
-    b_kern2.add_load(0xFFFF_8000_0000_0000, &[0u8; 32], 32, PF_R, 0x1000);
+    let mut b_high_half = minimal_sysv_builder();
+    b_high_half.add_load(0xFFFF_8000_0000_0000, &[0u8; 32], 32, PF_R, 0x1000);
     assert_eq!(
-        parse_elf64(PID, EPOCH, &b_kern2.build()),
+        parse_elf64(PID, EPOCH, &b_high_half.build()),
         Err(ParseError::MalformedSegments)
     );
 
@@ -1272,16 +1282,16 @@ fn reject_relocation_straddling_segment_end_and_nonzero_rsym() {
 
     let mut b7 = minimal_sysv_builder();
     b7.shdrs.push(ShdrSpec {
-        sh_name: 0,
-        sh_type: SHT_RELA,
-        sh_flags: 0,
-        sh_addr: 0,
-        sh_offset: 0x1000,
-        sh_size: 20,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 8,
-        sh_entsize: 24,
+        name: 0,
+        kind: SHT_RELA,
+        flags: 0,
+        addr: 0,
+        offset: 0x1000,
+        size: 20,
+        link: 0,
+        info: 0,
+        addralign: 8,
+        entsize: 24,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b7.build()),
@@ -1290,16 +1300,16 @@ fn reject_relocation_straddling_segment_end_and_nonzero_rsym() {
 
     let mut b8 = minimal_sysv_builder();
     b8.shdrs.push(ShdrSpec {
-        sh_name: 0,
-        sh_type: SHT_RELA,
-        sh_flags: 0,
-        sh_addr: 0,
-        sh_offset: u64::MAX - 8,
-        sh_size: 24,
-        sh_link: 0,
-        sh_info: 0,
-        sh_addralign: 8,
-        sh_entsize: 24,
+        name: 0,
+        kind: SHT_RELA,
+        flags: 0,
+        addr: 0,
+        offset: u64::MAX - 8,
+        size: 24,
+        link: 0,
+        info: 0,
+        addralign: 8,
+        entsize: 24,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b8.build()),
@@ -1360,14 +1370,14 @@ fn reject_ehdr_and_alignment_malformations() {
 
     let mut b_align = minimal_sysv_builder();
     b_align.phdrs.push(PhdrSpec {
-        p_type: PT_LOAD,
-        p_flags: PF_R,
-        p_offset: 0x1004,
-        p_vaddr: 0x0040_2000,
-        p_paddr: 0x0040_2000,
-        p_filesz: 16,
-        p_memsz: 16,
-        p_align: 0x1000,
+        kind: PT_LOAD,
+        flags: PF_R,
+        offset: 0x1004,
+        vaddr: 0x0040_2000,
+        paddr: 0x0040_2000,
+        filesz: 16,
+        memsz: 16,
+        align: 0x1000,
     });
     assert_eq!(
         parse_elf64(PID, EPOCH, &b_align.build()),

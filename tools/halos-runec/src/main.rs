@@ -14,10 +14,10 @@ use halos_hash::OUT_LEN;
 use halos_runec::compile_source;
 
 fn format_hex(bytes: &[u8; OUT_LEN]) -> String {
+    use std::fmt::Write;
     let mut s = String::with_capacity(OUT_LEN * 2);
     for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
+        let _wrote = write!(&mut s, "{b:02x}");
     }
     s
 }

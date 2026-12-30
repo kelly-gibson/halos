@@ -165,12 +165,19 @@ impl Fe {
         c = t[1] >> 51;
         t[1] &= MASK51_128;
         t[2] += c;
+        let limb = |v: u128| -> u64 {
+            assert!(v <= u128::from(u64::MAX), "reduced 51-bit limb fits in u64");
+            u64::from_le_bytes({
+                let b = v.to_le_bytes();
+                [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]
+            })
+        };
         Self([
-            t[0] as u64,
-            t[1] as u64,
-            t[2] as u64,
-            t[3] as u64,
-            t[4] as u64,
+            limb(t[0]),
+            limb(t[1]),
+            limb(t[2]),
+            limb(t[3]),
+            limb(t[4]),
         ])
     }
 
@@ -201,17 +208,17 @@ impl Fe {
     }
 
     fn mul(self, rhs: Self) -> Self {
-        let a0 = self.0[0] as u128;
-        let a1 = self.0[1] as u128;
-        let a2 = self.0[2] as u128;
-        let a3 = self.0[3] as u128;
-        let a4 = self.0[4] as u128;
+        let a0 = u128::from(self.0[0]);
+        let a1 = u128::from(self.0[1]);
+        let a2 = u128::from(self.0[2]);
+        let a3 = u128::from(self.0[3]);
+        let a4 = u128::from(self.0[4]);
 
-        let b0 = rhs.0[0] as u128;
-        let b1 = rhs.0[1] as u128;
-        let b2 = rhs.0[2] as u128;
-        let b3 = rhs.0[3] as u128;
-        let b4 = rhs.0[4] as u128;
+        let b0 = u128::from(rhs.0[0]);
+        let b1 = u128::from(rhs.0[1]);
+        let b2 = u128::from(rhs.0[2]);
+        let b3 = u128::from(rhs.0[3]);
+        let b4 = u128::from(rhs.0[4]);
 
         let b1_19 = b1 * 19;
         let b2_19 = b2 * 19;
@@ -337,19 +344,19 @@ struct ExtendedPoint {
 
 impl ExtendedPoint {
     fn double(self) -> Self {
-        let a = self.x.sq();
-        let b = self.y.sq();
-        let z2 = self.z.sq();
-        let c = z2.add(z2);
-        let d = a.neg();
-        let e = self.x.add(self.y).sq().sub(a).sub(b);
-        let g = d.add(b);
-        let f = g.sub(c);
-        let h = d.sub(b);
+        let xx = self.x.sq();
+        let yy = self.y.sq();
+        let zz = self.z.sq();
+        let two_zz = zz.add(zz);
+        let neg_xx = xx.neg();
+        let xy_term = self.x.add(self.y).sq().sub(xx).sub(yy);
+        let g_term = neg_xx.add(yy);
+        let f_term = g_term.sub(two_zz);
+        let h_term = neg_xx.sub(yy);
         Self {
-            x: e.mul(f),
-            y: g.mul(h),
-            z: f.mul(g),
+            x: xy_term.mul(f_term),
+            y: g_term.mul(h_term),
+            z: f_term.mul(g_term),
         }
     }
 
@@ -417,10 +424,126 @@ fn format_byte_array(bytes: &[u8; 32]) -> String {
         if i > 0 {
             s.push_str(", ");
         }
-        let _ = write!(&mut s, "0x{b:02x}");
+        assert!(write!(&mut s, "0x{b:02x}").is_ok(), "String write is infallible");
     }
     s.push(']');
     s
+}
+
+fn emit_min_svn(generated: &mut String) {
+    let min_svn_result: Result<u64, String> = match env::var("HALOS_MIN_ROLLBACK_SVN") {
+        Err(env::VarError::NotPresent) => Ok(1u64),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("HALOS_MIN_ROLLBACK_SVN must be valid UTF-8 decimal integer >= 1.".to_string())
+        }
+        Ok(raw) if raw.is_empty() => Ok(1u64),
+        Ok(raw) => match raw.parse::<u64>() {
+            Ok(v) if v >= 1 => Ok(v),
+            _ => Err(format!(
+                "HALOS_MIN_ROLLBACK_SVN must be a decimal integer >= 1 (got {raw:?})."
+            )),
+        },
+    };
+
+    match min_svn_result {
+        Ok(svn) => {
+            assert!(
+                writeln!(
+                    generated,
+                    "/// Minimum accepted `HLOSSIG2.rollback_svn` pinned at compile time (`HALOS_MIN_ROLLBACK_SVN`).\n\
+                     pub const TRUSTED_MIN_ROLLBACK_SVN: u64 = {svn}u64;\n"
+                )
+                .is_ok(),
+                "String write is infallible"
+            );
+        }
+        Err(msg) => {
+            assert!(
+                writeln!(generated, "compile_error!({msg:?});").is_ok(),
+                "String write is infallible"
+            );
+            generated.push_str("pub const TRUSTED_MIN_ROLLBACK_SVN: u64 = 1u64;\n\n");
+        }
+    }
+}
+
+fn emit_boot_pubkey(generated: &mut String, require_signed: bool, insecure_ci_key: bool) {
+    let pubkey_env = match env::var("HALOS_BOOT_PUBKEY_HEX") {
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("HALOS_BOOT_PUBKEY_HEX must be valid UTF-8 (64 hex chars).")
+        }
+        Ok(raw) if raw.is_empty() => Ok(None),
+        Ok(raw) => Ok(Some(raw)),
+    };
+
+    match pubkey_env {
+        Err(msg) => {
+            assert!(
+                writeln!(generated, "compile_error!({msg:?});").is_ok(),
+                "String write is infallible"
+            );
+            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+        }
+        Ok(None) => {
+            if require_signed {
+                generated.push_str(
+                    "compile_error!(\"HALOS_BOOT_PUBKEY_HEX must be explicitly provided (64 hex chars) when building with `--features require-signed-boot`.\");\n",
+                );
+            }
+            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+        }
+        Ok(Some(raw)) => emit_parsed_boot_pubkey(generated, &raw, insecure_ci_key),
+    }
+}
+
+fn emit_parsed_boot_pubkey(generated: &mut String, raw: &str, insecure_ci_key: bool) {
+    let pk = match parse_hex_32(raw) {
+        Ok(pk) => pk,
+        Err(msg) => {
+            assert!(
+                writeln!(generated, "compile_error!({msg:?});").is_ok(),
+                "String write is infallible"
+            );
+            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+            return;
+        }
+    };
+    let pt = match ExtendedPoint::from_bytes_strict(&pk) {
+        Ok(pt) => pt,
+        Err(msg) => {
+            assert!(
+                writeln!(generated, "compile_error!({msg:?});").is_ok(),
+                "String write is infallible"
+            );
+            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+            return;
+        }
+    };
+    if pt.is_small_order() {
+        generated.push_str(
+            "compile_error!(\"HALOS_BOOT_PUBKEY_HEX is a low-order Ed25519 torsion point.\");\n",
+        );
+        generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+        return;
+    }
+    if BLOCKLISTED_PUBKEYS.contains(&pk) && !insecure_ci_key {
+        generated.push_str(
+            "compile_error!(\"Refusing to embed blocklisted RFC 8032 / test public key under `require-signed-boot`.\");\n",
+        );
+        generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
+        return;
+    }
+    let arr = format_byte_array(&pk);
+    assert!(
+        writeln!(
+            generated,
+            "/// Compile-time pinned RFC 8032 Ed25519 boot-bundle verifying key (`HALOS_BOOT_PUBKEY_HEX`).\n\
+             pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = Some({arr});"
+        )
+        .is_ok(),
+        "String write is infallible"
+    );
 }
 
 fn main() {
@@ -429,8 +552,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HALOS_MIN_ROLLBACK_SVN");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("none") {
-        let manifest_dir =
-            env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+        let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") else {
+            panic!("CARGO_MANIFEST_DIR must be set");
+        };
         println!("cargo:rustc-link-arg=-T{manifest_dir}/linker/pvh.ld");
     }
 
@@ -450,102 +574,14 @@ fn main() {
         );
     }
 
-    // Parse `HALOS_MIN_ROLLBACK_SVN` (default 1, strictly >= 1).
-    let min_svn_result: Result<u64, String> = match env::var("HALOS_MIN_ROLLBACK_SVN") {
-        Err(env::VarError::NotPresent) => Ok(1u64),
-        Err(env::VarError::NotUnicode(_)) => {
-            Err("HALOS_MIN_ROLLBACK_SVN must be valid UTF-8 decimal integer >= 1.".to_string())
-        }
-        Ok(raw) if raw.is_empty() => Ok(1u64),
-        Ok(raw) => match raw.parse::<u64>() {
-            Ok(v) if v >= 1 => Ok(v),
-            _ => Err(format!(
-                "HALOS_MIN_ROLLBACK_SVN must be a decimal integer >= 1 (got {raw:?})."
-            )),
-        },
+    emit_min_svn(&mut generated);
+    emit_boot_pubkey(&mut generated, require_signed, insecure_ci_key);
+
+    let Some(out_dir_os) = env::var_os("OUT_DIR") else {
+        panic!("OUT_DIR must be set by Cargo");
     };
-
-    match min_svn_result {
-        Ok(svn) => {
-            let _ = writeln!(
-                &mut generated,
-                "/// Minimum accepted `HLOSSIG2.rollback_svn` pinned at compile time (`HALOS_MIN_ROLLBACK_SVN`).\n\
-                 pub const TRUSTED_MIN_ROLLBACK_SVN: u64 = {svn}u64;\n"
-            );
-        }
-        Err(msg) => {
-            let _ = writeln!(&mut generated, "compile_error!({msg:?});");
-            generated.push_str("pub const TRUSTED_MIN_ROLLBACK_SVN: u64 = 1u64;\n\n");
-        }
+    let dest = PathBuf::from(out_dir_os).join("boot_trust_anchor.rs");
+    if let Err(err) = fs::write(&dest, generated) {
+        panic!("write OUT_DIR/boot_trust_anchor.rs failed: {err}");
     }
-
-    // Validate `HALOS_BOOT_PUBKEY_HEX`.
-    let pubkey_env = match env::var("HALOS_BOOT_PUBKEY_HEX") {
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => {
-            Err("HALOS_BOOT_PUBKEY_HEX must be valid UTF-8 (64 hex chars).")
-        }
-        Ok(raw) if raw.is_empty() => Ok(None),
-        Ok(raw) => Ok(Some(raw)),
-    };
-
-    match pubkey_env {
-        Err(msg) => {
-            let _ = writeln!(&mut generated, "compile_error!({msg:?});");
-            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
-        }
-        Ok(None) => {
-            if require_signed {
-                generated.push_str(
-                    "compile_error!(\"HALOS_BOOT_PUBKEY_HEX must be explicitly provided (64 hex chars) when building with `--features require-signed-boot`.\");\n",
-                );
-            }
-            generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
-        }
-        Ok(Some(raw)) => match parse_hex_32(&raw) {
-            Err(msg) => {
-                let _ = writeln!(&mut generated, "compile_error!({msg:?});");
-                generated.push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
-            }
-            Ok(pk) => {
-                // Unconditionally enforce Ed25519 curve, canonicality, and torsion-free checks.
-                match ExtendedPoint::from_bytes_strict(&pk) {
-                    Err(msg) => {
-                        let _ = writeln!(&mut generated, "compile_error!({msg:?});");
-                        generated
-                            .push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
-                    }
-                    Ok(pt) if pt.is_small_order() => {
-                        generated.push_str(
-                            "compile_error!(\"HALOS_BOOT_PUBKEY_HEX is a low-order Ed25519 torsion point.\");\n",
-                        );
-                        generated
-                            .push_str("pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n");
-                    }
-                    Ok(_) => {
-                        let is_blocklisted = BLOCKLISTED_PUBKEYS.contains(&pk);
-                        if is_blocklisted && !insecure_ci_key {
-                            generated.push_str(
-                                "compile_error!(\"Refusing to embed blocklisted RFC 8032 / test public key under `require-signed-boot`.\");\n",
-                            );
-                            generated.push_str(
-                                "pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = None;\n",
-                            );
-                        } else {
-                            let arr = format_byte_array(&pk);
-                            let _ = writeln!(
-                                &mut generated,
-                                "/// Compile-time pinned RFC 8032 Ed25519 boot-bundle verifying key (`HALOS_BOOT_PUBKEY_HEX`).\n\
-                                 pub const TRUSTED_BOOT_PUBKEY: Option<[u8; 32]> = Some({arr});"
-                            );
-                        }
-                    }
-                }
-            }
-        },
-    }
-
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
-    let dest = out_dir.join("boot_trust_anchor.rs");
-    fs::write(&dest, generated).expect("write OUT_DIR/boot_trust_anchor.rs");
 }

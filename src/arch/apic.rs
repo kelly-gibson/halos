@@ -5,14 +5,13 @@
 //! [`crate::arch::paging::MMIO_WINDOW_BASE`] via strong-uncacheable MMIO flags,
 //! and drives hardware timer preemption on vector [`TIMER_IRQ_VECTOR`] (`0x20`).
 
-use core::arch::asm;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use halos_kmem::FrameAllocator;
-use x86_64::registers::model_specific::Msr;
 
 use crate::arch::IrqSavedGuard;
 use crate::arch::paging;
+use crate::arch::x86::{Msr, inb, outb};
 
 /// IDT interrupt vector assigned to the Local APIC timer.
 pub const TIMER_IRQ_VECTOR: u8 = 0x20;
@@ -71,6 +70,7 @@ const ICR_IDLE_SPIN_LIMIT: u32 = 1_000_000;
 const PIT_FREQ_HZ: u64 = 1_193_182;
 
 static LAPIC_MMIO_VA: AtomicU64 = AtomicU64::new(0);
+static PIT_AVAILABLE: AtomicBool = AtomicBool::new(false);
 
 /// Summary of Local APIC hardware bring-up.
 #[derive(Copy, Clone, Debug)]
@@ -82,33 +82,12 @@ pub struct LapicInfo {
 }
 
 #[inline]
-unsafe fn outb(port: u16, val: u8) {
+fn pic_outb_wait(port: u16, val: u8) {
+    // SAFETY: Legacy 8259 PIC ports (`0x20`/`0x21`/`0xA0`/`0xA1`) are Ring-0 architectural PIO ports.
     unsafe {
-        asm!(
-            "out dx, al",
-            in("dx") port,
-            in("al") val,
-            options(nomem, nostack, preserves_flags),
-        );
+        outb(port, val);
     }
-}
-
-#[inline]
-unsafe fn inb(port: u16) -> u8 {
-    let val: u8;
-    unsafe {
-        asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") val,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    val
-}
-
-#[inline]
-unsafe fn io_wait() {
+    // SAFETY: Port `0x80` is the standard x86 POST delay I/O port.
     unsafe {
         outb(0x80, 0);
     }
@@ -118,23 +97,32 @@ unsafe fn io_wait() {
 /// (two-step transition out of x2APIC if needed) and return its physical base address.
 fn ensure_xapic_msr_enabled() -> u64 {
     let mut msr = Msr::new(IA32_APIC_BASE_MSR);
+    // SAFETY: `IA32_APIC_BASE` (`0x1B`) is architecturally present on all x86_64 CPUs.
     let mut apic_base = unsafe { msr.read() };
     if (apic_base & IA32_APIC_BASE_EXTD) != 0 {
         // Intel SDM Vol. 3A Table 10-5: two-step transition from x2APIC back to xAPIC MMIO.
         let disabled = apic_base & !(IA32_APIC_BASE_ENABLE | IA32_APIC_BASE_EXTD);
+        // SAFETY: Step 1 of SDM Table 10-5 clears both EN and EXTD on `IA32_APIC_BASE`.
         unsafe {
             msr.write(disabled);
+        }
+        // SAFETY: Step 2 of SDM Table 10-5 sets EN=1 with EXTD=0 to activate xAPIC MMIO mode.
+        unsafe {
             msr.write(disabled | IA32_APIC_BASE_ENABLE);
         }
+        // SAFETY: Re-reading `IA32_APIC_BASE` after mode transition.
         apic_base = unsafe { msr.read() };
     } else if (apic_base & IA32_APIC_BASE_ENABLE) == 0 {
         apic_base |= IA32_APIC_BASE_ENABLE;
+        // SAFETY: Enabling xAPIC global enable bit in `IA32_APIC_BASE`.
         unsafe {
             msr.write(apic_base);
         }
     }
+    // SAFETY: Final verification read of `IA32_APIC_BASE`.
+    let verified = unsafe { msr.read() };
     assert_eq!(
-        unsafe { msr.read() } & IA32_APIC_BASE_EXTD,
+        verified & IA32_APIC_BASE_EXTD,
         0,
         "x2APIC mode active; xAPIC MMIO unavailable"
     );
@@ -148,37 +136,25 @@ fn remap_and_mask_legacy_pic() {
     const PIC2_CMD: u16 = 0xA0;
     const PIC2_DATA: u16 = 0xA1;
 
-    unsafe {
-        // ICW1: begin initialization sequence with ICW4 present.
-        outb(PIC1_CMD, 0x11);
-        io_wait();
-        outb(PIC2_CMD, 0x11);
-        io_wait();
+    // ICW1: begin initialization sequence with ICW4 present.
+    pic_outb_wait(PIC1_CMD, 0x11);
+    pic_outb_wait(PIC2_CMD, 0x11);
 
-        // ICW2: remap master to 0x30..0x37 and slave to 0x38..0x3F (disjoint from LAPIC 0x20).
-        outb(PIC1_DATA, LEGACY_PIC1_OFFSET);
-        io_wait();
-        outb(PIC2_DATA, LEGACY_PIC2_OFFSET);
-        io_wait();
+    // ICW2: remap master to 0x30..0x37 and slave to 0x38..0x3F (disjoint from LAPIC 0x20).
+    pic_outb_wait(PIC1_DATA, LEGACY_PIC1_OFFSET);
+    pic_outb_wait(PIC2_DATA, LEGACY_PIC2_OFFSET);
 
-        // ICW3: slave PIC wired to IRQ2 (0x04) with cascade identity 2.
-        outb(PIC1_DATA, 0x04);
-        io_wait();
-        outb(PIC2_DATA, 0x02);
-        io_wait();
+    // ICW3: slave PIC wired to IRQ2 (0x04) with cascade identity 2.
+    pic_outb_wait(PIC1_DATA, 0x04);
+    pic_outb_wait(PIC2_DATA, 0x02);
 
-        // ICW4: 8086/88 mode.
-        outb(PIC1_DATA, 0x01);
-        io_wait();
-        outb(PIC2_DATA, 0x01);
-        io_wait();
+    // ICW4: 8086/88 mode.
+    pic_outb_wait(PIC1_DATA, 0x01);
+    pic_outb_wait(PIC2_DATA, 0x01);
 
-        // OCW1: mask ALL legacy PIC IRQs permanently.
-        outb(PIC1_DATA, 0xFF);
-        io_wait();
-        outb(PIC2_DATA, 0xFF);
-        io_wait();
-    }
+    // OCW1: mask ALL legacy PIC IRQs permanently.
+    pic_outb_wait(PIC1_DATA, 0xFF);
+    pic_outb_wait(PIC2_DATA, 0xFF);
 }
 
 /// Virtual address of the mapped Local APIC MMIO page (`0` if uninitialized).
@@ -192,12 +168,14 @@ pub fn mmio_va() -> u64 {
 pub fn read_reg(offset: u32) -> u32 {
     let base = mmio_va();
     assert!(base != 0, "LAPIC MMIO must be initialized before read_reg");
-    debug_assert!(
+    assert!(
         offset < 0x1000 && offset.is_multiple_of(16),
-        "invalid LAPIC register offset {:#x}",
-        offset
+        "invalid LAPIC register offset {offset:#x}"
     );
-    unsafe { ptr::read_volatile((base + offset as u64) as usize as *const u32) }
+    let addr = usize::try_from(base + u64::from(offset)).unwrap_or(0);
+    // SAFETY: `base` points to the mapped 4 KiB UC Local APIC MMIO page and `offset`
+    // is a validated 16-byte-aligned register offset `< 0x1000`.
+    unsafe { ptr::read_volatile(addr as *const u32) }
 }
 
 /// Volatile 32-bit write to a Local APIC MMIO register offset.
@@ -205,13 +183,15 @@ pub fn read_reg(offset: u32) -> u32 {
 pub fn write_reg(offset: u32, val: u32) {
     let base = mmio_va();
     assert!(base != 0, "LAPIC MMIO must be initialized before write_reg");
-    debug_assert!(
+    assert!(
         offset < 0x1000 && offset.is_multiple_of(16),
-        "invalid LAPIC register offset {:#x}",
-        offset
+        "invalid LAPIC register offset {offset:#x}"
     );
+    let addr = usize::try_from(base + u64::from(offset)).unwrap_or(0);
+    // SAFETY: `base` points to the mapped 4 KiB UC Local APIC MMIO page and `offset`
+    // is a validated 16-byte-aligned register offset `< 0x1000`.
     unsafe {
-        ptr::write_volatile((base + offset as u64) as usize as *mut u32, val);
+        ptr::write_volatile(addr as *mut u32, val);
     }
 }
 
@@ -232,10 +212,10 @@ pub fn init(phys_alloc: &'static FrameAllocator) -> LapicInfo {
     // Accept all interrupt priority classes.
     write_reg(REG_TPR, 0);
     // Software-enable LAPIC and configure spurious interrupt vector (0xFF).
-    write_reg(REG_SVR, SVR_APIC_ENABLE | (SPURIOUS_IRQ_VECTOR as u32));
+    write_reg(REG_SVR, SVR_APIC_ENABLE | u32::from(SPURIOUS_IRQ_VECTOR));
     // Configure timer divider = 16 and keep timer strictly masked until armed.
     write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
-    write_reg(REG_LVT_TIMER, LVT_MASKED | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, 0);
 
     let lapic_id = lapic_id();
@@ -258,9 +238,9 @@ pub fn enable_ap_lapic() -> u32 {
         "BSP must map LAPIC MMIO before AP calls enable_ap_lapic"
     );
     write_reg(REG_TPR, 0);
-    write_reg(REG_SVR, SVR_APIC_ENABLE | (SPURIOUS_IRQ_VECTOR as u32));
+    write_reg(REG_SVR, SVR_APIC_ENABLE | u32::from(SPURIOUS_IRQ_VECTOR));
     write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
-    write_reg(REG_LVT_TIMER, LVT_MASKED | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, 0);
     lapic_id()
 }
@@ -293,7 +273,7 @@ fn send_icr(hi: u32, lo: u32) {
 /// Send an INIT IPI (level assert) to `dest_apic_id` (Intel SDM Vol. 3A §8.4.4.1).
 pub fn send_init_ipi(dest_apic_id: u8) {
     send_icr(
-        (dest_apic_id as u32) << 24,
+        u32::from(dest_apic_id) << 24,
         ICR_DELIVERY_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL | ICR_DEST_SHORTHAND_NONE,
     );
 }
@@ -313,8 +293,8 @@ pub fn send_init_deassert() {
 /// `start_page` (physical address `start_page << 12`).
 pub fn send_sipi(dest_apic_id: u8, start_page: u8) {
     send_icr(
-        (dest_apic_id as u32) << 24,
-        (start_page as u32)
+        u32::from(dest_apic_id) << 24,
+        u32::from(start_page)
             | ICR_DELIVERY_STARTUP
             | ICR_LEVEL_ASSERT
             | ICR_TRIGGER_EDGE
@@ -325,8 +305,8 @@ pub fn send_sipi(dest_apic_id: u8, start_page: u8) {
 /// Send a Fixed IPI on `vector` to a single target `dest_apic_id`.
 pub fn send_fixed_ipi(dest_apic_id: u8, vector: u8) {
     send_icr(
-        (dest_apic_id as u32) << 24,
-        (vector as u32)
+        u32::from(dest_apic_id) << 24,
+        u32::from(vector)
             | ICR_DELIVERY_FIXED
             | ICR_LEVEL_ASSERT
             | ICR_TRIGGER_EDGE
@@ -338,7 +318,7 @@ pub fn send_fixed_ipi(dest_apic_id: u8, vector: u8) {
 pub fn send_ipi_all_excluding_self(vector: u8) {
     send_icr(
         0,
-        (vector as u32)
+        u32::from(vector)
             | ICR_DELIVERY_FIXED
             | ICR_LEVEL_ASSERT
             | ICR_TRIGGER_EDGE
@@ -346,35 +326,125 @@ pub fn send_ipi_all_excluding_self(vector: u8) {
     );
 }
 
-/// Busy-wait for approximately `us` microseconds using PIT channel 2 one-shot
-/// countdown (works reliably across QEMU KVM and QEMU TCG, with bounded safety cap).
+/// Attempt a single 8254 PIT channel 2 one-shot countdown (`<= 20_000 µs`).
+///
+/// Returns `true` iff hardware PIT channel 2 actually armed (port `0x61 != 0xFF`
+/// and Mode 0 `0xB0` drove OUT2 bit 5 LOW prior to loading the countdown), and
+/// `false` on PIT-less microVMs (Cloud Hypervisor, Firecracker) where port
+/// `0x61` floats `0xFF` or bit 5 is stuck high.
+pub fn try_pit_wait_us(chunk_us: u64) -> bool {
+    const PIT_CH2_DATA: u16 = 0x42;
+    const PIT_CMD: u16 = 0x43;
+    const PIT_GATE_PORT: u16 = 0x61;
+    const MAX_CHUNK_US: u64 = 20_000;
+
+    // SAFETY: Port `0x61` is the architectural PC speaker/PIT ch2 gate control port.
+    let initial_port61 = unsafe { inb(PIT_GATE_PORT) };
+    if initial_port61 == 0xFF {
+        PIT_AVAILABLE.store(false, Ordering::Release);
+        return false;
+    }
+
+    let chunk = chunk_us.min(MAX_CHUNK_US);
+    let ticks = u16::try_from(((chunk * PIT_FREQ_HZ) / 1_000_000).clamp(1, 0xFFFF)).unwrap_or(1);
+    let [lo, hi] = ticks.to_le_bytes();
+    let gate = (initial_port61 & 0xFC) | 0x01;
+    // SAFETY: Enables PIT channel 2 gate while keeping speaker data disabled.
+    unsafe {
+        outb(PIT_GATE_PORT, gate);
+    }
+    // SAFETY: Port `0x43` is the architectural 8254 PIT command register (ch2 mode 0 binary).
+    // Per Intel 8254 spec, Mode 0 immediately drives OUT2 (port 0x61 bit 5) LOW and
+    // holds it LOW until both `lo` and `hi` are written, making detection immune to
+    // QEMU TCG / host scheduling jitter.
+    unsafe {
+        outb(PIT_CMD, 0xB0);
+    }
+    // SAFETY: Port `0x61` bit 5 reflects PIT channel 2 OUT2 status prior to countdown start.
+    let armed_port61 = unsafe { inb(PIT_GATE_PORT) };
+    if armed_port61 == 0xFF || (armed_port61 & 0x20) != 0 {
+        PIT_AVAILABLE.store(false, Ordering::Release);
+        return false;
+    }
+
+    // SAFETY: Port `0x42` is the architectural 8254 PIT channel 2 lobyte data port.
+    unsafe {
+        outb(PIT_CH2_DATA, lo);
+    }
+    // SAFETY: Port `0x42` is the architectural 8254 PIT channel 2 hibyte data port.
+    unsafe {
+        outb(PIT_CH2_DATA, hi);
+    }
+
+    for _ in 0..10_000_000u32 {
+        // SAFETY: Port `0x61` bit 5 reflects PIT channel 2 terminal count status.
+        let status = unsafe { inb(PIT_GATE_PORT) };
+        if status == 0xFF {
+            PIT_AVAILABLE.store(false, Ordering::Release);
+            return false;
+        }
+        if (status & 0x20) != 0 {
+            PIT_AVAILABLE.store(true, Ordering::Release);
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Busy-wait for approximately `us` microseconds using hardware PIT channel 2
+/// when present (QEMU KVM/TCG, bare metal) or calibrated `RDTSC` on PIT-less
+/// microVMs (Cloud Hypervisor, Firecracker).
 pub fn busy_wait_us(mut us: u64) {
     const PIT_CH2_DATA: u16 = 0x42;
     const PIT_CMD: u16 = 0x43;
     const PIT_GATE_PORT: u16 = 0x61;
     const MAX_CHUNK_US: u64 = 20_000; // ~23,864 PIT ticks (< 65,535)
 
+    if !PIT_AVAILABLE.load(Ordering::Acquire) {
+        let target_ticks = crate::arch::us_to_tsc(us);
+        let start = crate::arch::idt::read_tsc();
+        for _ in 0..100_000_000u32 {
+            if crate::arch::idt::read_tsc().saturating_sub(start) >= target_ticks {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        return;
+    }
+
     while us > 0 {
         let chunk = us.min(MAX_CHUNK_US);
         us -= chunk;
 
-        let ticks = ((chunk * PIT_FREQ_HZ) / 1_000_000).clamp(1, 0xFFFF) as u16;
+        let ticks = u16::try_from(((chunk * PIT_FREQ_HZ) / 1_000_000).clamp(1, 0xFFFF)).unwrap_or(1);
+        let [lo, hi] = ticks.to_le_bytes();
+        // SAFETY: Port `0x61` is the architectural PC speaker/PIT ch2 gate control port.
+        let gate = (unsafe { inb(PIT_GATE_PORT) } & 0xFC) | 0x01;
+        // SAFETY: Enables PIT channel 2 gate while keeping speaker data disabled.
         unsafe {
-            // Enable PIT channel 2 gate (bit 0 = 1), keep speaker data disabled (bit 1 = 0).
-            let gate = (inb(PIT_GATE_PORT) & 0xFC) | 0x01;
             outb(PIT_GATE_PORT, gate);
-            // Channel 2, access lobyte/hibyte, mode 0 (one-shot terminal count), binary.
+        }
+        // SAFETY: Port `0x43` is the architectural 8254 PIT command register (ch2 mode 0 binary).
+        unsafe {
             outb(PIT_CMD, 0xB0);
-            outb(PIT_CH2_DATA, (ticks & 0xFF) as u8);
-            outb(PIT_CH2_DATA, (ticks >> 8) as u8);
+        }
+        // SAFETY: Port `0x42` is the architectural 8254 PIT channel 2 lobyte data port.
+        unsafe {
+            outb(PIT_CH2_DATA, lo);
+        }
+        // SAFETY: Port `0x42` is the architectural 8254 PIT channel 2 hibyte data port.
+        unsafe {
+            outb(PIT_CH2_DATA, hi);
+        }
 
-            // Poll PIT channel 2 output (port 0x61 bit 5) until terminal count is reached.
-            for _ in 0..10_000_000u32 {
-                if (inb(PIT_GATE_PORT) & 0x20) != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
+        // Poll PIT channel 2 output (port 0x61 bit 5) until terminal count is reached.
+        for _ in 0..10_000_000u32 {
+            // SAFETY: Port `0x61` bit 5 reflects PIT channel 2 terminal count status.
+            if (unsafe { inb(PIT_GATE_PORT) } & 0x20) != 0 {
+                break;
             }
+            core::hint::spin_loop();
         }
     }
 }
@@ -384,7 +454,7 @@ pub fn busy_wait_us(mut us: u64) {
 pub fn arm_timer_periodic(initial_count: u32) {
     assert!(initial_count > 0, "LAPIC periodic timer count must be > 0");
     write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
-    write_reg(REG_LVT_TIMER, LVT_TIMER_PERIODIC | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_LVT_TIMER, LVT_TIMER_PERIODIC | u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, initial_count);
 }
 
@@ -393,7 +463,7 @@ pub fn arm_timer_periodic(initial_count: u32) {
 #[inline]
 pub fn arm_timer_masked_calibration() {
     write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
-    write_reg(REG_LVT_TIMER, LVT_MASKED | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, u32::MAX);
 }
 
@@ -402,7 +472,7 @@ pub fn arm_timer_masked_calibration() {
 pub fn arm_timer_oneshot(initial_count: u32) {
     assert!(initial_count > 0, "LAPIC one-shot timer count must be > 0");
     write_reg(REG_TIMER_DCR, DCR_DIVIDE_BY_16);
-    write_reg(REG_LVT_TIMER, TIMER_IRQ_VECTOR as u32);
+    write_reg(REG_LVT_TIMER, u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, initial_count);
 }
 
@@ -412,7 +482,7 @@ pub fn stop_timer() {
     if mmio_va() == 0 {
         return;
     }
-    write_reg(REG_LVT_TIMER, LVT_MASKED | (TIMER_IRQ_VECTOR as u32));
+    write_reg(REG_LVT_TIMER, LVT_MASKED | u32::from(TIMER_IRQ_VECTOR));
     write_reg(REG_TIMER_INITIAL, 0);
 }
 

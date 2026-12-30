@@ -73,7 +73,7 @@ pub enum UnitKind {
     SentinelProcStackless = 2,
     /// Conventional stackful Rune program hosted by `apps/rune-stackful`.
     Stackful = 3,
-    /// Zero-syscall HTrace probe predicate & aggregator hosted by `services/trace-svc`.
+    /// Zero-syscall `HTrace` probe predicate & aggregator hosted by `services/trace-svc`.
     TraceProbe = 4,
 }
 
@@ -186,7 +186,7 @@ pub struct UnitView<'a> {
     code_bytes: &'a [u8],
 }
 
-impl<'a> UnitView<'a> {
+impl UnitView<'_> {
     #[inline]
     pub const fn header(&self) -> &UnitHeader {
         &self.header
@@ -261,7 +261,9 @@ impl<'a> UnitView<'a> {
         *dst = [0; MAX_GLOBALS];
         let count = (self.header.global_slots as usize).min(MAX_GLOBALS);
         for (i, slot) in dst.iter_mut().take(count).enumerate() {
-            if let Some(val) = self.init_global(i as u16) {
+            if let Ok(idx) = u16::try_from(i)
+                && let Some(val) = self.init_global(idx)
+            {
                 *slot = val;
             }
         }
@@ -285,12 +287,10 @@ impl<'a> UnitView<'a> {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let spec = self.cspace_slot(mid)?;
-            if spec.slot == slot {
-                return Some(spec);
-            } else if spec.slot < slot {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+            match spec.slot.cmp(&slot) {
+                core::cmp::Ordering::Equal => return Some(spec),
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
             }
         }
         None
@@ -330,89 +330,9 @@ impl Unit {
     /// Zero-copy, overflow-checked, constant-time domain-separated BLAKE3-verified
     /// parser and static verifier for canonical `HRNEUNIT` v2 binary images.
     pub fn parse(bytes: &[u8]) -> Result<UnitView<'_>, UnitError> {
-        if bytes.len() < UNIT_HEADER_SIZE {
-            return Err(UnitError::Truncated);
-        }
-        if bytes[0..8] != UNIT_MAGIC {
-            return Err(UnitError::InvalidMagic);
-        }
-        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != UNIT_VERSION {
-            return Err(UnitError::UnsupportedVersion);
-        }
-        let kind = UnitKind::from_u8(bytes[10]).ok_or(UnitError::InvalidKind)?;
-        let cspace_slot_count = bytes[11];
-        let frame_bytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        let frame_slots = u16::from_le_bytes([bytes[16], bytes[17]]);
-        let global_slots = u16::from_le_bytes([bytes[18], bytes[19]]);
-        let entry_pc = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        let code_len = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
-        let const_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
-
-        let mut schema_hash = [0u8; 32];
-        schema_hash.copy_from_slice(&bytes[32..64]);
-        let mut stored_digest = [0u8; 32];
-        stored_digest.copy_from_slice(&bytes[64..96]);
-
-        // Validate CSpace slot count constraints.
-        if !kind.allows_cspace_layout() {
-            if cspace_slot_count != 0 {
-                return Err(UnitError::InvalidCSpaceLayout);
-            }
-        } else if (cspace_slot_count as usize) > MAX_UNIT_CSPACE_SLOTS {
-            return Err(UnitError::InvalidCSpaceLayout);
-        }
-
-        // Validate frame layout & schema_hash constraints.
-        if kind == UnitKind::SentinelProcStackless {
-            if frame_slots == 0 || (frame_slots as usize) > MAX_FRAME_SLOTS {
-                return Err(UnitError::InvalidFrameLayout);
-            }
-            if frame_bytes != (frame_slots as u32) * 8 {
-                return Err(UnitError::InvalidFrameLayout);
-            }
-            if schema_hash == [0u8; 32] {
-                return Err(UnitError::InvalidSchemaHash);
-            }
-        } else {
-            if frame_slots != 0 || frame_bytes != 0 {
-                return Err(UnitError::InvalidFrameLayout);
-            }
-            if schema_hash != [0u8; 32] {
-                return Err(UnitError::InvalidSchemaHash);
-            }
-        }
-
-        if (global_slots as usize) > MAX_GLOBALS {
-            return Err(UnitError::TooManyGlobals);
-        }
-        if (const_count as usize) > MAX_UNIT_CONSTS {
-            return Err(UnitError::TooManyConsts);
-        }
-        if code_len == 0 || !(code_len as usize).is_multiple_of(INSN_BYTES) {
-            return Err(UnitError::InvalidCodeLength);
-        }
-
-        // Compute exact 8-byte-aligned body section offsets.
-        let init_globals_len = (global_slots as usize)
-            .checked_mul(8)
-            .ok_or(UnitError::LengthOverflow)?;
-        let cspace_aligned_len = cspace_section_aligned_len(cspace_slot_count);
-        let const_bytes_len = (const_count as usize)
-            .checked_mul(8)
-            .ok_or(UnitError::LengthOverflow)?;
-        let init_globals_end = UNIT_HEADER_SIZE
-            .checked_add(init_globals_len)
-            .ok_or(UnitError::LengthOverflow)?;
-        let cspace_end = init_globals_end
-            .checked_add(cspace_aligned_len)
-            .ok_or(UnitError::LengthOverflow)?;
-        let consts_end = cspace_end
-            .checked_add(const_bytes_len)
-            .ok_or(UnitError::LengthOverflow)?;
-        let expected_len = consts_end
-            .checked_add(code_len as usize)
-            .ok_or(UnitError::LengthOverflow)?;
+        let header = parse_and_validate_header(bytes)?;
+        let (init_globals_end, cspace_end, consts_end, expected_len) =
+            compute_section_bounds(&header)?;
 
         if bytes.len() < expected_len {
             return Err(UnitError::Truncated);
@@ -426,12 +346,12 @@ impl Unit {
         hasher.update(&bytes[0..64]);
         hasher.update(&bytes[UNIT_HEADER_SIZE..expected_len]);
         let computed = hasher.finalize();
-        if !ct_eq_32(&stored_digest, &computed) {
+        if !ct_eq_32(&header.unit_blake3, &computed) {
             return Err(UnitError::DigestMismatch);
         }
 
-        let insn_count = (code_len as usize) / INSN_BYTES;
-        if (entry_pc as usize) >= insn_count {
+        let insn_count = (header.code_len as usize) / INSN_BYTES;
+        if (header.entry_pc as usize) >= insn_count {
             return Err(UnitError::EntryPcOutOfBounds);
         }
 
@@ -440,161 +360,19 @@ impl Unit {
         let consts_bytes = &bytes[cspace_end..consts_end];
         let code_bytes = &bytes[consts_end..expected_len];
 
-        // Validate sorted CSpaceSlotSpec records (`1 <= prev < curr < 64`) and zero padding.
-        let mut prev_slot = 0u8;
-        let slot_count = cspace_slot_count as usize;
-        for i in 0..slot_count {
-            let off = i * CSPACE_SLOT_SPEC_WIRE_SIZE;
-            let raw = [
-                cspace_bytes[off],
-                cspace_bytes[off + 1],
-                cspace_bytes[off + 2],
-                cspace_bytes[off + 3],
-            ];
-            let spec = CSpaceSlotSpec::from_le_bytes(raw).ok_or(UnitError::InvalidCSpaceLayout)?;
-            if spec.slot == 0 || spec.slot <= prev_slot {
-                return Err(UnitError::InvalidCSpaceLayout);
-            }
-            prev_slot = spec.slot;
-        }
-        let raw_cspace_len = slot_count * CSPACE_SLOT_SPEC_WIRE_SIZE;
-        for &pad in &cspace_bytes[raw_cspace_len..] {
-            if pad != 0 {
-                return Err(UnitError::NonZeroPadding);
-            }
-        }
+        validate_cspace_section(cspace_bytes, header.cspace_slot_count)?;
 
         let view = UnitView {
-            header: UnitHeader {
-                version,
-                kind,
-                cspace_slot_count,
-                frame_bytes,
-                frame_slots,
-                global_slots,
-                entry_pc,
-                code_len,
-                const_count,
-                schema_hash,
-                unit_blake3: stored_digest,
-            },
+            header,
             init_globals_bytes,
             cspace_bytes,
             consts_bytes,
             code_bytes,
         };
 
-        // Upfront instruction verification: opcode decode, §2.1 capability matrix,
-        // operand bounds, and immediate CSpaceSlot verification.
-        for pc in 0..insn_count {
-            let pc_u32 = pc as u32;
-            let off = pc * INSN_BYTES;
-            let raw = [
-                code_bytes[off],
-                code_bytes[off + 1],
-                code_bytes[off + 2],
-                code_bytes[off + 3],
-                code_bytes[off + 4],
-                code_bytes[off + 5],
-                code_bytes[off + 6],
-                code_bytes[off + 7],
-            ];
-            let op = Opcode::decode(raw).ok_or(UnitError::InvalidOpcode { pc: pc_u32 })?;
-            if !op.allowed_in(kind) {
-                return Err(UnitError::ModeIllegalOpcode {
-                    pc: pc_u32,
-                    tag: op.tag(),
-                    kind,
-                });
-            }
+        verify_instruction_stream(&view, code_bytes, insn_count)?;
 
-            match op {
-                Opcode::Jump(t) | Opcode::JumpIfFalse(t) => {
-                    if (t as usize) >= insn_count {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::Call { target, argc } => {
-                    if (target as usize) >= insn_count || (argc as usize) > MAX_LOCALS {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::PushConst(idx) => {
-                    if (idx as usize) >= (const_count as usize) {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::LoadLocal(s) | Opcode::StoreLocal(s) => {
-                    if (s as usize) >= MAX_LOCALS {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::LoadGlobal(s) | Opcode::StoreGlobal(s) => {
-                    if s >= global_slots {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::LoadFrameSlot(s) | Opcode::StoreFrameSlot(s) => {
-                    if s >= frame_slots {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::TryRecvEndpoint(slot) | Opcode::ParkAwait { ep_slot: slot, .. } => {
-                    let slot_u8 =
-                        u8::try_from(slot).map_err(|_| UnitError::UndeclaredCSpaceSlot {
-                            pc: pc_u32,
-                            slot,
-                        })?;
-                    let spec = view
-                        .find_cspace_slot(slot_u8)
-                        .ok_or(UnitError::UndeclaredCSpaceSlot { pc: pc_u32, slot })?;
-                    if !matches!(
-                        spec.expected_kind,
-                        ExpectedCapKind::EndpointRecv | ExpectedCapKind::EndpointSendRecv
-                    ) {
-                        return Err(UnitError::IncompatibleCSpaceSlotKind { pc: pc_u32, slot });
-                    }
-                }
-                Opcode::NativeCapInvoke { argc, cap_slot } => {
-                    if (argc as usize) > MAX_CAP_INVOKE_ARGS {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                    let slot_u8 =
-                        u8::try_from(cap_slot).map_err(|_| UnitError::UndeclaredCSpaceSlot {
-                            pc: pc_u32,
-                            slot: cap_slot,
-                        })?;
-                    if view.find_cspace_slot(slot_u8).is_none() {
-                        return Err(UnitError::UndeclaredCSpaceSlot {
-                            pc: pc_u32,
-                            slot: cap_slot,
-                        });
-                    }
-                }
-                Opcode::EmitProbeCount(agg_id)
-                | Opcode::EmitProbeQuantize(agg_id)
-                | Opcode::EmitProbeScalar { agg_id, .. } => {
-                    if (agg_id as usize) >= MAX_AGG_ENTRIES {
-                        return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                    }
-                }
-                Opcode::EmitProbeLQuantize {
-                    steps,
-                    agg_id,
-                    step,
-                } if (agg_id as usize) >= MAX_AGG_ENTRIES
-                    || steps == 0
-                    || steps > 62
-                    || step == 0 =>
-                {
-                    return Err(UnitError::InvalidOperand { pc: pc_u32 });
-                }
-                _ => {}
-            }
-        }
-
-        // Static call-graph acyclicity check for SentinelProcStackless & TraceProbe.
-        if kind.requires_acyclic_calls() {
+        if header.kind.requires_acyclic_calls() {
             verify_acyclic_call_graph(&view)?;
         }
 
@@ -602,81 +380,256 @@ impl Unit {
     }
 }
 
+fn parse_and_validate_header(bytes: &[u8]) -> Result<UnitHeader, UnitError> {
+    if bytes.len() < UNIT_HEADER_SIZE {
+        return Err(UnitError::Truncated);
+    }
+    if bytes[0..8] != UNIT_MAGIC {
+        return Err(UnitError::InvalidMagic);
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if version != UNIT_VERSION {
+        return Err(UnitError::UnsupportedVersion);
+    }
+    let kind = UnitKind::from_u8(bytes[10]).ok_or(UnitError::InvalidKind)?;
+    let cspace_slot_count = bytes[11];
+    let frame_bytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let frame_slots = u16::from_le_bytes([bytes[16], bytes[17]]);
+    let global_slots = u16::from_le_bytes([bytes[18], bytes[19]]);
+    let entry_pc = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    let code_len = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+    let const_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+
+    let mut schema_hash = [0u8; 32];
+    schema_hash.copy_from_slice(&bytes[32..64]);
+    let mut stored_digest = [0u8; 32];
+    stored_digest.copy_from_slice(&bytes[64..96]);
+
+    if !kind.allows_cspace_layout() {
+        if cspace_slot_count != 0 {
+            return Err(UnitError::InvalidCSpaceLayout);
+        }
+    } else if (cspace_slot_count as usize) > MAX_UNIT_CSPACE_SLOTS {
+        return Err(UnitError::InvalidCSpaceLayout);
+    }
+
+    if kind == UnitKind::SentinelProcStackless {
+        if frame_slots == 0 || (frame_slots as usize) > MAX_FRAME_SLOTS {
+            return Err(UnitError::InvalidFrameLayout);
+        }
+        if frame_bytes != u32::from(frame_slots) * 8 {
+            return Err(UnitError::InvalidFrameLayout);
+        }
+        if schema_hash == [0u8; 32] {
+            return Err(UnitError::InvalidSchemaHash);
+        }
+    } else {
+        if frame_slots != 0 || frame_bytes != 0 {
+            return Err(UnitError::InvalidFrameLayout);
+        }
+        if schema_hash != [0u8; 32] {
+            return Err(UnitError::InvalidSchemaHash);
+        }
+    }
+
+    if (global_slots as usize) > MAX_GLOBALS {
+        return Err(UnitError::TooManyGlobals);
+    }
+    if (const_count as usize) > MAX_UNIT_CONSTS {
+        return Err(UnitError::TooManyConsts);
+    }
+    if code_len == 0 || !(code_len as usize).is_multiple_of(INSN_BYTES) {
+        return Err(UnitError::InvalidCodeLength);
+    }
+
+    Ok(UnitHeader {
+        version,
+        kind,
+        cspace_slot_count,
+        frame_bytes,
+        frame_slots,
+        global_slots,
+        entry_pc,
+        code_len,
+        const_count,
+        schema_hash,
+        unit_blake3: stored_digest,
+    })
+}
+
+fn compute_section_bounds(header: &UnitHeader) -> Result<(usize, usize, usize, usize), UnitError> {
+    let init_globals_len = (header.global_slots as usize)
+        .checked_mul(8)
+        .ok_or(UnitError::LengthOverflow)?;
+    let cspace_aligned_len = cspace_section_aligned_len(header.cspace_slot_count);
+    let const_bytes_len = (header.const_count as usize)
+        .checked_mul(8)
+        .ok_or(UnitError::LengthOverflow)?;
+    let init_globals_end = UNIT_HEADER_SIZE
+        .checked_add(init_globals_len)
+        .ok_or(UnitError::LengthOverflow)?;
+    let cspace_end = init_globals_end
+        .checked_add(cspace_aligned_len)
+        .ok_or(UnitError::LengthOverflow)?;
+    let consts_end = cspace_end
+        .checked_add(const_bytes_len)
+        .ok_or(UnitError::LengthOverflow)?;
+    let expected_len = consts_end
+        .checked_add(header.code_len as usize)
+        .ok_or(UnitError::LengthOverflow)?;
+    Ok((init_globals_end, cspace_end, consts_end, expected_len))
+}
+
+fn validate_cspace_section(cspace_bytes: &[u8], cspace_slot_count: u8) -> Result<(), UnitError> {
+    let mut prev_slot = 0u8;
+    let slot_count = cspace_slot_count as usize;
+    for i in 0..slot_count {
+        let off = i * CSPACE_SLOT_SPEC_WIRE_SIZE;
+        let raw = [
+            cspace_bytes[off],
+            cspace_bytes[off + 1],
+            cspace_bytes[off + 2],
+            cspace_bytes[off + 3],
+        ];
+        let spec = CSpaceSlotSpec::from_le_bytes(raw).ok_or(UnitError::InvalidCSpaceLayout)?;
+        if spec.slot == 0 || spec.slot <= prev_slot {
+            return Err(UnitError::InvalidCSpaceLayout);
+        }
+        prev_slot = spec.slot;
+    }
+    let raw_cspace_len = slot_count * CSPACE_SLOT_SPEC_WIRE_SIZE;
+    for &pad in &cspace_bytes[raw_cspace_len..] {
+        if pad != 0 {
+            return Err(UnitError::NonZeroPadding);
+        }
+    }
+    Ok(())
+}
+
+fn verify_instruction_stream(
+    view: &UnitView<'_>,
+    code_bytes: &[u8],
+    insn_count: usize,
+) -> Result<(), UnitError> {
+    let hdr = view.header();
+    for pc in 0..insn_count {
+        let pc_u32 = u32::try_from(pc).map_err(|_| UnitError::LengthOverflow)?;
+        let off = pc * INSN_BYTES;
+        let raw = [
+            code_bytes[off],
+            code_bytes[off + 1],
+            code_bytes[off + 2],
+            code_bytes[off + 3],
+            code_bytes[off + 4],
+            code_bytes[off + 5],
+            code_bytes[off + 6],
+            code_bytes[off + 7],
+        ];
+        let op = Opcode::decode(raw).ok_or(UnitError::InvalidOpcode { pc: pc_u32 })?;
+        if !op.allowed_in(hdr.kind) {
+            return Err(UnitError::ModeIllegalOpcode {
+                pc: pc_u32,
+                tag: op.tag(),
+                kind: hdr.kind,
+            });
+        }
+        verify_instruction_operands(view, op, pc_u32, insn_count)?;
+    }
+    Ok(())
+}
+
+fn verify_instruction_operands(
+    view: &UnitView<'_>,
+    op: Opcode,
+    pc_u32: u32,
+    insn_count: usize,
+) -> Result<(), UnitError> {
+    let hdr = view.header();
+    match op {
+        Opcode::Jump(t) | Opcode::JumpIfFalse(t) => {
+            if (t as usize) >= insn_count {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::Call { target, argc } => {
+            if (target as usize) >= insn_count || (argc as usize) > MAX_LOCALS {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::PushConst(idx) => {
+            if (idx as usize) >= (hdr.const_count as usize) {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::LoadLocal(s) | Opcode::StoreLocal(s) => {
+            if (s as usize) >= MAX_LOCALS {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::LoadGlobal(s) | Opcode::StoreGlobal(s) => {
+            if s >= hdr.global_slots {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::LoadFrameSlot(s) | Opcode::StoreFrameSlot(s) => {
+            if s >= hdr.frame_slots {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::TryRecvEndpoint(slot) | Opcode::ParkAwait { ep_slot: slot, .. } => {
+            let slot_u8 = u8::try_from(slot)
+                .map_err(|_| UnitError::UndeclaredCSpaceSlot { pc: pc_u32, slot })?;
+            let spec = view
+                .find_cspace_slot(slot_u8)
+                .ok_or(UnitError::UndeclaredCSpaceSlot { pc: pc_u32, slot })?;
+            if !matches!(
+                spec.expected_kind,
+                ExpectedCapKind::EndpointRecv | ExpectedCapKind::EndpointSendRecv
+            ) {
+                return Err(UnitError::IncompatibleCSpaceSlotKind { pc: pc_u32, slot });
+            }
+        }
+        Opcode::NativeCapInvoke { argc, cap_slot } => {
+            if (argc as usize) > MAX_CAP_INVOKE_ARGS {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+            let slot_u8 = u8::try_from(cap_slot).map_err(|_| UnitError::UndeclaredCSpaceSlot {
+                pc: pc_u32,
+                slot: cap_slot,
+            })?;
+            if view.find_cspace_slot(slot_u8).is_none() {
+                return Err(UnitError::UndeclaredCSpaceSlot {
+                    pc: pc_u32,
+                    slot: cap_slot,
+                });
+            }
+        }
+        Opcode::EmitProbeCount(agg_id)
+        | Opcode::EmitProbeQuantize(agg_id)
+        | Opcode::EmitProbeScalar { agg_id, .. } => {
+            if (agg_id as usize) >= MAX_AGG_ENTRIES {
+                return Err(UnitError::InvalidOperand { pc: pc_u32 });
+            }
+        }
+        Opcode::EmitProbeLQuantize {
+            steps,
+            agg_id,
+            step,
+        } if (agg_id as usize) >= MAX_AGG_ENTRIES || steps == 0 || steps > 62 || step == 0 => {
+            return Err(UnitError::InvalidOperand { pc: pc_u32 });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Zero-allocation static call-graph acyclicity verifier for `UnitKind::SentinelProcStackless`
 /// and `UnitKind::TraceProbe` (`SENTINELPROC-CONTRACT §2.1`, `HTRACE-SPEC §5.2`).
 fn verify_acyclic_call_graph(view: &UnitView<'_>) -> Result<(), UnitError> {
     let insn_count = view.insn_count();
-    let mut entries = [0u32; MAX_STATIC_FUNCS];
-    let mut num_funcs = 1usize;
-    entries[0] = view.entry_pc();
-
-    for pc in 0..insn_count {
-        if let Some(Opcode::Call { target, .. }) = view.fetch_insn(pc as u32) {
-            let mut found = false;
-            for &e in &entries[..num_funcs] {
-                if e == target {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                if num_funcs >= MAX_STATIC_FUNCS {
-                    return Err(UnitError::RecursionForbidden { pc: pc as u32 });
-                }
-                entries[num_funcs] = target;
-                num_funcs += 1;
-            }
-        }
-    }
-
-    // Insertion-sort function entry PCs ascending so owning function lookup is O(log F).
-    for i in 1..num_funcs {
-        let key = entries[i];
-        let mut j = i;
-        while j > 0 && entries[j - 1] > key {
-            entries[j] = entries[j - 1];
-            j -= 1;
-        }
-        entries[j] = key;
-    }
-
-    let owner_of = |pc: u32, entries: &[u32]| -> Option<usize> {
-        let mut owner = None;
-        for (idx, &start) in entries.iter().enumerate() {
-            if start <= pc {
-                owner = Some(idx);
-            } else {
-                break;
-            }
-        }
-        owner
-    };
-
+    let (entries, num_funcs) = collect_sorted_func_entries(view, insn_count)?;
     let func_entries = &entries[..num_funcs];
-    let mut adj = [0u64; MAX_STATIC_FUNCS];
-    for pc in 0..insn_count {
-        let pc_u32 = pc as u32;
-        let Some(f) = owner_of(pc_u32, func_entries) else {
-            continue;
-        };
-        if let Some(op) = view.fetch_insn(pc_u32) {
-            match op {
-                Opcode::Call { target, .. } => {
-                    if let Some(g) = owner_of(target, func_entries) {
-                        adj[f] |= 1u64 << g;
-                    }
-                }
-                Opcode::Jump(target) | Opcode::JumpIfFalse(target) => {
-                    if let Some(g) = owner_of(target, func_entries)
-                        && g != f
-                    {
-                        adj[f] |= 1u64 << g;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let adj = build_call_graph_adj(view, insn_count, func_entries)?;
 
     // Iterative 3-color DFS over at most 64 nodes (state: 0=unvisited, 1=visiting, 2=done).
     let mut state = [0u8; MAX_STATIC_FUNCS];
@@ -717,6 +670,83 @@ fn verify_acyclic_call_graph(view: &UnitView<'_>) -> Result<(), UnitError> {
         }
     }
     Ok(())
+}
+
+fn collect_sorted_func_entries(
+    view: &UnitView<'_>,
+    insn_count: usize,
+) -> Result<([u32; MAX_STATIC_FUNCS], usize), UnitError> {
+    let mut entries = [0u32; MAX_STATIC_FUNCS];
+    let mut num_funcs = 1usize;
+    entries[0] = view.entry_pc();
+
+    for pc in 0..insn_count {
+        let pc_u32 = u32::try_from(pc).map_err(|_| UnitError::LengthOverflow)?;
+        if let Some(Opcode::Call { target, .. }) = view.fetch_insn(pc_u32)
+            && !entries[..num_funcs].contains(&target)
+        {
+            if num_funcs >= MAX_STATIC_FUNCS {
+                return Err(UnitError::RecursionForbidden { pc: pc_u32 });
+            }
+            entries[num_funcs] = target;
+            num_funcs += 1;
+        }
+    }
+
+    for i in 1..num_funcs {
+        let key = entries[i];
+        let mut j = i;
+        while j > 0 && entries[j - 1] > key {
+            entries[j] = entries[j - 1];
+            j -= 1;
+        }
+        entries[j] = key;
+    }
+    Ok((entries, num_funcs))
+}
+
+fn build_call_graph_adj(
+    view: &UnitView<'_>,
+    insn_count: usize,
+    func_entries: &[u32],
+) -> Result<[u64; MAX_STATIC_FUNCS], UnitError> {
+    let owner_of = |pc: u32| -> Option<usize> {
+        let mut owner = None;
+        for (idx, &start) in func_entries.iter().enumerate() {
+            if start <= pc {
+                owner = Some(idx);
+            } else {
+                break;
+            }
+        }
+        owner
+    };
+
+    let mut adj = [0u64; MAX_STATIC_FUNCS];
+    for pc in 0..insn_count {
+        let pc_u32 = u32::try_from(pc).map_err(|_| UnitError::LengthOverflow)?;
+        let Some(f) = owner_of(pc_u32) else {
+            continue;
+        };
+        if let Some(op) = view.fetch_insn(pc_u32) {
+            match op {
+                Opcode::Call { target, .. } => {
+                    if let Some(g) = owner_of(target) {
+                        adj[f] |= 1u64 << g;
+                    }
+                }
+                Opcode::Jump(target) | Opcode::JumpIfFalse(target) => {
+                    if let Some(g) = owner_of(target)
+                        && g != f
+                    {
+                        adj[f] |= 1u64 << g;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(adj)
 }
 
 /// Fixed-capacity owned `HRNEUNIT` v2 store that parses, BLAKE3-verifies, and
@@ -831,7 +861,7 @@ pub struct UnitBuilder<
     consts: [i64; MAX_CONSTS],
     const_len: usize,
     insns: [[u8; INSN_BYTES]; MAX_INSNS],
-    insn_len: usize,
+    insn_len: u32,
 }
 
 impl UnitBuilder<DEFAULT_MAX_CONSTS, DEFAULT_MAX_INSNS> {
@@ -882,11 +912,11 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
         }
         self.init_globals = [0; MAX_GLOBALS];
         self.init_globals[..values.len()].copy_from_slice(values);
-        self.global_slots = values.len() as u16;
+        self.global_slots = u16::try_from(values.len()).map_err(|_| UnitError::TooManyGlobals)?;
         Ok(self)
     }
 
-    /// Declare a required CSpace slot (inserted in strictly ascending `slot` order).
+    /// Declare a required `CSpace` slot (inserted in strictly ascending `slot` order).
     pub fn add_cspace_slot(&mut self, spec: CSpaceSlotSpec) -> Result<&mut Self, UnitError> {
         if !self.kind.allows_cspace_layout() {
             return Err(UnitError::InvalidCSpaceLayout);
@@ -927,14 +957,14 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
 
     #[inline]
     pub const fn current_pc(&self) -> u32 {
-        self.insn_len as u32
+        self.insn_len
     }
 
     /// Intern an `i64` constant in the constant pool, returning its `u16` index.
     pub fn add_const(&mut self, value: i64) -> Result<u16, UnitError> {
         for (i, &existing) in self.consts[..self.const_len].iter().enumerate() {
             if existing == value {
-                return Ok(i as u16);
+                return u16::try_from(i).map_err(|_| UnitError::CapacityExceeded);
             }
         }
         if self.const_len >= MAX_CONSTS
@@ -944,29 +974,30 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
             return Err(UnitError::CapacityExceeded);
         }
         let idx = self.const_len;
+        let idx_u16 = u16::try_from(idx).map_err(|_| UnitError::CapacityExceeded)?;
         self.consts[idx] = value;
         self.const_len += 1;
-        Ok(idx as u16)
+        Ok(idx_u16)
     }
 
     /// Append one instruction, returning its instruction index (`pc`).
     pub fn emit(&mut self, op: Opcode) -> Result<u32, UnitError> {
-        if self.insn_len >= MAX_INSNS {
+        let idx = self.insn_len as usize;
+        if idx >= MAX_INSNS {
             return Err(UnitError::CapacityExceeded);
         }
-        let pc = self.insn_len as u32;
-        self.insns[self.insn_len] = op.encode();
-        self.insn_len += 1;
+        let pc = self.insn_len;
+        self.insns[idx] = op.encode();
+        self.insn_len = self.insn_len.checked_add(1).ok_or(UnitError::CapacityExceeded)?;
         Ok(pc)
     }
 
     /// Overwrite an already-emitted instruction at `pc` (used for jump backpatching).
     pub fn patch(&mut self, pc: u32, op: Opcode) -> Result<(), UnitError> {
-        let idx = pc as usize;
-        if idx >= self.insn_len {
+        if pc >= self.insn_len {
             return Err(UnitError::InvalidPatchPc);
         }
-        self.insns[idx] = op.encode();
+        self.insns[pc as usize] = op.encode();
         Ok(())
     }
 
@@ -977,7 +1008,7 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
             + (self.global_slots as usize) * 8
             + cspace_section_aligned_len(self.cspace_slot_count)
             + self.const_len * 8
-            + self.insn_len * INSN_BYTES
+            + (self.insn_len as usize) * INSN_BYTES
     }
 
     /// Encode the unit into `out`, computing and embedding the canonical
@@ -986,7 +1017,7 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
         if self.insn_len == 0 {
             return Err(UnitError::InvalidCodeLength);
         }
-        if (self.entry_pc as usize) >= self.insn_len {
+        if self.entry_pc >= self.insn_len {
             return Err(UnitError::EntryPcOutOfBounds);
         }
         if (self.global_slots as usize) > MAX_GLOBALS {
@@ -1002,7 +1033,7 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
             if self.schema_hash == [0u8; 32] {
                 return Err(UnitError::InvalidSchemaHash);
             }
-            (self.frame_slots as u32) * 8
+            u32::from(self.frame_slots) * 8
         } else {
             if self.frame_slots != 0 {
                 return Err(UnitError::InvalidFrameLayout);
@@ -1018,8 +1049,9 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
             return Err(UnitError::CapacityExceeded);
         }
 
-        let code_len = (self.insn_len * INSN_BYTES) as u32;
-        let const_count = self.const_len as u32;
+        let code_len = u32::try_from((self.insn_len as usize) * INSN_BYTES)
+            .map_err(|_| UnitError::InvalidCodeLength)?;
+        let const_count = u32::try_from(self.const_len).map_err(|_| UnitError::TooManyConsts)?;
 
         // Header bytes [0..64]
         out[0..8].copy_from_slice(&UNIT_MAGIC);
@@ -1063,11 +1095,11 @@ impl<const MAX_CONSTS: usize, const MAX_INSNS: usize> UnitBuilder<MAX_CONSTS, MA
         }
 
         // 4. code
-        for insn in &self.insns[..self.insn_len] {
+        for insn in &self.insns[..self.insn_len as usize] {
             out[cursor..cursor + INSN_BYTES].copy_from_slice(insn);
             cursor += INSN_BYTES;
         }
-        debug_assert_eq!(cursor, total);
+        assert_eq!(cursor, total);
 
         // Domain-separated BLAKE3 digest over bytes[0..64] || bytes[96..total].
         let mut hasher = Hasher::new_derive_key(UNIT_HASH_DOMAIN);

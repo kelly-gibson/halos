@@ -216,6 +216,7 @@ impl RecvFlags {
         (self.0 & other.0) == other.0
     }
 
+    #[must_use]
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -302,7 +303,11 @@ pub mod cap_invoke {
     /// [`TRACE_SESSION_DRAIN`].
     #[inline]
     pub const fn unpack_trace_drain_rax(rax: u64) -> (u32, u32) {
-        (rax as u32, (rax >> 32) as u32)
+        let b = rax.to_le_bytes();
+        (
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        )
     }
 
     /// Pack `(client_slot, required_rights)` into `R8` for [`VFS_VERIFY_CLIENT_MOUNT`]
@@ -328,11 +333,12 @@ pub mod cap_invoke {
         if (r8 >> 40) != 0 {
             return None;
         }
-        let raw_rights = ((r8 >> 32) & 0xFF) as u8;
-        let Some(rights) = crate::cap::MountRights::from_u8(raw_rights) else {
+        let b = r8.to_le_bytes();
+        let Some(rights) = crate::cap::MountRights::from_u8(b[4]) else {
             return None;
         };
-        Some((crate::types::CapSlot(r8 as u32), rights))
+        let slot = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Some((crate::types::CapSlot(slot), rights))
     }
 
     pub use crate::trace::{
@@ -456,7 +462,7 @@ impl TraceRecord {
         Self {
             event_id,
             level,
-            arg_count: count as u32,
+            arg_count: u32::try_from(count).unwrap_or(0),
             timestamp,
             args,
         }

@@ -51,7 +51,7 @@ const EVT_IO_PAGE_FAULT: u8 = 0x02;
 pub const DEV_TAB_ENTRIES_PER_PAGE: usize = FRAME_SIZE / 32; // 128
 
 /// Maximum AMD-Vi Device Table span (`512` contiguous 4 KiB pages = `2 MiB` =
-/// `65,536` DTEs covering every 16-bit PCIe Requester ID `0x0000..=0xFFFF`).
+/// `65,536` DTEs covering every 16-bit `PCIe` Requester ID `0x0000..=0xFFFF`).
 pub const MAX_DEV_TAB_PAGES: usize = 512;
 
 /// Compute the minimum number of 4 KiB Device Table pages required to cover
@@ -91,17 +91,36 @@ pub struct AmdViUnit {
     wait_seq: u64,
 }
 
+#[inline]
+fn va_usize(va: u64) -> usize {
+    usize::try_from(va).unwrap_or(0)
+}
+
+#[inline]
+fn read_volatile_u64(va: u64) -> u64 {
+    let addr = va_usize(va);
+    // SAFETY: Caller guarantees `va` points to an aligned 8-byte mapped AMD-Vi MMIO or DMA table slot.
+    unsafe { ptr::read_volatile(addr as *const u64) }
+}
+
+#[inline]
+fn write_volatile_u64(va: u64, val: u64) {
+    let addr = va_usize(va);
+    // SAFETY: Caller guarantees `va` points to an aligned 8-byte mapped AMD-Vi MMIO or DMA table slot.
+    unsafe {
+        ptr::write_volatile(addr as *mut u64, val);
+    }
+}
+
 impl AmdViUnit {
     #[inline]
     fn read64(&self, off: usize) -> u64 {
-        unsafe { ptr::read_volatile((self.mmio_va as usize + off) as *const u64) }
+        read_volatile_u64(self.mmio_va + (off as u64))
     }
 
     #[inline]
     fn write64(&self, off: usize, val: u64) {
-        unsafe {
-            ptr::write_volatile((self.mmio_va as usize + off) as *mut u64, val);
-        }
+        write_volatile_u64(self.mmio_va + (off as u64), val);
     }
 
     fn alloc_zeroed_static_frame(phys_alloc: &FrameAllocator) -> Result<u64, &'static str> {
@@ -109,8 +128,10 @@ impl AmdViUnit {
             .alloc_frame_from(0, FrameState::KernelStatic)
             .ok_or("out of physical frames for AMD-Vi static table")?;
         let phys = frame.phys_addr();
+        let va = va_usize(phys_to_virt(phys));
+        // SAFETY: `frame` is a newly allocated, uniquely owned `KernelStatic` frame in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::write_bytes(phys_to_virt(phys) as usize as *mut u8, 0, FRAME_SIZE);
+            ptr::write_bytes(va as *mut u8, 0, FRAME_SIZE);
         }
         let _ = frame.leak_static();
         Ok(phys)
@@ -125,15 +146,18 @@ impl AmdViUnit {
             .ok_or("out of contiguous physical frames for AMD-Vi DeviceTable")?;
         let phys = base_frame.byte_addr();
         let total_bytes = num_pages * FRAME_SIZE;
+        let va = va_usize(phys_to_virt(phys));
+        // SAFETY: `alloc_contiguous_static` returned `num_pages` contiguous `KernelStatic`
+        // frames strictly below `direct_map_limit()`.
         unsafe {
-            ptr::write_bytes(phys_to_virt(phys) as usize as *mut u8, 0, total_bytes);
+            ptr::write_bytes(va as *mut u8, 0, total_bytes);
         }
         Ok(phys)
     }
 
     /// Initialize one AMD-Vi IVHD hardware unit with default-deny DTEs (`Mode = 0`)
     /// spanning contiguous early-boot `KernelStatic` frames covering at least all
-    /// discovered PCIe / IVHD Requester IDs (up to `512` pages = `2 MiB` = `65,536` BDFs).
+    /// discovered `PCIe` / IVHD Requester IDs (up to `512` pages = `2 MiB` = `65,536` BDFs).
     pub fn init(
         ivhd: IvrsIvhd,
         phys_alloc: &'static FrameAllocator,
@@ -166,13 +190,11 @@ impl AmdViUnit {
         // q2: IV(0)=1, IntTabLen=0, IG(4)=1 (block unremapped interrupts)
         let dev_tab_va = phys_to_virt(dev_tab_phys);
         for i in 0..dev_tab_entries {
-            let base = (dev_tab_va + (i as u64) * 32) as usize;
-            unsafe {
-                ptr::write_volatile(base as *mut u64, 0b11u64); // V=1, TV=1, Mode=0
-                ptr::write_volatile((base + 8) as *mut u64, 0u64);
-                ptr::write_volatile((base + 16) as *mut u64, (1u64 << 0) | (1u64 << 4));
-                ptr::write_volatile((base + 24) as *mut u64, 0u64);
-            }
+            let base = dev_tab_va + (i as u64) * 32;
+            write_volatile_u64(base, 0b11u64); // V=1, TV=1, Mode=0
+            write_volatile_u64(base + 8, 0u64);
+            write_volatile_u64(base + 16, (1u64 << 0) | (1u64 << 4));
+            write_volatile_u64(base + 24, 0u64);
         }
         paging::clflush_range(dev_tab_va, dev_tab_pages * FRAME_SIZE);
         fence(Ordering::SeqCst);
@@ -228,10 +250,8 @@ impl AmdViUnit {
     fn push_cmd(&mut self, lo: u64, hi: u64) {
         let slot = self.cmd_tail;
         let va = phys_to_virt(self.cmd_buf_phys) + (slot as u64) * 16;
-        unsafe {
-            ptr::write_volatile(va as usize as *mut u64, lo);
-            ptr::write_volatile((va + 8) as usize as *mut u64, hi);
-        }
+        write_volatile_u64(va, lo);
+        write_volatile_u64(va + 8, hi);
         self.cmd_tail = (slot + 1) % RING_ENTRIES;
     }
 
@@ -241,10 +261,8 @@ impl AmdViUnit {
         }
         self.wait_seq = self.wait_seq.wrapping_add(1).max(1);
         let seq = self.wait_seq;
-        let status_ptr = phys_to_virt(self.wait_status_phys) as usize as *mut u64;
-        unsafe {
-            ptr::write_volatile(status_ptr, 0u64);
-        }
+        let status_va = phys_to_virt(self.wait_status_phys);
+        write_volatile_u64(status_va, 0u64);
 
         // COMPLETION_WAIT: `s = 1` (bit 0), `store_addr[31:3]` in bits [31:3],
         // `store_addr[51:32]` in bits [51:32], opcode `0x01` in bits [63:60].
@@ -258,11 +276,8 @@ impl AmdViUnit {
         self.write64(REG_CMD_BUF_TAIL, (self.cmd_tail as u64) * 16);
 
         let deadline = idt::read_tsc().saturating_add(arch::us_to_tsc(50_000));
-        loop {
-            if unsafe { ptr::read_volatile(status_ptr) } == seq {
-                break;
-            }
-            if idt::read_tsc() >= deadline {
+        for _ in 0..10_000_000u32 {
+            if read_volatile_u64(status_va) == seq || idt::read_tsc() >= deadline {
                 break;
             }
             core::hint::spin_loop();
@@ -270,13 +285,13 @@ impl AmdViUnit {
     }
 
     pub fn invalidate_devtab_entry(&mut self, req_id: u16) {
-        let cmd = (CMD_INVALIDATE_DEVTAB_ENTRY | (req_id as u64), 0u64);
+        let cmd = (CMD_INVALIDATE_DEVTAB_ENTRY | u64::from(req_id), 0u64);
         self.submit_and_wait(&[cmd]);
     }
 
     pub fn invalidate_all_pages(&mut self, domain_id: u16) {
         // `S = 1, PDE = 1, addr = 0x7FFF_FFFF_FFFF_F000` invalidates entire domain.
-        let lo = CMD_INVALIDATE_IOMMU_PAGES | ((domain_id as u64) << 32);
+        let lo = CMD_INVALIDATE_IOMMU_PAGES | (u64::from(domain_id) << 32);
         let hi = 0x7FFF_FFFF_FFFF_F000u64 | 0x3u64;
         self.submit_and_wait(&[(lo, hi)]);
     }
@@ -296,7 +311,7 @@ impl AmdViUnit {
         if req_id >= self.dev_tab_entries {
             return Err(SyscallStatus::CapacityExceeded);
         }
-        let dte_va = (phys_to_virt(self.dev_tab_phys) + (req_id as u64) * 32) as usize;
+        let dte_va = phys_to_virt(self.dev_tab_phys) + (req_id as u64) * 32;
         // Mode = 4 (4-level 48-bit IOVA), V=1, TV=1, IR=1, IW=1.
         let q0 = (1u64 << 0)
             | (1u64 << 1)
@@ -304,13 +319,11 @@ impl AmdViUnit {
             | (slpt_root_phys & 0x000F_FFFF_FFFF_F000)
             | (1u64 << 61)
             | (1u64 << 62);
-        let q1 = domain_id as u64;
-        unsafe {
-            ptr::write_volatile((dte_va + 8) as *mut u64, q1);
-            fence(Ordering::Release);
-            ptr::write_volatile(dte_va as *mut u64, q0);
-        }
-        paging::clflush_range(dte_va as u64, 32);
+        let q1 = u64::from(domain_id);
+        write_volatile_u64(dte_va + 8, q1);
+        fence(Ordering::Release);
+        write_volatile_u64(dte_va, q0);
+        paging::clflush_range(dte_va, 32);
         fence(Ordering::SeqCst);
         self.invalidate_devtab_entry(bdf.requester_id());
         self.invalidate_all_pages(domain_id);
@@ -325,12 +338,10 @@ impl AmdViUnit {
         if req_id >= self.dev_tab_entries {
             return;
         }
-        let dte_va = (phys_to_virt(self.dev_tab_phys) + (req_id as u64) * 32) as usize;
-        unsafe {
-            ptr::write_volatile(dte_va as *mut u64, 0b11u64); // V=1, TV=1, Mode=0 (blocked)
-            ptr::write_volatile((dte_va + 8) as *mut u64, 0u64);
-        }
-        paging::clflush_range(dte_va as u64, 32);
+        let dte_va = phys_to_virt(self.dev_tab_phys) + (req_id as u64) * 32;
+        write_volatile_u64(dte_va, 0b11u64); // V=1, TV=1, Mode=0 (blocked)
+        write_volatile_u64(dte_va + 8, 0u64);
+        paging::clflush_range(dte_va, 32);
         fence(Ordering::SeqCst);
     }
 
@@ -347,9 +358,9 @@ impl AmdViUnit {
         let tail = (self.read64(REG_EVT_LOG_TAIL) & 0x7FF0) as usize;
         let mut guard = 0usize;
         while head != tail && guard < RING_ENTRIES {
-            let va = (phys_to_virt(self.evt_log_phys) + (head as u64)) as usize;
-            let lo = unsafe { ptr::read_volatile(va as *const u64) };
-            let hi = unsafe { ptr::read_volatile((va + 8) as *const u64) };
+            let va = phys_to_virt(self.evt_log_phys) + (head as u64);
+            let lo = read_volatile_u64(va);
+            let hi = read_volatile_u64(va + 8);
             let code = ((lo >> 60) & 0xF) as u8;
             if code == EVT_IO_PAGE_FAULT && *written < out.len() {
                 let sid = (lo & 0xFFFF) as u16;

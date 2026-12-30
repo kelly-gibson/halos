@@ -7,3 +7,6 @@ description = "Zero-external-dependency proc-macro derive for HALOS v0.6.0 PodCo
 [lib]
 proc-macro = true
 path = "src/lib.rs"
+
+[lints]
+workspace = true

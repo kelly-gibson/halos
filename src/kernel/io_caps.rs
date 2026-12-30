@@ -2,7 +2,7 @@
 //! single-root `ProcessMemory<X86PublishedRoot>` and hardware IOMMU SLPTs
 //! (`IOMMU-IO-SPEC-v0_6_0.md §3–§6`, `ARCH-QA-LOG QA-008, QA-013, QA-015, QA-028`).
 //!
-//! - Every PCIe MMIO BAR (`IO_MAP_MMIO = 0x10`) is reserved dynamically via
+//! - Every `PCIe` MMIO BAR (`IO_MAP_MMIO = 0x10`) is reserved dynamically via
 //!   `ProcessMemory::reserve_non_overlapping` (strictly `< USER_SPACE_VA_LIMIT`,
 //!   keeping `PML4[255]` empty) and attached as `RegionBacking::MmioBar`, with
 //!   any MSI-X Table and PBA pages strictly excluded (`NOT PRESENT` in Ring 3).
@@ -82,20 +82,23 @@ pub(crate) fn validate_io_user_write<'a>(
 
 /// Maximum number of 4 KiB pages permitted in a single `IO_ALLOC_DMA` grant (`64` = 256 KiB).
 pub const MAX_IO_DMA_PAGES_PER_GRANT: u64 = 64;
+const MAX_IO_DMA_PAGES_PER_GRANT_USIZE: usize = 64;
+const _: () = assert!(MAX_IO_DMA_PAGES_PER_GRANT == MAX_IO_DMA_PAGES_PER_GRANT_USIZE as u64);
 
 /// Maximum `DmaPinned` regions tracked per driver device.
 pub const MAX_IO_DMA_PAGES_PER_PROC: usize = 32;
 
 /// Maximum 4 KiB MMIO BAR pages mapped per device (`64 MiB / 4 KiB = 16384`).
-pub const MAX_MMIO_BAR_PAGES: usize = MAX_PCI_BAR_BYTES as usize / FRAME_SIZE;
+pub const MAX_MMIO_BAR_PAGES: usize = (64 * 1024 * 1024) / FRAME_SIZE;
+const _: () = assert!(MAX_PCI_BAR_BYTES == 64 * 1024 * 1024);
 
-/// Maximum distinct MMIO BARs mapped concurrently for one PCIe device.
+/// Maximum distinct MMIO BARs mapped concurrently for one `PCIe` device.
 pub const MAX_MMIO_BARS_PER_DEV: usize = 2;
 
 /// Maximum concurrent device owners tracked by [`IoResourceTracker`].
 pub const MAX_IO_TRACKED_DEVICES: usize = 16;
 
-/// Maximum distinct PCIe devices detached in a single stack-local reclaim batch
+/// Maximum distinct `PCIe` devices detached in a single stack-local reclaim batch
 /// (`MAX_IO_TRACKED_DEVICES + MAX_IO_QUEUE_DEVICES = 24`; `NEW-MF-2`).
 pub const MAX_DEFERRED_IO_BATCH: usize =
     MAX_IO_TRACKED_DEVICES + crate::kernel::io_queue::MAX_IO_QUEUE_DEVICES;
@@ -109,7 +112,7 @@ pub const MAX_DEFERRED_IO_CREDITS: usize = MAX_DEFERRED_IO_BATCH;
 /// boundary (`2 PDPT + 2 PD + 2 PT = 6`).
 pub(crate) const WORST_CASE_SLPT_GRANT_PT_FRAMES: u32 = 6;
 
-/// Exclusive PCIe BDF ownership record (mapped MMIO BARs and pinned DMA pages
+/// Exclusive `PCIe` BDF ownership record (mapped MMIO BARs and pinned DMA pages
 /// live authoritatively in `ProcessMemory.regions`; `SIMPLIFY-1`, `NEW-MF-1`).
 #[derive(Copy, Clone, Debug)]
 struct DeviceOwnerRecord {
@@ -187,6 +190,7 @@ pub struct DeferredIoReclaim {
     extra_credit_freed: [u32; MAX_DEFERRED_IO_CREDITS],
     extra_credit_len: u8,
     detached_trace_mask: u16,
+    reset_records: [Option<IoResetRecord>; MAX_DEFERRED_IO_BATCH],
 }
 
 impl Default for DeferredIoReclaim {
@@ -216,7 +220,38 @@ impl DeferredIoReclaim {
             extra_credit_freed: [0; MAX_DEFERRED_IO_CREDITS],
             extra_credit_len: 0,
             detached_trace_mask: 0,
+            reset_records: [None; MAX_DEFERRED_IO_BATCH],
         }
+    }
+
+    /// Record an in-lock hardware reset entry for `ResetOutcomeLog` without
+    /// duplicating a 1 KiB array on Ring-0 call stacks.
+    #[inline]
+    pub fn push_reset_record(&mut self, rec: IoResetRecord) {
+        for slot in &mut self.reset_records {
+            if slot.is_none() {
+                *slot = Some(rec);
+                return;
+            }
+        }
+        panic!("DeferredIoReclaim reset_records capacity exceeded");
+    }
+
+    /// Borrow the in-lock hardware reset entries for `prepare_teardown`.
+    #[inline]
+    pub fn reset_records_mut(&mut self) -> &mut [Option<IoResetRecord>; MAX_DEFERRED_IO_BATCH] {
+        &mut self.reset_records
+    }
+
+    /// Pop the next unconsumed hardware reset record for `flush_live_unpins`.
+    #[inline]
+    pub fn take_next_reset_record(&mut self) -> Option<IoResetRecord> {
+        for slot in &mut self.reset_records {
+            if let Some(rec) = slot.take() {
+                return Some(rec);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -231,7 +266,9 @@ impl DeferredIoReclaim {
 
     /// Record a deferred domain-selective IOTLB invalidation for `(domain_id, unit_idx)`.
     pub fn push_iotlb_flush(&mut self, domain_id: u16, unit_idx: usize) {
-        let unit_u16 = unit_idx as u16;
+        let Ok(unit_u16) = u16::try_from(unit_idx) else {
+            panic!("DeferredIoReclaim unit_idx overflow");
+        };
         let len = self.iotlb_flush_len as usize;
         for &existing in &self.iotlb_flushes[..len] {
             if existing == (domain_id, unit_u16) {
@@ -243,7 +280,7 @@ impl DeferredIoReclaim {
             "DeferredIoReclaim iotlb_flushes capacity exceeded"
         );
         self.iotlb_flushes[len] = (domain_id, unit_u16);
-        self.iotlb_flush_len = (len + 1) as u8;
+        self.iotlb_flush_len += 1;
     }
 
     /// Record a detached hardware `IommuDomain` whose Context/IOTLB flush and SLPT
@@ -255,7 +292,7 @@ impl DeferredIoReclaim {
             "DeferredIoReclaim detached_domains capacity exceeded"
         );
         self.detached_domains[len] = Some((domain, detached));
-        self.detached_domain_len = (len + 1) as u8;
+        self.detached_domain_len += 1;
     }
 
     /// Record a detached `TraceSession` slot index whose cross-CPU IRQ-quiescent barrier
@@ -263,7 +300,7 @@ impl DeferredIoReclaim {
     /// `KERNEL_STATE` (`HTRACE-SPEC §3.3`, `QA-032 §1b`).
     #[inline]
     pub fn push_detached_trace(&mut self, slot_idx: u16) {
-        debug_assert!((slot_idx as usize) < htrace::MAX_TRACE_SESSIONS);
+        assert!((slot_idx as usize) < htrace::MAX_TRACE_SESSIONS);
         self.detached_trace_mask |= 1u16 << slot_idx;
     }
 
@@ -280,7 +317,7 @@ impl DeferredIoReclaim {
         if len < self.shootdown_pcids.len() {
             self.shootdown_pcids[len] = pcid;
             self.shootdown_masks[len] = ever_cpus;
-            self.shootdown_len = (len + 1) as u8;
+            self.shootdown_len += 1;
         }
     }
 
@@ -309,7 +346,7 @@ impl DeferredIoReclaim {
             "DeferredIoReclaim chain capacity exceeded"
         );
         self.chains[len] = Some((domain, chain));
-        self.chain_len = (len + 1) as u8;
+        self.chain_len += 1;
     }
 
     /// Record an already-freed physical frame credit to apply to `DomainTable` outside lock.
@@ -327,7 +364,7 @@ impl DeferredIoReclaim {
         if len < self.extra_credit_domains.len() {
             self.extra_credit_domains[len] = Some(domain);
             self.extra_credit_freed[len] = freed;
-            self.extra_credit_len = (len + 1) as u8;
+            self.extra_credit_len += 1;
         }
     }
 
@@ -368,7 +405,10 @@ impl DeferredIoReclaim {
         let chain_len = self.chain_len as usize;
         for slot in &mut self.chains[..chain_len] {
             if let Some((domain, chain)) = slot.take() {
-                let freed = frame_alloc.free_frame_chain(chain, FrameState::UserRam) as u32;
+                let freed = u32::try_from(
+                    frame_alloc.free_frame_chain(chain, FrameState::UserRam),
+                )
+                .unwrap_or(u32::MAX);
                 credits.push(domain, freed);
             }
         }
@@ -418,7 +458,7 @@ pub struct IoResetRecord {
     pub is_io_queue: bool,
 }
 
-/// Fixed-capacity tracker binding each active PCIe [`PciBdf`] to its exclusive
+/// Fixed-capacity tracker binding each active `PCIe` [`PciBdf`] to its exclusive
 /// owning `(ProcessId, Epoch, DomainHandle)` and hardware `IommuDomain` so
 /// `CapReclaimer::reclaim_device_io`, IDT `0x42` fault attribution, and teardown
 /// synchronously quiesce hardware and reclaim all MMIO/DMA/SLPT frames.
@@ -441,7 +481,7 @@ impl IoResourceTracker {
         }
     }
 
-    /// Returns `true` if any active driver currently holds exclusive PCIe BDF ownership.
+    /// Returns `true` if any active driver currently holds exclusive `PCIe` BDF ownership.
     #[inline]
     pub fn has_active_resources(&self) -> bool {
         self.owners.iter().any(Option::is_some)
@@ -554,7 +594,7 @@ impl IoResourceTracker {
         let idx = self
             .owners
             .iter()
-            .position(|s| s.is_none())
+            .position(Option::is_none)
             .ok_or(SyscallStatus::CapacityExceeded)?;
         self.owners[idx] = Some(DeviceOwnerRecord {
             bdf,
@@ -573,6 +613,10 @@ impl IoResourceTracker {
         domains: &mut DomainTable,
         frame_alloc: &'static FrameAllocator,
     ) -> Result<Option<u16>, SyscallStatus> {
+        // MF-1: Pre-charge worst-case root SLPT PML4 frame BEFORE allocating it so
+        // quota exhaustion fails cleanly without ever pushing an uncharged domain
+        // into `DeferredIoReclaim` (zero `used_frames` underflow!).
+        const ROOT_SLPT_PRECHARGE: u32 = 1;
         if !iommu::is_active() {
             return Ok(None);
         }
@@ -580,18 +624,11 @@ impl IoResourceTracker {
         if let Some(did) = rec.iommu_domain_id {
             return Ok(Some(did));
         }
-        // MF-1: Pre-charge worst-case root SLPT PML4 frame BEFORE allocating it so
-        // quota exhaustion fails cleanly without ever pushing an uncharged domain
-        // into `DeferredIoReclaim` (zero `used_frames` underflow!).
-        const ROOT_SLPT_PRECHARGE: u32 = 1;
         domains
             .charge_frames(rec.domain, ROOT_SLPT_PRECHARGE)
-            .map_err(|e| e.to_syscall_status())?;
-        let (did, init_pt) = match iommu::attach_device_domain(
-            rec.bdf,
-            rec.pid.get() as u32,
-            frame_alloc,
-        ) {
+            .map_err(halos_cap::CapError::to_syscall_status)?;
+        let owner_pid = u32::try_from(rec.pid.get()).unwrap_or(u32::MAX);
+        let (did, init_pt) = match iommu::attach_device_domain(rec.bdf, owner_pid, frame_alloc) {
             Ok(pair) => pair,
             Err(err) => {
                 domains.credit_frames(rec.domain, ROOT_SLPT_PRECHARGE);
@@ -607,27 +644,12 @@ impl IoResourceTracker {
         Ok(Some(did))
     }
 
-    /// Map a verified PCIe MMIO BAR (`cap_invoke::IO_MAP_MMIO = 0x10`) into
-    /// `(pid, epoch)`'s isolated Ring-3 `ProcessMemory.regions`, strictly excluding
-    /// any MSI-X Table/PBA pages (`NOT PRESENT` in Ring 3; `IOMMU-IO-SPEC §5.2`),
-    /// copying the canonical 48-byte [`PciBarMapInfo`] via `PHYS_MAP_BASE`,
-    /// binding the hardware `IommuDomain` and setting `PCI_CMD_BUS_MASTER = 1`
-    /// strictly iff `held_rights.contains(IoClass::DMA)`, and returning `mmio_base_va`.
-    #[allow(clippy::too_many_lines)]
-    pub fn map_mmio(
-        &mut self,
-        owner: (ProcessId, Epoch, PciBdf, IoClass, NonZeroEpoch),
+    fn validate_bar_for_map(
+        dev: &pci::PciFunctionDesc,
         bar_idx: u64,
-        user_buf: (u64, usize),
-        mem: &mut ProcessMemory<X86PublishedRoot>,
-        domains: &mut DomainTable,
-        hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
-    ) -> Result<u64, SyscallStatus> {
-        let (pid, epoch, bdf, held_rights, grant_epoch) = owner;
-        let (user_info_ptr, user_info_cap) = user_buf;
-        let (mapper, frame_alloc, deferred_io) = hw;
-
-        let dev = pci::find_by_bdf(bdf).ok_or(SyscallStatus::NotFound)?;
+        user_info_cap: usize,
+        wants_bus_master: bool,
+    ) -> Result<(u8, pci::PciMemoryBar, usize), SyscallStatus> {
         let Ok(bar_u8) = u8::try_from(bar_idx) else {
             return Err(SyscallStatus::InvalidArgument);
         };
@@ -643,69 +665,40 @@ impl IoResourceTracker {
         if user_info_cap < PCI_BAR_MAP_INFO_WIRE_SIZE {
             return Err(SyscallStatus::CapacityExceeded);
         }
-
-        // Mandatory MSI-X / VirtIO page collision fail-closed check (`IOMMU-IO-SPEC §5.2`).
         if dev.has_msix_virtio_collision() {
             return Err(SyscallStatus::PermissionDenied);
         }
-
-        // Defense-in-depth `require-iommu` check when DMA right is present.
-        let wants_bus_master = held_rights.contains(IoClass::DMA);
         if wants_bus_master && cfg!(feature = "require-iommu") && !iommu::is_active() {
             return Err(SyscallStatus::PermissionDenied);
         }
-
-        let page_count = (bar.size as usize).div_ceil(FRAME_SIZE);
+        let bar_size = usize::try_from(bar.size).map_err(|_| SyscallStatus::CapacityExceeded)?;
+        let page_count = bar_size.div_ceil(FRAME_SIZE);
         if page_count == 0 || page_count > MAX_MMIO_BAR_PAGES {
             return Err(SyscallStatus::CapacityExceeded);
         }
-        let byte_len = page_count * FRAME_SIZE;
-
-        // Verify at least one non-MSI-X page exists in the requested BAR (never map a
-        // dedicated MSI-X Table/PBA BAR to Ring 3).
-        let mut mappable_pages = 0usize;
-        for i in 0..page_count {
-            let page_off = (i * FRAME_SIZE) as u64;
-            let excluded = dev
-                .msix
-                .is_some_and(|m| m.page_is_excluded(bar_u8, page_off));
-            if !excluded {
-                mappable_pages += 1;
-            }
-        }
+        let mappable_pages = (0..page_count)
+            .filter(|&i| {
+                let page_off = (i * FRAME_SIZE) as u64;
+                !dev.msix
+                    .is_some_and(|m| m.page_is_excluded(bar_u8, page_off))
+            })
+            .count();
         if mappable_pages == 0 {
             return Err(SyscallStatus::PermissionDenied);
         }
+        Ok((bar_u8, bar, page_count))
+    }
 
-        let already_had_mmio = Self::has_any_mmio_for_bdf(mem, bdf);
+    fn map_bar_pages_uc(
+        dev: &pci::PciFunctionDesc,
+        bar_spec: (u8, pci::PciMemoryBar, PageRange, usize),
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        domains: &mut DomainTable,
+        hw: (&mut X86PageMapper, &mut DeferredIoReclaim),
+    ) -> Result<(), SyscallStatus> {
+        let (bar_u8, bar, range, page_count) = bar_spec;
+        let (mapper, deferred_io) = hw;
         let dom = mem.domain;
-        let slot_idx = self.find_or_alloc_slot(pid, epoch, dom, bdf, grant_epoch)?;
-        if Self::has_mmio_bar_for_bdf(mem, bdf, bar_u8) {
-            return Err(SyscallStatus::AlreadyExists);
-        }
-        if Self::mmio_bar_count_for_bdf(mem, bdf) >= MAX_MMIO_BARS_PER_DEV {
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::CapacityExceeded);
-        }
-
-        // Pre-validate user output buffer before mutating page tables.
-        if validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE).is_err() {
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::InvalidArgument);
-        }
-
-        let region_limit = MAX_REGIONS.min(mem.max_regions() as usize);
-        if mem.region_count() >= region_limit {
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::CapacityExceeded);
-        }
-        let Some(range) = mem.reserve_non_overlapping(byte_len) else {
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::OutOfMemory);
-        };
-        let mmio_base_va = range.start.as_usize() as u64;
-
-        // Map every non-excluded BAR page UC; leave MSI-X Table & PBA pages strictly NOT PRESENT!
         for i in 0..page_count {
             let page_off = (i * FRAME_SIZE) as u64;
             if dev
@@ -718,14 +711,7 @@ impl IoResourceTracker {
             let pa = bar.phys_base + page_off;
             let needed_pt = mapper.pt_frames_for_published_page(&mem.space.root, va);
             if let Err(err) = domains.charge_frames(dom, needed_pt) {
-                if i > 0
-                    && let Some(mapped_prefix) = PageRange::new(range.start, i * FRAME_SIZE)
-                    && let Ok(Some((pcid, ever))) =
-                        mapper.unmap_published_range_deferred(&mut mem.space.root, mapped_prefix)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
+                Self::unmap_prefix_deferred(range.start, i, mem, mapper, deferred_io);
                 return Err(err.to_syscall_status());
             }
             let pt_before = mapper.published_root_frame_count(&mem.space.root);
@@ -734,148 +720,96 @@ impl IoResourceTracker {
             let actual_pt = pt_after.saturating_sub(pt_before);
 
             if map_res.is_err() {
-                let unused = needed_pt.saturating_sub(actual_pt);
-                domains.credit_frames(dom, unused);
+                domains.credit_frames(dom, needed_pt.saturating_sub(actual_pt));
                 mem.record_charged_frames(actual_pt);
-                if i > 0
-                    && let Some(mapped_prefix) = PageRange::new(range.start, i * FRAME_SIZE)
-                    && let Ok(Some((pcid, ever))) =
-                        mapper.unmap_published_range_deferred(&mut mem.space.root, mapped_prefix)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
+                Self::unmap_prefix_deferred(range.start, i, mem, mapper, deferred_io);
                 return Err(SyscallStatus::OutOfMemory);
             }
             if actual_pt < needed_pt {
                 domains.credit_frames(dom, needed_pt - actual_pt);
-            } else if actual_pt > needed_pt {
-                let _ = domains.charge_frames(dom, actual_pt - needed_pt);
+            } else if actual_pt > needed_pt && domains.charge_frames(dom, actual_pt - needed_pt).is_err() {
+                // Defensive accounting adjustment; `needed_pt` is already an upper bound.
             }
             mem.record_charged_frames(actual_pt);
         }
-
-        let region = Region::new_mmio_bar(RegionId(0), epoch, range, bdf, bar_u8);
-        let region_id = match mem.attach_region(region) {
-            Ok(id) => id,
-            Err((_, _region)) => {
-                if let Ok(Some((pcid, ever))) =
-                    mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
-                return Err(SyscallStatus::CapacityExceeded);
-            }
-        };
-
-        let Some(pci_info) = dev.build_bar_map_info(bar_u8, mmio_base_va, region_id.0 as u64) else {
-            let _ = mem.detach_region(region_id);
-            if let Ok(Some((pcid, ever))) =
-                mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::InvalidArgument);
-        };
-        let mut wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
-        let copy_ok = pci_info.encode_to_slice(&mut wire).is_ok()
-            && validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE)
-                .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok());
-        if !copy_ok {
-            let _ = mem.detach_region(region_id);
-            if let Ok(Some((pcid, ever))) =
-                mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::InvalidArgument);
-        }
-
-        // Bind hardware IommuDomain BEFORE enabling `PCI_CMD_BUS_MASTER = 1`!
-        if wants_bus_master
-            && let Err(err) = self.ensure_iommu_domain_bound(slot_idx, domains, frame_alloc)
-        {
-            let _ = mem.detach_region(region_id);
-            if let Ok(Some((pcid, ever))) =
-                mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(err);
-        }
-
-        // Synchronously reset hardware on the first BAR map, setting `BUS_MASTER = 1`
-        // strictly iff `held_rights.contains(IoClass::DMA)` (`QA-028 §1`).
-        if !already_had_mmio && !pci::reset_device(bdf, wants_bus_master) {
-            let _ = mem.detach_region(region_id);
-            if let Ok(Some((pcid, ever))) =
-                mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
-            return Err(SyscallStatus::InvalidState);
-        }
-
-        Ok(mmio_base_va)
+        Ok(())
     }
 
-    /// Allocate `1..=64` zeroed 4 KiB `FrameState::DmaPinned` frames (`cap_invoke::IO_ALLOC_DMA = 0x11`),
-    /// map them into the device's hardware `IommuDomain` at a guarded `IoVa >= 4 GiB`
-    /// with directional `DmaPerm`, attach as `RegionBacking::DmaPinned`, copy the
-    /// canonical 32-byte [`DmaGrantInfo`] to `user_out_ptr`, emit `io:dma_map (0x0800)`,
-    /// and return `iova.0`.
-    #[allow(clippy::too_many_lines)]
-    pub fn alloc_dma_pages(
+    fn unmap_prefix_deferred(
+        start: VirtAddr,
+        pages: usize,
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        mapper: &mut X86PageMapper,
+        deferred_io: &mut DeferredIoReclaim,
+    ) {
+        if pages > 0
+            && let Some(mapped_prefix) = PageRange::new(start, pages * FRAME_SIZE)
+            && let Ok(Some((pcid, ever))) =
+                mapper.unmap_published_range_deferred(&mut mem.space.root, mapped_prefix)
+        {
+            deferred_io.push_shootdown(pcid, ever);
+        }
+    }
+
+    fn rollback_mmio_region(
         &mut self,
-        owner: (ProcessId, Epoch, PciBdf, NonZeroEpoch),
-        dma: (u64, DmaPerm),
+        slot_idx: usize,
+        region_id: Option<RegionId>,
+        range: PageRange,
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        mapper: &mut X86PageMapper,
+        deferred_io: &mut DeferredIoReclaim,
+    ) {
+        if let Some(id) = region_id {
+            let _ = mem.detach_region(id);
+        }
+        if let Ok(Some((pcid, ever))) =
+            mapper.unmap_published_range_deferred(&mut mem.space.root, range)
+        {
+            deferred_io.push_shootdown(pcid, ever);
+        }
+        self.release_slot_if_unused(slot_idx, mem, deferred_io);
+    }
+
+    /// Map a verified `PCIe` MMIO BAR (`cap_invoke::IO_MAP_MMIO = 0x10`) into
+    /// `(pid, epoch)`'s isolated Ring-3 `ProcessMemory.regions`, strictly excluding
+    /// any MSI-X Table/PBA pages (`NOT PRESENT` in Ring 3; `IOMMU-IO-SPEC §5.2`),
+    /// copying the canonical 48-byte [`PciBarMapInfo`] via `PHYS_MAP_BASE`,
+    /// binding the hardware `IommuDomain` and setting `PCI_CMD_BUS_MASTER = 1`
+    /// strictly iff `held_rights.contains(IoClass::DMA)`, and returning `mmio_base_va`.
+    pub fn map_mmio(
+        &mut self,
+        owner: (ProcessId, Epoch, PciBdf, IoClass, NonZeroEpoch),
+        bar_idx: u64,
         user_buf: (u64, usize),
         mem: &mut ProcessMemory<X86PublishedRoot>,
         domains: &mut DomainTable,
         hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
     ) -> Result<u64, SyscallStatus> {
-        let (pid, epoch, bdf, grant_epoch) = owner;
-        let (num_pages_u64, perm) = dma;
-        let (user_out_ptr, user_out_cap) = user_buf;
+        let (pid, epoch, bdf, held_rights, grant_epoch) = owner;
+        let (user_info_ptr, user_info_cap) = user_buf;
         let (mapper, frame_alloc, deferred_io) = hw;
 
-        let _dev = pci::find_by_bdf(bdf).ok_or(SyscallStatus::NotFound)?;
+        let dev = pci::find_by_bdf(bdf).ok_or(SyscallStatus::NotFound)?;
+        let wants_bus_master = held_rights.contains(IoClass::DMA);
+        let (bar_u8, bar, page_count) =
+            Self::validate_bar_for_map(&dev, bar_idx, user_info_cap, wants_bus_master)?;
+        let byte_len = page_count * FRAME_SIZE;
 
-        if cfg!(feature = "require-iommu") && !iommu::is_active() {
-            return Err(SyscallStatus::PermissionDenied);
-        }
-        if num_pages_u64 == 0 || num_pages_u64 > MAX_IO_DMA_PAGES_PER_GRANT {
-            return Err(SyscallStatus::InvalidArgument);
-        }
-        // Without a hardware IOMMU SLPT, scatter-gather multi-page DMA cannot be made
-        // device-contiguous; restrict no-IOMMU builds strictly to 1 page.
-        if !iommu::is_active() && num_pages_u64 != 1 {
-            return Err(SyscallStatus::InvalidArgument);
-        }
-        let num_pages = num_pages_u64 as usize;
-        let byte_len = num_pages * FRAME_SIZE;
-
-        if user_out_cap < DMA_GRANT_INFO_WIRE_SIZE {
-            return Err(SyscallStatus::CapacityExceeded);
-        }
-
+        let already_had_mmio = Self::has_any_mmio_for_bdf(mem, bdf);
         let dom = mem.domain;
         let slot_idx = self.find_or_alloc_slot(pid, epoch, dom, bdf, grant_epoch)?;
-        if Self::dma_count_for_bdf(mem, bdf) >= MAX_IO_DMA_PAGES_PER_PROC {
+        if Self::has_mmio_bar_for_bdf(mem, bdf, bar_u8) {
+            return Err(SyscallStatus::AlreadyExists);
+        }
+        if Self::mmio_bar_count_for_bdf(mem, bdf) >= MAX_MMIO_BARS_PER_DEV {
             self.release_slot_if_unused(slot_idx, mem, deferred_io);
             return Err(SyscallStatus::CapacityExceeded);
         }
-
-        if validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE).is_err() {
+        if validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE).is_err() {
             self.release_slot_if_unused(slot_idx, mem, deferred_io);
             return Err(SyscallStatus::InvalidArgument);
         }
-
         let region_limit = MAX_REGIONS.min(mem.max_regions() as usize);
         if mem.region_count() >= region_limit {
             self.release_slot_if_unused(slot_idx, mem, deferred_io);
@@ -885,21 +819,70 @@ impl IoResourceTracker {
             self.release_slot_if_unused(slot_idx, mem, deferred_io);
             return Err(SyscallStatus::OutOfMemory);
         };
+        let mmio_base_va = range.start.as_usize() as u64;
 
-        // Ensure hardware IommuDomain is attached before allocating/mapping DMA frames.
-        let iommu_dom_id = match self.ensure_iommu_domain_bound(
-            slot_idx,
+        if let Err(err) = Self::map_bar_pages_uc(
+            &dev,
+            (bar_u8, bar, range, page_count),
+            mem,
             domains,
-            frame_alloc,
+            (mapper, deferred_io),
         ) {
-            Ok(id) => id,
-            Err(err) => {
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
-                return Err(err);
-            }
+            self.release_slot_if_unused(slot_idx, mem, deferred_io);
+            return Err(err);
+        }
+
+        let region = Region::new_mmio_bar(RegionId(0), epoch, range, bdf, bar_u8);
+        let Ok(region_id) = mem.attach_region(region) else {
+            self.rollback_mmio_region(slot_idx, None, range, mem, mapper, deferred_io);
+            return Err(SyscallStatus::CapacityExceeded);
         };
 
-        let mut frame_ids = [PhysFrameId(0); MAX_IO_DMA_PAGES_PER_GRANT as usize];
+        let Some(pci_info) =
+            dev.build_bar_map_info(bar_u8, mmio_base_va, u64::from(region_id.0))
+        else {
+            self.rollback_mmio_region(slot_idx, Some(region_id), range, mem, mapper, deferred_io);
+            return Err(SyscallStatus::InvalidArgument);
+        };
+        let mut wire = [0u8; PCI_BAR_MAP_INFO_WIRE_SIZE];
+        let copy_ok = pci_info.encode_to_slice(&mut wire).is_ok()
+            && validate_io_user_write(mem, mapper, user_info_ptr, PCI_BAR_MAP_INFO_WIRE_SIZE)
+                .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok());
+        if !copy_ok {
+            self.rollback_mmio_region(slot_idx, Some(region_id), range, mem, mapper, deferred_io);
+            return Err(SyscallStatus::InvalidArgument);
+        }
+
+        // Bind hardware IommuDomain BEFORE enabling `PCI_CMD_BUS_MASTER = 1`!
+        if wants_bus_master
+            && let Err(err) = self.ensure_iommu_domain_bound(slot_idx, domains, frame_alloc)
+        {
+            self.rollback_mmio_region(slot_idx, Some(region_id), range, mem, mapper, deferred_io);
+            return Err(err);
+        }
+
+        // Synchronously reset hardware on the first BAR map, setting `BUS_MASTER = 1`
+        // strictly iff `held_rights.contains(IoClass::DMA)` (`QA-028 §1`).
+        if !already_had_mmio && !pci::reset_device(bdf, wants_bus_master) {
+            self.rollback_mmio_region(slot_idx, Some(region_id), range, mem, mapper, deferred_io);
+            return Err(SyscallStatus::InvalidState);
+        }
+
+        Ok(mmio_base_va)
+    }
+
+    fn alloc_and_map_dma_frames(
+        pid: ProcessId,
+        num_pages: usize,
+        range: PageRange,
+        frame_ids: &mut [PhysFrameId; MAX_IO_DMA_PAGES_PER_GRANT_USIZE],
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        domains: &mut DomainTable,
+        hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
+    ) -> Result<OwnedFrameChain, SyscallStatus> {
+        let (mapper, frame_alloc, deferred_io) = hw;
+        let dom = mem.domain;
+        let owner_pid = u32::try_from(pid.get()).unwrap_or(u32::MAX);
         let mut chain = OwnedFrameChain::empty(FrameState::DmaPinned);
         let mut mapped_pages = 0usize;
         let mut alloc_err: Option<SyscallStatus> = None;
@@ -930,7 +913,7 @@ impl IoResourceTracker {
                 .is_none_or(|end| end > dm_limit)
             {
                 let mut tmp = OwnedFrameChain::empty(FrameState::DmaPinned);
-                frame_alloc.link_frame_chain(&mut tmp, frame, pid.get() as u32);
+                frame_alloc.link_frame_chain(&mut tmp, frame, owner_pid);
                 frame_alloc.transition_frame_chain_state(
                     &mut tmp,
                     FrameState::DmaPinned,
@@ -958,38 +941,31 @@ impl IoResourceTracker {
 
             if !map_ok {
                 let mut tmp = OwnedFrameChain::empty(FrameState::DmaPinned);
-                frame_alloc.link_frame_chain(&mut tmp, frame, pid.get() as u32);
+                frame_alloc.link_frame_chain(&mut tmp, frame, owner_pid);
                 frame_alloc.transition_frame_chain_state(
                     &mut tmp,
                     FrameState::DmaPinned,
                     FrameState::UserRam,
                 );
                 frame_alloc.free_frame_chain(tmp, FrameState::UserRam);
-                let unused = pre_charge.saturating_sub(actual_pt);
-                domains.credit_frames(dom, unused);
+                domains.credit_frames(dom, pre_charge.saturating_sub(actual_pt));
                 mem.record_charged_frames(actual_pt);
                 alloc_err = Some(SyscallStatus::OutOfMemory);
                 break;
             }
             if actual_pt < needed_pt {
                 domains.credit_frames(dom, needed_pt - actual_pt);
-            } else if actual_pt > needed_pt {
-                let _ = domains.charge_frames(dom, actual_pt - needed_pt);
+            } else if actual_pt > needed_pt && domains.charge_frames(dom, actual_pt - needed_pt).is_err() {
+                // Defensive accounting adjustment; `needed_pt` is already an upper bound.
             }
             mem.record_charged_frames(1 + actual_pt);
-            frame_alloc.link_frame_chain(&mut chain, frame, pid.get() as u32);
+            frame_alloc.link_frame_chain(&mut chain, frame, owner_pid);
             *fid_slot = fid;
             mapped_pages += 1;
         }
 
         if let Some(err) = alloc_err {
-            if mapped_pages > 0
-                && let Some(prefix) = PageRange::new(range.start, mapped_pages * FRAME_SIZE)
-                && let Ok(Some((pcid, ever))) =
-                    mapper.unmap_published_range_deferred(&mut mem.space.root, prefix)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
+            Self::unmap_prefix_deferred(range.start, mapped_pages, mem, mapper, deferred_io);
             let pages = chain.len();
             if pages > 0 {
                 frame_alloc.transition_frame_chain_state(
@@ -1000,149 +976,164 @@ impl IoResourceTracker {
                 mem.record_credited_frames(pages);
                 deferred_io.push_dma_chain(dom, chain, frame_alloc);
             }
-            self.release_slot_if_unused(slot_idx, mem, deferred_io);
             return Err(err);
         }
+        Ok(chain)
+    }
 
-        // Map into hardware IOMMU SLPT (guarded IoVa >= 4 GiB) if active; otherwise
-        // physical address (only reachable when `--no-default-features` disables `require-iommu`).
-        let iova = if let Some(did) = iommu_dom_id {
-            // MF-1: Pre-charge worst-case new SLPT PT frames BEFORE `map_dma_grant` so
-            // quota exhaustion NEVER retains uncharged frames in `SlptTree` or underflows
-            // `DomainPolicy.max_memory_frames` on teardown!
-            if let Err(err) = domains.charge_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES) {
-                if let Ok(Some((pcid, ever))) =
-                    mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                let pages = chain.len();
-                frame_alloc.transition_frame_chain_state(
-                    &mut chain,
-                    FrameState::DmaPinned,
-                    FrameState::UserRam,
-                );
-                mem.record_credited_frames(pages);
-                deferred_io.push_dma_chain(dom, chain, frame_alloc);
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
-                return Err(err.to_syscall_status());
-            }
-            let pt_before = iommu::domain_slpt_frame_count(did);
-            match iommu::map_dma_grant(
-                did,
-                &frame_ids[..num_pages],
-                perm,
-                pid.get() as u32,
-                frame_alloc,
-            ) {
-                Ok((mapped_iova, slpt_added)) => {
-                    let actual_added = iommu::domain_slpt_frame_count(did)
-                        .saturating_sub(pt_before)
-                        .max(slpt_added);
-                    if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
-                        domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
-                    }
-                    mapped_iova
-                }
-                Err(err) => {
-                    // Credit back unused pre-charge; keep any intermediate PT frames retained
-                    // in `SlptTree` charged so teardown credits the exact frame count!
-                    let actual_added =
-                        iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
-                    if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
-                        domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
-                    }
-                    if let Ok(Some((pcid, ever))) =
-                        mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-                    {
-                        deferred_io.push_shootdown(pcid, ever);
-                    }
-                    let pages = chain.len();
-                    frame_alloc.transition_frame_chain_state(
-                        &mut chain,
-                        FrameState::DmaPinned,
-                        FrameState::UserRam,
-                    );
-                    mem.record_credited_frames(pages);
-                    deferred_io.push_dma_chain(dom, chain, frame_alloc);
-                    self.release_slot_if_unused(slot_idx, mem, deferred_io);
-                    return Err(err);
-                }
-            }
-        } else {
-            IoVa(frame_ids[0].byte_addr())
+    fn map_dma_iova(
+        iommu_dom_id: Option<u16>,
+        dom: DomainHandle,
+        pid: ProcessId,
+        frame_ids: &[PhysFrameId],
+        perm: DmaPerm,
+        domains: &mut DomainTable,
+        frame_alloc: &'static FrameAllocator,
+    ) -> Result<IoVa, SyscallStatus> {
+        let Some(did) = iommu_dom_id else {
+            return Ok(IoVa(frame_ids[0].byte_addr()));
         };
+        domains
+            .charge_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES)
+            .map_err(halos_cap::CapError::to_syscall_status)?;
+        let pt_before = iommu::domain_slpt_frame_count(did);
+        let owner_pid = u32::try_from(pid.get()).unwrap_or(u32::MAX);
+        match iommu::map_dma_grant(did, frame_ids, perm, owner_pid, frame_alloc) {
+            Ok((mapped_iova, slpt_added)) => {
+                let actual_added = iommu::domain_slpt_frame_count(did)
+                    .saturating_sub(pt_before)
+                    .max(slpt_added);
+                if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
+                    domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
+                }
+                Ok(mapped_iova)
+            }
+            Err(err) => {
+                let actual_added = iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
+                if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
+                    domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
+                }
+                Err(err)
+            }
+        }
+    }
 
-        let region = Region::new_dma_pinned(RegionId(0), epoch, range, bdf, iova, perm, chain);
-        let region_id = match mem.attach_region(region) {
-            Ok(id) => id,
-            Err((_, mut returned_region)) => {
-                if iommu_dom_id.is_some()
-                    && let Some((d_id, u_idx)) =
-                        iommu::unmap_dma_grant_phase1(bdf, iova, num_pages as u32)
-                {
-                    deferred_io.push_iotlb_flush(d_id, u_idx);
-                }
-                if let Ok(Some((pcid, ever))) =
-                    mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                if let Some(mut c) = returned_region.take_frames() {
-                    let pages = c.len();
-                    frame_alloc.transition_frame_chain_state(
-                        &mut c,
-                        FrameState::DmaPinned,
-                        FrameState::UserRam,
-                    );
-                    mem.record_credited_frames(pages);
-                    deferred_io.push_dma_chain(dom, c, frame_alloc);
-                }
-                self.release_slot_if_unused(slot_idx, mem, deferred_io);
-                return Err(SyscallStatus::CapacityExceeded);
-            }
-        };
+    fn rollback_dma_mapping(
+        &mut self,
+        slot_idx: usize,
+        unmap_iova: Option<(PciBdf, IoVa, u32)>,
+        range: PageRange,
+        mut chain: Option<OwnedFrameChain>,
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        hw: (&mut X86PageMapper, &FrameAllocator, &mut DeferredIoReclaim),
+    ) {
+        let (mapper, frame_alloc, deferred_io) = hw;
+        let dom = mem.domain;
+        if let Some((bdf, iova, pages_u32)) = unmap_iova
+            && let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(bdf, iova, pages_u32)
+        {
+            deferred_io.push_iotlb_flush(d_id, u_idx);
+        }
+        if let Ok(Some((pcid, ever))) =
+            mapper.unmap_published_range_deferred(&mut mem.space.root, range)
+        {
+            deferred_io.push_shootdown(pcid, ever);
+        }
+        if let Some(mut c) = chain.take() {
+            let pages = c.len();
+            frame_alloc.transition_frame_chain_state(
+                &mut c,
+                FrameState::DmaPinned,
+                FrameState::UserRam,
+            );
+            mem.record_credited_frames(pages);
+            deferred_io.push_dma_chain(dom, c, frame_alloc);
+        }
+        self.release_slot_if_unused(slot_idx, mem, deferred_io);
+    }
 
-        let info = DmaGrantInfo {
-            region_id: region_id.0 as u64,
-            user_va: range.start.as_usize() as u64,
-            iova,
-            byte_len: byte_len as u32,
-            perm,
-            reserved: [0; 3],
-        };
-        let mut wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
-        let copy_ok = info.encode_to_slice(&mut wire).is_ok()
-            && validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE)
-                .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok());
-        if !copy_ok {
-            if iommu_dom_id.is_some()
-                && let Some((d_id, u_idx)) =
-                    iommu::unmap_dma_grant_phase1(bdf, iova, num_pages as u32)
-            {
-                deferred_io.push_iotlb_flush(d_id, u_idx);
-            }
-            if let Ok(Some((pcid, ever))) =
-                mapper.unmap_published_range_deferred(&mut mem.space.root, range)
-            {
-                deferred_io.push_shootdown(pcid, ever);
-            }
-            if let Some(mut detached) = mem.detach_region(region_id)
-                && let Some(mut c) = detached.take_frames()
-            {
-                let pages = c.len();
-                frame_alloc.transition_frame_chain_state(
-                    &mut c,
-                    FrameState::DmaPinned,
-                    FrameState::UserRam,
-                );
-                mem.record_credited_frames(pages);
-                deferred_io.push_dma_chain(dom, c, frame_alloc);
-            }
+    fn prepare_dma_alloc_slot(
+        &mut self,
+        owner: (ProcessId, Epoch, PciBdf, NonZeroEpoch),
+        num_pages_u64: u64,
+        user_buf: (u64, usize),
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        hw: (&X86PageMapper, &mut DeferredIoReclaim),
+    ) -> Result<(usize, usize, u32, usize, u32, PageRange), SyscallStatus> {
+        let (pid, epoch, bdf, grant_epoch) = owner;
+        let (user_out_ptr, user_out_cap) = user_buf;
+        let (mapper, deferred_io) = hw;
+
+        let _dev = pci::find_by_bdf(bdf).ok_or(SyscallStatus::NotFound)?;
+        if cfg!(feature = "require-iommu") && !iommu::is_active() {
+            return Err(SyscallStatus::PermissionDenied);
+        }
+        if num_pages_u64 == 0
+            || num_pages_u64 > MAX_IO_DMA_PAGES_PER_GRANT
+            || (!iommu::is_active() && num_pages_u64 != 1)
+        {
+            return Err(SyscallStatus::InvalidArgument);
+        }
+        let num_pages =
+            usize::try_from(num_pages_u64).map_err(|_| SyscallStatus::InvalidArgument)?;
+        let num_pages_u32 =
+            u32::try_from(num_pages).map_err(|_| SyscallStatus::InvalidArgument)?;
+        let byte_len = num_pages * FRAME_SIZE;
+        let byte_len_u32 = u32::try_from(byte_len).map_err(|_| SyscallStatus::InvalidArgument)?;
+        if user_out_cap < DMA_GRANT_INFO_WIRE_SIZE {
+            return Err(SyscallStatus::CapacityExceeded);
+        }
+
+        let dom = mem.domain;
+        let slot_idx = self.find_or_alloc_slot(pid, epoch, dom, bdf, grant_epoch)?;
+        if Self::dma_count_for_bdf(mem, bdf) >= MAX_IO_DMA_PAGES_PER_PROC {
+            self.release_slot_if_unused(slot_idx, mem, deferred_io);
+            return Err(SyscallStatus::CapacityExceeded);
+        }
+        if validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE).is_err() {
             self.release_slot_if_unused(slot_idx, mem, deferred_io);
             return Err(SyscallStatus::InvalidArgument);
         }
+        let region_limit = MAX_REGIONS.min(mem.max_regions() as usize);
+        if mem.region_count() >= region_limit {
+            self.release_slot_if_unused(slot_idx, mem, deferred_io);
+            return Err(SyscallStatus::CapacityExceeded);
+        }
+        let Some(range) = mem.reserve_non_overlapping(byte_len) else {
+            self.release_slot_if_unused(slot_idx, mem, deferred_io);
+            return Err(SyscallStatus::OutOfMemory);
+        };
+        Ok((
+            slot_idx,
+            num_pages,
+            num_pages_u32,
+            byte_len,
+            byte_len_u32,
+            range,
+        ))
+    }
 
+    fn write_dma_grant_info(
+        info: &DmaGrantInfo,
+        user_out_ptr: u64,
+        mem: &ProcessMemory<X86PublishedRoot>,
+        mapper: &X86PageMapper,
+    ) -> bool {
+        let mut wire = [0u8; DMA_GRANT_INFO_WIRE_SIZE];
+        info.encode_to_slice(&mut wire).is_ok()
+            && validate_io_user_write(mem, mapper, user_out_ptr, DMA_GRANT_INFO_WIRE_SIZE)
+                .is_ok_and(|slice| uaccess::copy_to_validated(&slice, &wire).is_ok())
+    }
+
+    fn emit_dma_map_probe(
+        pid: ProcessId,
+        dom: DomainHandle,
+        bdf: PciBdf,
+        iova: IoVa,
+        byte_len: usize,
+        perm: DmaPerm,
+        domains: &DomainTable,
+    ) {
         if htrace::is_provider_enabled(ProbeProvider::IO) {
             let dom_id = domains.domain_id_of(dom).ok();
             htrace::emit_probe(ProbeEvent::new_optional(
@@ -1150,10 +1141,124 @@ impl IoResourceTracker {
                 probe_id::IO_DMA_MAP,
                 Some(pid),
                 dom_id,
-                [bdf.to_u32() as u64, iova.0, byte_len as u64, perm as u64],
+                [u64::from(bdf.to_u32()), iova.0, byte_len as u64, perm as u64],
             ));
         }
+    }
 
+    /// Allocate `1..=64` zeroed 4 KiB `FrameState::DmaPinned` frames (`cap_invoke::IO_ALLOC_DMA = 0x11`),
+    /// map them into the device's hardware `IommuDomain` at a guarded `IoVa >= 4 GiB`
+    /// with directional `DmaPerm`, attach as `RegionBacking::DmaPinned`, copy the
+    /// canonical 32-byte [`DmaGrantInfo`] to `user_out_ptr`, emit `io:dma_map (0x0800)`,
+    /// and return `iova.0`.
+    pub fn alloc_dma_pages(
+        &mut self,
+        owner: (ProcessId, Epoch, PciBdf, NonZeroEpoch),
+        dma: (u64, DmaPerm),
+        user_buf: (u64, usize),
+        mem: &mut ProcessMemory<X86PublishedRoot>,
+        domains: &mut DomainTable,
+        hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
+    ) -> Result<u64, SyscallStatus> {
+        let (pid, epoch, bdf, _) = owner;
+        let (num_pages_u64, perm) = dma;
+        let (user_out_ptr, _) = user_buf;
+        let (mapper, frame_alloc, deferred_io) = hw;
+        let dom = mem.domain;
+
+        let (slot_idx, num_pages, num_pages_u32, byte_len, byte_len_u32, range) =
+            self.prepare_dma_alloc_slot(owner, num_pages_u64, user_buf, mem, (mapper, deferred_io))?;
+
+        let iommu_dom_id = match self.ensure_iommu_domain_bound(slot_idx, domains, frame_alloc) {
+            Ok(id) => id,
+            Err(err) => {
+                self.release_slot_if_unused(slot_idx, mem, deferred_io);
+                return Err(err);
+            }
+        };
+
+        let mut frame_ids = [PhysFrameId(0); MAX_IO_DMA_PAGES_PER_GRANT_USIZE];
+        let chain = match Self::alloc_and_map_dma_frames(
+            pid,
+            num_pages,
+            range,
+            &mut frame_ids,
+            mem,
+            domains,
+            (mapper, frame_alloc, deferred_io),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                self.release_slot_if_unused(slot_idx, mem, deferred_io);
+                return Err(err);
+            }
+        };
+
+        let iova = match Self::map_dma_iova(
+            iommu_dom_id,
+            dom,
+            pid,
+            &frame_ids[..num_pages],
+            perm,
+            domains,
+            frame_alloc,
+        ) {
+            Ok(dev_iova) => dev_iova,
+            Err(err) => {
+                self.rollback_dma_mapping(
+                    slot_idx,
+                    None,
+                    range,
+                    Some(chain),
+                    mem,
+                    (mapper, frame_alloc, deferred_io),
+                );
+                return Err(err);
+            }
+        };
+
+        let region = Region::new_dma_pinned(RegionId(0), epoch, range, bdf, iova, perm, chain);
+        let region_id = match mem.attach_region(region) {
+            Ok(id) => id,
+            Err((_, mut returned_region)) => {
+                let unmap_iova = iommu_dom_id.map(|_| (bdf, iova, num_pages_u32));
+                self.rollback_dma_mapping(
+                    slot_idx,
+                    unmap_iova,
+                    range,
+                    returned_region.take_frames(),
+                    mem,
+                    (mapper, frame_alloc, deferred_io),
+                );
+                return Err(SyscallStatus::CapacityExceeded);
+            }
+        };
+
+        let info = DmaGrantInfo {
+            region_id: u64::from(region_id.0),
+            user_va: range.start.as_usize() as u64,
+            iova,
+            byte_len: byte_len_u32,
+            perm,
+            reserved: [0; 3],
+        };
+        if !Self::write_dma_grant_info(&info, user_out_ptr, mem, mapper) {
+            let unmap_iova = iommu_dom_id.map(|_| (bdf, iova, num_pages_u32));
+            let frames = mem
+                .detach_region(region_id)
+                .and_then(|mut detached| detached.take_frames());
+            self.rollback_dma_mapping(
+                slot_idx,
+                unmap_iova,
+                range,
+                frames,
+                mem,
+                (mapper, frame_alloc, deferred_io),
+            );
+            return Err(SyscallStatus::InvalidArgument);
+        }
+
+        Self::emit_dma_map_probe(pid, dom, bdf, iova, byte_len, perm, domains);
         Ok(iova.0)
     }
 
@@ -1249,11 +1354,11 @@ impl IoResourceTracker {
                 probe_id::IO_DMA_UNMAP,
                 Some(pid),
                 dom_id,
-                [bdf.to_u32() as u64, iova.0, byte_len as u64, 0],
+                [u64::from(bdf.to_u32()), iova.0, byte_len as u64, 0],
             ));
         }
 
-        Ok(chain_pages as u64)
+        Ok(u64::from(chain_pages))
     }
 
     /// Bind a hardware IRQ for a `DeviceIo` grant (`cap_invoke::IO_BIND_IRQ = 0x13`),
@@ -1518,33 +1623,25 @@ impl IoResourceTracker {
         reset_outcomes: &mut [Option<IoResetRecord>],
         frame_alloc: &FrameAllocator,
     ) {
-        let mut pinned_ids = [RegionId(0); MAX_REGIONS];
-        let mut pinned_bdfs = [PciBdf::new(0, 0, 0, 0).unwrap(); MAX_REGIONS];
-        let mut pinned_states = [FrameState::DmaPinned; MAX_REGIONS];
+        let mut pinned_entries: [Option<(RegionId, PciBdf, FrameState)>; MAX_REGIONS] =
+            [None; MAX_REGIONS];
         let mut pinned_count = 0usize;
 
         for reg in mem.regions_iter() {
             match reg.backing {
-                RegionBacking::DmaPinned { bdf, .. } if pinned_count < pinned_ids.len() => {
-                    pinned_ids[pinned_count] = reg.id;
-                    pinned_bdfs[pinned_count] = bdf;
-                    pinned_states[pinned_count] = FrameState::DmaPinned;
+                RegionBacking::DmaPinned { bdf, .. } if pinned_count < pinned_entries.len() => {
+                    pinned_entries[pinned_count] = Some((reg.id, bdf, FrameState::DmaPinned));
                     pinned_count += 1;
                 }
-                RegionBacking::IoQueuePool { bdf, .. } if pinned_count < pinned_ids.len() => {
-                    pinned_ids[pinned_count] = reg.id;
-                    pinned_bdfs[pinned_count] = bdf;
-                    pinned_states[pinned_count] = FrameState::IoQueuePool;
+                RegionBacking::IoQueuePool { bdf, .. } if pinned_count < pinned_entries.len() => {
+                    pinned_entries[pinned_count] = Some((reg.id, bdf, FrameState::IoQueuePool));
                     pinned_count += 1;
                 }
                 _ => {}
             }
         }
 
-        for i in 0..pinned_count {
-            let rid = pinned_ids[i];
-            let bdf = pinned_bdfs[i];
-            let src_state = pinned_states[i];
+        for &(rid, bdf, src_state) in pinned_entries[..pinned_count].iter().flatten() {
             let mut reset_ok = None;
             for rec in reset_outcomes.iter().flatten() {
                 if rec.pid == mem.pid && rec.epoch == mem.epoch && rec.bdf == bdf {
@@ -1552,18 +1649,15 @@ impl IoResourceTracker {
                     break;
                 }
             }
-            let ok = match reset_ok {
-                Some(ok) => ok,
-                None => {
-                    let _ = irq::unbind_all_for_bdf(bdf);
-                    pci::quiesce_interrupts(bdf);
-                    if pci::find_by_bdf(bdf).is_some() {
-                        pci::reset_device(bdf, false)
-                    } else {
-                        true
-                    }
+            let ok = reset_ok.unwrap_or_else(|| {
+                let _ = irq::unbind_all_for_bdf(bdf);
+                pci::quiesce_interrupts(bdf);
+                if pci::find_by_bdf(bdf).is_some() {
+                    pci::reset_device(bdf, false)
+                } else {
+                    true
                 }
-            };
+            });
             if let Some(reg) = mem.find_region_mut(rid)
                 && let Some(chain) = reg.frames_mut()
                 && chain.state() == src_state

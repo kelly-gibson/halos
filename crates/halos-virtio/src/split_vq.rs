@@ -1,4 +1,4 @@
-//! Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Split Virtqueue (§2.7) engine.
+//! Pure `#![forbid(unsafe_code)]` `VirtIO` 1.2 Split Virtqueue (§2.7) engine.
 //!
 //! Manages descriptor allocation, chained scatter-gather submission, wrapping
 //! `u16` available/used ring indices, out-of-order completion reclamation,
@@ -12,7 +12,7 @@ use crate::transport::{DmaBufferOps, VirtioError};
 /// Maximum power-of-two descriptors per split virtqueue (`256`).
 pub const MAX_SPLIT_VQ_SIZE: usize = MAX_IO_QUEUE_SIZE as usize;
 
-/// Byte size of one VirtIO 1.2 `virtq_desc` entry (`addr: u64, len: u32, flags: u16, next: u16`).
+/// Byte size of one `VirtIO` 1.2 `virtq_desc` entry (`addr: u64, len: u32, flags: u16, next: u16`).
 pub const VIRTQ_DESC_SIZE: usize = 16;
 
 /// `virtq_desc.flags`: descriptor continues via `next`.
@@ -27,7 +27,7 @@ pub const VRING_AVAIL_F_NO_INTERRUPT: u16 = 1;
 /// `virtq_used.flags`: device advises driver not to send notifications.
 pub const VRING_USED_F_NO_NOTIFY: u16 = 1;
 
-/// Standard VirtIO 1.2 §2.7.7 `vring_need_event` helper for `VIRTIO_RING_F_EVENT_IDX`.
+/// Standard `VirtIO` 1.2 §2.7.7 `vring_need_event` helper for `VIRTIO_RING_F_EVENT_IDX`.
 #[inline]
 pub const fn vring_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
     new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)
@@ -89,20 +89,22 @@ pub struct SplitVqCompletion {
     pub bytes_written: u32,
 }
 
-/// Pure `#![forbid(unsafe_code)]` VirtIO 1.2 Split Virtqueue state machine.
+/// Pure `#![forbid(unsafe_code)]` `VirtIO` 1.2 Split Virtqueue state machine.
 #[derive(Debug)]
 pub struct SplitVirtqueue {
     layout: SplitVqLayout,
     ring_base_off: usize,
     notify_off: u16,
     event_idx: bool,
-    free_head: u16,
+    free_head: u8,
     num_free: u16,
     avail_idx: u16,
     last_used_idx: u16,
-    next_free: [u16; MAX_SPLIT_VQ_SIZE],
-    desc_chain_next: [Option<u16>; MAX_SPLIT_VQ_SIZE],
-    in_flight_cookies: [Option<u64>; MAX_SPLIT_VQ_SIZE],
+    next_free: [u8; MAX_SPLIT_VQ_SIZE],
+    desc_chain_next: [u8; MAX_SPLIT_VQ_SIZE],
+    desc_has_next: [u64; 4],
+    in_flight_active: [u64; 4],
+    in_flight_cookies: [u64; MAX_SPLIT_VQ_SIZE],
     in_flight_writable_bytes: [u32; MAX_SPLIT_VQ_SIZE],
 }
 
@@ -119,10 +121,14 @@ impl SplitVirtqueue {
             return Err(VirtioError::InvalidArgument);
         }
         let layout = SplitVqLayout::compute(queue_size)?;
-        let mut next_free = [0u16; MAX_SPLIT_VQ_SIZE];
-        let q = queue_size as usize;
+        let mut next_free = [0u8; MAX_SPLIT_VQ_SIZE];
+        let q = usize::from(queue_size);
         for (i, slot) in next_free.iter_mut().enumerate().take(q) {
-            *slot = if i + 1 < q { (i + 1) as u16 } else { u16::MAX };
+            *slot = if i + 1 < q {
+                u8::try_from(i + 1).map_err(|_| VirtioError::InvalidQueueSize)?
+            } else {
+                0
+            };
         }
         Ok(Self {
             layout,
@@ -134,10 +140,27 @@ impl SplitVirtqueue {
             avail_idx: 0,
             last_used_idx: 0,
             next_free,
-            desc_chain_next: [None; MAX_SPLIT_VQ_SIZE],
-            in_flight_cookies: [None; MAX_SPLIT_VQ_SIZE],
+            desc_chain_next: [0; MAX_SPLIT_VQ_SIZE],
+            desc_has_next: [0; 4],
+            in_flight_active: [0; 4],
+            in_flight_cookies: [0; MAX_SPLIT_VQ_SIZE],
             in_flight_writable_bytes: [0; MAX_SPLIT_VQ_SIZE],
         })
+    }
+
+    #[inline]
+    const fn bit_get(bits: &[u64; 4], idx: usize) -> bool {
+        (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+
+    #[inline]
+    const fn bit_set(bits: &mut [u64; 4], idx: usize) {
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline]
+    const fn bit_clear(bits: &mut [u64; 4], idx: usize) {
+        bits[idx >> 6] &= !(1u64 << (idx & 63));
     }
 
     /// Ring layout metadata for this queue.
@@ -183,7 +206,7 @@ impl SplitVirtqueue {
     }
 
     /// Compute the three hardware `IoVa`s `(desc_iova, avail_iova, used_iova)`
-    /// to program into VirtIO `COMMON_CFG`.
+    /// to program into `VirtIO` `COMMON_CFG`.
     pub fn ring_iovas(&self, ring: &impl DmaBufferOps) -> Result<(IoVa, IoVa, IoVa), VirtioError> {
         let end = self
             .ring_base_off
@@ -256,13 +279,13 @@ impl SplitVirtqueue {
         }
 
         // Pre-allocate exact chain indices from the free list so failure cannot half-link.
-        let mut indices = [0u16; MAX_IO_QUEUE_CHAIN_SEGS];
+        let mut indices = [0u8; MAX_IO_QUEUE_CHAIN_SEGS];
         for slot in indices.iter_mut().take(bufs.len()) {
             let idx = self.free_head;
-            if idx as usize >= self.layout.queue_size as usize {
+            if usize::from(idx) >= usize::from(self.layout.queue_size) {
                 return Err(VirtioError::TransportFault);
             }
-            self.free_head = self.next_free[idx as usize];
+            self.free_head = self.next_free[usize::from(idx)];
             self.num_free -= 1;
             *slot = idx;
         }
@@ -284,22 +307,28 @@ impl SplitVirtqueue {
             ring.write_u64(off, bufs[i].iova.0)?;
             ring.write_u32(off + 8, bufs[i].len)?;
             ring.write_u16(off + 12, flags)?;
-            ring.write_u16(off + 14, next_idx)?;
-            self.desc_chain_next[idx as usize] = if has_next { Some(next_idx) } else { None };
+            ring.write_u16(off + 14, u16::from(next_idx))?;
+            if has_next {
+                self.desc_chain_next[usize::from(idx)] = next_idx;
+                Self::bit_set(&mut self.desc_has_next, usize::from(idx));
+            } else {
+                Self::bit_clear(&mut self.desc_has_next, usize::from(idx));
+            }
         }
 
-        self.in_flight_cookies[head as usize] = Some(cookie);
-        self.in_flight_writable_bytes[head as usize] = writable_bytes;
+        Self::bit_set(&mut self.in_flight_active, usize::from(head));
+        self.in_flight_cookies[usize::from(head)] = cookie;
+        self.in_flight_writable_bytes[usize::from(head)] = writable_bytes;
 
         let old_avail = self.avail_idx;
         let ring_slot = usize::from(old_avail & (self.layout.queue_size - 1));
         let avail_base = self.ring_base_off + self.layout.avail_off;
-        ring.write_u16(avail_base + 4 + ring_slot * 2, head)?;
+        ring.write_u16(avail_base + 4 + ring_slot * 2, u16::from(head))?;
         ring.fence_release();
         let new_avail = old_avail.wrapping_add(1);
         ring.write_u16(avail_base + 2, new_avail)?;
         self.avail_idx = new_avail;
-        Ok((head, old_avail))
+        Ok((u16::from(head), old_avail))
     }
 
     /// Determine whether the driver should ring the hardware doorbell after
@@ -356,30 +385,37 @@ impl SplitVirtqueue {
         let raw_id = ring.read_u32(elem_off)?;
         let bytes_written = ring.read_u32(elem_off + 4)?;
 
-        let head = u16::try_from(raw_id).map_err(|_| VirtioError::InvalidDeviceCompletion)?;
-        if head >= self.layout.queue_size {
+        let head_u16 = u16::try_from(raw_id).map_err(|_| VirtioError::InvalidDeviceCompletion)?;
+        if head_u16 >= self.layout.queue_size {
             return Err(VirtioError::InvalidDeviceCompletion);
         }
-        let Some(cookie) = self.in_flight_cookies[head as usize] else {
-            return Err(VirtioError::InvalidDeviceCompletion);
-        };
-        if bytes_written > self.in_flight_writable_bytes[head as usize] {
+        let head = u8::try_from(head_u16).map_err(|_| VirtioError::InvalidDeviceCompletion)?;
+        if !Self::bit_get(&self.in_flight_active, usize::from(head)) {
             return Err(VirtioError::InvalidDeviceCompletion);
         }
-        self.in_flight_cookies[head as usize] = None;
-        self.in_flight_writable_bytes[head as usize] = 0;
+        let cookie = self.in_flight_cookies[usize::from(head)];
+        if bytes_written > self.in_flight_writable_bytes[usize::from(head)] {
+            return Err(VirtioError::InvalidDeviceCompletion);
+        }
+        Self::bit_clear(&mut self.in_flight_active, usize::from(head));
+        self.in_flight_writable_bytes[usize::from(head)] = 0;
 
         // Reclaim descriptors using our driver-owned `desc_chain_next` shadow
         // table (never trusting potentially device-tampered ring descriptor memory!).
         let mut cur = Some(head);
         let mut steps = 0usize;
         while let Some(idx) = cur {
-            if steps >= self.layout.queue_size as usize {
+            if steps >= usize::from(self.layout.queue_size) {
                 return Err(VirtioError::InvalidDeviceCompletion);
             }
             steps += 1;
-            let next = self.desc_chain_next[idx as usize].take();
-            self.next_free[idx as usize] = self.free_head;
+            let next = if Self::bit_get(&self.desc_has_next, usize::from(idx)) {
+                Self::bit_clear(&mut self.desc_has_next, usize::from(idx));
+                Some(self.desc_chain_next[usize::from(idx)])
+            } else {
+                None
+            };
+            self.next_free[usize::from(idx)] = self.free_head;
             self.free_head = idx;
             self.num_free += 1;
             cur = next;

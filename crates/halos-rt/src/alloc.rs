@@ -29,7 +29,7 @@ pub struct ArenaAlreadyInitialized;
 /// Returns `Err(ArenaAlreadyInitialized)` if the process arena was already
 /// published.
 pub fn init_process_arena(arena: &'static ProcessArena) -> Result<(), ArenaAlreadyInitialized> {
-    let ptr = (arena as *const ProcessArena).cast_mut();
+    let ptr = core::ptr::from_ref::<ProcessArena>(arena).cast_mut();
     PROCESS_ARENA
         .compare_exchange(
             core::ptr::null_mut(),
@@ -64,6 +64,10 @@ pub fn process_arena() -> Option<&'static ProcessArena> {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct ArenaGlobal;
 
+// SAFETY: `ArenaGlobal` delegates strictly to the lock-free `ProcessArena`
+// published via `init_process_arena`, which hands out disjoint aligned regions
+// derived from the process heap's provenance-carrying base pointer, and treats
+// `dealloc` as a region-lifecycle no-op.
 unsafe impl GlobalAlloc for ArenaGlobal {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -173,6 +177,9 @@ impl RegionAlloc for ArenaAllocator<'_> {
     }
 }
 
+// SAFETY: `ArenaAllocator` delegates directly to the lock-free `ProcessArena`
+// via `RegionAlloc`, which obeys all `core::alloc::Allocator` alignment,
+// disjointness, and zeroed-memory invariants.
 #[cfg(feature = "allocator-api")]
 unsafe impl core::alloc::Allocator for ArenaAllocator<'_> {
     #[inline]
@@ -208,7 +215,7 @@ mod tests {
     unsafe impl<const N: usize> Sync for StaticBacking<N> {}
 
     /// Single sequenced test covering the global `PROCESS_ARENA` lifecycle:
-    /// uninitialized -> init -> duplicate-init error -> alloc / alloc_zeroed /
+    /// uninitialized -> init -> duplicate-init error -> alloc / `alloc_zeroed` /
     /// dealloc -> OOM. Keeping all `ArenaGlobal` assertions in one test avoids
     /// parallel test races on the process-global `AtomicPtr`.
     #[test]
@@ -219,7 +226,9 @@ mod tests {
         // 1. Before initialization: `process_arena()` is None and GlobalAlloc returns null.
         assert!(process_arena().is_none());
         let l16 = Layout::from_size_align(16, 16).unwrap();
+        // SAFETY: Valid non-zero layout; uninitialized `ArenaGlobal` returns null.
         assert!(unsafe { ArenaGlobal.alloc(l16) }.is_null());
+        // SAFETY: Valid non-zero layout; uninitialized `ArenaGlobal` returns null.
         assert!(unsafe { ArenaGlobal.alloc_zeroed(l16) }.is_null());
 
         // 2. Publish arena once with Release/Acquire.
@@ -232,28 +241,39 @@ mod tests {
         assert_eq!(init_process_arena(arena), Err(ArenaAlreadyInitialized));
 
         // 4. Direct GlobalAlloc::alloc returns aligned, writable memory.
+        // SAFETY: Valid non-zero layout backed by `ARENA`.
         let p1 = unsafe { ArenaGlobal.alloc(Layout::from_size_align(32, 16).unwrap()) };
         assert!(!p1.is_null());
         assert_eq!(p1.addr() % 16, 0);
+        // SAFETY: `p1` owns 32 writable bytes exclusively.
         unsafe { core::ptr::write_bytes(p1, 0x5A, 32) };
         for off in 0..32 {
-            assert_eq!(unsafe { *p1.add(off) }, 0x5A);
+            // SAFETY: `off < 32` is within `p1`.
+            let byte_ptr = unsafe { p1.add(off) };
+            // SAFETY: `byte_ptr` was initialized above.
+            assert_eq!(unsafe { *byte_ptr }, 0x5A);
         }
 
         // 5. GlobalAlloc::alloc_zeroed clears dirty 0xCC backing bytes.
+        // SAFETY: Valid non-zero layout backed by `ARENA`.
         let p2 = unsafe { ArenaGlobal.alloc_zeroed(Layout::from_size_align(64, 32).unwrap()) };
         assert!(!p2.is_null());
         assert_eq!(p2.addr() % 32, 0);
         for off in 0..64 {
-            assert_eq!(unsafe { *p2.add(off) }, 0);
+            // SAFETY: `off < 64` is within `p2`.
+            let byte_ptr = unsafe { p2.add(off) };
+            // SAFETY: `byte_ptr` was zero-initialized by `alloc_zeroed`.
+            assert_eq!(unsafe { *byte_ptr }, 0);
         }
 
         // 6. dealloc is a safe no-op that preserves bump monotonicity.
         let used_before = arena.used_bytes();
+        // SAFETY: `p1` was allocated from `ArenaGlobal` with this layout.
         unsafe { ArenaGlobal.dealloc(p1, Layout::from_size_align(32, 16).unwrap()) };
         assert_eq!(arena.used_bytes(), used_before);
 
         // 7. Request larger than remaining space yields null (OOM).
+        // SAFETY: Valid non-zero layout; OOM returns null cleanly.
         let huge = unsafe { ArenaGlobal.alloc(Layout::from_size_align(1024, 8).unwrap()) };
         assert!(huge.is_null());
     }
@@ -314,7 +334,10 @@ mod tests {
         let ptr = block.as_ptr().cast::<u8>();
         assert_eq!(ptr.addr() % 16, 0);
         for i in 0..48 {
-            assert_eq!(unsafe { *ptr.add(i) }, 0);
+            // SAFETY: `i < 48` lies inside the allocated block.
+            let byte_ptr = unsafe { ptr.add(i) };
+            // SAFETY: `byte_ptr` was zero-initialized by `allocate_zeroed`.
+            assert_eq!(unsafe { *byte_ptr }, 0);
         }
         alloc.deallocate(block.cast::<u8>(), layout);
     }

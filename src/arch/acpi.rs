@@ -23,7 +23,7 @@ pub const MAX_IOAPICS: usize = 4;
 /// Maximum number of MADT Interrupt Source Overrides recorded.
 pub const MAX_ISOS: usize = 16;
 
-/// Maximum number of ACPI `MCFG` PCIe ECAM regions (`IOMMU-IO-SPEC §2.3`).
+/// Maximum number of ACPI `MCFG` `PCIe` ECAM regions (`IOMMU-IO-SPEC §2.3`).
 pub const MAX_ECAM_REGIONS: usize = 8;
 
 /// Maximum number of Intel VT-d `DMAR` DRHD units recorded.
@@ -32,7 +32,7 @@ pub const MAX_DMAR_DRHDS: usize = 8;
 /// Maximum number of `DeviceScope` entries parsed per `DRHD` unit.
 pub const MAX_DMAR_SCOPES: usize = 16;
 
-/// Maximum number of `RMRR`-scoped PCIe BDFs recorded (excluded from `DeviceIo`).
+/// Maximum number of `RMRR`-scoped `PCIe` BDFs recorded (excluded from `DeviceIo`).
 pub const MAX_RMRR_BDFS: usize = 32;
 
 /// Maximum number of AMD-Vi `IVRS` IVHD units recorded.
@@ -76,7 +76,7 @@ pub struct InterruptOverride {
     pub flags: u16,
 }
 
-/// Validated ACPI `MCFG` PCIe Enhanced Configuration Access Mechanism window
+/// Validated ACPI `MCFG` `PCIe` Enhanced Configuration Access Mechanism window
 /// (`IOMMU-IO-SPEC §2.3`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct EcamRegion {
@@ -248,7 +248,7 @@ impl AcpiInfo {
         &self.isos[..self.iso_count]
     }
 
-    /// Discovered and physically disjointness-verified PCIe `MCFG` ECAM regions.
+    /// Discovered and physically disjointness-verified `PCIe` `MCFG` ECAM regions.
     #[inline]
     pub fn ecam_regions(&self) -> &[EcamRegion] {
         &self.ecam_regions[..self.ecam_count]
@@ -288,20 +288,29 @@ pub fn acpi_info() -> Option<AcpiInfo> {
     ACPI_INFO.get().copied().flatten()
 }
 
-/// Discover and validate ACPI RSDP, XSDT/RSDT, MADT (`APIC`), `MCFG`, `DMAR`, and `IVRS`.
+/// Borrow the cached [`AcpiInfo`] directly from `.bss` without copying `~2.5 KiB` onto the stack.
+#[inline]
+pub fn acpi_info_ref() -> Option<&'static AcpiInfo> {
+    ACPI_INFO.get().and_then(Option::as_ref)
+}
+
+/// Discover and validate ACPI RSDP, XSDT/RSDT, MADT (`APIC`), `MCFG`, `DMAR`, and `IVRS`,
+/// returning a `.bss`-backed reference without copying `AcpiInfo` onto the caller stack.
 ///
 /// Fails gracefully returning `None` on minimal VMs without ACPI tables so the
 /// kernel can fall back to single-core BSP mode using `IA32_APIC_BASE`.
-pub fn discover(boot: &BootInfo) -> Option<AcpiInfo> {
-    *ACPI_INFO.init(|| parse_acpi(boot))
+#[inline(never)]
+pub fn discover(boot: &BootInfo) -> Option<&'static AcpiInfo> {
+    ACPI_INFO.init(|| parse_acpi(boot)).as_ref()
 }
 
 /// Return the executing core's initial hardware Local APIC ID.
 fn current_bsp_apic_id() -> u8 {
     if apic::mmio_va() != 0 {
-        return apic::lapic_id() as u8;
+        return apic::lapic_id().to_le_bytes()[0];
     }
     let ebx_val: u32;
+    // SAFETY: `CPUID` leaf 1 is supported on all x86_64 CPUs; `rbx` is preserved around `cpuid`.
     unsafe {
         asm!(
             "push rbx",
@@ -336,7 +345,7 @@ fn phys_slice(phys: u64, len: usize) -> Option<&'static [u8]> {
         let alloc = paging::phys_frame_allocator()?;
         paging::map_phys_window(alloc, phys, len)?
     };
-    let ptr = va as usize as *const u8;
+    let ptr = usize::try_from(va).ok()? as *const u8;
     // SAFETY: Physical range [phys, phys + len) is strictly below `max_phys_addr()`,
     // mapped in either `PHYS_MAP_BASE` or permanent `MMIO_WINDOW_BASE`, and holds
     // immutable firmware ACPI tables.
@@ -435,8 +444,11 @@ fn find_rsdp(boot: &BootInfo) -> Option<RsdpParsed> {
         return Some(rsdp);
     }
 
-    let ebda_seg = unsafe { ptr::read_unaligned(phys_to_virt(0x040E) as usize as *const u16) };
-    let ebda_phys = (ebda_seg as u64) << 4;
+    let ebda_va = usize::try_from(phys_to_virt(0x040E)).ok()?;
+    // SAFETY: Physical address `0x040E` is the standard BIOS Data Area EBDA segment word
+    // within the higher-half physical direct-map.
+    let ebda_seg = unsafe { ptr::read_unaligned(ebda_va as *const u16) };
+    let ebda_phys = u64::from(ebda_seg) << 4;
     if (0x0008_0000..0x000A_0000).contains(&ebda_phys)
         && let Some(rsdp) = scan_rsdp_range(ebda_phys, 1024)
     {
@@ -695,7 +707,7 @@ fn ecam_region_is_physically_disjoint(
         return false;
     }
     for ioapic in ioapics {
-        if ranges_overlap(region.ecam_phys_base, end, ioapic.mmio_phys as u64, page) {
+        if ranges_overlap(region.ecam_phys_base, end, u64::from(ioapic.mmio_phys), page) {
             return false;
         }
     }
@@ -771,7 +783,7 @@ fn scan_root_sdt(root_table: &[u8], entry_size: usize) -> ScannedTables {
         let entry_phys = if entry_size == 8 {
             read_u64_le(payload, off).unwrap_or(0)
         } else {
-            read_u32_le(payload, off).unwrap_or(0) as u64
+            u64::from(read_u32_le(payload, off).unwrap_or(0))
         };
         off += entry_size;
 
@@ -791,18 +803,22 @@ fn scan_root_sdt(root_table: &[u8], entry_size: usize) -> ScannedTables {
     out
 }
 
-fn parse_madt_and_platform(
-    boot: &BootInfo,
-    tables: ScannedTables,
-    rsdp_phys: u64,
-    bsp_apic_id: u8,
-) -> Option<AcpiInfo> {
-    let madt = tables.madt?;
+struct MadtDecoded {
+    lapic_phys_base: u64,
+    apic_ids: [u8; MAX_CPUS],
+    cpu_count: usize,
+    ioapics: [IoApicInfo; MAX_IOAPICS],
+    ioapic_count: usize,
+    isos: [InterruptOverride; MAX_ISOS],
+    iso_count: usize,
+}
+
+fn decode_madt_entries(madt: &[u8], bsp_apic_id: u8) -> Option<MadtDecoded> {
     if madt.len() < MADT_MIN_LEN {
         return None;
     }
 
-    let mut lapic_phys_base = read_u32_le(madt, 36)? as u64;
+    let mut lapic_phys_base = u64::from(read_u32_le(madt, 36)?);
     let mut apic_ids = [0u8; MAX_CPUS];
     let mut cpu_count = 0usize;
     let mut ioapics = [IoApicInfo::default(); MAX_IOAPICS];
@@ -857,8 +873,10 @@ fn parse_madt_and_platform(
             9 if rec_len >= 16 => {
                 let x2_id = read_u32_le(rec, 4).unwrap_or(u32::MAX);
                 let flags = read_u32_le(rec, 8).unwrap_or(0);
-                if x2_id <= u8::MAX as u32 && (flags & 0x3) != 0 {
-                    push_unique_apic_id(&mut apic_ids, &mut cpu_count, x2_id as u8);
+                if let Ok(id_u8) = u8::try_from(x2_id)
+                    && (flags & 0x3) != 0
+                {
+                    push_unique_apic_id(&mut apic_ids, &mut cpu_count, id_u8);
                 }
             }
             _ => {}
@@ -878,6 +896,25 @@ fn parse_madt_and_platform(
         apic_ids[0] = bsp_apic_id;
     }
 
+    Some(MadtDecoded {
+        lapic_phys_base,
+        apic_ids,
+        cpu_count,
+        ioapics,
+        ioapic_count,
+        isos,
+        iso_count,
+    })
+}
+
+fn parse_madt_and_platform(
+    boot: &BootInfo,
+    tables: &ScannedTables,
+    rsdp_phys: u64,
+    bsp_apic_id: u8,
+) -> Option<AcpiInfo> {
+    let madt = decode_madt_entries(tables.madt?, bsp_apic_id)?;
+
     let dmar_phys = tables.dmar.map(|(p, _)| p);
     let dmar = tables.dmar.and_then(|(p, bytes)| parse_dmar(p, bytes));
     let ivrs_phys = tables.ivrs.map(|(p, _)| p);
@@ -887,8 +924,8 @@ fn parse_madt_and_platform(
         Some(mcfg) => parse_mcfg(
             mcfg,
             boot,
-            lapic_phys_base,
-            &ioapics[..ioapic_count],
+            madt.lapic_phys_base,
+            &madt.ioapics[..madt.ioapic_count],
             dmar.as_ref(),
             ivrs.as_ref(),
         ),
@@ -897,13 +934,13 @@ fn parse_madt_and_platform(
 
     Some(AcpiInfo {
         rsdp_phys,
-        lapic_phys_base,
-        cpu_count,
-        apic_ids,
-        ioapic_count,
-        ioapics,
-        iso_count,
-        isos,
+        lapic_phys_base: madt.lapic_phys_base,
+        cpu_count: madt.cpu_count,
+        apic_ids: madt.apic_ids,
+        ioapic_count: madt.ioapic_count,
+        ioapics: madt.ioapics,
+        iso_count: madt.iso_count,
+        isos: madt.isos,
         ecam_count,
         ecam_regions,
         dmar_phys,
@@ -925,8 +962,8 @@ fn parse_acpi(boot: &BootInfo) -> Option<AcpiInfo> {
     {
         scan_root_sdt(xsdt, 8)
     } else if rsdp.rsdt_addr != 0
-        && (rsdp.rsdt_addr as u64) < max_pa
-        && let Some((sig, rsdt)) = validate_sdt(rsdp.rsdt_addr as u64)
+        && u64::from(rsdp.rsdt_addr) < max_pa
+        && let Some((sig, rsdt)) = validate_sdt(u64::from(rsdp.rsdt_addr))
         && &sig == b"RSDT"
     {
         scan_root_sdt(rsdt, 4)
@@ -935,5 +972,5 @@ fn parse_acpi(boot: &BootInfo) -> Option<AcpiInfo> {
     };
 
     let bsp_apic_id = current_bsp_apic_id();
-    parse_madt_and_platform(boot, tables, rsdp.phys, bsp_apic_id)
+    parse_madt_and_platform(boot, &tables, rsdp.phys, bsp_apic_id)
 }

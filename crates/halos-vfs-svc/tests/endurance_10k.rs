@@ -3,7 +3,7 @@
 //!
 //! Exercises `64 B`, `4 KiB`, `64 KiB` (depth-1 `ExtentIndexBlock`), and
 //! `512 KiB` (`128` extents -> depth-2 `ExtentIndexBlock` + chained `FreedListBlock`)
-//! files across `150+` full circular WAL wraps and `200+` CoW checkpoints on a
+//! files across `150+` full circular WAL wraps and `200+` `CoW` checkpoints on a
 //! `64 MiB` (`16,384`-block) simulated disk with ZERO `WalFull` errors, clean
 //! cryptographic `scrub()`, exact block-allocation conservation, and cold-boot
 //! recovery verification.
@@ -83,9 +83,10 @@ fn write_whole_file<const MAX_BLOCKS: usize, const MAX_FILES: usize>(
     let mut off = 0usize;
     let mut tx = 0u64;
     if data.is_empty() {
-        let (t, _) = engine
-            .write_file_range(disk, vol, file_id, 0, VFS_WRITE_TRUNCATE, &[])
-            .expect("empty write must succeed");
+        let Ok((t, _)) = engine.write_file_range(disk, vol, file_id, 0, VFS_WRITE_TRUNCATE, &[])
+        else {
+            panic!("empty write must succeed");
+        };
         return t;
     }
     while off < data.len() {
@@ -95,9 +96,11 @@ fn write_whole_file<const MAX_BLOCKS: usize, const MAX_FILES: usize>(
         } else {
             0
         };
-        let (t, _) = engine
-            .write_file_range(disk, vol, file_id, off as u64, flags, &data[off..end])
-            .expect("chunk write must succeed without WalFull or OutOfSpace");
+        let Ok((t, _)) =
+            engine.write_file_range(disk, vol, file_id, off as u64, flags, &data[off..end])
+        else {
+            panic!("chunk write must succeed without WalFull or OutOfSpace");
+        };
         tx = t;
         off = end;
     }
@@ -110,22 +113,142 @@ fn read_whole_file<const MAX_BLOCKS: usize, const MAX_FILES: usize>(
     vol: VolumeId,
     file_id: FileId,
 ) -> Vec<u8> {
-    let stat = engine.stat_file(vol, file_id).expect("stat must succeed");
-    let total = stat.byte_len as usize;
+    let Ok(stat) = engine.stat_file(vol, file_id) else {
+        panic!("stat must succeed");
+    };
+    let Ok(total) = usize::try_from(stat.byte_len) else {
+        panic!("byte_len fits usize");
+    };
     let mut out = Vec::with_capacity(total);
     let mut buf = vec![0u8; VFS_MAX_INLINE_DATA];
     let mut off = 0usize;
     while off < total {
         let want = (total - off).min(VFS_MAX_INLINE_DATA);
-        let (_, blen, n) = engine
-            .read_file_range(disk, vol, file_id, off as u64, &mut buf[..want])
-            .expect("read must succeed");
-        assert_eq!(blen as usize, total);
+        let Ok((_, blen, n)) =
+            engine.read_file_range(disk, vol, file_id, off as u64, &mut buf[..want])
+        else {
+            panic!("read must succeed");
+        };
+        assert_eq!(blen, stat.byte_len);
         assert_eq!(n, want);
         out.extend_from_slice(&buf[..n]);
         off += n;
     }
     out
+}
+
+fn verify_endurance_recovery_and_conservation<const DISK_BLOCKS: usize>(
+    disk: &mut VecDisk,
+    vol: VolumeId,
+    expected_tx: u64,
+    expected_root: [u8; 32],
+    live_model: &BTreeMap<u64, Vec<u8>>,
+    active_snaps: &[u64],
+    baseline_empty_alloc: u64,
+) {
+    let mut recovered: Box<VfsEngine<DISK_BLOCKS, 32>> = Box::new(VfsEngine::new());
+    let Ok(rrep) = recovered.mount_or_format(disk, false, [0u8; 16]) else {
+        panic!("cold-boot recovery must succeed");
+    };
+    assert_eq!(rrep.boot_mode, VfsBootMode::Recovered);
+    assert_eq!(recovered.tx_seq(), expected_tx);
+    let Ok((_, rec_root)) = recovered.merkle_root(vol) else {
+        panic!("merkle_root after recovery");
+    };
+    assert_eq!(rec_root, expected_root);
+    let Ok(rec_scrub) = recovered.scrub_volume(disk, vol) else {
+        panic!("scrub after recovery");
+    };
+    assert!(rec_scrub.is_clean());
+
+    for (&fid, expected) in live_model {
+        let got = read_whole_file(&mut recovered, disk, vol, FileId(fid));
+        assert_eq!(&got, expected, "recovered file {fid} mismatch");
+    }
+
+    for &sid in active_snaps {
+        assert!(recovered.delete_snapshot(disk, vol, SnapshotId(sid)).is_ok());
+    }
+    for &fid in live_model.keys() {
+        assert!(recovered.delete_file(disk, vol, FileId(fid)).is_ok());
+    }
+    assert!(recovered.checkpoint(disk).is_ok());
+    let Ok(final_scrub) = recovered.scrub_volume(disk, vol) else {
+        panic!("final scrub");
+    };
+    assert!(final_scrub.is_clean());
+    assert_eq!(final_scrub.live_files, 0);
+    assert_eq!(final_scrub.snapshots, 0);
+    assert_eq!(
+        recovered.status().allocated_blocks,
+        baseline_empty_alloc,
+        "exact block conservation violated: leaked blocks after 10,000+ transactions!"
+    );
+}
+
+fn run_endurance_step<const DISK_BLOCKS: usize>(
+    engine: &mut VfsEngine<DISK_BLOCKS, 32>,
+    disk: &mut VecDisk,
+    vol: VolumeId,
+    step: u64,
+    live_model: &mut BTreeMap<u64, Vec<u8>>,
+    active_snaps: &mut Vec<u64>,
+    next_snap_id: &mut u64,
+) {
+    match step % 500 {
+        100 => {
+            let data = fill_pattern(step, 524_288);
+            write_whole_file(engine, disk, vol, FileId(4), &data);
+            live_model.insert(4, data);
+        }
+        200 => {
+            let data = fill_pattern(step, 65_536);
+            write_whole_file(engine, disk, vol, FileId(3), &data);
+            live_model.insert(3, data);
+        }
+        300 => {
+            if active_snaps.len() >= 4 {
+                let old_id = active_snaps.remove(0);
+                assert!(engine.delete_snapshot(disk, vol, SnapshotId(old_id)).is_ok());
+            }
+            let sid = *next_snap_id;
+            *next_snap_id += 1;
+            assert!(engine.create_snapshot(disk, vol, SnapshotId(sid)).is_ok());
+            active_snaps.push(sid);
+        }
+        400 => {
+            let tmp = fill_pattern(step, 20_480);
+            write_whole_file(engine, disk, vol, FileId(5), &tmp);
+            assert!(engine.delete_file(disk, vol, FileId(5)).is_ok());
+        }
+        _ if step % 3 == 0 => {
+            let data = fill_pattern(step, 64);
+            assert!(engine
+                .write_file_range(disk, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &data)
+                .is_ok());
+            live_model.insert(1, data);
+        }
+        _ if step % 3 == 1 => {
+            let data = fill_pattern(step, 4096);
+            assert!(engine
+                .write_file_range(disk, vol, FileId(2), 0, VFS_WRITE_TRUNCATE, &data)
+                .is_ok());
+            live_model.insert(2, data);
+        }
+        _ => {
+            let Ok(chunk_idx) = usize::try_from(step % 16) else {
+                panic!("mod 16 fits usize");
+            };
+            let off = chunk_idx * 4096;
+            let patch = fill_pattern(step, 1024);
+            assert!(engine
+                .write_file_range(disk, vol, FileId(3), off as u64, 0, &patch)
+                .is_ok());
+            if let Some(buf) = live_model.get_mut(&3) {
+                buf[off..off + 1024].copy_from_slice(&patch);
+            }
+        }
+    }
 }
 
 #[test]
@@ -148,98 +271,27 @@ fn endurance_10000_tx_multiblock_wal_wrap_and_checkpoint_conservation() {
     engine.checkpoint(&mut disk).expect("baseline checkpoint");
     let baseline_empty_alloc = engine.status().allocated_blocks;
 
-    // Ground-truth model of live files and snapshots.
     let mut live_model: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    let mut snap_model: BTreeMap<u64, BTreeMap<u64, Vec<u8>>> = BTreeMap::new();
-
-    // Seed initial multi-block files: 64 B, 4 KiB, 64 KiB (depth-1), and 512 KiB (depth-2)!
-    let seed_specs: [(u64, usize); 4] = [
-        (1, 64),
-        (2, 4_096),
-        (3, 65_536),
-        (4, 524_288),
-    ];
-    for (fid, sz) in seed_specs {
+    for (fid, sz) in [(1, 64), (2, 4_096), (3, 65_536), (4, 524_288)] {
         let data = fill_pattern(fid * 1000, sz);
         write_whole_file(&mut engine, &mut disk, vol, FileId(fid), &data);
         live_model.insert(fid, data);
     }
 
-    // Run until tx_seq >= 10,000 (>= 156 circular WAL wraps & >= 208 CoW checkpoints!).
     let mut step = 0u64;
     let mut next_snap_id = 1u64;
     let mut active_snaps: Vec<u64> = Vec::new();
-
     while engine.tx_seq() < 10_000 {
         step += 1;
-        match step % 500 {
-            // Periodically rewrite full 512 KiB depth-2 file (`128` extents + chained FreedListBlock!).
-            100 => {
-                let data = fill_pattern(step, 524_288);
-                write_whole_file(&mut engine, &mut disk, vol, FileId(4), &data);
-                live_model.insert(4, data);
-            }
-            // Periodically overwrite & delete a 64 KiB depth-1 file.
-            200 => {
-                let data = fill_pattern(step, 65_536);
-                write_whole_file(&mut engine, &mut disk, vol, FileId(3), &data);
-                live_model.insert(3, data);
-            }
-            // Periodically create CoW snapshot (capping at 4 live snapshots).
-            300 => {
-                if active_snaps.len() >= 4 {
-                    let old_id = active_snaps.remove(0);
-                    engine
-                        .delete_snapshot(&mut disk, vol, SnapshotId(old_id))
-                        .expect("delete oldest snapshot");
-                    snap_model.remove(&old_id);
-                }
-                let sid = next_snap_id;
-                next_snap_id += 1;
-                engine
-                    .create_snapshot(&mut disk, vol, SnapshotId(sid))
-                    .expect("create snapshot");
-                active_snaps.push(sid);
-                snap_model.insert(sid, live_model.clone());
-            }
-            // Periodically delete and recreate a temporary multi-block file.
-            400 => {
-                let tmp = fill_pattern(step, 20_480); // 5 extents (depth-1)
-                write_whole_file(&mut engine, &mut disk, vol, FileId(5), &tmp);
-                engine
-                    .delete_file(&mut disk, vol, FileId(5))
-                    .expect("delete temp file");
-            }
-            // Fast 64 B / 4 KiB / partial-range overwrites driving > 10,000 WAL commits!
-            _ => {
-                if step % 3 == 0 {
-                    // 64 B file overwrite
-                    let data = fill_pattern(step, 64);
-                    engine
-                        .write_file_range(&mut disk, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &data)
-                        .expect("64B write");
-                    live_model.insert(1, data);
-                } else if step % 3 == 1 {
-                    // 4 KiB file overwrite
-                    let data = fill_pattern(step, 4096);
-                    engine
-                        .write_file_range(&mut disk, vol, FileId(2), 0, VFS_WRITE_TRUNCATE, &data)
-                        .expect("4KiB write");
-                    live_model.insert(2, data);
-                } else {
-                    // In-place CoW range update inside the 64 KiB file (single 4 KiB extent!)
-                    let chunk_idx = (step as usize) % 16;
-                    let off = chunk_idx * 4096;
-                    let patch = fill_pattern(step, 1024);
-                    engine
-                        .write_file_range(&mut disk, vol, FileId(3), off as u64, 0, &patch)
-                        .expect("range write inside 64KiB file");
-                    if let Some(buf) = live_model.get_mut(&3) {
-                        buf[off..off + 1024].copy_from_slice(&patch);
-                    }
-                }
-            }
-        }
+        run_endurance_step(
+            &mut engine,
+            &mut disk,
+            vol,
+            step,
+            &mut live_model,
+            &mut active_snaps,
+            &mut next_snap_id,
+        );
     }
 
     let st = engine.status();
@@ -255,51 +307,21 @@ fn endurance_10000_tx_multiblock_wal_wrap_and_checkpoint_conservation() {
         st.sb_gen
     );
 
-    // 1. Full cryptographic scrub on live engine!
     let scrub = engine.scrub_volume(&mut disk, vol).expect("scrub live");
     assert!(scrub.is_clean(), "scrub failed: {scrub:?}");
-
-    // 2. Verify every live file byte-for-byte against ground truth!
     for (&fid, expected) in &live_model {
         let got = read_whole_file(&mut engine, &mut disk, vol, FileId(fid));
         assert_eq!(&got, expected, "live file {fid} content mismatch");
     }
 
-    // 3. Cold-boot recovery into a brand-new VfsEngine from the 64 MiB disk!
     let expected_root = engine.merkle_root(vol).unwrap().1;
-    let mut recovered: Box<VfsEngine<DISK_BLOCKS, 32>> = Box::new(VfsEngine::new());
-    let rrep = recovered
-        .mount_or_format(&mut disk, false, [0u8; 16])
-        .expect("cold-boot recovery must succeed");
-    assert_eq!(rrep.boot_mode, VfsBootMode::Recovered);
-    assert_eq!(recovered.tx_seq(), st.tx_seq);
-    assert_eq!(recovered.merkle_root(vol).unwrap().1, expected_root);
-    assert!(recovered.scrub_volume(&mut disk, vol).unwrap().is_clean());
-
-    for (&fid, expected) in &live_model {
-        let got = read_whole_file(&mut recovered, &mut disk, vol, FileId(fid));
-        assert_eq!(&got, expected, "recovered file {fid} mismatch");
-    }
-
-    // 4. Delete all snapshots & all live files + checkpoint -> EXACT block conservation!
-    for sid in active_snaps {
-        recovered
-            .delete_snapshot(&mut disk, vol, SnapshotId(sid))
-            .expect("delete snapshot");
-    }
-    for &fid in live_model.keys() {
-        recovered
-            .delete_file(&mut disk, vol, FileId(fid))
-            .expect("delete live file");
-    }
-    recovered.checkpoint(&mut disk).expect("final checkpoint");
-    let final_scrub = recovered.scrub_volume(&mut disk, vol).unwrap();
-    assert!(final_scrub.is_clean());
-    assert_eq!(final_scrub.live_files, 0);
-    assert_eq!(final_scrub.snapshots, 0);
-    assert_eq!(
-        recovered.status().allocated_blocks,
+    verify_endurance_recovery_and_conservation::<DISK_BLOCKS>(
+        &mut disk,
+        vol,
+        st.tx_seq,
+        expected_root,
+        &live_model,
+        &active_snaps,
         baseline_empty_alloc,
-        "exact block conservation violated: leaked blocks after 10,000+ transactions!"
     );
 }

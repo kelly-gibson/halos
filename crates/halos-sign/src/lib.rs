@@ -41,6 +41,10 @@ pub const SIG_TRAILER_SIZE: usize = 136;
 /// Domain-separation prefix for the exact 90-byte `HLOSSIG2` Ed25519 signing transcript.
 pub const BUNDLE_SIG_DOMAIN_V2: &[u8; 26] = b"HALOS-v0.6.0-BUNDLE-SIG-v2";
 
+/// Domain-separation prefix for detached 136-byte `HLOSSIG2` Ring-0 kernel ELF
+/// signatures (`\HALOS\KERNEL.SIG`, `QA-036 §2`; disjoint from [`BUNDLE_SIG_DOMAIN_V2`]).
+pub const KERNEL_SIG_DOMAIN_V2: &[u8; 26] = b"HALOS-v0.6.0-KERNEL-SIG-v2";
+
 /// Domain-separation context string for deriving 8-byte `HLOSSIG2.key_id` from `pubkey`.
 pub const SIGN_KEYID_DOMAIN_V2: &str = "HALOS-v0.6.0-SIGN-KEYID-v2";
 
@@ -174,6 +178,7 @@ pub const fn validate_arch_flags(flags: u32) -> Result<u32, SignError> {
 
 /// Compute the deterministic 8-byte `HLOSSIG2.key_id` for a 32-byte Ed25519 public key:
 /// `BLAKE3_derive("HALOS-v0.6.0-SIGN-KEYID-v2", pubkey)[0..8]`.
+#[inline(never)]
 pub fn derive_key_id(pubkey: &[u8; 32]) -> [u8; 8] {
     let mut h = Hasher::new_derive_key(SIGN_KEYID_DOMAIN_V2);
     h.update(pubkey);
@@ -343,14 +348,63 @@ pub fn bundle_sig_transcript_v2(
     build_epoch: u64,
     bundle_blake3: &[u8; 32],
 ) -> [u8; SIG_TRANSCRIPT_V2_SIZE] {
+    build_sig_transcript_v2(
+        BUNDLE_SIG_DOMAIN_V2,
+        *key_id,
+        rollback_svn,
+        target_arch_flags,
+        build_epoch,
+        bundle_blake3,
+    )
+}
+
+/// Construct the exact 90-byte detached `HLOSSIG2` Ed25519 signing transcript for
+/// a Ring-0 kernel ELF image (`QA-036 §2`):
+///
+/// ```text
+/// msg[0..26]  = b"HALOS-v0.6.0-KERNEL-SIG-v2"
+/// msg[26..34] = key_id[0..8]
+/// msg[34..42] = rollback_svn.to_le_bytes()
+/// msg[42..46] = target_arch_flags.to_le_bytes()
+/// msg[46..50] = [0, 0, 0, 0] // reserved
+/// msg[50..58] = build_epoch.to_le_bytes()
+/// msg[58..90] = kernel_blake3[0..32]
+/// ```
+#[inline]
+pub fn kernel_sig_transcript_v2(
+    key_id: &[u8; 8],
+    rollback_svn: u64,
+    target_arch_flags: u32,
+    build_epoch: u64,
+    kernel_blake3: &[u8; 32],
+) -> [u8; SIG_TRANSCRIPT_V2_SIZE] {
+    build_sig_transcript_v2(
+        KERNEL_SIG_DOMAIN_V2,
+        *key_id,
+        rollback_svn,
+        target_arch_flags,
+        build_epoch,
+        kernel_blake3,
+    )
+}
+
+#[inline]
+fn build_sig_transcript_v2(
+    domain: &[u8; 26],
+    key_id: [u8; 8],
+    rollback_svn: u64,
+    target_arch_flags: u32,
+    build_epoch: u64,
+    payload_blake3: &[u8; 32],
+) -> [u8; SIG_TRANSCRIPT_V2_SIZE] {
     let mut msg = [0u8; SIG_TRANSCRIPT_V2_SIZE];
-    msg[0..26].copy_from_slice(BUNDLE_SIG_DOMAIN_V2);
-    msg[26..34].copy_from_slice(key_id);
+    msg[0..26].copy_from_slice(domain);
+    msg[26..34].copy_from_slice(&key_id);
     msg[34..42].copy_from_slice(&rollback_svn.to_le_bytes());
     msg[42..46].copy_from_slice(&target_arch_flags.to_le_bytes());
     msg[46..50].copy_from_slice(&0u32.to_le_bytes());
     msg[50..58].copy_from_slice(&build_epoch.to_le_bytes());
-    msg[58..90].copy_from_slice(bundle_blake3);
+    msg[58..90].copy_from_slice(payload_blake3);
     msg
 }
 
@@ -372,6 +426,7 @@ pub fn has_sig_trailer(bytes: &[u8]) -> bool {
 /// per-entry BLAKE3 digest of `view` in constant time in a single pass.
 ///
 /// Returns the verified 32-byte `bundle_blake3` on success.
+#[inline(never)]
 pub fn verify_bundle_digests(view: &BundleView<'_>) -> Result<[u8; 32], SignError> {
     let mut hasher = Hasher::new_derive_key(BUNDLE_HASH_DOMAIN);
     hasher.update(view.header_prefix_bytes());
@@ -437,11 +492,17 @@ pub fn sign_bundle_trailer_v2(
 ///    whole-bundle keyed BLAKE3 + every per-entry BLAKE3 in constant time.
 /// 4. Verify canonical RFC 8032 Ed25519 signature (`S < L`, non-small-order
 ///    `pubkey` and `R`) over the exact 90-byte [`BUNDLE_SIG_DOMAIN_V2`] transcript.
-pub fn verify_signed_bundle_v2<'a>(
+///
+/// Stack-lean variant of [`verify_signed_bundle_v2`] parsing the validated
+/// [`BundleView`] directly into caller-provided storage `view_out` (avoiding
+/// returning a multi-KiB [`BundleView`] on Ring-0 boot stacks).
+#[inline(never)]
+pub fn verify_signed_bundle_v2_into<'a>(
     bytes: &'a [u8],
     expected_pubkey: Option<&[u8; 32]>,
     min_rollback_svn: u64,
-) -> Result<(BundleView<'a>, SignedBundleTrailerV2), SignError> {
+    view_out: &mut BundleView<'a>,
+) -> Result<SignedBundleTrailerV2, SignError> {
     if bytes.len() < SIG_TRAILER_SIZE + BUNDLE_HEADER_SIZE {
         return Err(SignError::TruncatedTrailer);
     }
@@ -464,8 +525,10 @@ pub fn verify_signed_bundle_v2<'a>(
         return Err(SignError::PublicKeyMismatch);
     }
 
-    let view = BundleView::parse(payload).map_err(|_| SignError::InvalidBundle)?;
-    let actual_blake3 = verify_bundle_digests(&view)?;
+    view_out
+        .parse_into(payload)
+        .map_err(|_| SignError::InvalidBundle)?;
+    let actual_blake3 = verify_bundle_digests(view_out)?;
 
     let sig_msg = bundle_sig_transcript_v2(
         &trailer.key_id,
@@ -475,7 +538,89 @@ pub fn verify_signed_bundle_v2<'a>(
         &actual_blake3,
     );
     verify(&trailer.pubkey, &sig_msg, &trailer.signature)?;
+    Ok(trailer)
+}
+
+pub fn verify_signed_bundle_v2<'a>(
+    bytes: &'a [u8],
+    expected_pubkey: Option<&[u8; 32]>,
+    min_rollback_svn: u64,
+) -> Result<(BundleView<'a>, SignedBundleTrailerV2), SignError> {
+    let mut view = BundleView::EMPTY;
+    let trailer = verify_signed_bundle_v2_into(bytes, expected_pubkey, min_rollback_svn, &mut view)?;
     Ok((view, trailer))
+}
+
+/// Sign raw Ring-0 kernel ELF bytes (via unkeyed BLAKE3) into a detached 136-byte
+/// `HLOSSIG2` trailer using [`KERNEL_SIG_DOMAIN_V2`] (`QA-036 §2`).
+pub fn sign_kernel_v2(
+    signing_key: &SigningKey,
+    kernel_elf_bytes: &[u8],
+    params: SignBundleParams,
+) -> Result<([u8; SIG_TRAILER_SIZE], [u8; 32]), SignError> {
+    params.validate()?;
+    let kernel_blake3 = halos_hash::hash(kernel_elf_bytes);
+    let pubkey = signing_key.verifying_key().to_bytes();
+    let key_id = derive_key_id(&pubkey);
+    let sig_msg = kernel_sig_transcript_v2(
+        &key_id,
+        params.rollback_svn,
+        params.target_arch_flags,
+        params.build_epoch,
+        &kernel_blake3,
+    );
+    let signature = signing_key.sign(&sig_msg).to_bytes();
+    let trailer = SignedBundleTrailerV2 {
+        magic: SIG_TRAILER_MAGIC_V2,
+        key_id,
+        rollback_svn: params.rollback_svn,
+        target_arch_flags: params.target_arch_flags,
+        reserved: 0,
+        build_epoch: params.build_epoch,
+        pubkey,
+        signature,
+    };
+    Ok((trailer.to_bytes(), kernel_blake3))
+}
+
+/// Verify a detached 136-byte `HLOSSIG2` kernel signature (`\HALOS\KERNEL.SIG`)
+/// against `kernel_elf_bytes` under [`KERNEL_SIG_DOMAIN_V2`] (`QA-036 §2`).
+///
+/// Returns `(trailer, kernel_blake3)` on success.
+#[inline(never)]
+pub fn verify_detached_kernel_v2(
+    kernel_elf_bytes: &[u8],
+    detached_sig_bytes: &[u8],
+    expected_pubkey: Option<&[u8; 32]>,
+    min_rollback_svn: u64,
+) -> Result<(SignedBundleTrailerV2, [u8; 32]), SignError> {
+    if detached_sig_bytes.len() != SIG_TRAILER_SIZE {
+        return Err(SignError::TruncatedTrailer);
+    }
+    let mut raw_trailer = [0u8; SIG_TRAILER_SIZE];
+    raw_trailer.copy_from_slice(detached_sig_bytes);
+
+    let trailer = SignedBundleTrailerV2::parse_and_check_envelope(&raw_trailer, min_rollback_svn)?;
+    let expected_key_id = derive_key_id(&trailer.pubkey);
+    if !ct_eq_8(&trailer.key_id, &expected_key_id) {
+        return Err(SignError::KeyIdMismatch);
+    }
+    if let Some(expected) = expected_pubkey
+        && !ct_eq_32(&trailer.pubkey, expected)
+    {
+        return Err(SignError::PublicKeyMismatch);
+    }
+
+    let kernel_blake3 = halos_hash::hash(kernel_elf_bytes);
+    let sig_msg = kernel_sig_transcript_v2(
+        &trailer.key_id,
+        trailer.rollback_svn,
+        trailer.target_arch_flags,
+        trailer.build_epoch,
+        &kernel_blake3,
+    );
+    verify(&trailer.pubkey, &sig_msg, &trailer.signature)?;
+    Ok((trailer, kernel_blake3))
 }
 
 #[cfg(test)]
@@ -537,7 +682,7 @@ mod tests {
 
         let mut buf = [0u8; 256];
         for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((i * 37 + 13) & 0xFF) as u8;
+            *b = u8::try_from((i * 37 + 13) & 0xFF).unwrap();
         }
 
         for &len in &[111usize, 112, 113, 127, 128, 129, 256] {
@@ -707,7 +852,7 @@ mod tests {
             data: [0u8; 64],
             len: 0,
         };
-        write!(&mut buf, "{:?}", sk).unwrap();
+        write!(&mut buf, "{sk:?}").unwrap();
         let text = core::str::from_utf8(&buf.data[..buf.len]).unwrap();
         assert_eq!(text, "SigningKey([REDACTED])");
     }
@@ -740,6 +885,67 @@ mod tests {
         hdr.bundle_blake3 = h.finalize();
         write_header(&mut buf[0..BUNDLE_HEADER_SIZE], &hdr).unwrap();
         (total, hdr.bundle_blake3)
+    }
+
+    fn assert_hlossig2_tamper_rejections(
+        signed: &[u8; 512],
+        total: usize,
+        signed_len: usize,
+        pk: &[u8; 32],
+    ) {
+        assert_eq!(
+            verify_signed_bundle_v2(&signed[..signed_len], Some(pk), 4).err(),
+            Some(SignError::RollbackSvnTooLow)
+        );
+        let mut bad_magic = *signed;
+        bad_magic[total + 7] = b'1';
+        assert_eq!(
+            verify_signed_bundle_v2(&bad_magic[..signed_len], Some(pk), 1).err(),
+            Some(SignError::BadTrailerMagic)
+        );
+        let mut bad_rsv = *signed;
+        bad_rsv[total + 28] = 1;
+        assert_eq!(
+            verify_signed_bundle_v2(&bad_rsv[..signed_len], Some(pk), 1).err(),
+            Some(SignError::NonZeroReserved)
+        );
+        let mut bad_flags = *signed;
+        bad_flags[total + 24] |= 0x10;
+        assert_eq!(
+            verify_signed_bundle_v2(&bad_flags[..signed_len], Some(pk), 1).err(),
+            Some(SignError::InvalidArchFlags)
+        );
+        let mut no_x86 = *signed;
+        no_x86[total + 24] &= !u8::try_from(ARCH_FLAG_X86_64).unwrap();
+        assert_eq!(
+            verify_signed_bundle_v2(&no_x86[..signed_len], Some(pk), 1).err(),
+            Some(SignError::InvalidArchFlags)
+        );
+        let mut flipped_qual = *signed;
+        flipped_qual[total + 24] |= u8::try_from(ARCH_FLAG_QUALIFICATION_IMAGE).unwrap();
+        assert_eq!(
+            verify_signed_bundle_v2(&flipped_qual[..signed_len], Some(pk), 1).err(),
+            Some(SignError::InvalidSignature)
+        );
+        let mut bad_kid = *signed;
+        bad_kid[total + 8] ^= 0xFF;
+        assert_eq!(
+            verify_signed_bundle_v2(&bad_kid[..signed_len], Some(pk), 1).err(),
+            Some(SignError::KeyIdMismatch)
+        );
+        let mut bad_epoch = *signed;
+        bad_epoch[total + 32] ^= 0x01;
+        assert_eq!(
+            verify_signed_bundle_v2(&bad_epoch[..signed_len], Some(pk), 1).err(),
+            Some(SignError::InvalidSignature)
+        );
+        let wrong_pk = SigningKey::from_bytes([0x5E; 32])
+            .verifying_key()
+            .to_bytes();
+        assert_eq!(
+            verify_signed_bundle_v2(&signed[..signed_len], Some(&wrong_pk), 1).err(),
+            Some(SignError::PublicKeyMismatch)
+        );
     }
 
     #[test]
@@ -782,76 +988,7 @@ mod tests {
         assert!(verified_trailer.requires_hardware_iommu());
         assert!(!verified_trailer.is_qualification_image());
 
-        // 1. Anti-rollback downgrade rejected (`rollback_svn = 3 < min_svn = 4`).
-        assert_eq!(
-            verify_signed_bundle_v2(&signed[..signed_len], Some(&pk), 4).err(),
-            Some(SignError::RollbackSvnTooLow)
-        );
-
-        // 2. Legacy v1 magic (104-byte or 136-byte) rejected fail-closed!
-        let mut bad_magic = signed;
-        bad_magic[total + 7] = b'1';
-        assert_eq!(
-            verify_signed_bundle_v2(&bad_magic[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::BadTrailerMagic)
-        );
-
-        // 3. Non-zero reserved word rejected fail-closed!
-        let mut bad_rsv = signed;
-        bad_rsv[total + 28] = 1;
-        assert_eq!(
-            verify_signed_bundle_v2(&bad_rsv[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::NonZeroReserved)
-        );
-
-        // 4. Undefined upper target_arch_flags bit (`bit 4`) rejected fail-closed!
-        let mut bad_flags = signed;
-        bad_flags[total + 24] |= 0x10;
-        assert_eq!(
-            verify_signed_bundle_v2(&bad_flags[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::InvalidArchFlags)
-        );
-
-        // 5. Missing mandatory ARCH_FLAG_X86_64 rejected fail-closed!
-        let mut no_x86 = signed;
-        no_x86[total + 24] &= !(ARCH_FLAG_X86_64 as u8);
-        assert_eq!(
-            verify_signed_bundle_v2(&no_x86[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::InvalidArchFlags)
-        );
-
-        // 6. Flipping valid arch flag bit (`ARCH_FLAG_QUALIFICATION_IMAGE`) invalidates Ed25519 signature!
-        let mut flipped_qual = signed;
-        flipped_qual[total + 24] |= ARCH_FLAG_QUALIFICATION_IMAGE as u8;
-        assert_eq!(
-            verify_signed_bundle_v2(&flipped_qual[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::InvalidSignature)
-        );
-
-        // 7. Tampering key_id rejected fail-closed!
-        let mut bad_kid = signed;
-        bad_kid[total + 8] ^= 0xFF;
-        assert_eq!(
-            verify_signed_bundle_v2(&bad_kid[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::KeyIdMismatch)
-        );
-
-        // 8. Tampering build_epoch invalidates Ed25519 signature!
-        let mut bad_epoch = signed;
-        bad_epoch[total + 32] ^= 0x01;
-        assert_eq!(
-            verify_signed_bundle_v2(&bad_epoch[..signed_len], Some(&pk), 1).err(),
-            Some(SignError::InvalidSignature)
-        );
-
-        // 9. Wrong pinned pubkey rejected fail-closed!
-        let wrong_pk = SigningKey::from_bytes([0x5E; 32])
-            .verifying_key()
-            .to_bytes();
-        assert_eq!(
-            verify_signed_bundle_v2(&signed[..signed_len], Some(&wrong_pk), 1).err(),
-            Some(SignError::PublicKeyMismatch)
-        );
+        assert_hlossig2_tamper_rejections(&signed, total, signed_len, &pk);
 
         // 10. Payload bit flip rejected fail-closed (`DigestMismatch`)!
         let mut bad_payload = signed;
@@ -913,5 +1050,44 @@ mod tests {
         let g_payload_len = garbage.len() - SIG_TRAILER_SIZE;
         garbage[g_payload_len..g_payload_len + 8].copy_from_slice(&SIG_TRAILER_MAGIC_V2);
         assert!(!has_sig_trailer(&garbage));
+    }
+
+    #[test]
+    fn detached_kernel_v2_sign_verify_and_cross_domain_separation() {
+        let kernel_elf = b"\x7fELF\x02\x01\x01\x00halos-ring0-kernel-test-payload";
+        let sk = SigningKey::from_bytes([0x5D; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let params = SignBundleParams {
+            rollback_svn: 4,
+            target_arch_flags: ARCH_FLAG_X86_64 | ARCH_FLAG_REQ_HARDWARE_IOMMU,
+            build_epoch: 1_700_000_000,
+        };
+        let (sig, expected_digest) = sign_kernel_v2(&sk, kernel_elf, params).expect("sign kernel");
+        assert_eq!(expected_digest, halos_hash::hash(kernel_elf));
+
+        let (trailer, digest) =
+            verify_detached_kernel_v2(kernel_elf, &sig, Some(&pk), 4).expect("verify kernel");
+        assert_eq!(digest, expected_digest);
+        assert_eq!(trailer.rollback_svn, 4);
+
+        // Downgrade rejected (`min_svn = 5 > 4`)
+        assert_eq!(
+            verify_detached_kernel_v2(kernel_elf, &sig, Some(&pk), 5),
+            Err(SignError::RollbackSvnTooLow)
+        );
+        // 1-bit kernel flip rejected
+        let mut bad_kernel = *kernel_elf;
+        bad_kernel[8] ^= 0x01;
+        assert_eq!(
+            verify_detached_kernel_v2(&bad_kernel, &sig, Some(&pk), 1),
+            Err(SignError::InvalidSignature)
+        );
+        // Cross-domain confusion: bundle-signed trailer over identical digest MUST fail kernel verify!
+        let bundle_trailer =
+            sign_bundle_trailer_v2(&sk, &expected_digest, params).expect("bundle trailer");
+        assert_eq!(
+            verify_detached_kernel_v2(kernel_elf, &bundle_trailer, Some(&pk), 1),
+            Err(SignError::InvalidSignature)
+        );
     }
 }

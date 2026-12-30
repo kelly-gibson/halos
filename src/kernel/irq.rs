@@ -2,7 +2,7 @@
 //! & Wait-Free Asynchronous `CAP_IRQ` Delivery (`IOMMU-IO-SPEC-v0_6_0.md §5.1`,
 //! `QA-027 §2`, `QA-028 §2`).
 //!
-//! - **Tier 1 (Default):** PCIe MSI-X (`IoIrqTriggerMode::Edge`), programmed via
+//! - **Tier 1 (Default):** `PCIe` MSI-X (`IoIrqTriggerMode::Edge`), programmed via
 //!   VT-d Interrupt Remapping (`IRTE`, `EIME = 0` xAPIC `DST[47:40]`) whenever active,
 //!   else physical xAPIC MSI (`0xFEE0_0000 | (dest_apic_id << 12)`). Edge-triggered
 //!   MSI-X ISRs NEVER mask `MSIX_TABLE[i].vector_ctrl`; `IO_ACK_IRQ` is an O(1) no-op.
@@ -26,7 +26,9 @@ use halos_trace::{ProbeEvent, ProbeProvider, probe_id};
 use crate::arch::acpi::{self, AcpiInfo};
 use crate::arch::{apic, gdt, iommu, paging, pci};
 use crate::kernel::htrace;
-use crate::kernel::scheduler::{KERNEL_STATE, enqueue_woken_under_lock, send_wake_ipis};
+use crate::kernel::scheduler::{
+    GlobalKernelState, KERNEL_STATE, enqueue_irq_woken_under_lock, send_wake_ipis,
+};
 use crate::serial::IrqSpinLock;
 
 /// Total dynamic hardware IRQ IDT vectors (`0x50..=0xDF` = 144).
@@ -59,7 +61,7 @@ impl IrqRouteTable {
     }
 
     fn alloc_slot(&self) -> Option<usize> {
-        self.slots.iter().position(|s| s.is_none())
+        self.slots.iter().position(Option::is_none)
     }
 
     fn find_by_bdf_src(&self, bdf: PciBdf, irq_src_idx: u16) -> Option<usize> {
@@ -74,18 +76,26 @@ static IRQ_ROUTES: IrqSpinLock<IrqRouteTable> = IrqSpinLock::new(IrqRouteTable::
 // ── Minimal IOAPIC MMIO Helper (Fallback when MSI-X is absent) ──
 
 fn ioapic_write_reg(mmio_va: u64, reg: u8, val: u32) {
+    let base = usize::try_from(mmio_va).unwrap_or(0);
+    // SAFETY: `mmio_va` is a mapped UC IOAPIC MMIO page; offset `0x00` is IOREGSEL.
     unsafe {
-        ptr::write_volatile(mmio_va as usize as *mut u32, reg as u32);
-        ptr::write_volatile((mmio_va as usize + 0x10) as *mut u32, val);
+        ptr::write_volatile(base as *mut u32, u32::from(reg));
+    }
+    // SAFETY: `mmio_va + 0x10` is the architectural IOAPIC IOWIN register.
+    unsafe {
+        ptr::write_volatile((base + 0x10) as *mut u32, val);
     }
     fence(Ordering::SeqCst);
 }
 
 fn ioapic_read_reg(mmio_va: u64, reg: u8) -> u32 {
+    let base = usize::try_from(mmio_va).unwrap_or(0);
+    // SAFETY: `mmio_va` is a mapped UC IOAPIC MMIO page; offset `0x00` is IOREGSEL.
     unsafe {
-        ptr::write_volatile(mmio_va as usize as *mut u32, reg as u32);
-        ptr::read_volatile((mmio_va as usize + 0x10) as *const u32)
+        ptr::write_volatile(base as *mut u32, u32::from(reg));
     }
+    // SAFETY: `mmio_va + 0x10` is the architectural IOAPIC IOWIN register.
+    unsafe { ptr::read_volatile((base + 0x10) as *const u32) }
 }
 
 fn find_ioapic_for_gsi(acpi: &AcpiInfo, gsi: u32) -> Option<(u64, u8)> {
@@ -94,12 +104,14 @@ fn find_ioapic_for_gsi(acpi: &AcpiInfo, gsi: u32) -> Option<(u64, u8)> {
         if gsi < ioapic.gsi_base {
             continue;
         }
-        let va = paging::map_mmio_page(alloc, ioapic.mmio_phys as u64);
+        let va = paging::map_mmio_page(alloc, u64::from(ioapic.mmio_phys));
         let ver = ioapic_read_reg(va, 0x01);
         let max_redir = ((ver >> 16) & 0xFF) + 1;
         let pin = gsi - ioapic.gsi_base;
-        if pin < max_redir {
-            return Some((va, pin as u8));
+        if pin < max_redir
+            && let Ok(pin_u8) = u8::try_from(pin)
+        {
+            return Some((va, pin_u8));
         }
     }
     None
@@ -112,33 +124,30 @@ fn ioapic_program_gsi(
     irte_handle: Option<u16>,
     masked: bool,
 ) -> bool {
-    let Some(acpi) = acpi::acpi_info() else {
+    let Some(acpi) = acpi::acpi_info_ref() else {
         return false;
     };
-    let Some((va, pin)) = find_ioapic_for_gsi(&acpi, gsi) else {
+    let Some((va, pin)) = find_ioapic_for_gsi(acpi, gsi) else {
         return false;
     };
     let reg_lo = 0x10u8 + pin * 2;
     let reg_hi = reg_lo + 1;
     let mask_bit = if masked { 1u32 << 16 } else { 0 };
     // Level-triggered (bit 15 = 1), active-low (bit 13 = 1) for PCI INTx.
-    let (lo, hi) = match irte_handle {
-        Some(handle) => {
-            // VT-d Remappable IOAPIC RTE format: bit 48 = 1 (bit 16 of hi),
-            // handle[14:0] in bits [63:49] (hi[31:17]), handle[15] in bit 11 (lo[11]).
-            let lo_val = (vector as u32)
-                | (((handle as u32 >> 15) & 1) << 11)
-                | (1 << 13)
-                | (1 << 15)
-                | mask_bit;
-            let hi_val = (1u32 << 16) | (((handle as u32) & 0x7FFF) << 17);
-            (lo_val, hi_val)
-        }
-        None => {
-            let lo_val = (vector as u32) | (1 << 13) | (1 << 15) | mask_bit;
-            let hi_val = (dest_apic_id as u32) << 24;
-            (lo_val, hi_val)
-        }
+    let (lo, hi) = if let Some(handle) = irte_handle {
+        // VT-d Remappable IOAPIC RTE format: bit 48 = 1 (bit 16 of hi),
+        // handle[14:0] in bits [63:49] (hi[31:17]), handle[15] in bit 11 (lo[11]).
+        let lo_val = u32::from(vector)
+            | (((u32::from(handle) >> 15) & 1) << 11)
+            | (1 << 13)
+            | (1 << 15)
+            | mask_bit;
+        let hi_val = (1u32 << 16) | ((u32::from(handle) & 0x7FFF) << 17);
+        (lo_val, hi_val)
+    } else {
+        let lo_val = u32::from(vector) | (1 << 13) | (1 << 15) | mask_bit;
+        let hi_val = u32::from(dest_apic_id) << 24;
+        (lo_val, hi_val)
     };
     ioapic_write_reg(va, reg_hi, hi);
     ioapic_write_reg(va, reg_lo, lo);
@@ -146,10 +155,10 @@ fn ioapic_program_gsi(
 }
 
 fn ioapic_set_masked(gsi: u32, masked: bool) {
-    let Some(acpi) = acpi::acpi_info() else {
+    let Some(acpi) = acpi::acpi_info_ref() else {
         return;
     };
-    let Some((va, pin)) = find_ioapic_for_gsi(&acpi, gsi) else {
+    let Some((va, pin)) = find_ioapic_for_gsi(acpi, gsi) else {
         return;
     };
     let reg_lo = 0x10u8 + pin * 2;
@@ -171,7 +180,61 @@ fn resolve_pci_legacy_gsi(interrupt_line: u8) -> u32 {
             }
         }
     }
-    irq as u32
+    u32::from(irq)
+}
+
+type HwBindRoute = (IoIrqTriggerMode, Option<(usize, u16)>, Option<u32>);
+
+fn program_hw_irq_route(
+    desc: &pci::PciFunctionDesc,
+    bdf: PciBdf,
+    irq_src_idx: u16,
+    vector: u8,
+    dest_apic_id: u8,
+) -> Result<HwBindRoute, SyscallStatus> {
+    // Tier 1: PCIe MSI-X (`IoIrqTriggerMode::Edge`).
+    if let Some(msix) = desc.msix {
+        if irq_src_idx >= msix.table_size {
+            return Err(SyscallStatus::InvalidArgument);
+        }
+        let (irte, msi_addr, msi_data) = if iommu::is_interrupt_remapping_active()
+            && let Some((uidx, irte_idx, addr, data)) =
+                iommu::alloc_interrupt_remap(bdf, vector, dest_apic_id, false)
+        {
+            (Some((uidx, irte_idx)), addr, data)
+        } else {
+            let addr = 0xFEE0_0000u64 | (u64::from(dest_apic_id) << 12);
+            (None, addr, u32::from(vector))
+        };
+
+        if pci::program_msix_entry(bdf, irq_src_idx, msi_addr, msi_data, false) {
+            return Ok((IoIrqTriggerMode::Edge, irte, None));
+        }
+        if let Some((uidx, irte_idx)) = irte {
+            iommu::free_interrupt_remap(uidx, irte_idx);
+        }
+        return Err(SyscallStatus::InvalidState);
+    }
+
+    if irq_src_idx == 0 && desc.interrupt_pin != 0 {
+        // Tier 2: Legacy IOAPIC GSI fallback (`IoIrqTriggerMode::Level`).
+        let gsi = resolve_pci_legacy_gsi(desc.interrupt_line);
+        let irte = if iommu::is_interrupt_remapping_active() {
+            iommu::alloc_interrupt_remap(bdf, vector, dest_apic_id, true).map(|(u, idx, _, _)| (u, idx))
+        } else {
+            None
+        };
+        if ioapic_program_gsi(gsi, vector, dest_apic_id, irte.map(|(_, i)| i), false) {
+            let _ = pci::update_command(bdf, pci::PCI_CMD_MEMORY_SPACE, pci::PCI_CMD_INTX_DISABLE);
+            return Ok((IoIrqTriggerMode::Level, irte, Some(gsi)));
+        }
+        if let Some((uidx, irte_idx)) = irte {
+            iommu::free_interrupt_remap(uidx, irte_idx);
+        }
+        return Err(SyscallStatus::NotFound);
+    }
+
+    Err(SyscallStatus::NotFound)
 }
 
 /// Bind hardware IRQ source `irq_src_idx` on `bdf` to `(notify_ep, notify_ep_id, signal_bit)`
@@ -194,8 +257,9 @@ pub fn bind_irq(
     // Check existing binding for `(bdf, irq_src_idx)` and rebind cleanly if same owner.
     let existing_to_free = {
         let mut table = IRQ_ROUTES.lock();
-        if let Some(idx) = table.find_by_bdf_src(bdf, irq_src_idx) {
-            let entry = table.slots[idx].unwrap();
+        if let Some(idx) = table.find_by_bdf_src(bdf, irq_src_idx)
+            && let Some(entry) = table.slots[idx]
+        {
             if entry.owner_pid != owner_pid || entry.owner_epoch != owner_epoch {
                 return Err(SyscallStatus::PermissionDenied);
             }
@@ -228,58 +292,11 @@ pub fn bind_irq(
         });
         idx
     };
-    let vector = IO_IRQ_VECTOR_MIN + (slot_idx as u8);
+    let slot_u8 = u8::try_from(slot_idx).map_err(|_| SyscallStatus::CapacityExceeded)?;
+    let vector = IO_IRQ_VECTOR_MIN + slot_u8;
     let dest_apic_id = gdt::apic_id_for_core(0).unwrap_or(0);
 
-    // Tier 1: PCIe MSI-X (`IoIrqTriggerMode::Edge`).
-    type HwBindRoute = (IoIrqTriggerMode, Option<(usize, u16)>, Option<u32>);
-    let hw_result: Result<HwBindRoute, SyscallStatus> =
-        if let Some(msix) = desc.msix {
-            if irq_src_idx >= msix.table_size {
-                Err(SyscallStatus::InvalidArgument)
-            } else {
-                let (irte, msi_addr, msi_data) = if iommu::is_interrupt_remapping_active()
-                    && let Some((uidx, irte_idx, addr, data)) =
-                        iommu::alloc_interrupt_remap(bdf, vector, dest_apic_id, false)
-                {
-                    (Some((uidx, irte_idx)), addr, data)
-                } else {
-                    let addr = 0xFEE0_0000u64 | ((dest_apic_id as u64) << 12);
-                    (None, addr, vector as u32)
-                };
-
-                if pci::program_msix_entry(bdf, irq_src_idx, msi_addr, msi_data, false) {
-                    Ok((IoIrqTriggerMode::Edge, irte, None))
-                } else {
-                    if let Some((uidx, irte_idx)) = irte {
-                        iommu::free_interrupt_remap(uidx, irte_idx);
-                    }
-                    Err(SyscallStatus::InvalidState)
-                }
-            }
-        } else if irq_src_idx == 0 && desc.interrupt_pin != 0 {
-            // Tier 2: Legacy IOAPIC GSI fallback (`IoIrqTriggerMode::Level`).
-            let gsi = resolve_pci_legacy_gsi(desc.interrupt_line);
-            let irte = if iommu::is_interrupt_remapping_active() {
-                iommu::alloc_interrupt_remap(bdf, vector, dest_apic_id, true)
-                    .map(|(u, idx, _, _)| (u, idx))
-            } else {
-                None
-            };
-            if ioapic_program_gsi(gsi, vector, dest_apic_id, irte.map(|(_, i)| i), false) {
-                let _ = pci::update_command(bdf, pci::PCI_CMD_MEMORY_SPACE, pci::PCI_CMD_INTX_DISABLE);
-                Ok((IoIrqTriggerMode::Level, irte, Some(gsi)))
-            } else {
-                if let Some((uidx, irte_idx)) = irte {
-                    iommu::free_interrupt_remap(uidx, irte_idx);
-                }
-                Err(SyscallStatus::NotFound)
-            }
-        } else {
-            Err(SyscallStatus::NotFound)
-        };
-
-    match hw_result {
+    match program_hw_irq_route(&desc, bdf, irq_src_idx, vector, dest_apic_id) {
         Ok((trigger, irte, ioapic_gsi)) => {
             let mut table = IRQ_ROUTES.lock();
             if let Some(entry) = table.slots[slot_idx].as_mut() {
@@ -310,7 +327,7 @@ pub fn ack_irq(
         let idx = table
             .find_by_bdf_src(bdf, irq_src_idx)
             .ok_or(SyscallStatus::NotFound)?;
-        let entry = table.slots[idx].unwrap();
+        let entry = table.slots[idx].ok_or(SyscallStatus::NotFound)?;
         if entry.owner_pid != owner_pid || entry.owner_epoch != owner_epoch {
             return Err(SyscallStatus::PermissionDenied);
         }
@@ -326,6 +343,7 @@ pub fn ack_irq(
     Ok(())
 }
 
+#[inline(never)]
 fn teardown_hardware_route(entry: &IrqRouteEntry) {
     match entry.trigger {
         IoIrqTriggerMode::Edge => {
@@ -344,32 +362,26 @@ fn teardown_hardware_route(entry: &IrqRouteEntry) {
 
 /// Unbind and reclaim every dynamic IDT vector (`0x50..=0xDF`) and VT-d IRTE
 /// associated with `bdf` (`leaked_vectors == 0`, `leaked_irtes == 0`; `MF-4`).
+#[inline(never)]
 pub fn unbind_all_for_bdf(bdf: PciBdf) -> usize {
     let mut total = 0usize;
-    loop {
-        let mut detached: [Option<IrqRouteEntry>; 16] = [None; 16];
-        let mut count = 0usize;
-        {
+    for _ in 0..NUM_IRQ_VECTORS {
+        let detached = {
             let mut table = IRQ_ROUTES.lock();
+            let mut found = None;
             for slot in &mut table.slots {
-                if count >= detached.len() {
+                if matches!(slot, Some(e) if e.bdf == bdf) {
+                    found = slot.take();
                     break;
                 }
-                if matches!(slot, Some(e) if e.bdf == bdf)
-                    && let Some(entry) = slot.take()
-                {
-                    detached[count] = Some(entry);
-                    count += 1;
-                }
             }
-        }
-        if count == 0 {
+            found
+        };
+        let Some(entry) = detached else {
             break;
-        }
-        for entry in detached[..count].iter().flatten() {
-            teardown_hardware_route(entry);
-        }
-        total += count;
+        };
+        teardown_hardware_route(&entry);
+        total += 1;
     }
     total
 }
@@ -428,9 +440,9 @@ pub fn handle_device_irq_vector(vector: u8) {
             None,
             None,
             [
-                bdf.to_u32() as u64,
-                vector as u64,
-                signal_bit as u64,
+                u64::from(bdf.to_u32()),
+                u64::from(vector),
+                u64::from(signal_bit),
                 notify_ep_id.get(),
             ],
         ));
@@ -438,13 +450,20 @@ pub fn handle_device_irq_vector(vector: u8) {
 
     let wake_mask = {
         let mut st = KERNEL_STATE.lock();
-        let mut wm = match st
-            .coord
-            .runtime_mut()
-            .signal_endpoint_irq(notify_ep, signal_bit)
-        {
-            Ok(woken) => enqueue_woken_under_lock(&mut st, &woken),
-            Err(_) => 0,
+        let signalled = {
+            let GlobalKernelState {
+                coord, irq_woken, ..
+            } = &mut *st;
+            irq_woken.clear();
+            coord
+                .runtime_mut()
+                .signal_endpoint_irq_into(notify_ep, signal_bit, irq_woken)
+                .is_ok()
+        };
+        let mut wm = if signalled {
+            enqueue_irq_woken_under_lock(&mut st)
+        } else {
+            0
         };
         wm |= htrace::flush_pending_wakes_under_lock(&mut st);
         wm

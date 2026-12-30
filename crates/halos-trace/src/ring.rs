@@ -104,7 +104,8 @@ impl<const SLOTS: usize> PerCpuTraceRing<SLOTS> {
             assert!(SLOTS > 0 && SLOTS.is_power_of_two());
         }
         let s = self.write_seq.load(Ordering::Relaxed);
-        let slot = &self.slots[(s as usize) & (SLOTS - 1)];
+        let slot_idx = usize::from_le_bytes(s.to_le_bytes()) & (SLOTS - 1);
+        let slot = &self.slots[slot_idx];
         let odd_seq = (s << 1) | 1;
         let even_seq = (s + 1) << 1;
 
@@ -176,7 +177,8 @@ impl<const SLOTS: usize> PerCpuTraceRing<SLOTS> {
 
         while *cursor < head && stats.read < max_events {
             let s = *cursor;
-            let slot = &self.slots[(s as usize) & (SLOTS - 1)];
+            let slot_idx = usize::from_le_bytes(s.to_le_bytes()) & (SLOTS - 1);
+            let slot = &self.slots[slot_idx];
             let expected_even = (s + 1) << 1;
 
             let s1 = slot.seq.load(Ordering::Acquire);

@@ -116,7 +116,7 @@ pub struct DomainPolicy {
     pub max_trace_scope: TraceScopeCeiling,
     pub allow_vfs_mount: bool,
     pub allow_shutdown: bool,
-    pub _pad: u8,
+    pub pad: u8,
     pub max_processes: u16,
     pub max_memory_frames: u32,
 }
@@ -133,7 +133,7 @@ impl DomainPolicy {
         max_trace_scope: TraceScopeCeiling::None,
         allow_vfs_mount: false,
         allow_shutdown: false,
-        _pad: 0,
+        pad: 0,
         max_processes: 0,
         max_memory_frames: 0,
     };
@@ -151,7 +151,7 @@ impl DomainPolicy {
         max_trace_scope: TraceScopeCeiling::None,
         allow_vfs_mount: false,
         allow_shutdown: false,
-        _pad: 0,
+        pad: 0,
         max_processes: 1,
         max_memory_frames: 512,
     };
@@ -170,7 +170,7 @@ impl DomainPolicy {
         max_trace_scope: TraceScopeCeiling::None,
         allow_vfs_mount: false,
         allow_shutdown: false,
-        _pad: 0,
+        pad: 0,
         max_processes: 1,
         max_memory_frames: 1024,
     };
@@ -184,16 +184,16 @@ impl DomainPolicy {
         max_trace_scope: TraceScopeCeiling::System,
         allow_vfs_mount: true,
         allow_shutdown: true,
-        _pad: 0,
+        pad: 0,
         max_processes: 64,
         max_memory_frames: u32::MAX,
     };
 
-    /// Returns `true` iff `_pad == 0` and all bitflags fields contain only
+    /// Returns `true` iff `pad == 0` and all bitflags fields contain only
     /// defined `CapClass`, `IoClass`, and `TraceClass` bits.
     #[inline]
     pub const fn is_well_formed(&self) -> bool {
-        self._pad == 0
+        self.pad == 0
             && CapClass::from_bits(self.allowed_cap_classes.0).is_some()
             && IoClass::from_bits(self.allowed_io_classes.0).is_some()
             && TraceClass::from_bits(self.allowed_trace_classes.0).is_some()
@@ -354,9 +354,9 @@ impl CSpaceSlotSpec {
             }
             ExpectedCapKind::EndpointSend
             | ExpectedCapKind::EndpointRecv
-            | ExpectedCapKind::EndpointSendRecv => {
-                self.slot != 0 && self.rights_mask == 0 && !lease
-            }
+            | ExpectedCapKind::EndpointSendRecv
+            | ExpectedCapKind::IoQueue
+            | ExpectedCapKind::SystemShutdown => self.slot != 0 && self.rights_mask == 0 && !lease,
             ExpectedCapKind::ImageRead => {
                 self.slot != 0 && self.rights_mask == 0 && (!lease || optional)
             }
@@ -378,7 +378,6 @@ impl CSpaceSlotSpec {
                     None => false,
                 }
             }
-            ExpectedCapKind::IoQueue => self.slot != 0 && self.rights_mask == 0 && !lease,
             ExpectedCapKind::TraceSession => {
                 if self.slot == 0 || lease {
                     return false;
@@ -388,7 +387,6 @@ impl CSpaceSlotSpec {
                     None => false,
                 }
             }
-            ExpectedCapKind::SystemShutdown => self.slot != 0 && self.rights_mask == 0 && !lease,
             ExpectedCapKind::VfsMount => {
                 self.slot != 0 && !lease && MountRights::from_u8(self.rights_mask).is_some()
             }
@@ -463,7 +461,7 @@ impl CSpaceLayout {
         }
         let mut layout = Self::empty();
         layout.slots[..src.len()].copy_from_slice(src);
-        layout.count = src.len() as u32;
+        layout.count = u32::try_from(src.len()).ok()?;
         if layout.is_valid() {
             Some(layout)
         } else {
@@ -651,13 +649,13 @@ pub enum CapGrantSpec {
     },
     /// Mint an immutable boot-module read capability.
     MintImageRead { module_id: ModuleId },
-    /// Mint a hardware IOMMU-isolated PCIe device capability (`IOMMU-IO-SPEC`).
+    /// Mint a hardware IOMMU-isolated `PCIe` device capability (`IOMMU-IO-SPEC`).
     MintDeviceIo {
         bdf: PciBdf,
         iommu_domain: DomainId,
         rights: IoClass,
     },
-    /// Mint a kernel-mediated paravirtual VirtIO queue capability (`IOMMU-IO-SPEC`).
+    /// Mint a kernel-mediated paravirtual `VirtIO` queue capability (`IOMMU-IO-SPEC`).
     MintIoQueue {
         bdf: PciBdf,
         queue_index: u16,
@@ -792,8 +790,8 @@ impl WireCodec for MountRights {
 
 impl WireCodec for DomainPolicy {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
-        if self._pad != 0 {
-            return Err(WireError::InvalidFlags(u32::from(self._pad)));
+        if self.pad != 0 {
+            return Err(WireError::InvalidFlags(u32::from(self.pad)));
         }
         self.allowed_cap_classes.encode(w)?;
         self.allowed_io_classes.encode(w)?;
@@ -802,7 +800,7 @@ impl WireCodec for DomainPolicy {
         self.max_trace_scope.encode(w)?;
         encode_bool(w, self.allow_vfs_mount)?;
         encode_bool(w, self.allow_shutdown)?;
-        w.write_u8(self._pad)?;
+        w.write_u8(self.pad)?;
         w.write_u16(self.max_processes)?;
         w.write_u32(self.max_memory_frames)
     }
@@ -829,7 +827,7 @@ impl WireCodec for DomainPolicy {
             max_trace_scope,
             allow_vfs_mount,
             allow_shutdown,
-            _pad: pad,
+            pad,
             max_processes,
             max_memory_frames,
         })

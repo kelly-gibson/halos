@@ -9,7 +9,8 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicU64, Ordering};
-use x86_64::registers::control::Cr4;
+
+use crate::arch::x86::Cr4;
 
 /// `CR4.PGE` (bit 7): Page Global Enable.
 pub const CR4_PGE: u64 = 1 << 7;
@@ -35,54 +36,54 @@ const FEAT_INVPCID: u64 = 1 << 6;
 
 /// Hardware CPU security extensions probed from `CPUID` and activated on this CPU.
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-pub struct SecurityFeatures {
-    pub smep: bool,
-    pub smap: bool,
-    pub umip: bool,
-    pub pge: bool,
-    pub pcide: bool,
-    pub invpcid: bool,
-    pub md_clear: bool,
-}
+pub struct SecurityFeatures(u64);
 
 impl SecurityFeatures {
     #[inline]
+    pub const fn smep(self) -> bool {
+        (self.0 & FEAT_SMEP) != 0
+    }
+    #[inline]
+    pub const fn smap(self) -> bool {
+        (self.0 & FEAT_SMAP) != 0
+    }
+    #[inline]
+    pub const fn umip(self) -> bool {
+        (self.0 & FEAT_UMIP) != 0
+    }
+    #[inline]
+    pub const fn pge(self) -> bool {
+        (self.0 & FEAT_PGE) != 0
+    }
+    #[inline]
+    pub const fn pcide(self) -> bool {
+        (self.0 & FEAT_PCIDE) != 0
+    }
+    #[inline]
+    pub const fn invpcid(self) -> bool {
+        (self.0 & FEAT_INVPCID) != 0
+    }
+    #[inline]
+    pub const fn md_clear(self) -> bool {
+        (self.0 & FEAT_MD_CLEAR) != 0
+    }
+
+    #[inline]
     const fn to_mask(self) -> u64 {
-        let mut m = 0u64;
-        if self.smep {
-            m |= FEAT_SMEP;
-        }
-        if self.smap {
-            m |= FEAT_SMAP;
-        }
-        if self.umip {
-            m |= FEAT_UMIP;
-        }
-        if self.pge {
-            m |= FEAT_PGE;
-        }
-        if self.pcide {
-            m |= FEAT_PCIDE;
-        }
-        if self.invpcid {
-            m |= FEAT_INVPCID;
-        }
-        if self.md_clear {
-            m |= FEAT_MD_CLEAR;
-        }
-        m
+        self.0
     }
 
     #[inline]
     const fn from_mask(m: u64) -> Self {
-        Self {
-            smep: (m & FEAT_SMEP) != 0,
-            smap: (m & FEAT_SMAP) != 0,
-            umip: (m & FEAT_UMIP) != 0,
-            pge: (m & FEAT_PGE) != 0,
-            pcide: (m & FEAT_PCIDE) != 0,
-            invpcid: (m & FEAT_INVPCID) != 0,
-            md_clear: (m & FEAT_MD_CLEAR) != 0,
+        Self(m)
+    }
+
+    #[inline]
+    const fn with_flag(self, bit: u64, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | bit)
+        } else {
+            Self(self.0 & !bit)
         }
     }
 }
@@ -113,24 +114,38 @@ static ENABLED_FEATURES: AtomicU64 = AtomicU64::new(0);
 /// Probe hardware CPUID support for `SMEP`, `SMAP`, `UMIP`, `PGE`, `PCIDE`, `INVPCID`, and `MD_CLEAR`.
 pub fn probe_cpuid() -> SecurityFeatures {
     let max_leaf = __cpuid(0).eax;
-    let mut feat = SecurityFeatures::default();
+    let mut bits = 0u64;
 
     if max_leaf >= 1 {
         let leaf1 = __cpuid_count(1, 0);
-        feat.pge = (leaf1.edx & (1 << 13)) != 0;
-        feat.pcide = (leaf1.ecx & (1 << 17)) != 0;
+        if (leaf1.edx & (1 << 13)) != 0 {
+            bits |= FEAT_PGE;
+        }
+        if (leaf1.ecx & (1 << 17)) != 0 {
+            bits |= FEAT_PCIDE;
+        }
     }
 
     if max_leaf >= 7 {
         let leaf7 = __cpuid_count(7, 0);
-        feat.smep = (leaf7.ebx & (1 << 7)) != 0;
-        feat.invpcid = (leaf7.ebx & (1 << 10)) != 0;
-        feat.smap = (leaf7.ebx & (1 << 20)) != 0;
-        feat.umip = (leaf7.ecx & (1 << 2)) != 0;
-        feat.md_clear = (leaf7.edx & (1 << 10)) != 0;
+        if (leaf7.ebx & (1 << 7)) != 0 {
+            bits |= FEAT_SMEP;
+        }
+        if (leaf7.ebx & (1 << 10)) != 0 {
+            bits |= FEAT_INVPCID;
+        }
+        if (leaf7.ebx & (1 << 20)) != 0 {
+            bits |= FEAT_SMAP;
+        }
+        if (leaf7.ecx & (1 << 2)) != 0 {
+            bits |= FEAT_UMIP;
+        }
+        if (leaf7.edx & (1 << 10)) != 0 {
+            bits |= FEAT_MD_CLEAR;
+        }
     }
 
-    feat
+    SecurityFeatures::from_mask(bits)
 }
 
 /// Read the raw 64-bit `CR4` control register on the current CPU core.
@@ -143,6 +158,7 @@ pub fn read_cr4_raw() -> u64 {
 #[inline]
 pub fn read_rflags_raw() -> u64 {
     let rflags: u64;
+    // SAFETY: Reading the current CPU's `RFLAGS` via `pushfq; pop` has no side effects.
     unsafe {
         asm!(
             "pushfq; pop {}",
@@ -156,9 +172,10 @@ pub fn read_rflags_raw() -> u64 {
 /// Immediately clear `RFLAGS.AC` on exception/interrupt entry when hardware SMAP
 /// is active so Ring-3 code that set `RFLAGS.AC = 1` cannot smuggle SMAP bypass
 /// into Ring-0 handlers.
-#[inline(always)]
+#[inline]
 pub fn clac_on_entry() {
     if HALOS_SMAP_ENABLED.load(Ordering::Relaxed) != 0 {
+        // SAFETY: `HALOS_SMAP_ENABLED != 0` guarantees CPUID SMAP support for `clac`.
         unsafe {
             asm!("clac", options(nomem, nostack));
         }
@@ -168,20 +185,21 @@ pub fn clac_on_entry() {
 /// Apply the target `CR4` hardware security features on the current CPU core,
 /// returning the exact [`SecurityFeatures`] enabled.
 ///
-/// Per `QA-015`, `CR4.PCIDE` is enabled iff `target.pcide && (target.invpcid || target.pge)`
+/// Per `QA-015`, `CR4.PCIDE` is enabled iff `target.pcide() && (target.invpcid() || target.pge())`
 /// so cross-PCID shootdowns always have either `INVPCID` or `CR4.PGE` toggle available.
 fn enable_features_on_current_cpu(target: SecurityFeatures) -> SecurityFeatures {
-    let enable_pcide = target.pcide && (target.invpcid || target.pge);
+    let enable_pcide = target.pcide() && (target.invpcid() || target.pge());
     let mut cr4 = Cr4::read_raw();
-    if target.pge {
+    if target.pge() {
         cr4 |= CR4_PGE;
     }
-    if target.umip {
+    if target.umip() {
         cr4 |= CR4_UMIP;
     }
     if enable_pcide {
         // Intel SDM Vol. 3A §4.10.4.1: CR3[11:0] MUST be 0 before enabling CR4.PCIDE.
         let cr3_raw: u64;
+        // SAFETY: Reading `CR3` in Ring 0 has no memory side effects.
         unsafe {
             asm!("mov {}, cr3", out(reg) cr3_raw, options(nomem, nostack, preserves_flags));
         }
@@ -192,46 +210,42 @@ fn enable_features_on_current_cpu(target: SecurityFeatures) -> SecurityFeatures 
         );
         cr4 |= CR4_PCIDE;
     }
-    if target.smep {
+    if target.smep() {
         cr4 |= CR4_SMEP;
     }
-    if target.smap {
+    if target.smap() {
         cr4 |= CR4_SMAP;
     }
 
+    // SAFETY: All enabled `CR4` feature bits were probed from CPUID on this CPU.
     unsafe {
         Cr4::write_raw(cr4);
-        if target.smap {
-            // Ensure RFLAGS.AC == 0 immediately upon enabling SMAP.
+    }
+    if target.smap() {
+        // Ensure RFLAGS.AC == 0 immediately upon enabling SMAP.
+        // SAFETY: SMAP support was verified above before executing `clac`.
+        unsafe {
             asm!("clac", options(nomem, nostack));
         }
     }
 
-    SecurityFeatures {
-        smep: target.smep,
-        smap: target.smap,
-        umip: target.umip,
-        pge: target.pge,
-        pcide: enable_pcide,
-        invpcid: target.invpcid,
-        md_clear: target.md_clear,
-    }
+    target.with_flag(FEAT_PCIDE, enable_pcide)
 }
 
 /// Initialize CPU security hardening on the Bootstrap Processor (BSP) and publish
 /// global atomic feature flags for TLB shootdowns and Ring-3 return trampolines.
 pub fn init_bsp() -> SecurityFeatures {
     let probed = probe_cpuid();
-    let target = SecurityFeatures {
-        pcide: probed.pcide && (probed.invpcid || probed.pge),
-        ..probed
-    };
+    let target = probed.with_flag(
+        FEAT_PCIDE,
+        probed.pcide() && (probed.invpcid() || probed.pge()),
+    );
     let enabled = enable_features_on_current_cpu(target);
 
-    HALOS_SMAP_ENABLED.store(u64::from(enabled.smap), Ordering::Release);
-    HALOS_MD_CLEAR_ENABLED.store(u64::from(enabled.md_clear), Ordering::Release);
-    HALOS_PCIDE_ENABLED.store(u64::from(enabled.pcide), Ordering::Release);
-    HALOS_INVPCID_ENABLED.store(u64::from(enabled.invpcid), Ordering::Release);
+    HALOS_SMAP_ENABLED.store(u64::from(enabled.smap()), Ordering::Release);
+    HALOS_MD_CLEAR_ENABLED.store(u64::from(enabled.md_clear()), Ordering::Release);
+    HALOS_PCIDE_ENABLED.store(u64::from(enabled.pcide()), Ordering::Release);
+    HALOS_INVPCID_ENABLED.store(u64::from(enabled.invpcid()), Ordering::Release);
     ENABLED_FEATURES.store(enabled.to_mask(), Ordering::Release);
 
     enabled
@@ -242,17 +256,11 @@ pub fn init_bsp() -> SecurityFeatures {
 pub fn init_ap() -> SecurityFeatures {
     let bsp = features();
     let probed = probe_cpuid();
-    let invpcid = probed.invpcid && bsp.invpcid;
-    let pge = probed.pge && bsp.pge;
-    let target = SecurityFeatures {
-        smep: probed.smep && bsp.smep,
-        smap: probed.smap && bsp.smap,
-        umip: probed.umip && bsp.umip,
-        pge,
-        pcide: probed.pcide && bsp.pcide && (invpcid || pge),
-        invpcid,
-        md_clear: probed.md_clear && bsp.md_clear,
-    };
+    let common = SecurityFeatures::from_mask(probed.to_mask() & bsp.to_mask());
+    let target = common.with_flag(
+        FEAT_PCIDE,
+        common.pcide() && (common.invpcid() || common.pge()),
+    );
     let ap_sec = enable_features_on_current_cpu(target);
     assert_eq!(ap_sec, bsp, "AP security feature mismatch");
     ap_sec
@@ -285,7 +293,7 @@ pub fn invpcid_enabled() -> bool {
 /// Returns `true` iff hardware `CR4.PGE` is active.
 #[inline]
 pub fn pge_enabled() -> bool {
-    features().pge
+    features().pge()
 }
 
 /// Returns `true` iff hardware `MD_CLEAR` (`VERW` MDS mitigation) is active.
@@ -299,6 +307,8 @@ pub fn md_clear_enabled() -> bool {
 #[inline]
 pub fn mds_clear_buffers() {
     if HALOS_MD_CLEAR_ENABLED.load(Ordering::Acquire) != 0 {
+        // SAFETY: `HALOS_MD_CLEAR_ENABLED != 0` verifies CPUID MD_CLEAR; `HALOS_MDS_VERW_SELECTOR`
+        // holds the valid Ring-0 writable selector `KERNEL_SS_RAW`.
         unsafe {
             asm!(
                 "verw word ptr [rip + HALOS_MDS_VERW_SELECTOR]",

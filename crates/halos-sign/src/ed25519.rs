@@ -199,11 +199,11 @@ impl Fe {
         t[1] &= MASK51_128;
         t[2] += c;
         Self([
-            t[0] as u64,
-            t[1] as u64,
-            t[2] as u64,
-            t[3] as u64,
-            t[4] as u64,
+            lo_u64(t[0]),
+            lo_u64(t[1]),
+            lo_u64(t[2]),
+            lo_u64(t[3]),
+            lo_u64(t[4]),
         ])
     }
 
@@ -239,17 +239,17 @@ impl Fe {
 
     #[inline]
     fn mul(self, rhs: Self) -> Self {
-        let a0 = self.0[0] as u128;
-        let a1 = self.0[1] as u128;
-        let a2 = self.0[2] as u128;
-        let a3 = self.0[3] as u128;
-        let a4 = self.0[4] as u128;
+        let a0 = u128::from(self.0[0]);
+        let a1 = u128::from(self.0[1]);
+        let a2 = u128::from(self.0[2]);
+        let a3 = u128::from(self.0[3]);
+        let a4 = u128::from(self.0[4]);
 
-        let b0 = rhs.0[0] as u128;
-        let b1 = rhs.0[1] as u128;
-        let b2 = rhs.0[2] as u128;
-        let b3 = rhs.0[3] as u128;
-        let b4 = rhs.0[4] as u128;
+        let b0 = u128::from(rhs.0[0]);
+        let b1 = u128::from(rhs.0[1]);
+        let b2 = u128::from(rhs.0[2]);
+        let b3 = u128::from(rhs.0[3]);
+        let b4 = u128::from(rhs.0[4]);
 
         let b1_19 = b1 * 19;
         let b2_19 = b2 * 19;
@@ -442,39 +442,39 @@ impl ExtendedPoint {
 
     /// Complete unified addition (`add-2008-hwcd`) for `a = -1`.
     fn add(self, rhs: Self) -> Self {
-        let a = self.y.sub(self.x).mul(rhs.y.sub(rhs.x));
-        let b = self.y.add(self.x).mul(rhs.y.add(rhs.x));
-        let c = self.t.mul(ED_2D).mul(rhs.t);
+        let term_a = self.y.sub(self.x).mul(rhs.y.sub(rhs.x));
+        let term_b = self.y.add(self.x).mul(rhs.y.add(rhs.x));
+        let term_c = self.t.mul(ED_2D).mul(rhs.t);
         let z_prod = self.z.mul(rhs.z);
-        let d = z_prod.add(z_prod);
-        let e = b.sub(a);
-        let f = d.sub(c);
-        let g = d.add(c);
-        let h = b.add(a);
+        let term_d = z_prod.add(z_prod);
+        let term_e = term_b.sub(term_a);
+        let term_f = term_d.sub(term_c);
+        let term_g = term_d.add(term_c);
+        let term_h = term_b.add(term_a);
         Self {
-            x: e.mul(f),
-            y: g.mul(h),
-            z: f.mul(g),
-            t: e.mul(h),
+            x: term_e.mul(term_f),
+            y: term_g.mul(term_h),
+            z: term_f.mul(term_g),
+            t: term_e.mul(term_h),
         }
     }
 
     /// Point doubling (`dbl-2008-hwcd`) for `a = -1`.
     fn double(self) -> Self {
-        let a = self.x.sq();
-        let b = self.y.sq();
+        let term_a = self.x.sq();
+        let term_b = self.y.sq();
         let z2 = self.z.sq();
-        let c = z2.add(z2);
-        let d = a.neg();
-        let e = self.x.add(self.y).sq().sub(a).sub(b);
-        let g = d.add(b);
-        let f = g.sub(c);
-        let h = d.sub(b);
+        let term_c = z2.add(z2);
+        let term_d = term_a.neg();
+        let term_e = self.x.add(self.y).sq().sub(term_a).sub(term_b);
+        let term_g = term_d.add(term_b);
+        let term_f = term_g.sub(term_c);
+        let term_h = term_d.sub(term_b);
         Self {
-            x: e.mul(f),
-            y: g.mul(h),
-            z: f.mul(g),
-            t: e.mul(h),
+            x: term_e.mul(term_f),
+            y: term_g.mul(term_h),
+            z: term_f.mul(term_g),
+            t: term_e.mul(term_h),
         }
     }
 
@@ -495,7 +495,7 @@ impl ExtendedPoint {
             let byte = scalar[byte_idx];
             for bit_idx in (0..8).rev() {
                 acc = acc.double();
-                let bit = ((byte >> bit_idx) & 1) as u64;
+                let bit = u64::from((byte >> bit_idx) & 1);
                 let added = acc.add(self);
                 acc = Self::ct_select(bit, acc, added);
             }
@@ -607,7 +607,7 @@ pub fn scalar_is_canonical(s: &[u8; 32]) -> bool {
     for i in 0..4 {
         let (d1, b1) = w[i].overflowing_sub(ORDER_L[i]);
         let (_, b2) = d1.overflowing_sub(borrow);
-        borrow = (b1 as u64) | (b2 as u64);
+        borrow = u64::from(b1) | u64::from(b2);
     }
     // Strictly less than L iff subtracting L produces a borrow out of limb 3.
     black_box(borrow) == 1
@@ -638,7 +638,7 @@ fn scalar_reduce_512(words: [u64; 8]) -> [u8; 32] {
                 let (d1, b1) = rem[i].overflowing_sub(l_limb);
                 let (d2, b2) = d1.overflowing_sub(borrow);
                 diff[i] = d2;
-                borrow = (b1 as u64) | (b2 as u64);
+                borrow = u64::from(b1) | u64::from(b2);
             }
 
             // Select diff iff borrow == 0 (i.e., rem >= L).
@@ -683,18 +683,18 @@ fn scalar_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
     for i in 0..4 {
         let mut carry = 0u128;
         for j in 0..4 {
-            let prod = (aw[i] as u128) * (bw[j] as u128) + (acc[i + j] as u128) + carry;
-            acc[i + j] = prod as u64;
+            let prod = u128::from(aw[i]) * u128::from(bw[j]) + u128::from(acc[i + j]) + carry;
+            acc[i + j] = lo_u64(prod);
             carry = prod >> 64;
         }
-        acc[i + 4] = carry as u64;
+        acc[i + 4] = lo_u64(carry);
     }
 
     let mut carry = 0u128;
     for i in 0..8 {
-        let c_limb = if i < 4 { cw[i] as u128 } else { 0 };
-        let sum = (acc[i] as u128) + c_limb + carry;
-        acc[i] = sum as u64;
+        let c_limb = if i < 4 { u128::from(cw[i]) } else { 0 };
+        let sum = u128::from(acc[i]) + c_limb + carry;
+        acc[i] = lo_u64(sum);
         carry = sum >> 64;
     }
 
@@ -702,10 +702,16 @@ fn scalar_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
 }
 
 #[inline]
+const fn lo_u64(val: u128) -> u64 {
+    let b = val.to_le_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[inline]
 fn clamp_scalar(mut s: [u8; 32]) -> [u8; 32] {
-    s[0] &= 248;
-    s[31] &= 127;
-    s[31] |= 64;
+    s[0] &= 0xF8;
+    s[31] &= 0x7F;
+    s[31] |= 0x40;
     s
 }
 
@@ -890,6 +896,7 @@ impl SigningKey {
 /// - Equation mismatch `[S]B - [k]A != R`, small-order `R` (`8 * R == O`), or
 ///   non-canonical/off-curve `R` (`SignError::InvalidSignature`, since
 ///   `r_point.to_bytes()` is always a canonical on-curve encoding)
+#[inline(never)]
 pub fn verify(pubkey: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> Result<(), SignError> {
     let mut r_bytes = [0u8; 32];
     let mut s_bytes = [0u8; 32];

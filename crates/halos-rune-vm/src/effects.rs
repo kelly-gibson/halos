@@ -33,7 +33,7 @@ pub const MAX_STEP_SCRATCH_OPS: usize = 16;
 /// Maximum staged `AggregationTableV2` emissions per `TraceProbe` VM step.
 pub const MAX_STEP_EMISSIONS: usize = 16;
 
-/// Staged DTrace aggregation sample emission (`SENTINELPROC-CONTRACT §4.1`).
+/// Staged `DTrace` aggregation sample emission (`SENTINELPROC-CONTRACT §4.1`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum ProbeSampleEmission {
     Count {
@@ -267,8 +267,9 @@ impl StepEffects {
                     step,
                     steps,
                 } => {
-                    if let Some(nz_step) = NonZeroU64::new(step as u64) {
-                        let _ = agg.record_lquantize(agg_id, key, value, base, nz_step, steps as u16);
+                    if let Some(nz_step) = NonZeroU64::new(u64::from(step)) {
+                        let _ =
+                            agg.record_lquantize(agg_id, key, value, base, nz_step, u16::from(steps));
                     }
                 }
                 ProbeSampleEmission::Scalar {

@@ -37,7 +37,7 @@ const fn hex32(s: &str) -> [u8; OUT_LEN] {
 
 fn fill_pattern(buf: &mut [u8]) {
     for (i, slot) in buf.iter_mut().enumerate() {
-        *slot = (i % 251) as u8;
+        *slot = (i % 251).to_le_bytes()[0];
     }
 }
 
@@ -311,125 +311,129 @@ fn hash_domain_single_and_multi_block_equivalence() {
     assert_eq!(dh.finalize(), derive_key(long_ctx, b"material"));
 }
 
+const REF_IV: [u32; 8] = [
+    0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+    0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+];
+const REF_PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+const F_CHUNK_START: u32 = 1 << 0;
+const F_CHUNK_END: u32 = 1 << 1;
+const F_PARENT: u32 = 1 << 2;
+const F_ROOT: u32 = 1 << 3;
+const F_DERIVE_CTX: u32 = 1 << 5;
+const F_DERIVE_MAT: u32 = 1 << 6;
+
+fn ref_compress(cv: [u32; 8], mut m: [u32; 16], ctr: u64, blen: u32, flags: u32) -> [u32; 8] {
+    let ctr_b = ctr.to_le_bytes();
+    let ctr_lo = u32::from_le_bytes([ctr_b[0], ctr_b[1], ctr_b[2], ctr_b[3]]);
+    let ctr_hi = u32::from_le_bytes([ctr_b[4], ctr_b[5], ctr_b[6], ctr_b[7]]);
+    let mut s = [
+        cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+        REF_IV[0], REF_IV[1], REF_IV[2], REF_IV[3], ctr_lo, ctr_hi, blen, flags,
+    ];
+    let mix = |st: &mut [u32; 16], i0: usize, i1: usize, i2: usize, i3: usize, mx: u32, my: u32| {
+        st[i0] = st[i0].wrapping_add(st[i1]).wrapping_add(mx);
+        st[i3] = (st[i3] ^ st[i0]).rotate_right(16);
+        st[i2] = st[i2].wrapping_add(st[i3]);
+        st[i1] = (st[i1] ^ st[i2]).rotate_right(12);
+        st[i0] = st[i0].wrapping_add(st[i1]).wrapping_add(my);
+        st[i3] = (st[i3] ^ st[i0]).rotate_right(8);
+        st[i2] = st[i2].wrapping_add(st[i3]);
+        st[i1] = (st[i1] ^ st[i2]).rotate_right(7);
+    };
+    for r in 0..7 {
+        mix(&mut s, 0, 4, 8, 12, m[0], m[1]);
+        mix(&mut s, 1, 5, 9, 13, m[2], m[3]);
+        mix(&mut s, 2, 6, 10, 14, m[4], m[5]);
+        mix(&mut s, 3, 7, 11, 15, m[6], m[7]);
+        mix(&mut s, 0, 5, 10, 15, m[8], m[9]);
+        mix(&mut s, 1, 6, 11, 12, m[10], m[11]);
+        mix(&mut s, 2, 7, 8, 13, m[12], m[13]);
+        mix(&mut s, 3, 4, 9, 14, m[14], m[15]);
+        if r < 6 {
+            let mut next = [0u32; 16];
+            for (dst, &idx) in next.iter_mut().zip(&REF_PERM) {
+                *dst = m[idx];
+            }
+            m = next;
+        }
+    }
+    [
+        s[0] ^ s[8], s[1] ^ s[9], s[2] ^ s[10], s[3] ^ s[11],
+        s[4] ^ s[12], s[5] ^ s[13], s[6] ^ s[14], s[7] ^ s[15],
+    ]
+}
+
+fn ref_chunk(key: [u32; 8], chunk: &[u8], ctr: u64, flags: u32, is_root: bool) -> [u32; 8] {
+    let mut cv = key;
+    let num_blocks = chunk.len().div_ceil(64).max(1);
+    for b in 0..num_blocks {
+        let start = b * 64;
+        let end = (start + 64).min(chunk.len());
+        let mut blk = [0u8; 64];
+        blk[..end - start].copy_from_slice(&chunk[start..end]);
+        let mut words = [0u32; 16];
+        for (dst, &chunk) in words.iter_mut().zip(blk.as_chunks::<4>().0) {
+            *dst = u32::from_le_bytes(chunk);
+        }
+        let mut f = flags;
+        if b == 0 {
+            f |= F_CHUNK_START;
+        }
+        if b + 1 == num_blocks {
+            f |= F_CHUNK_END | if is_root { F_ROOT } else { 0 };
+        }
+        let Ok(blen) = u32::try_from(end - start) else {
+            panic!("chunk slice exceeds u32");
+        };
+        cv = ref_compress(cv, words, ctr, blen, f);
+    }
+    cv
+}
+
+fn ref_parent(key: [u32; 8], left: [u32; 8], right: [u32; 8], flags: u32) -> [u32; 8] {
+    let mut words = [0u32; 16];
+    words[..8].copy_from_slice(&left);
+    words[8..].copy_from_slice(&right);
+    ref_compress(key, words, 0, 64, flags | F_PARENT)
+}
+
+fn ref_hash_up_to_3_chunks(key: [u32; 8], data: &[u8], flags: u32) -> [u32; 8] {
+    if data.len() <= 1024 {
+        ref_chunk(key, data, 0, flags, true)
+    } else if data.len() <= 2048 {
+        let cv0 = ref_chunk(key, &data[..1024], 0, flags, false);
+        let cv1 = ref_chunk(key, &data[1024..], 1, flags, false);
+        ref_parent(key, cv0, cv1, flags | F_ROOT)
+    } else {
+        assert!(data.len() <= 3072);
+        let cv0 = ref_chunk(key, &data[..1024], 0, flags, false);
+        let cv1 = ref_chunk(key, &data[1024..2048], 1, flags, false);
+        let left = ref_parent(key, cv0, cv1, flags);
+        let cv2 = ref_chunk(key, &data[2048..], 2, flags, false);
+        ref_parent(key, left, cv2, flags | F_ROOT)
+    }
+}
+
+fn ref_two_stage_derive(ctx: &str, material: &[u8]) -> [u8; OUT_LEN] {
+    let ctx_key = ref_hash_up_to_3_chunks(REF_IV, ctx.as_bytes(), F_DERIVE_CTX);
+    let out_words = ref_hash_up_to_3_chunks(ctx_key, material, F_DERIVE_MAT);
+    let mut out = [0u8; OUT_LEN];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&out_words) {
+        *dst = word.to_le_bytes();
+    }
+    out
+}
+
 #[test]
 fn derive_key_multi_chunk_context_matches_reference_two_stage_and_detects_tail_flip() {
-    // Minimal independent BLAKE3 reference for 1..=3 chunks to cross-check
-    // multi-chunk DERIVE_KEY_CONTEXT merging without touching Hasher internals.
-    const REF_IV: [u32; 8] = [
-        0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
-        0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
-    ];
-    const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
-    const F_CHUNK_START: u32 = 1 << 0;
-    const F_CHUNK_END: u32 = 1 << 1;
-    const F_PARENT: u32 = 1 << 2;
-    const F_ROOT: u32 = 1 << 3;
-    const F_DERIVE_CTX: u32 = 1 << 5;
-    const F_DERIVE_MAT: u32 = 1 << 6;
-
-    fn ref_compress(cv: [u32; 8], mut m: [u32; 16], ctr: u64, blen: u32, flags: u32) -> [u32; 8] {
-        let mut s = [
-            cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-            REF_IV[0], REF_IV[1], REF_IV[2], REF_IV[3], ctr as u32, (ctr >> 32) as u32, blen, flags,
-        ];
-        let g = |st: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32| {
-            st[a] = st[a].wrapping_add(st[b]).wrapping_add(mx);
-            st[d] = (st[d] ^ st[a]).rotate_right(16);
-            st[c] = st[c].wrapping_add(st[d]);
-            st[b] = (st[b] ^ st[c]).rotate_right(12);
-            st[a] = st[a].wrapping_add(st[b]).wrapping_add(my);
-            st[d] = (st[d] ^ st[a]).rotate_right(8);
-            st[c] = st[c].wrapping_add(st[d]);
-            st[b] = (st[b] ^ st[c]).rotate_right(7);
-        };
-        for r in 0..7 {
-            g(&mut s, 0, 4, 8, 12, m[0], m[1]);
-            g(&mut s, 1, 5, 9, 13, m[2], m[3]);
-            g(&mut s, 2, 6, 10, 14, m[4], m[5]);
-            g(&mut s, 3, 7, 11, 15, m[6], m[7]);
-            g(&mut s, 0, 5, 10, 15, m[8], m[9]);
-            g(&mut s, 1, 6, 11, 12, m[10], m[11]);
-            g(&mut s, 2, 7, 8, 13, m[12], m[13]);
-            g(&mut s, 3, 4, 9, 14, m[14], m[15]);
-            if r < 6 {
-                let mut next = [0u32; 16];
-                for (dst, &idx) in next.iter_mut().zip(&PERM) {
-                    *dst = m[idx];
-                }
-                m = next;
-            }
-        }
-        [
-            s[0] ^ s[8], s[1] ^ s[9], s[2] ^ s[10], s[3] ^ s[11],
-            s[4] ^ s[12], s[5] ^ s[13], s[6] ^ s[14], s[7] ^ s[15],
-        ]
-    }
-
-    fn ref_chunk(key: [u32; 8], chunk: &[u8], ctr: u64, flags: u32, is_root: bool) -> [u32; 8] {
-        let mut cv = key;
-        let num_blocks = chunk.len().div_ceil(64).max(1);
-        for b in 0..num_blocks {
-            let start = b * 64;
-            let end = (start + 64).min(chunk.len());
-            let mut blk = [0u8; 64];
-            blk[..end - start].copy_from_slice(&chunk[start..end]);
-            let mut words = [0u32; 16];
-            for (dst, &chunk) in words.iter_mut().zip(blk.as_chunks::<4>().0) {
-                *dst = u32::from_le_bytes(chunk);
-            }
-            let mut f = flags;
-            if b == 0 {
-                f |= F_CHUNK_START;
-            }
-            if b + 1 == num_blocks {
-                f |= F_CHUNK_END | if is_root { F_ROOT } else { 0 };
-            }
-            cv = ref_compress(cv, words, ctr, (end - start) as u32, f);
-        }
-        cv
-    }
-
-    fn ref_parent(key: [u32; 8], left: [u32; 8], right: [u32; 8], flags: u32) -> [u32; 8] {
-        let mut words = [0u32; 16];
-        words[..8].copy_from_slice(&left);
-        words[8..].copy_from_slice(&right);
-        ref_compress(key, words, 0, 64, flags | F_PARENT)
-    }
-
-    fn ref_hash_up_to_3_chunks(key: [u32; 8], data: &[u8], flags: u32) -> [u32; 8] {
-        if data.len() <= 1024 {
-            ref_chunk(key, data, 0, flags, true)
-        } else if data.len() <= 2048 {
-            let cv0 = ref_chunk(key, &data[..1024], 0, flags, false);
-            let cv1 = ref_chunk(key, &data[1024..], 1, flags, false);
-            ref_parent(key, cv0, cv1, flags | F_ROOT)
-        } else {
-            assert!(data.len() <= 3072);
-            let cv0 = ref_chunk(key, &data[..1024], 0, flags, false);
-            let cv1 = ref_chunk(key, &data[1024..2048], 1, flags, false);
-            let left = ref_parent(key, cv0, cv1, flags);
-            let cv2 = ref_chunk(key, &data[2048..], 2, flags, false);
-            ref_parent(key, left, cv2, flags | F_ROOT)
-        }
-    }
-
-    fn ref_two_stage_derive(ctx: &str, material: &[u8]) -> [u8; OUT_LEN] {
-        let ctx_key = ref_hash_up_to_3_chunks(REF_IV, ctx.as_bytes(), F_DERIVE_CTX);
-        let out_words = ref_hash_up_to_3_chunks(ctx_key, material, F_DERIVE_MAT);
-        let mut out = [0u8; OUT_LEN];
-        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&out_words) {
-            *dst = word.to_le_bytes();
-        }
-        out
-    }
-
     // Sanity-check the independent reference against the official vector first.
     assert_eq!(ref_two_stage_derive(TEST_CONTEXT, b""), OFFICIAL_VECTORS[0].derive);
 
     // Build valid ASCII contexts of 1,025 B (2 chunks) and 2,049 B (3 chunks).
     let mut ctx_buf = [0u8; 2049];
     for (i, slot) in ctx_buf.iter_mut().enumerate() {
-        *slot = b'a' + (i % 26) as u8;
+        *slot = b'a' + u8::try_from(i % 26).unwrap();
     }
     let material = b"HALOS v0.5.0 multi-chunk derive_key material";
 

@@ -28,8 +28,10 @@ pub mod smp;
 pub mod syscall;
 pub mod tlb;
 pub mod uaccess;
+pub mod x86;
 
 use core::arch::asm;
+use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::entropy::EntropySource;
@@ -51,19 +53,77 @@ pub const MAX_POLL_SLICE_US: u64 = 5_000;
 /// Minimum hardware LAPIC one-shot watchdog count (`64` ticks; `QA-020` rule 1).
 pub const MIN_WATCHDOG_LAPIC_TICKS: u32 = 64;
 
+/// Probe architectural CPUID timing leaves (`0x4000_0010` hypervisor timing,
+/// `0x15` crystal/TSC ratio, `0x16` processor base MHz) for PIT-less microVMs
+/// (Cloud Hypervisor, Firecracker, PIT-less UEFI hardware).
+fn probe_cpuid_tsc_khz() -> u64 {
+    let max_basic = __cpuid(0).eax;
+    if max_basic >= 1 {
+        let leaf1 = __cpuid(1);
+        if (leaf1.ecx & (1 << 31)) != 0 {
+            let hv_max_leaf = __cpuid(0x4000_0000).eax;
+            if hv_max_leaf >= 0x4000_0010 {
+                let hv_timing = __cpuid(0x4000_0010);
+                let khz = u64::from(hv_timing.eax);
+                if (100_000..=10_000_000).contains(&khz) {
+                    return khz;
+                }
+            }
+        }
+    }
+    if max_basic >= 0x15 {
+        let l15 = __cpuid(0x15);
+        if l15.eax != 0 && l15.ebx != 0 && l15.ecx != 0 {
+            let denom = u128::from(l15.eax) * 1_000u128;
+            let numer = u128::from(l15.ecx) * u128::from(l15.ebx);
+            if let Ok(khz) = u64::try_from(numer / denom)
+                && (100_000..=10_000_000).contains(&khz)
+            {
+                return khz;
+            }
+        }
+    }
+    if max_basic >= 0x16 {
+        let base_mhz = u64::from(__cpuid(0x16).eax & 0xFFFF);
+        if (100..=10_000).contains(&base_mhz) {
+            return base_mhz * 1_000;
+        }
+    }
+    2_000_000
+}
+
 /// Single-pass boot calibration of both `TSC_KHZ` and `LAPIC_TICKS_PER_MS` against
-/// PIT channel 2 (`apic::busy_wait_us(1_000)` with `IF = 0`; `QA-020` rule 1).
+/// PIT channel 2 when present (`IF = 0`; `QA-020` rule 1), falling back cleanly on
+/// PIT-less microVMs (Cloud Hypervisor, Firecracker) to CPUID TSC frequency +
+/// live 1 ms `RDTSC`-referenced LAPIC timer calibration.
 fn calibrate_tsc_and_lapic() -> (u64, u64) {
     let _irq = IrqSavedGuard::new();
     apic::arm_timer_masked_calibration();
     let start_tsc = idt::read_tsc();
-    apic::busy_wait_us(1_000);
+    let pit_ok = apic::try_pit_wait_us(1_000);
     let end_tsc = idt::read_tsc();
     let cur_lapic = apic::timer_current_count();
     apic::stop_timer();
 
-    let tsc_khz = end_tsc.saturating_sub(start_tsc).clamp(100_000, 10_000_000);
-    let lapic_per_ms = u64::from(u32::MAX.saturating_sub(cur_lapic)).clamp(1_000, 1_000_000);
+    let (tsc_khz, lapic_per_ms) = if pit_ok {
+        let tk = end_tsc.saturating_sub(start_tsc).clamp(100_000, 10_000_000);
+        let lp = u64::from(u32::MAX.saturating_sub(cur_lapic)).clamp(1_000, 1_000_000);
+        (tk, lp)
+    } else {
+        let tk = probe_cpuid_tsc_khz();
+        apic::arm_timer_masked_calibration();
+        let t0 = idt::read_tsc();
+        for _ in 0..100_000_000u32 {
+            if idt::read_tsc().saturating_sub(t0) >= tk {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let lapic_after = apic::timer_current_count();
+        apic::stop_timer();
+        let lp = u64::from(u32::MAX.saturating_sub(lapic_after)).clamp(1_000, 1_000_000);
+        (tk, lp)
+    };
     TSC_KHZ.store(tsc_khz, Ordering::Release);
     LAPIC_TICKS_PER_MS.store(lapic_per_ms, Ordering::Release);
     (tsc_khz, lapic_per_ms)
@@ -144,7 +204,7 @@ pub fn core_id() -> usize {
 
 /// RAII guard that saves `RFLAGS.IF`, masks local interrupts (`cli`) without
 /// `nomem` (preventing compiler reordering across the critical section), and
-/// restores `sti` on drop iff interrupts were previously enabled.
+/// restores prior `IF` via `pushfq`/`popfq` on drop iff interrupts were enabled.
 pub struct IrqSavedGuard {
     irq_was_enabled: bool,
 }
@@ -153,6 +213,7 @@ impl IrqSavedGuard {
     #[inline]
     pub fn new() -> Self {
         let rflags: u64;
+        // SAFETY: Ring-0 code saves local RFLAGS and masks maskable IRQs for the guard scope.
         unsafe {
             asm!("pushfq; pop {}; cli", out(reg) rflags);
         }
@@ -173,8 +234,11 @@ impl Drop for IrqSavedGuard {
     #[inline]
     fn drop(&mut self) {
         if self.irq_was_enabled {
+            // SAFETY: Restores the exact `RFLAGS.IF = 1` state saved upon guard construction
+            // via `pushfq`/`popfq` (emitting zero literal `sti` instructions and acting as a
+            // full compiler memory barrier).
             unsafe {
-                asm!("sti", options(nostack));
+                asm!("pushfq; or qword ptr [rsp], 0x200; popfq");
             }
         }
     }
@@ -214,6 +278,7 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     // Upgrade BSP's unified trap/syscall stack (`PerCpu[0].kernel_rsp == TSS[0].RSP0`)
     // to a 128 KiB guard-bounded higher-half stack in `PML4[416]` (symmetric with APs).
     let bsp_trap_stack = paging::alloc_guarded_kernel_stack(phys_alloc, 32);
+    // SAFETY: Single-core BSP boot with interrupts disabled and no active Ring-3 process.
     unsafe {
         gdt::upgrade_bsp_kernel_stack(bsp_trap_stack.top_va);
     }
@@ -228,14 +293,14 @@ pub fn init(boot: &BootInfo) -> (HardwareBringupInfo, &'static FrameAllocator) {
     gdt::set_bsp_apic_id(lapic.lapic_id);
     let (_tsc_khz, _lapic_per_ms) = calibrate_tsc_and_lapic();
     let acpi_info = acpi::discover(boot);
-    let smp_info = smp::init(acpi_info.as_ref(), phys_alloc);
+    let smp_info = smp::init(acpi_info, phys_alloc);
     let (pci_function_count, pci_used_ecam) = pci::discover_all(
         boot,
-        acpi_info.as_ref(),
+        acpi_info,
         lapic.phys_base,
         phys_alloc,
     );
-    let iommu = iommu::init(acpi_info.as_ref(), phys_alloc);
+    let iommu = iommu::init(acpi_info, phys_alloc);
     let virtio_blk_pci = pci::first_virtio_blk();
 
     let info = HardwareBringupInfo {

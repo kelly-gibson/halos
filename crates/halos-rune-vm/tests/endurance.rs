@@ -11,6 +11,11 @@ use halos_rune_vm::{
     Opcode, POLICY_FIELD_PID, RESTART_MODE_REHYDRATE, Unit, UnitBuilder, UnitKind, Vm,
 };
 
+#[cfg(miri)]
+const CYCLES: u64 = 128;
+#[cfg(not(miri))]
+const CYCLES: u64 = 100_000;
+
 #[test]
 fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
     let mut b = UnitBuilder::new(UnitKind::Policy);
@@ -54,14 +59,10 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
 
     let warm_ptr = recycler.alloc_raw(scratch_layout);
     assert!(!warm_ptr.is_null());
+    // SAFETY: `warm_ptr` was just returned non-null by `recycler.alloc_raw(scratch_layout)`.
     unsafe { recycler.dealloc_raw(warm_ptr, scratch_layout) };
     let steady_hwm = recycler.high_water_bytes();
     assert!(steady_hwm > 0 && steady_hwm <= 8192);
-
-    #[cfg(miri)]
-    const CYCLES: u64 = 128;
-    #[cfg(not(miri))]
-    const CYCLES: u64 = 100_000;
 
     let mut restarts = 0u64;
     let mut teardowns = 0u64;
@@ -69,8 +70,9 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
     for i in 0..CYCLES {
         let scratch = recycler.alloc_raw(scratch_layout);
         assert!(!scratch.is_null(), "recycler must never OOM at cycle {i}");
+        // SAFETY: `scratch` is non-null and points to `scratch_layout` (128 bytes) inside `heap`.
         unsafe {
-            *scratch = (i & 0xFF) as u8;
+            *scratch = u8::try_from(i & 0xFF).unwrap();
         }
 
         let pid = ProcessId::new(10 + (i % 4)).unwrap();
@@ -89,35 +91,36 @@ fn on_event_100000_cycle_endurance_flat_memory_with_arena_recycler() {
         vm.commit_globals(&effects);
 
         assert_eq!(effects.actions.len(), 1);
-        match (i + 1) % 3 {
-            0 => {
-                assert_eq!(
-                    effects.actions.actions()[0],
-                    Some(TopologyAction::TeardownProcess {
-                        target: pid,
-                        reason_hint: 0x10FF,
-                    })
-                );
-                teardowns += 1;
-            }
-            _ => {
-                assert_eq!(
-                    effects.actions.actions()[0],
-                    Some(TopologyAction::RestartProcess {
-                        target: pid,
-                        mode: RestartMode::RehydrateIfAvailable,
-                        reason_hint: 0x1001,
-                    })
-                );
-                restarts += 1;
-            }
+        if (i + 1).is_multiple_of(3) {
+            assert_eq!(
+                effects.actions.actions()[0],
+                Some(TopologyAction::TeardownProcess {
+                    target: pid,
+                    reason_hint: 0x10FF,
+                })
+            );
+            teardowns += 1;
+        } else {
+            assert_eq!(
+                effects.actions.actions()[0],
+                Some(TopologyAction::RestartProcess {
+                    target: pid,
+                    mode: RestartMode::RehydrateIfAvailable,
+                    reason_hint: 0x1001,
+                })
+            );
+            restarts += 1;
         }
 
+        // SAFETY: `scratch` was allocated above with `scratch_layout` and is no longer referenced.
         unsafe { recycler.dealloc_raw(scratch, scratch_layout) };
     }
 
     assert_eq!(recycler.high_water_bytes(), steady_hwm, "flat steady-state memory");
     assert_eq!(recycler.used_bytes(), 0);
-    assert_eq!(recycler.recycled_bytes(), (CYCLES as usize) * 128);
+    assert_eq!(
+        recycler.recycled_bytes(),
+        usize::try_from(CYCLES).unwrap() * 128
+    );
     assert_eq!(restarts + teardowns, CYCLES);
 }

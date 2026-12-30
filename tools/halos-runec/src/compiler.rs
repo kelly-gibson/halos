@@ -207,56 +207,70 @@ fn parse_expected_cap_kind(name: &str, span: Span) -> Result<(ExpectedCapKind, u
 
 fn eval_builtin_path_const(enum_name: &str, variant: &str, span: Span) -> Result<i64, CompileError> {
     let val: Option<i64> = match (enum_name, variant) {
-        ("EventKind" | "PolicyEventKind", "Fault") => Some(PolicyEventKind::Fault as u32 as i64),
-        ("EventKind" | "PolicyEventKind", "Exit") => Some(PolicyEventKind::Exit as u32 as i64),
-        ("EventKind" | "PolicyEventKind", "Start") => Some(PolicyEventKind::Start as u32 as i64),
-        ("EventKind" | "PolicyEventKind", "Tick") => Some(PolicyEventKind::Tick as u32 as i64),
+        ("EventKind" | "PolicyEventKind", "Fault") => Some(i64::from(PolicyEventKind::Fault as u32)),
+        ("EventKind" | "PolicyEventKind", "Exit") => Some(i64::from(PolicyEventKind::Exit as u32)),
+        ("EventKind" | "PolicyEventKind", "Start") => Some(i64::from(PolicyEventKind::Start as u32)),
+        ("EventKind" | "PolicyEventKind", "Tick") => Some(i64::from(PolicyEventKind::Tick as u32)),
         ("EventKind" | "PolicyEventKind", "ParseFailed") => {
-            Some(PolicyEventKind::ParseFailed as u32 as i64)
+            Some(i64::from(PolicyEventKind::ParseFailed as u32))
         }
         ("EventKind" | "PolicyEventKind", "CoreRecovered") => {
-            Some(PolicyEventKind::CoreRecovered as u32 as i64)
+            Some(i64::from(PolicyEventKind::CoreRecovered as u32))
         }
 
-        ("RestartMode", "Cold") => Some(RestartMode::Cold as u32 as i64),
+        ("RestartMode", "Cold") => Some(i64::from(RestartMode::Cold as u32)),
         ("RestartMode", "RehydrateIfAvailable") => {
-            Some(RestartMode::RehydrateIfAvailable as u32 as i64)
+            Some(i64::from(RestartMode::RehydrateIfAvailable as u32))
         }
 
-        ("EpRights", "Send") => Some(EpRights::Send as u8 as i64),
-        ("EpRights", "Recv") => Some(EpRights::Recv as u8 as i64),
-        ("EpRights", "SendRecv") => Some(EpRights::SendRecv as u8 as i64),
+        ("EpRights", "Send") => Some(i64::from(EpRights::Send as u8)),
+        ("EpRights", "Recv") => Some(i64::from(EpRights::Recv as u8)),
+        ("EpRights", "SendRecv") => Some(i64::from(EpRights::SendRecv as u8)),
 
-        ("SyscallStatus", "Ok") => Some(SyscallStatus::Ok as u64 as i64),
-        ("SyscallStatus", "InvalidSelector") => Some(SyscallStatus::InvalidSelector as u64 as i64),
+        ("SyscallStatus", "Ok") => Some((SyscallStatus::Ok as u64).cast_signed()),
+        ("SyscallStatus", "InvalidSelector") => {
+            Some((SyscallStatus::InvalidSelector as u64).cast_signed())
+        }
         ("SyscallStatus", "InvalidCapability") => {
-            Some(SyscallStatus::InvalidCapability as u64 as i64)
+            Some((SyscallStatus::InvalidCapability as u64).cast_signed())
         }
-        ("SyscallStatus", "StaleEpoch") => Some(SyscallStatus::StaleEpoch as u64 as i64),
-        ("SyscallStatus", "WouldBlock") => Some(SyscallStatus::WouldBlock as u64 as i64),
-        ("SyscallStatus", "InvalidArgument") => Some(SyscallStatus::InvalidArgument as u64 as i64),
+        ("SyscallStatus", "StaleEpoch") => Some((SyscallStatus::StaleEpoch as u64).cast_signed()),
+        ("SyscallStatus", "WouldBlock") => Some((SyscallStatus::WouldBlock as u64).cast_signed()),
+        ("SyscallStatus", "InvalidArgument") => {
+            Some((SyscallStatus::InvalidArgument as u64).cast_signed())
+        }
         ("SyscallStatus", "PermissionDenied") => {
-            Some(SyscallStatus::PermissionDenied as u64 as i64)
+            Some((SyscallStatus::PermissionDenied as u64).cast_signed())
         }
-        ("SyscallStatus", "OutOfMemory") => Some(SyscallStatus::OutOfMemory as u64 as i64),
-        ("SyscallStatus", "NotFound") => Some(SyscallStatus::NotFound as u64 as i64),
-        ("SyscallStatus", "AlreadyExists") => Some(SyscallStatus::AlreadyExists as u64 as i64),
+        ("SyscallStatus", "OutOfMemory") => {
+            Some((SyscallStatus::OutOfMemory as u64).cast_signed())
+        }
+        ("SyscallStatus", "NotFound") => Some((SyscallStatus::NotFound as u64).cast_signed()),
+        ("SyscallStatus", "AlreadyExists") => {
+            Some((SyscallStatus::AlreadyExists as u64).cast_signed())
+        }
         ("SyscallStatus", "CapacityExceeded") => {
-            Some(SyscallStatus::CapacityExceeded as u64 as i64)
+            Some((SyscallStatus::CapacityExceeded as u64).cast_signed())
         }
-        ("SyscallStatus", "InvalidState") => Some(SyscallStatus::InvalidState as u64 as i64),
-        ("SyscallStatus", "SchemaMismatch") => Some(SyscallStatus::SchemaMismatch as u64 as i64),
-        ("SyscallStatus", "IntegrityError") => Some(SyscallStatus::IntegrityError as u64 as i64),
+        ("SyscallStatus", "InvalidState") => {
+            Some((SyscallStatus::InvalidState as u64).cast_signed())
+        }
+        ("SyscallStatus", "SchemaMismatch") => {
+            Some((SyscallStatus::SchemaMismatch as u64).cast_signed())
+        }
+        ("SyscallStatus", "IntegrityError") => {
+            Some((SyscallStatus::IntegrityError as u64).cast_signed())
+        }
 
-        ("TraceLevel", "Trace") => Some(TraceLevel::Trace as u32 as i64),
-        ("TraceLevel", "Debug") => Some(TraceLevel::Debug as u32 as i64),
-        ("TraceLevel", "Info") => Some(TraceLevel::Info as u32 as i64),
-        ("TraceLevel", "Warn") => Some(TraceLevel::Warn as u32 as i64),
-        ("TraceLevel", "Error") => Some(TraceLevel::Error as u32 as i64),
+        ("TraceLevel", "Trace") => Some(i64::from(TraceLevel::Trace as u32)),
+        ("TraceLevel", "Debug") => Some(i64::from(TraceLevel::Debug as u32)),
+        ("TraceLevel", "Info") => Some(i64::from(TraceLevel::Info as u32)),
+        ("TraceLevel", "Warn") => Some(i64::from(TraceLevel::Warn as u32)),
+        ("TraceLevel", "Error") => Some(i64::from(TraceLevel::Error as u32)),
 
-        ("ProbeOutcome", "FilterOut") => Some(ProbeOutcome::FilterOut as u8 as i64),
+        ("ProbeOutcome", "FilterOut") => Some(i64::from(ProbeOutcome::FilterOut as u8)),
         ("ProbeOutcome", "RecordRawEvent" | "Keep") => {
-            Some(ProbeOutcome::RecordRawEvent as u8 as i64)
+            Some(i64::from(ProbeOutcome::RecordRawEvent as u8))
         }
         _ => None,
     };
@@ -266,8 +280,9 @@ fn eval_builtin_path_const(enum_name: &str, variant: &str, span: Span) -> Result
     })
 }
 
-fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
-    // 1. Fold top-level `const` declarations.
+type ConstsAndStates = (HashMap<String, i64>, Vec<(String, i64, Span)>);
+
+fn collect_consts_and_states(module: &Module) -> Result<ConstsAndStates, CompileError> {
     let mut consts: HashMap<String, i64> = HashMap::new();
     for c in &module.consts {
         if consts.contains_key(&c.name) {
@@ -280,7 +295,6 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
         consts.insert(c.name.clone(), val);
     }
 
-    // 2. Collect top-level `state` declarations (`init_globals`, zero hidden flag slot!).
     let mut state_inits: Vec<(String, i64, Span)> = Vec::new();
     let mut state_names: HashSet<String> = HashSet::new();
     for st in &module.states {
@@ -302,8 +316,12 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
             ),
         });
     }
+    Ok((consts, state_inits))
+}
 
-    // 3. Index functions & identify the single module entry point across all 4 UnitKinds.
+fn index_functions_and_entry(
+    module: &Module,
+) -> Result<(HashMap<String, &FnDecl>, &FnDecl, UnitKind), CompileError> {
     let mut fn_map: HashMap<String, &FnDecl> = HashMap::new();
     let mut entry_fn: Option<(&FnDecl, UnitKind)> = None;
     for func in &module.functions {
@@ -376,8 +394,14 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
         span: Span { line: 1, col: 1 },
         message: "missing entry point (`fn on_event(ev)`, `#[sentinelproc] async fn run()`, `fn main()`, or `fn on_probe(p)`)".into(),
     })?;
+    Ok((fn_map, entry, kind))
+}
 
-    // 4. Validate declarative `cspace { ... }` block (`SENTINELPROC-CONTRACT §2.1, §3.2`).
+fn validate_cspace_decls(
+    module: &Module,
+    kind: UnitKind,
+    consts: &HashMap<String, i64>,
+) -> Result<(HashMap<String, CSpaceSlotSpec>, Vec<CSpaceSlotSpec>), CompileError> {
     let mut cspace_symbols: HashMap<String, CSpaceSlotSpec> = HashMap::new();
     let mut cspace_used_indices: HashSet<u8> = HashSet::new();
     let mut cspace_specs: Vec<CSpaceSlotSpec> = Vec::new();
@@ -395,21 +419,32 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
                 message: format!("duplicate cspace slot symbol `{}`", decl.name),
             });
         }
-        let slot_val = eval_const_expr(&decl.slot_expr, &consts)
+        let slot_val = eval_const_expr(&decl.slot_expr, consts)
             .map_err(|_| CompileError::NonConstantCSpaceSlot {
                 span: decl.slot_expr.span(),
             })?;
         if slot_val == 0 {
             return Err(CompileError::ReservedHeapSlot { span: decl.span });
         }
-        if slot_val < 0 || (slot_val as usize) >= MAX_CSPACE_SLOTS {
+        let Ok(slot_usize) = usize::try_from(slot_val) else {
+            return Err(CompileError::CSpaceSlotOutOfBounds {
+                slot: slot_val,
+                max: MAX_CSPACE_SLOTS,
+                span: decl.span,
+            });
+        };
+        if slot_usize >= MAX_CSPACE_SLOTS {
             return Err(CompileError::CSpaceSlotOutOfBounds {
                 slot: slot_val,
                 max: MAX_CSPACE_SLOTS,
                 span: decl.span,
             });
         }
-        let slot_u8 = slot_val as u8;
+        let slot_u8 = u8::try_from(slot_usize).map_err(|_| CompileError::CSpaceSlotOutOfBounds {
+            slot: slot_val,
+            max: MAX_CSPACE_SLOTS,
+            span: decl.span,
+        })?;
         if !cspace_used_indices.insert(slot_u8) {
             return Err(CompileError::Semantic {
                 span: decl.span,
@@ -421,9 +456,14 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
         cspace_symbols.insert(decl.name.clone(), spec);
         cspace_specs.push(spec);
     }
+    Ok((cspace_symbols, cspace_specs))
+}
 
-    // 5. Static validation: §2.1 capability matrix, cspace slot symbols, invoke! destructuring,
-    //    lquantize bounds, and call-graph acyclicity (`SentinelProcStackless` & `TraceProbe`).
+fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
+    let (consts, state_inits) = collect_consts_and_states(module)?;
+    let (fn_map, entry, kind) = index_functions_and_entry(module)?;
+    let (cspace_symbols, cspace_specs) = validate_cspace_decls(module, kind, &consts)?;
+
     for func in &module.functions {
         validate_stmts(
             &func.body,
@@ -439,15 +479,17 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
         check_no_recursion(&module.functions, &fn_map)?;
     }
 
-    // 6. Assign global slots directly (`0..state_inits.len()`) and populate `init_globals`.
     let mut globals: HashMap<String, u16> = HashMap::new();
     let mut init_values: Vec<i64> = Vec::with_capacity(state_inits.len());
-    for (idx, (name, val, _)) in state_inits.iter().enumerate() {
-        globals.insert(name.clone(), idx as u16);
+    for (idx, (name, val, span)) in state_inits.iter().enumerate() {
+        let slot_idx = u16::try_from(idx).map_err(|_| CompileError::Semantic {
+            span: *span,
+            message: "state slot index exceeds u16".into(),
+        })?;
+        globals.insert(name.clone(), slot_idx);
         init_values.push(*val);
     }
 
-    // 7. Emit bytecode into `UnitBuilder`.
     let mut codegen = Codegen {
         builder: UnitBuilder::new(kind),
         consts: &consts,
@@ -469,80 +511,9 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
             .map_err(CompileError::UnitEncode)?;
     }
 
-    let mut frame_slots: u16 = 0;
-    let mut frame_bytes: u32 = 0;
-    let mut suspend_points: u32 = 0;
-    let mut schema_hash = [0u8; 32];
+    let (frame_slots, frame_bytes, suspend_points, schema_hash) = codegen.emit_entry_point(entry)?;
+    codegen.emit_helpers_and_patch(module, entry)?;
 
-    match kind {
-        UnitKind::Policy => {
-            codegen.fn_pcs.insert(entry.name.clone(), 0);
-            let event_param = entry.params[0].clone();
-            let mut scope = FnScope::new_regular(&entry.params, Some(event_param), None, false);
-            codegen.emit_stmts(&entry.body, &mut scope)?;
-            // Normal fallthrough halts cleanly (empty batch = no-op).
-            codegen.emit(Opcode::Halt)?;
-        }
-        UnitKind::SentinelProcStackless => {
-            let (slots, suspends, hash) = codegen.emit_sentinelproc_entry(entry)?;
-            frame_slots = slots;
-            frame_bytes = (slots as u32) * 8;
-            suspend_points = suspends;
-            schema_hash = hash;
-            codegen.builder.set_frame_layout(frame_slots, schema_hash);
-        }
-        UnitKind::Stackful => {
-            codegen.fn_pcs.insert(entry.name.clone(), 0);
-            let mut scope = FnScope::new_regular(&entry.params, None, None, false);
-            codegen.emit_stmts(&entry.body, &mut scope)?;
-            codegen.emit(Opcode::PushInt(0))?;
-            codegen.emit(Opcode::Halt)?;
-        }
-        UnitKind::TraceProbe => {
-            codegen.fn_pcs.insert(entry.name.clone(), 0);
-            let probe_param = entry.params[0].clone();
-            let mut scope = FnScope::new_regular(&entry.params, None, Some(probe_param), false);
-            codegen.emit_stmts(&entry.body, &mut scope)?;
-            // Implicit fallback returns ProbeOutcome::FilterOut (0).
-            codegen.emit(Opcode::PushInt(ProbeOutcome::FilterOut as i32))?;
-            codegen.emit(Opcode::Halt)?;
-        }
-    }
-
-    // Emit helper functions after entry point.
-    for func in &module.functions {
-        if func.name == entry.name {
-            continue;
-        }
-        let pc = codegen.builder.current_pc();
-        codegen.fn_pcs.insert(func.name.clone(), pc);
-        let mut scope = FnScope::new_regular(&func.params, None, None, true);
-        codegen.emit_stmts(&func.body, &mut scope)?;
-        codegen.emit(Opcode::PushInt(0))?;
-        codegen.emit(Opcode::Ret)?;
-    }
-
-    // Backpatch all `Call` targets.
-    for patch in &codegen.call_patches {
-        let &target_pc = codegen.fn_pcs.get(&patch.target_name).ok_or_else(|| {
-            CompileError::UnknownFunction {
-                name: patch.target_name.clone(),
-                span: patch.span,
-            }
-        })?;
-        codegen
-            .builder
-            .patch(
-                patch.pc,
-                Opcode::Call {
-                    target: target_pc,
-                    argc: patch.argc,
-                },
-            )
-            .map_err(CompileError::UnitEncode)?;
-    }
-
-    // Encode and self-verify the canonical 96-byte `HRNEUNIT` v2 bytes.
     let len = codegen.builder.encoded_len();
     let mut bytes = vec![0u8; len];
     let written = codegen
@@ -554,13 +525,22 @@ fn compile_module(module: &Module) -> Result<CompiledUnit, CompileError> {
     let view = Unit::parse(&bytes).map_err(CompileError::UnitEncode)?;
     let blake3 = *view.blake3();
 
+    let global_slots = u16::try_from(init_values.len()).map_err(|_| CompileError::Semantic {
+        span: Span { line: 1, col: 1 },
+        message: "global slot count exceeds u16".into(),
+    })?;
+    let cspace_slot_count = u8::try_from(cspace_specs.len()).map_err(|_| CompileError::Semantic {
+        span: Span { line: 1, col: 1 },
+        message: "cspace slot count exceeds u8".into(),
+    })?;
+
     Ok(CompiledUnit {
         bytes,
         kind,
         frame_bytes,
         frame_slots,
-        global_slots: init_values.len() as u16,
-        cspace_slot_count: cspace_specs.len() as u8,
+        global_slots,
+        cspace_slot_count,
         suspend_points,
         schema_hash,
         blake3,
@@ -635,8 +615,8 @@ fn eval_const_expr(expr: &Expr, consts: &HashMap<String, i64>) -> Result<i64, Co
                 BinOp::BitAnd => Ok(a & b),
                 BinOp::BitOr => Ok(a | b),
                 BinOp::BitXor => Ok(a ^ b),
-                BinOp::Shl => Ok(a.wrapping_shl((b as u32) & 63)),
-                BinOp::Shr => Ok(a.wrapping_shr((b as u32) & 63)),
+                BinOp::Shl => Ok(a.wrapping_shl(u32::try_from(b.cast_unsigned() & 63).unwrap_or(0))),
+                BinOp::Shr => Ok(a.wrapping_shr(u32::try_from(b.cast_unsigned() & 63).unwrap_or(0))),
                 BinOp::Eq => Ok(i64::from(a == b)),
                 BinOp::Ne => Ok(i64::from(a != b)),
                 BinOp::Lt => Ok(i64::from(a < b)),
@@ -669,7 +649,7 @@ fn resolve_cspace_slot(
         Expr::Int(v, span) => {
             if *v == 0 {
                 Err(CompileError::ReservedHeapSlot { span: *span })
-            } else if *v < 0 || (*v as usize) >= MAX_CSPACE_SLOTS {
+            } else if !usize::try_from(*v).is_ok_and(|s| s < MAX_CSPACE_SLOTS) {
                 Err(CompileError::CSpaceSlotOutOfBounds {
                     slot: *v,
                     max: MAX_CSPACE_SLOTS,
@@ -717,6 +697,97 @@ fn validate_invoke(
     Ok(())
 }
 
+struct ValidateCtx<'a> {
+    fn_map: &'a HashMap<String, &'a FnDecl>,
+    consts: &'a HashMap<String, i64>,
+    cspace_symbols: &'a HashMap<String, CSpaceSlotSpec>,
+}
+
+fn validate_let_tuple(
+    bindings: &[(String, bool)],
+    init: &Expr,
+    span: Span,
+    kind: UnitKind,
+    in_sentinelproc: bool,
+    ctx: &ValidateCtx<'_>,
+) -> Result<(), CompileError> {
+    let (fn_map, consts, cspace_symbols) = (ctx.fn_map, ctx.consts, ctx.cspace_symbols);
+    match init {
+        Expr::InvokeMacro(inv) => {
+            if bindings.len() != 2 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: "invoke! tuple destructuring requires 2 bindings `(val, status)`".into(),
+                });
+            }
+            if bindings[1].0 == "_" {
+                return Err(CompileError::UnhandledInvokeStatus { span });
+            }
+            validate_invoke(inv, kind, fn_map, consts, cspace_symbols)
+        }
+        Expr::AwaitIpcRecv { slot, span: aspan } => {
+            if !in_sentinelproc {
+                return Err(CompileError::ForbiddenInUnitKind {
+                    feature: "await ipc_recv".into(),
+                    kind,
+                    span: *aspan,
+                });
+            }
+            if bindings.len() != 6 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: "`await ipc_recv(SLOT)` requires 6 bindings `(sender_pid, msg_tag, w0, w1, w2, w3)`".into(),
+                });
+            }
+            let (name, spec) = resolve_cspace_slot(slot, cspace_symbols)?;
+            if !matches!(
+                spec.expected_kind,
+                ExpectedCapKind::EndpointRecv | ExpectedCapKind::EndpointSendRecv
+            ) {
+                return Err(CompileError::IncompatibleSlotKind {
+                    slot_name: name,
+                    expected: "EndpointRecv or EndpointSendRecv",
+                    span: slot.span(),
+                });
+            }
+            Ok(())
+        }
+        Expr::Call {
+            name,
+            args,
+            span: cspan,
+        } if matches!(name.as_str(), "scratch_get" | "scratch_take") => {
+            if kind != UnitKind::TraceProbe {
+                return Err(CompileError::ForbiddenInUnitKind {
+                    feature: name.clone(),
+                    kind,
+                    span: *cspan,
+                });
+            }
+            if bindings.len() != 2 || args.len() != 2 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!(
+                        "`{name}(map_id, key)` requires 2 args and 2 tuple bindings `(val, ok)`"
+                    ),
+                });
+            }
+            let mid = eval_const_expr(&args[0], consts)?;
+            if !usize::try_from(mid).is_ok_and(|m| m < NUM_SCRATCH_MAPS) {
+                return Err(CompileError::Semantic {
+                    span: args[0].span(),
+                    message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
+                });
+            }
+            validate_expr(&args[1], kind, false, fn_map, consts)
+        }
+        _ => Err(CompileError::Semantic {
+            span,
+            message: "tuple destructuring is supported for `invoke!(...)`, `await ipc_recv(SLOT)`, `scratch_get(...)`, and `scratch_take(...)`".into(),
+        }),
+    }
+}
+
 /// Static validation pass over statements and expressions (`SENTINELPROC-CONTRACT §2.1`).
 fn validate_stmts(
     stmts: &[Stmt],
@@ -735,81 +806,20 @@ fn validate_stmts(
                 bindings,
                 init,
                 span,
-            } => match init {
-                Expr::InvokeMacro(inv) => {
-                    if bindings.len() != 2 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "invoke! tuple destructuring requires 2 bindings `(val, status)`".into(),
-                        });
-                    }
-                    if bindings[1].0 == "_" {
-                        return Err(CompileError::UnhandledInvokeStatus { span: *span });
-                    }
-                    validate_invoke(inv, kind, fn_map, consts, cspace_symbols)?;
-                }
-                Expr::AwaitIpcRecv { slot, span: aspan } => {
-                    if !in_sentinelproc {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: "await ipc_recv".into(),
-                            kind,
-                            span: *aspan,
-                        });
-                    }
-                    if bindings.len() != 6 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`await ipc_recv(SLOT)` requires 6 bindings `(sender_pid, msg_tag, w0, w1, w2, w3)`".into(),
-                        });
-                    }
-                    let (name, spec) = resolve_cspace_slot(slot, cspace_symbols)?;
-                    if !matches!(
-                        spec.expected_kind,
-                        ExpectedCapKind::EndpointRecv | ExpectedCapKind::EndpointSendRecv
-                    ) {
-                        return Err(CompileError::IncompatibleSlotKind {
-                            slot_name: name,
-                            expected: "EndpointRecv or EndpointSendRecv",
-                            span: slot.span(),
-                        });
-                    }
-                }
-                Expr::Call {
-                    name,
-                    args,
-                    span: cspan,
-                } if matches!(name.as_str(), "scratch_get" | "scratch_take") => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *cspan,
-                        });
-                    }
-                    if bindings.len() != 2 || args.len() != 2 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!(
-                                "`{name}(map_id, key)` requires 2 args and 2 tuple bindings `(val, ok)`"
-                            ),
-                        });
-                    }
-                    let mid = eval_const_expr(&args[0], consts)?;
-                    if mid < 0 || (mid as usize) >= NUM_SCRATCH_MAPS {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
-                        });
-                    }
-                    validate_expr(&args[1], kind, false, fn_map, consts)?;
-                }
-                _ => {
-                    return Err(CompileError::Semantic {
-                        span: *span,
-                        message: "tuple destructuring is supported for `invoke!(...)`, `await ipc_recv(SLOT)`, `scratch_get(...)`, and `scratch_take(...)`".into(),
-                    });
-                }
-            },
+            } => {
+                validate_let_tuple(
+                    bindings,
+                    init,
+                    *span,
+                    kind,
+                    in_sentinelproc,
+                    &ValidateCtx {
+                        fn_map,
+                        consts,
+                        cspace_symbols,
+                    },
+                )?;
+            }
             Stmt::Assign { value, .. } => {
                 validate_expr(value, kind, false, fn_map, consts)?;
             }
@@ -820,22 +830,8 @@ fn validate_stmts(
                 ..
             } => {
                 validate_expr(cond, kind, false, fn_map, consts)?;
-                validate_stmts(
-                    then_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
-                validate_stmts(
-                    else_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
+                validate_stmts(then_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
+                validate_stmts(else_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
             }
             Stmt::While { cond, body, .. } => {
                 validate_expr(cond, kind, false, fn_map, consts)?;
@@ -848,22 +844,8 @@ fn validate_stmts(
                 ..
             } => {
                 validate_invoke(invoke, kind, fn_map, consts, cspace_symbols)?;
-                validate_stmts(
-                    ok_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
-                validate_stmts(
-                    err_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
+                validate_stmts(ok_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
+                validate_stmts(err_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
             }
             Stmt::MatchScratch {
                 map_id,
@@ -881,29 +863,15 @@ fn validate_stmts(
                     });
                 }
                 let mid = eval_const_expr(map_id, consts)?;
-                if mid < 0 || (mid as usize) >= NUM_SCRATCH_MAPS {
+                if !usize::try_from(mid).is_ok_and(|m| m < NUM_SCRATCH_MAPS) {
                     return Err(CompileError::Semantic {
                         span: map_id.span(),
                         message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
                     });
                 }
                 validate_expr(key, kind, false, fn_map, consts)?;
-                validate_stmts(
-                    some_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
-                validate_stmts(
-                    none_body,
-                    kind,
-                    in_sentinelproc,
-                    fn_map,
-                    consts,
-                    cspace_symbols,
-                )?;
+                validate_stmts(some_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
+                validate_stmts(none_body, kind, in_sentinelproc, fn_map, consts, cspace_symbols)?;
             }
             Stmt::Return { value, .. } => {
                 if let Some(expr) = value {
@@ -927,6 +895,245 @@ fn validate_stmts(
     Ok(())
 }
 
+fn validate_policy_intrinsic_call(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    kind: UnitKind,
+    consts: &HashMap<String, i64>,
+) -> Result<(), CompileError> {
+    if kind != UnitKind::Policy {
+        return Err(CompileError::ForbiddenInUnitKind {
+            feature: name.to_string(),
+            kind,
+            span,
+        });
+    }
+    let (expected_argc, msg) = match name {
+        "emit_restart" => (
+            3,
+            "`emit_restart` expects 3 arguments (target_pid, RestartMode, reason_hint)",
+        ),
+        "emit_teardown" => (2, "`emit_teardown` expects 2 arguments (target_pid, reason_hint)"),
+        "emit_start_program" => (
+            7,
+            "`emit_start_program` expects 7 arguments (module_id, domain_id, group_id, arena_bytes, stack_bytes, max_regions, poll_quota_tsc)",
+        ),
+        "emit_rebind_endpoint" => (
+            4,
+            "`emit_rebind_endpoint` expects 4 arguments (target_pid, target_slot, endpoint_id, EpRights)",
+        ),
+        "emit_revoke_slot" => (
+            2,
+            "`emit_revoke_slot` expects 2 arguments (target_pid, target_slot)",
+        ),
+        _ => unreachable!(),
+    };
+    if args.len() != expected_argc {
+        return Err(CompileError::Semantic {
+            span,
+            message: msg.into(),
+        });
+    }
+    if name == "emit_restart" {
+        let mode = eval_const_expr(&args[1], consts)?;
+        if mode != 0 && mode != 1 {
+            return Err(CompileError::Semantic {
+                span: args[1].span(),
+                message: "`emit_restart` mode must be RestartMode::Cold (0) or RestartMode::RehydrateIfAvailable (1)".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_probe_lquantize_call(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    consts: &HashMap<String, i64>,
+) -> Result<(), CompileError> {
+    if args.len() != 7 {
+        return Err(CompileError::Semantic {
+            span,
+            message: format!(
+                "`{name}` expects 7 arguments (agg_id, k0, k1, sample, base, step, steps)"
+            ),
+        });
+    }
+    let agg_id = eval_const_expr(&args[0], consts)?;
+    if !usize::try_from(agg_id).is_ok_and(|id| id < MAX_AGG_ENTRIES) {
+        return Err(CompileError::Semantic {
+            span: args[0].span(),
+            message: format!("agg_id {agg_id} must be in 0..{MAX_AGG_ENTRIES}"),
+        });
+    }
+    let base = eval_const_expr(&args[4], consts).map_err(|_| {
+        CompileError::InvalidLQuantizeBounds {
+            span: args[4].span(),
+            message: "lquantize `base` must be a compile-time constant".into(),
+        }
+    })?;
+    let step = eval_const_expr(&args[5], consts).map_err(|_| {
+        CompileError::InvalidLQuantizeBounds {
+            span: args[5].span(),
+            message: "lquantize `step` must be a compile-time constant".into(),
+        }
+    })?;
+    let steps = eval_const_expr(&args[6], consts).map_err(|_| {
+        CompileError::InvalidLQuantizeBounds {
+            span: args[6].span(),
+            message: "lquantize `steps` must be a compile-time constant".into(),
+        }
+    })?;
+    if base < 0 || step <= 0 || step > i64::from(u32::MAX) || !(1..=62).contains(&steps) {
+        return Err(CompileError::InvalidLQuantizeBounds {
+            span,
+            message: format!(
+                "invalid lquantize bounds: base={base} (must be >= 0), step={step} (must be 1..=u32::MAX), steps={steps} (must be 1..=62)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_probe_intrinsic_call(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    kind: UnitKind,
+    consts: &HashMap<String, i64>,
+) -> Result<(), CompileError> {
+    if kind != UnitKind::TraceProbe {
+        return Err(CompileError::ForbiddenInUnitKind {
+            feature: name.to_string(),
+            kind,
+            span,
+        });
+    }
+    match name {
+        "probe_tsc" | "probe_pid" | "probe_domain" | "probe_id" | "probe_provider"
+        | "probe_cpu" | "probe_flags" => {
+            if !args.is_empty() {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!("`{name}()` takes 0 arguments"),
+                });
+            }
+            Ok(())
+        }
+        "probe_arg" => {
+            if args.len() != 1 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: "`probe_arg(idx)` expects 1 constant argument in 0..=3".into(),
+                });
+            }
+            let idx = eval_const_expr(&args[0], consts)?;
+            if !(0..=3).contains(&idx) {
+                return Err(CompileError::Semantic {
+                    span: args[0].span(),
+                    message: format!("`probe_arg` index {idx} must be in 0..=3"),
+                });
+            }
+            Ok(())
+        }
+        "scratch_set" | "scratch_delete" => {
+            let want = if name == "scratch_set" { 3 } else { 2 };
+            if args.len() != want {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!("`{name}` expects {want} arguments"),
+                });
+            }
+            let mid = eval_const_expr(&args[0], consts)?;
+            if !usize::try_from(mid).is_ok_and(|m| m < NUM_SCRATCH_MAPS) {
+                return Err(CompileError::Semantic {
+                    span: args[0].span(),
+                    message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
+                });
+            }
+            Ok(())
+        }
+        "agg_count" | "emit_count" | "agg_quantize" | "emit_quantize" | "agg_scalar"
+        | "emit_scalar" => {
+            if args.len() != 4 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!("`{name}` expects 4 arguments (agg_id, k0, k1, val)"),
+                });
+            }
+            let agg_id = eval_const_expr(&args[0], consts)?;
+            if !usize::try_from(agg_id).is_ok_and(|id| id < MAX_AGG_ENTRIES) {
+                return Err(CompileError::Semantic {
+                    span: args[0].span(),
+                    message: format!("agg_id {agg_id} must be in 0..{MAX_AGG_ENTRIES}"),
+                });
+            }
+            Ok(())
+        }
+        "agg_lquantize" | "emit_lquantize" => validate_probe_lquantize_call(name, args, span, consts),
+        _ => unreachable!(),
+    }
+}
+
+fn validate_call_expr(
+    name: &str,
+    args: &[Expr],
+    span: Span,
+    kind: UnitKind,
+    fn_map: &HashMap<String, &FnDecl>,
+    consts: &HashMap<String, i64>,
+) -> Result<(), CompileError> {
+    for a in args {
+        validate_expr(a, kind, false, fn_map, consts)?;
+    }
+    match name {
+        "trace" => {
+            if args.len() != 6 {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: "`trace` expects 6 arguments (event_id, level, a0, a1, a2, a3)".into(),
+                });
+            }
+            Ok(())
+        }
+        "emit_restart" | "emit_teardown" | "emit_start_program" | "emit_rebind_endpoint"
+        | "emit_revoke_slot" => validate_policy_intrinsic_call(name, args, span, kind, consts),
+        "probe_tsc" | "probe_pid" | "probe_domain" | "probe_id" | "probe_provider"
+        | "probe_cpu" | "probe_flags" | "probe_arg" | "scratch_set" | "scratch_delete"
+        | "agg_count" | "emit_count" | "agg_quantize" | "emit_quantize" | "agg_scalar"
+        | "emit_scalar" | "agg_lquantize" | "emit_lquantize" => {
+            validate_probe_intrinsic_call(name, args, span, kind, consts)
+        }
+        "scratch_get" | "scratch_take" => Err(CompileError::Semantic {
+            span,
+            message: format!(
+                "`{name}` must be destructured with `let (val, ok) = {name}(map_id, key);`"
+            ),
+        }),
+        _ => {
+            let Some(target) = fn_map.get(name) else {
+                return Err(CompileError::UnknownFunction {
+                    name: name.to_string(),
+                    span,
+                });
+            };
+            if target.params.len() != args.len() {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!(
+                        "function `{name}` expects {} argument(s), got {}",
+                        target.params.len(),
+                        args.len()
+                    ),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
 fn validate_expr(
     expr: &Expr,
     kind: UnitKind,
@@ -935,7 +1142,7 @@ fn validate_expr(
     consts: &HashMap<String, i64>,
 ) -> Result<(), CompileError> {
     match expr {
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) => Ok(()),
+        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Var(_, _) | Expr::FieldAccess { .. } => Ok(()),
         Expr::PathConst {
             enum_name,
             variant,
@@ -944,7 +1151,6 @@ fn validate_expr(
             let _ = eval_builtin_path_const(enum_name, variant, *span)?;
             Ok(())
         }
-        Expr::FieldAccess { .. } => Ok(()),
         Expr::MethodCall {
             method, args, span, ..
         } => {
@@ -973,7 +1179,6 @@ fn validate_expr(
             validate_expr(rhs, kind, false, fn_map, consts)
         }
         Expr::InvokeMacro(inv) => {
-            // Standalone / scalar-assigned invoke! is ALWAYS rejected (`CompileError::UnhandledInvokeStatus`).
             if !matches!(kind, UnitKind::SentinelProcStackless | UnitKind::Stackful) {
                 return Err(CompileError::ForbiddenInUnitKind {
                     feature: "invoke!".into(),
@@ -988,295 +1193,7 @@ fn validate_expr(
             message: "`await ipc_recv(SLOT)` must be destructured with `let (sender_pid, msg_tag, w0, w1, w2, w3) = await ipc_recv(SLOT);`".into(),
         }),
         Expr::Call { name, args, span } => {
-            for a in args {
-                validate_expr(a, kind, false, fn_map, consts)?;
-            }
-            match name.as_str() {
-                "trace" => {
-                    if args.len() != 6 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`trace` expects 6 arguments (event_id, level, a0, a1, a2, a3)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-                // Policy-only intrinsics
-                "emit_restart" => {
-                    if kind != UnitKind::Policy {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 3 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`emit_restart` expects 3 arguments (target_pid, RestartMode, reason_hint)".into(),
-                        });
-                    }
-                    let mode = eval_const_expr(&args[1], consts)?;
-                    if mode != 0 && mode != 1 {
-                        return Err(CompileError::Semantic {
-                            span: args[1].span(),
-                            message: "`emit_restart` mode must be RestartMode::Cold (0) or RestartMode::RehydrateIfAvailable (1)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-                "emit_teardown" => {
-                    if kind != UnitKind::Policy {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 2 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`emit_teardown` expects 2 arguments (target_pid, reason_hint)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-                "emit_start_program" => {
-                    if kind != UnitKind::Policy {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 7 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`emit_start_program` expects 7 arguments (module_id, domain_id, group_id, arena_bytes, stack_bytes, max_regions, poll_quota_tsc)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-                "emit_rebind_endpoint" => {
-                    if kind != UnitKind::Policy {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 4 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`emit_rebind_endpoint` expects 4 arguments (target_pid, target_slot, endpoint_id, EpRights)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-                "emit_revoke_slot" => {
-                    if kind != UnitKind::Policy {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 2 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`emit_revoke_slot` expects 2 arguments (target_pid, target_slot)".into(),
-                        });
-                    }
-                    Ok(())
-                }
-
-                // TraceProbe-only intrinsics
-                "probe_tsc" | "probe_pid" | "probe_domain" | "probe_id" | "probe_provider"
-                | "probe_cpu" | "probe_flags" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if !args.is_empty() {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!("`{name}()` takes 0 arguments"),
-                        });
-                    }
-                    Ok(())
-                }
-                "probe_arg" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 1 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`probe_arg(idx)` expects 1 constant argument in 0..=3".into(),
-                        });
-                    }
-                    let idx = eval_const_expr(&args[0], consts)?;
-                    if !(0..=3).contains(&idx) {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("`probe_arg` index {idx} must be in 0..=3"),
-                        });
-                    }
-                    Ok(())
-                }
-                "scratch_set" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 3 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`scratch_set(map_id, key, val)` expects 3 arguments".into(),
-                        });
-                    }
-                    let mid = eval_const_expr(&args[0], consts)?;
-                    if mid < 0 || (mid as usize) >= NUM_SCRATCH_MAPS {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
-                        });
-                    }
-                    Ok(())
-                }
-                "scratch_delete" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 2 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: "`scratch_delete(map_id, key)` expects 2 arguments".into(),
-                        });
-                    }
-                    let mid = eval_const_expr(&args[0], consts)?;
-                    if mid < 0 || (mid as usize) >= NUM_SCRATCH_MAPS {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("scratch map_id {mid} must be in 0..{NUM_SCRATCH_MAPS}"),
-                        });
-                    }
-                    Ok(())
-                }
-                "scratch_get" | "scratch_take" => Err(CompileError::Semantic {
-                    span: *span,
-                    message: format!("`{name}` must be destructured with `let (val, ok) = {name}(map_id, key);`"),
-                }),
-                "agg_count" | "emit_count" | "agg_quantize" | "emit_quantize" | "agg_scalar"
-                | "emit_scalar" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 4 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!("`{name}` expects 4 arguments (agg_id, k0, k1, val)"),
-                        });
-                    }
-                    let agg_id = eval_const_expr(&args[0], consts)?;
-                    if agg_id < 0 || (agg_id as usize) >= MAX_AGG_ENTRIES {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("agg_id {agg_id} must be in 0..{MAX_AGG_ENTRIES}"),
-                        });
-                    }
-                    Ok(())
-                }
-                "agg_lquantize" | "emit_lquantize" => {
-                    if kind != UnitKind::TraceProbe {
-                        return Err(CompileError::ForbiddenInUnitKind {
-                            feature: name.clone(),
-                            kind,
-                            span: *span,
-                        });
-                    }
-                    if args.len() != 7 {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!(
-                                "`{name}` expects 7 arguments (agg_id, k0, k1, sample, base, step, steps)"
-                            ),
-                        });
-                    }
-                    let agg_id = eval_const_expr(&args[0], consts)?;
-                    if agg_id < 0 || (agg_id as usize) >= MAX_AGG_ENTRIES {
-                        return Err(CompileError::Semantic {
-                            span: args[0].span(),
-                            message: format!("agg_id {agg_id} must be in 0..{MAX_AGG_ENTRIES}"),
-                        });
-                    }
-                    let base = eval_const_expr(&args[4], consts).map_err(|_| {
-                        CompileError::InvalidLQuantizeBounds {
-                            span: args[4].span(),
-                            message: "lquantize `base` must be a compile-time constant".into(),
-                        }
-                    })?;
-                    let step = eval_const_expr(&args[5], consts).map_err(|_| {
-                        CompileError::InvalidLQuantizeBounds {
-                            span: args[5].span(),
-                            message: "lquantize `step` must be a compile-time constant".into(),
-                        }
-                    })?;
-                    let steps = eval_const_expr(&args[6], consts).map_err(|_| {
-                        CompileError::InvalidLQuantizeBounds {
-                            span: args[6].span(),
-                            message: "lquantize `steps` must be a compile-time constant".into(),
-                        }
-                    })?;
-                    if base < 0 || step <= 0 || step > u32::MAX as i64 || !(1..=62).contains(&steps)
-                    {
-                        return Err(CompileError::InvalidLQuantizeBounds {
-                            span: *span,
-                            message: format!(
-                                "invalid lquantize bounds: base={base} (must be >= 0), step={step} (must be 1..=u32::MAX), steps={steps} (must be 1..=62)"
-                            ),
-                        });
-                    }
-                    Ok(())
-                }
-                _ => {
-                    let Some(target) = fn_map.get(name) else {
-                        return Err(CompileError::UnknownFunction {
-                            name: name.clone(),
-                            span: *span,
-                        });
-                    };
-                    if target.params.len() != args.len() {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!(
-                                "function `{name}` expects {} argument(s), got {}",
-                                target.params.len(),
-                                args.len()
-                            ),
-                        });
-                    }
-                    Ok(())
-                }
-            }
+            validate_call_expr(name, args, *span, kind, fn_map, consts)
         }
     }
 }
@@ -1443,10 +1360,8 @@ fn count_sentinelproc_awaits(stmts: &[Stmt]) -> u32 {
                 awaits += count_sentinelproc_awaits(some_body);
                 awaits += count_sentinelproc_awaits(none_body);
             }
-            Stmt::AwaitYield { .. } => {
-                awaits += 1;
-            }
-            Stmt::LetTuple {
+            Stmt::AwaitYield { .. }
+            | Stmt::LetTuple {
                 init: Expr::AwaitIpcRecv { .. },
                 ..
             } => {
@@ -1583,7 +1498,80 @@ struct Codegen<'a> {
     kind: UnitKind,
 }
 
-impl<'a> Codegen<'a> {
+impl Codegen<'_> {
+    fn emit_entry_point(&mut self, entry: &FnDecl) -> Result<(u16, u32, u32, [u8; 32]), CompileError> {
+        match self.kind {
+            UnitKind::Policy => {
+                self.fn_pcs.insert(entry.name.clone(), 0);
+                let event_param = entry.params[0].clone();
+                let mut scope = FnScope::new_regular(&entry.params, Some(event_param), None, false);
+                self.emit_stmts(&entry.body, &mut scope)?;
+                self.emit(Opcode::Halt)?;
+                Ok((0, 0, 0, [0u8; 32]))
+            }
+            UnitKind::SentinelProcStackless => {
+                let (slots, suspends, hash) = self.emit_sentinelproc_entry(entry)?;
+                let frame_bytes = u32::from(slots) * 8;
+                self.builder.set_frame_layout(slots, hash);
+                Ok((slots, frame_bytes, suspends, hash))
+            }
+            UnitKind::Stackful => {
+                self.fn_pcs.insert(entry.name.clone(), 0);
+                let mut scope = FnScope::new_regular(&entry.params, None, None, false);
+                self.emit_stmts(&entry.body, &mut scope)?;
+                self.emit(Opcode::PushInt(0))?;
+                self.emit(Opcode::Halt)?;
+                Ok((0, 0, 0, [0u8; 32]))
+            }
+            UnitKind::TraceProbe => {
+                self.fn_pcs.insert(entry.name.clone(), 0);
+                let probe_param = entry.params[0].clone();
+                let mut scope = FnScope::new_regular(&entry.params, None, Some(probe_param), false);
+                self.emit_stmts(&entry.body, &mut scope)?;
+                self.emit(Opcode::PushInt(ProbeOutcome::FilterOut as i32))?;
+                self.emit(Opcode::Halt)?;
+                Ok((0, 0, 0, [0u8; 32]))
+            }
+        }
+    }
+
+    fn emit_helpers_and_patch(
+        &mut self,
+        module: &Module,
+        entry: &FnDecl,
+    ) -> Result<(), CompileError> {
+        for func in &module.functions {
+            if func.name == entry.name {
+                continue;
+            }
+            let pc = self.builder.current_pc();
+            self.fn_pcs.insert(func.name.clone(), pc);
+            let mut scope = FnScope::new_regular(&func.params, None, None, true);
+            self.emit_stmts(&func.body, &mut scope)?;
+            self.emit(Opcode::PushInt(0))?;
+            self.emit(Opcode::Ret)?;
+        }
+
+        let patches = core::mem::take(&mut self.call_patches);
+        for patch in &patches {
+            let &target_pc = self.fn_pcs.get(&patch.target_name).ok_or_else(|| {
+                CompileError::UnknownFunction {
+                    name: patch.target_name.clone(),
+                    span: patch.span,
+                }
+            })?;
+            self.builder
+                .patch(
+                    patch.pc,
+                    Opcode::Call {
+                        target: target_pc,
+                        argc: patch.argc,
+                    },
+                )
+                .map_err(CompileError::UnitEncode)?;
+        }
+        Ok(())
+    }
     fn emit(&mut self, op: Opcode) -> Result<u32, CompileError> {
         self.builder.emit(op).map_err(CompileError::UnitEncode)
     }
@@ -1629,7 +1617,7 @@ impl<'a> Codegen<'a> {
         let mut state_jumps: Vec<u32> = Vec::with_capacity((await_count + 1) as usize);
         for st in 0..=await_count {
             self.emit(Opcode::GetResumeState)?;
-            self.emit(Opcode::PushInt(st as i32))?;
+            self.emit(Opcode::PushInt(st.cast_signed()))?;
             self.emit(Opcode::Eq)?;
             let j_next = self.emit(Opcode::JumpIfFalse(0))?;
             let j_arm = self.emit(Opcode::Jump(0))?;
@@ -1650,23 +1638,32 @@ impl<'a> Codegen<'a> {
         self.emit(Opcode::PushInt(0))?;
         self.emit(Opcode::Halt)?;
 
-        debug_assert_eq!(scope.resume_points.len(), await_count as usize);
+        assert_eq!(u32::try_from(scope.resume_points.len()).ok(), Some(await_count));
         for (i, &(resume_pc, _)) in scope.resume_points.iter().enumerate() {
             self.patch(state_jumps[i + 1], Opcode::Jump(resume_pc))?;
         }
 
         // At least 1 frame slot (`frame_bytes >= 8`) per `HRNEUNIT` v2 §6.1.
         let frame_slots = scope.next_slot.max(1);
+        let await_count_u16 = u16::try_from(await_count).map_err(|_| CompileError::Semantic {
+            span: entry.span,
+            message: "await count exceeds u16".into(),
+        })?;
         let mut h = Hasher::new_derive_key(RUNE_FRAME_SCHEMA_DOMAIN);
         h.update(&frame_slots.to_le_bytes());
-        h.update(&(await_count as u16).to_le_bytes());
+        h.update(&await_count_u16.to_le_bytes());
         for (name, role) in &scope.slot_names {
             let name_hash = halos_hash::hash(name.as_bytes());
             h.update(&name_hash);
             h.update(&[*role]);
         }
         for (idx, &(_, ep_slot)) in scope.resume_points.iter().enumerate() {
-            let state_id = (idx as u32) + 1;
+            let state_id = u32::try_from(idx)
+                .map_err(|_| CompileError::Semantic {
+                    span: entry.span,
+                    message: "resume point index exceeds u32".into(),
+                })?
+                + 1;
             h.update(&state_id.to_le_bytes());
             h.update(&ep_slot.to_le_bytes());
         }
@@ -1692,21 +1689,276 @@ impl<'a> Codegen<'a> {
         for a in &inv.args {
             self.emit_expr(a, scope)?;
         }
-        self.emit(Opcode::NativeCapInvoke {
-            argc: inv.args.len() as u8,
-            cap_slot: spec.slot as u16,
+        let argc = u8::try_from(inv.args.len()).map_err(|_| CompileError::Semantic {
+            span: inv.span,
+            message: "invoke! argument count exceeds u8".into(),
         })?;
+        self.emit(Opcode::NativeCapInvoke {
+            argc,
+            cap_slot: u16::from(spec.slot),
+        })?;
+        Ok(())
+    }
+
+    fn emit_let_tuple(
+        &mut self,
+        bindings: &[(String, bool)],
+        init: &Expr,
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Result<(), CompileError> {
+        match init {
+            Expr::InvokeMacro(inv) => {
+                self.emit_invoke_push_pair(inv, scope)?;
+                let (ref n1, m1) = bindings[1];
+                if n1 == "_" {
+                    self.emit(Opcode::Pop)?;
+                } else {
+                    let s1 = scope.bind_local(n1.clone(), m1, 2, span)?;
+                    self.store_var(s1, scope.is_sentinelproc)?;
+                }
+                let (ref n0, m0) = bindings[0];
+                if n0 == "_" {
+                    self.emit(Opcode::Pop)?;
+                } else {
+                    let s0 = scope.bind_local(n0.clone(), m0, 2, span)?;
+                    self.store_var(s0, scope.is_sentinelproc)?;
+                }
+            }
+            Expr::Call { name, args, .. }
+                if matches!(name.as_str(), "scratch_get" | "scratch_take") =>
+            {
+                let map_id = u8::try_from(eval_const_expr(&args[0], self.consts)?).map_err(|_| {
+                    CompileError::Semantic {
+                        span: args[0].span(),
+                        message: "scratch map_id out of u8 range".into(),
+                    }
+                })?;
+                let take = name == "scratch_take";
+                self.emit_expr(&args[1], scope)?;
+                self.emit(Opcode::ScratchGet { map_id, take })?;
+                let (ref n1, m1) = bindings[1];
+                if n1 == "_" {
+                    self.emit(Opcode::Pop)?;
+                } else {
+                    let s1 = scope.bind_local(n1.clone(), m1, 3, span)?;
+                    self.store_var(s1, scope.is_sentinelproc)?;
+                }
+                let (ref n0, m0) = bindings[0];
+                if n0 == "_" {
+                    self.emit(Opcode::Pop)?;
+                } else {
+                    let s0 = scope.bind_local(n0.clone(), m0, 3, span)?;
+                    self.store_var(s0, scope.is_sentinelproc)?;
+                }
+            }
+            Expr::AwaitIpcRecv { slot, .. } => {
+                let (_, spec) = resolve_cspace_slot(slot, self.cspace_symbols)?;
+                let ep_slot = u16::from(spec.slot);
+                let state_id = u32::try_from(scope.resume_points.len())
+                    .map_err(|_| CompileError::Semantic {
+                        span,
+                        message: "resume point count exceeds u32".into(),
+                    })?
+                    + 1;
+                let l_poll_recv = self.builder.current_pc();
+                scope.resume_points.push((l_poll_recv, ep_slot));
+
+                self.emit(Opcode::TryRecvEndpoint(ep_slot))?;
+                let j_park = self.emit(Opcode::JumpIfFalse(0))?;
+                let mut slots_to_bind = [None; 6];
+                for (idx, (bname, bmut)) in bindings.iter().enumerate() {
+                    if bname != "_" {
+                        slots_to_bind[idx] = Some(scope.bind_local(bname.clone(), *bmut, 4, span)?);
+                    }
+                }
+                for slot_opt in slots_to_bind.iter().rev() {
+                    if let Some(s) = *slot_opt {
+                        self.store_var(s, scope.is_sentinelproc)?;
+                    } else {
+                        self.emit(Opcode::Pop)?;
+                    }
+                }
+                let j_after = self.emit(Opcode::Jump(0))?;
+                let l_park = self.builder.current_pc();
+                self.patch(j_park, Opcode::JumpIfFalse(l_park))?;
+                self.emit(Opcode::ParkAwait {
+                    ep_slot,
+                    next_state: state_id,
+                })?;
+                let l_after = self.builder.current_pc();
+                self.patch(j_after, Opcode::Jump(l_after))?;
+            }
+            _ => {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: "unsupported tuple binding RHS".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_match_invoke(
+        &mut self,
+        invoke: &InvokeExpr,
+        ok_arm: (&str, &[Stmt]),
+        err_arm: (&str, &[Stmt]),
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Result<(), CompileError> {
+        let (ok_var, ok_body) = ok_arm;
+        let (err_var, err_body) = err_arm;
+        self.emit_invoke_push_pair(invoke, scope)?;
+        self.emit(Opcode::Dup)?;
+        self.emit(Opcode::PushInt(0))?;
+        self.emit(Opcode::Eq)?;
+        let j_err = self.emit(Opcode::JumpIfFalse(0))?;
+
+        self.emit(Opcode::Pop)?;
+        scope.push_block();
+        if ok_var == "_" {
+            self.emit(Opcode::Pop)?;
+        } else {
+            let s = scope.bind_local(ok_var.to_string(), false, 2, span)?;
+            self.store_var(s, scope.is_sentinelproc)?;
+        }
+        self.emit_stmts(ok_body, scope)?;
+        scope.pop_block();
+        let j_end = self.emit(Opcode::Jump(0))?;
+
+        let l_err = self.builder.current_pc();
+        self.patch(j_err, Opcode::JumpIfFalse(l_err))?;
+        scope.push_block();
+        if err_var == "_" {
+            self.emit(Opcode::Pop)?;
+        } else {
+            let s = scope.bind_local(err_var.to_string(), false, 2, span)?;
+            self.store_var(s, scope.is_sentinelproc)?;
+        }
+        self.emit(Opcode::Pop)?;
+        self.emit_stmts(err_body, scope)?;
+        scope.pop_block();
+
+        let l_end = self.builder.current_pc();
+        self.patch(j_end, Opcode::Jump(l_end))?;
+        Ok(())
+    }
+
+    fn emit_match_scratch(
+        &mut self,
+        target: (&Expr, &Expr, bool),
+        some_arm: (&str, &[Stmt]),
+        none_body: &[Stmt],
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Result<(), CompileError> {
+        let (map_id, key, take) = target;
+        let (some_var, some_body) = some_arm;
+        let mid = u8::try_from(eval_const_expr(map_id, self.consts)?).map_err(|_| {
+            CompileError::Semantic {
+                span: map_id.span(),
+                message: "scratch map_id out of u8 range".into(),
+            }
+        })?;
+        self.emit_expr(key, scope)?;
+        self.emit(Opcode::ScratchGet { map_id: mid, take })?;
+        let j_none = self.emit(Opcode::JumpIfFalse(0))?;
+
+        scope.push_block();
+        if some_var == "_" {
+            self.emit(Opcode::Pop)?;
+        } else {
+            let s = scope.bind_local(some_var.to_string(), false, 3, span)?;
+            self.store_var(s, scope.is_sentinelproc)?;
+        }
+        self.emit_stmts(some_body, scope)?;
+        scope.pop_block();
+        let j_end = self.emit(Opcode::Jump(0))?;
+
+        let l_none = self.builder.current_pc();
+        self.patch(j_none, Opcode::JumpIfFalse(l_none))?;
+        self.emit(Opcode::Pop)?;
+        scope.push_block();
+        self.emit_stmts(none_body, scope)?;
+        scope.pop_block();
+
+        let l_end = self.builder.current_pc();
+        self.patch(j_end, Opcode::Jump(l_end))?;
+        Ok(())
+    }
+
+    fn emit_assign_stmt(
+        &mut self,
+        name: &str,
+        value: &Expr,
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Result<(), CompileError> {
+        if scope.event_param.as_deref() == Some(name) || scope.probe_param.as_deref() == Some(name)
+        {
+            return Err(CompileError::Semantic {
+                span,
+                message: format!("cannot assign to immutable event parameter `{name}`"),
+            });
+        }
+        if let Some((slot, mutable)) = scope.lookup(name) {
+            if !mutable {
+                return Err(CompileError::Semantic {
+                    span,
+                    message: format!("cannot assign to immutable local `{name}`"),
+                });
+            }
+            self.emit_expr(value, scope)?;
+            self.store_var(slot, scope.is_sentinelproc)?;
+        } else if let Some(&slot) = self.globals.get(name) {
+            self.emit_expr(value, scope)?;
+            self.emit(Opcode::StoreGlobal(slot))?;
+        } else if self.consts.contains_key(name) {
+            return Err(CompileError::Semantic {
+                span,
+                message: format!("cannot assign to constant `{name}`"),
+            });
+        } else {
+            return Err(CompileError::Semantic {
+                span,
+                message: format!("assignment to undeclared variable `{name}`"),
+            });
+        }
+        Ok(())
+    }
+
+    fn emit_if_stmt(
+        &mut self,
+        cond: &Expr,
+        then_body: &[Stmt],
+        else_body: &[Stmt],
+        scope: &mut FnScope,
+    ) -> Result<(), CompileError> {
+        self.emit_expr(cond, scope)?;
+        let j_else = self.emit(Opcode::JumpIfFalse(0))?;
+        scope.push_block();
+        self.emit_stmts(then_body, scope)?;
+        scope.pop_block();
+        if else_body.is_empty() {
+            let end_pc = self.builder.current_pc();
+            self.patch(j_else, Opcode::JumpIfFalse(end_pc))?;
+        } else {
+            let j_end = self.emit(Opcode::Jump(0))?;
+            let else_pc = self.builder.current_pc();
+            self.patch(j_else, Opcode::JumpIfFalse(else_pc))?;
+            scope.push_block();
+            self.emit_stmts(else_body, scope)?;
+            scope.pop_block();
+            let end_pc = self.builder.current_pc();
+            self.patch(j_end, Opcode::Jump(end_pc))?;
+        }
         Ok(())
     }
 
     fn emit_stmt(&mut self, stmt: &Stmt, scope: &mut FnScope) -> Result<(), CompileError> {
         match stmt {
-            Stmt::Let {
-                name,
-                mutable,
-                init,
-                span,
-            } => {
+            Stmt::Let { name, mutable, init, span } => {
                 self.emit_expr(init, scope)?;
                 if name == "_" {
                     self.emit(Opcode::Pop)?;
@@ -1715,152 +1967,14 @@ impl<'a> Codegen<'a> {
                     self.store_var(slot, scope.is_sentinelproc)?;
                 }
             }
-            Stmt::LetTuple {
-                bindings,
-                init,
-                span,
-            } => match init {
-                Expr::InvokeMacro(inv) => {
-                    // Pushes [..., ret_val, status] (status on TOS).
-                    self.emit_invoke_push_pair(inv, scope)?;
-                    // Pop status first (binding[1]), then ret_val (binding[0]).
-                    let (ref n1, m1) = bindings[1];
-                    if n1 == "_" {
-                        self.emit(Opcode::Pop)?;
-                    } else {
-                        let s1 = scope.bind_local(n1.clone(), m1, 2, *span)?;
-                        self.store_var(s1, scope.is_sentinelproc)?;
-                    }
-                    let (ref n0, m0) = bindings[0];
-                    if n0 == "_" {
-                        self.emit(Opcode::Pop)?;
-                    } else {
-                        let s0 = scope.bind_local(n0.clone(), m0, 2, *span)?;
-                        self.store_var(s0, scope.is_sentinelproc)?;
-                    }
-                }
-                Expr::Call { name, args, .. }
-                    if matches!(name.as_str(), "scratch_get" | "scratch_take") =>
-                {
-                    let map_id = eval_const_expr(&args[0], self.consts)? as u8;
-                    let take = name == "scratch_take";
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit(Opcode::ScratchGet { map_id, take })?;
-                    // Pushes [..., val, ok] (ok on TOS).
-                    let (ref n1, m1) = bindings[1];
-                    if n1 == "_" {
-                        self.emit(Opcode::Pop)?;
-                    } else {
-                        let s1 = scope.bind_local(n1.clone(), m1, 3, *span)?;
-                        self.store_var(s1, scope.is_sentinelproc)?;
-                    }
-                    let (ref n0, m0) = bindings[0];
-                    if n0 == "_" {
-                        self.emit(Opcode::Pop)?;
-                    } else {
-                        let s0 = scope.bind_local(n0.clone(), m0, 3, *span)?;
-                        self.store_var(s0, scope.is_sentinelproc)?;
-                    }
-                }
-                Expr::AwaitIpcRecv { slot, .. } => {
-                    let (_, spec) = resolve_cspace_slot(slot, self.cspace_symbols)?;
-                    let ep_slot = spec.slot as u16;
-                    let state_id = (scope.resume_points.len() as u32) + 1;
-                    let l_poll_recv = self.builder.current_pc();
-                    scope.resume_points.push((l_poll_recv, ep_slot));
-
-                    self.emit(Opcode::TryRecvEndpoint(ep_slot))?;
-                    let j_park = self.emit(Opcode::JumpIfFalse(0))?;
-                    // Ready: stack has [sender_pid, msg_tag, w0, w1, w2, w3] with w3 on TOS.
-                    // Pop in reverse order (5 down to 0).
-                    let mut slots_to_bind = [None; 6];
-                    for (idx, (bname, bmut)) in bindings.iter().enumerate() {
-                        if bname != "_" {
-                            slots_to_bind[idx] =
-                                Some(scope.bind_local(bname.clone(), *bmut, 4, *span)?);
-                        }
-                    }
-                    for slot_opt in slots_to_bind.iter().rev() {
-                        if let Some(s) = *slot_opt {
-                            self.store_var(s, scope.is_sentinelproc)?;
-                        } else {
-                            self.emit(Opcode::Pop)?;
-                        }
-                    }
-                    let j_after = self.emit(Opcode::Jump(0))?;
-                    let l_park = self.builder.current_pc();
-                    self.patch(j_park, Opcode::JumpIfFalse(l_park))?;
-                    self.emit(Opcode::ParkAwait {
-                        ep_slot,
-                        next_state: state_id,
-                    })?;
-                    let l_after = self.builder.current_pc();
-                    self.patch(j_after, Opcode::Jump(l_after))?;
-                }
-                _ => {
-                    return Err(CompileError::Semantic {
-                        span: *span,
-                        message: "unsupported tuple binding RHS".into(),
-                    });
-                }
-            },
-            Stmt::Assign { name, value, span } => {
-                if scope.event_param.as_deref() == Some(name.as_str())
-                    || scope.probe_param.as_deref() == Some(name.as_str())
-                {
-                    return Err(CompileError::Semantic {
-                        span: *span,
-                        message: format!("cannot assign to immutable event parameter `{name}`"),
-                    });
-                }
-                if let Some((slot, mutable)) = scope.lookup(name) {
-                    if !mutable {
-                        return Err(CompileError::Semantic {
-                            span: *span,
-                            message: format!("cannot assign to immutable local `{name}`"),
-                        });
-                    }
-                    self.emit_expr(value, scope)?;
-                    self.store_var(slot, scope.is_sentinelproc)?;
-                } else if let Some(&slot) = self.globals.get(name) {
-                    self.emit_expr(value, scope)?;
-                    self.emit(Opcode::StoreGlobal(slot))?;
-                } else if self.consts.contains_key(name) {
-                    return Err(CompileError::Semantic {
-                        span: *span,
-                        message: format!("cannot assign to constant `{name}`"),
-                    });
-                } else {
-                    return Err(CompileError::Semantic {
-                        span: *span,
-                        message: format!("assignment to undeclared variable `{name}`"),
-                    });
-                }
+            Stmt::LetTuple { bindings, init, span } => {
+                self.emit_let_tuple(bindings, init, *span, scope)?;
             }
-            Stmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                self.emit_expr(cond, scope)?;
-                let j_else = self.emit(Opcode::JumpIfFalse(0))?;
-                scope.push_block();
-                self.emit_stmts(then_body, scope)?;
-                scope.pop_block();
-                if else_body.is_empty() {
-                    let end_pc = self.builder.current_pc();
-                    self.patch(j_else, Opcode::JumpIfFalse(end_pc))?;
-                } else {
-                    let j_end = self.emit(Opcode::Jump(0))?;
-                    let else_pc = self.builder.current_pc();
-                    self.patch(j_else, Opcode::JumpIfFalse(else_pc))?;
-                    scope.push_block();
-                    self.emit_stmts(else_body, scope)?;
-                    scope.pop_block();
-                    let end_pc = self.builder.current_pc();
-                    self.patch(j_end, Opcode::Jump(end_pc))?;
-                }
+            Stmt::Assign { name, value, span } => {
+                self.emit_assign_stmt(name, value, *span, scope)?;
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                self.emit_if_stmt(cond, then_body, else_body, scope)?;
             }
             Stmt::While { cond, body, .. } => {
                 let loop_start = self.builder.current_pc();
@@ -1873,91 +1987,11 @@ impl<'a> Codegen<'a> {
                 let exit_pc = self.builder.current_pc();
                 self.patch(j_exit, Opcode::JumpIfFalse(exit_pc))?;
             }
-            Stmt::MatchInvoke {
-                invoke,
-                ok_var,
-                ok_body,
-                err_var,
-                err_body,
-                span,
-            } => {
-                // Push [ret_val, status]. Duplicate status to test `status == 0`.
-                self.emit_invoke_push_pair(invoke, scope)?;
-                self.emit(Opcode::Dup)?;
-                self.emit(Opcode::PushInt(0))?;
-                self.emit(Opcode::Eq)?;
-                let j_err = self.emit(Opcode::JumpIfFalse(0))?;
-
-                // Ok arm: pop status (0), bind ret_val -> ok_var.
-                self.emit(Opcode::Pop)?;
-                scope.push_block();
-                if ok_var == "_" {
-                    self.emit(Opcode::Pop)?;
-                } else {
-                    let s = scope.bind_local(ok_var.clone(), false, 2, *span)?;
-                    self.store_var(s, scope.is_sentinelproc)?;
-                }
-                self.emit_stmts(ok_body, scope)?;
-                scope.pop_block();
-                let j_end = self.emit(Opcode::Jump(0))?;
-
-                // Err arm: bind status -> err_var, then pop unused ret_val.
-                let l_err = self.builder.current_pc();
-                self.patch(j_err, Opcode::JumpIfFalse(l_err))?;
-                scope.push_block();
-                if err_var == "_" {
-                    self.emit(Opcode::Pop)?;
-                } else {
-                    let s = scope.bind_local(err_var.clone(), false, 2, *span)?;
-                    self.store_var(s, scope.is_sentinelproc)?;
-                }
-                self.emit(Opcode::Pop)?; // discard ret_val
-                self.emit_stmts(err_body, scope)?;
-                scope.pop_block();
-
-                let l_end = self.builder.current_pc();
-                self.patch(j_end, Opcode::Jump(l_end))?;
+            Stmt::MatchInvoke { invoke, ok_var, ok_body, err_var, err_body, span } => {
+                self.emit_match_invoke(invoke, (ok_var, ok_body), (err_var, err_body), *span, scope)?;
             }
-            Stmt::MatchScratch {
-                map_id,
-                key,
-                take,
-                some_var,
-                some_body,
-                none_body,
-                span,
-            } => {
-                let mid = eval_const_expr(map_id, self.consts)? as u8;
-                self.emit_expr(key, scope)?;
-                self.emit(Opcode::ScratchGet {
-                    map_id: mid,
-                    take: *take,
-                })?;
-                // Stack: [val, ok]. JumpIfFalse pops `ok`.
-                let j_none = self.emit(Opcode::JumpIfFalse(0))?;
-
-                // Some arm: bind val -> some_var.
-                scope.push_block();
-                if some_var == "_" {
-                    self.emit(Opcode::Pop)?;
-                } else {
-                    let s = scope.bind_local(some_var.clone(), false, 3, *span)?;
-                    self.store_var(s, scope.is_sentinelproc)?;
-                }
-                self.emit_stmts(some_body, scope)?;
-                scope.pop_block();
-                let j_end = self.emit(Opcode::Jump(0))?;
-
-                // None arm: discard dummy 0 val.
-                let l_none = self.builder.current_pc();
-                self.patch(j_none, Opcode::JumpIfFalse(l_none))?;
-                self.emit(Opcode::Pop)?;
-                scope.push_block();
-                self.emit_stmts(none_body, scope)?;
-                scope.pop_block();
-
-                let l_end = self.builder.current_pc();
-                self.patch(j_end, Opcode::Jump(l_end))?;
+            Stmt::MatchScratch { map_id, key, take, some_var, some_body, none_body, span } => {
+                self.emit_match_scratch((map_id, key, *take), (some_var, some_body), none_body, *span, scope)?;
             }
             Stmt::Return { value, span } => {
                 if self.kind == UnitKind::Policy && !scope.is_helper {
@@ -1982,8 +2016,13 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
-            Stmt::AwaitYield { .. } => {
-                let next_state = (scope.resume_points.len() as u32) + 1;
+            Stmt::AwaitYield { span } => {
+                let next_state = u32::try_from(scope.resume_points.len())
+                    .map_err(|_| CompileError::Semantic {
+                        span: *span,
+                        message: "resume point count exceeds u32".into(),
+                    })?
+                    + 1;
                 self.emit(Opcode::YieldCoop(next_state))?;
                 let resume_pc = self.builder.current_pc();
                 scope.resume_points.push((resume_pc, 0));
@@ -2007,6 +2046,326 @@ impl<'a> Codegen<'a> {
             });
         }
         Ok(())
+    }
+
+    fn emit_field_access(
+        &mut self,
+        base: &str,
+        field: &str,
+        span: Span,
+        scope: &FnScope,
+    ) -> Result<bool, CompileError> {
+        if scope.event_param.as_deref() == Some(base) {
+            let field_id = match field {
+                "kind" => POLICY_FIELD_KIND,
+                "pid" => POLICY_FIELD_PID,
+                "epoch" => POLICY_FIELD_EPOCH,
+                "domain_id" => POLICY_FIELD_DOMAIN_ID,
+                "group_id" => POLICY_FIELD_GROUP_ID,
+                "reason_code" => POLICY_FIELD_REASON_CODE,
+                "timestamp_tsc" => POLICY_FIELD_TIMESTAMP_TSC,
+                _ => {
+                    return Err(CompileError::Semantic {
+                        span,
+                        message: format!("unknown PolicyEvent field `{base}.{field}`"),
+                    });
+                }
+            };
+            self.emit(Opcode::LoadPolicyField(field_id))?;
+            return Ok(true);
+        }
+        if scope.probe_param.as_deref() == Some(base) {
+            let field_id = match field {
+                "timestamp_tsc" => PROBE_FIELD_TSC,
+                "pid" => PROBE_FIELD_PID,
+                "domain" => PROBE_FIELD_DOMAIN,
+                "probe_id" => PROBE_FIELD_PROBE_ID,
+                "provider" => PROBE_FIELD_PROVIDER,
+                "cpu_id" => PROBE_FIELD_CPU_ID,
+                "flags" => PROBE_FIELD_FLAGS,
+                "arg0" => PROBE_FIELD_ARG0,
+                "arg1" => PROBE_FIELD_ARG1,
+                "arg2" => PROBE_FIELD_ARG2,
+                "arg3" => PROBE_FIELD_ARG3,
+                _ => {
+                    return Err(CompileError::Semantic {
+                        span,
+                        message: format!("unknown ProbeEvent field `{base}.{field}`"),
+                    });
+                }
+            };
+            self.emit(Opcode::LoadProbeField(field_id))?;
+            return Ok(true);
+        }
+        Err(CompileError::Semantic {
+            span,
+            message: format!("field access `{base}.{field}` is only valid on event/probe parameter"),
+        })
+    }
+
+    fn emit_binary_expr(
+        &mut self,
+        op: BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        scope: &mut FnScope,
+    ) -> Result<bool, CompileError> {
+        match op {
+            BinOp::And => {
+                self.emit_expr(lhs, scope)?;
+                let j_false = self.emit(Opcode::JumpIfFalse(0))?;
+                self.emit_expr(rhs, scope)?;
+                self.emit(Opcode::PushInt(0))?;
+                self.emit(Opcode::Ne)?;
+                let j_end = self.emit(Opcode::Jump(0))?;
+                let l_false = self.builder.current_pc();
+                self.patch(j_false, Opcode::JumpIfFalse(l_false))?;
+                self.emit(Opcode::PushInt(0))?;
+                let l_end = self.builder.current_pc();
+                self.patch(j_end, Opcode::Jump(l_end))?;
+                return Ok(true);
+            }
+            BinOp::Or => {
+                self.emit_expr(lhs, scope)?;
+                let j_eval_rhs = self.emit(Opcode::JumpIfFalse(0))?;
+                self.emit(Opcode::PushInt(1))?;
+                let j_end = self.emit(Opcode::Jump(0))?;
+                let l_eval_rhs = self.builder.current_pc();
+                self.patch(j_eval_rhs, Opcode::JumpIfFalse(l_eval_rhs))?;
+                self.emit_expr(rhs, scope)?;
+                self.emit(Opcode::PushInt(0))?;
+                self.emit(Opcode::Ne)?;
+                let l_end = self.builder.current_pc();
+                self.patch(j_end, Opcode::Jump(l_end))?;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        self.emit_expr(lhs, scope)?;
+        self.emit_expr(rhs, scope)?;
+        let opcode = match op {
+            BinOp::Add => Opcode::Add,
+            BinOp::Sub => Opcode::Sub,
+            BinOp::Mul => Opcode::Mul,
+            BinOp::Div => Opcode::Div,
+            BinOp::Mod => Opcode::Mod,
+            BinOp::BitAnd => Opcode::BitAnd,
+            BinOp::BitOr => Opcode::BitOr,
+            BinOp::BitXor => Opcode::BitXor,
+            BinOp::Shl => Opcode::Shl,
+            BinOp::Shr => Opcode::Shr,
+            BinOp::Eq => Opcode::Eq,
+            BinOp::Ne => Opcode::Ne,
+            BinOp::Lt => Opcode::Lt,
+            BinOp::Le => Opcode::Le,
+            BinOp::Gt => Opcode::Gt,
+            BinOp::Ge => Opcode::Ge,
+            BinOp::And | BinOp::Or => unreachable!(),
+        };
+        self.emit(opcode)?;
+        Ok(true)
+    }
+
+    fn eval_const_u8(&self, expr: &Expr, label: &str) -> Result<u8, CompileError> {
+        u8::try_from(eval_const_expr(expr, self.consts)?).map_err(|_| CompileError::Semantic {
+            span: expr.span(),
+            message: format!("{label} out of u8 range"),
+        })
+    }
+
+    fn eval_const_u16(&self, expr: &Expr, label: &str) -> Result<u16, CompileError> {
+        u16::try_from(eval_const_expr(expr, self.consts)?).map_err(|_| CompileError::Semantic {
+            span: expr.span(),
+            message: format!("{label} out of u16 range"),
+        })
+    }
+
+    fn emit_probe_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        scope: &mut FnScope,
+    ) -> Result<bool, CompileError> {
+        match name {
+            "probe_tsc" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_TSC))?;
+                Ok(true)
+            }
+            "probe_pid" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_PID))?;
+                Ok(true)
+            }
+            "probe_domain" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_DOMAIN))?;
+                Ok(true)
+            }
+            "probe_id" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_PROBE_ID))?;
+                Ok(true)
+            }
+            "probe_provider" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_PROVIDER))?;
+                Ok(true)
+            }
+            "probe_cpu" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_CPU_ID))?;
+                Ok(true)
+            }
+            "probe_flags" => {
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_FLAGS))?;
+                Ok(true)
+            }
+            "probe_arg" => {
+                let idx = self.eval_const_u8(&args[0], "probe_arg")?;
+                self.emit(Opcode::LoadProbeField(PROBE_FIELD_ARG0 + idx))?;
+                Ok(true)
+            }
+            "scratch_set" => {
+                let map_id = self.eval_const_u8(&args[0], "scratch map_id")?;
+                self.emit_expr(&args[1], scope)?;
+                self.emit_expr(&args[2], scope)?;
+                self.emit(Opcode::ScratchSet(map_id))?;
+                Ok(true)
+            }
+            "scratch_delete" => {
+                let map_id = self.eval_const_u8(&args[0], "scratch map_id")?;
+                self.emit_expr(&args[1], scope)?;
+                self.emit(Opcode::ScratchDelete(map_id))?;
+                Ok(false)
+            }
+            "agg_count" | "emit_count" => {
+                let agg_id = self.eval_const_u16(&args[0], "agg_id")?;
+                for a in &args[1..4] {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::EmitProbeCount(agg_id))?;
+                Ok(false)
+            }
+            "agg_quantize" | "emit_quantize" => {
+                let agg_id = self.eval_const_u16(&args[0], "agg_id")?;
+                for a in &args[1..4] {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::EmitProbeQuantize(agg_id))?;
+                Ok(false)
+            }
+            "agg_lquantize" | "emit_lquantize" => {
+                let agg_id = self.eval_const_u16(&args[0], "agg_id")?;
+                let base = eval_const_expr(&args[4], self.consts)?;
+                let step = u32::try_from(eval_const_expr(&args[5], self.consts)?).map_err(|_| {
+                    CompileError::Semantic {
+                        span: args[5].span(),
+                        message: "lquantize step out of u32 range".into(),
+                    }
+                })?;
+                let steps = self.eval_const_u8(&args[6], "lquantize steps")?;
+                for a in &args[1..4] {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit_i64(base)?;
+                self.emit(Opcode::EmitProbeLQuantize {
+                    steps,
+                    agg_id,
+                    step,
+                })?;
+                Ok(false)
+            }
+            "agg_scalar" | "emit_scalar" => {
+                let agg_id = self.eval_const_u16(&args[0], "agg_id")?;
+                for a in &args[1..4] {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::EmitProbeScalar {
+                    scalar_op: SCALAR_OP_STATS,
+                    agg_id,
+                })?;
+                Ok(false)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn emit_call_expr(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        scope: &mut FnScope,
+    ) -> Result<bool, CompileError> {
+        match name {
+            "trace" => {
+                for a in args {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::NativeTrace)?;
+                Ok(false)
+            }
+            "emit_restart" => {
+                let mode = self.eval_const_u8(&args[1], "restart mode")?;
+                self.emit_expr(&args[0], scope)?;
+                self.emit_expr(&args[2], scope)?;
+                self.emit(Opcode::EmitPolicyRestart(mode))?;
+                Ok(false)
+            }
+            "emit_teardown" => {
+                self.emit_expr(&args[0], scope)?;
+                self.emit_expr(&args[1], scope)?;
+                self.emit(Opcode::EmitPolicyTeardown)?;
+                Ok(false)
+            }
+            "emit_start_program" => {
+                for a in args {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::EmitPolicyStart)?;
+                Ok(false)
+            }
+            "emit_rebind_endpoint" => {
+                for a in args {
+                    self.emit_expr(a, scope)?;
+                }
+                self.emit(Opcode::EmitPolicyRebind(REBIND_SUB_ENDPOINT))?;
+                Ok(false)
+            }
+            "emit_revoke_slot" => {
+                self.emit_expr(&args[0], scope)?;
+                self.emit_expr(&args[1], scope)?;
+                self.emit(Opcode::EmitPolicyRebind(REBIND_SUB_REVOKE_SLOT))?;
+                Ok(false)
+            }
+            "probe_tsc" | "probe_pid" | "probe_domain" | "probe_id" | "probe_provider"
+            | "probe_cpu" | "probe_flags" | "probe_arg" | "scratch_set" | "scratch_delete"
+            | "agg_count" | "emit_count" | "agg_quantize" | "emit_quantize" | "agg_lquantize"
+            | "emit_lquantize" | "agg_scalar" | "emit_scalar" => {
+                self.emit_probe_call(name, args, scope)
+            }
+            _ => {
+                if !self.fn_map.contains_key(name) {
+                    return Err(CompileError::UnknownFunction {
+                        name: name.to_string(),
+                        span,
+                    });
+                }
+                for a in args {
+                    self.emit_expr(a, scope)?;
+                }
+                let arg_count = u8::try_from(args.len()).map_err(|_| CompileError::Semantic {
+                    span,
+                    message: "function call argument count exceeds u8".into(),
+                })?;
+                let pc = self.emit(Opcode::Call {
+                    target: 0,
+                    argc: arg_count,
+                })?;
+                self.call_patches.push(CallPatch {
+                    pc,
+                    target_name: name.to_string(),
+                    argc: arg_count,
+                    span,
+                });
+                Ok(true)
+            }
+        }
     }
 
     fn emit_expr_with_arity(
@@ -2054,7 +2413,7 @@ impl<'a> Codegen<'a> {
                 } else if let Some(&cval) = self.consts.get(name) {
                     self.emit_i64(cval)?;
                 } else if let Some(&spec) = self.cspace_symbols.get(name) {
-                    self.emit_i64(spec.slot as i64)?;
+                    self.emit_i64(i64::from(spec.slot))?;
                 } else {
                     return Err(CompileError::Semantic {
                         span: *span,
@@ -2064,52 +2423,7 @@ impl<'a> Codegen<'a> {
                 Ok(true)
             }
             Expr::FieldAccess { base, field, span } => {
-                if scope.event_param.as_deref() == Some(base.as_str()) {
-                    let field_id = match field.as_str() {
-                        "kind" => POLICY_FIELD_KIND,
-                        "pid" => POLICY_FIELD_PID,
-                        "epoch" => POLICY_FIELD_EPOCH,
-                        "domain_id" => POLICY_FIELD_DOMAIN_ID,
-                        "group_id" => POLICY_FIELD_GROUP_ID,
-                        "reason_code" => POLICY_FIELD_REASON_CODE,
-                        "timestamp_tsc" => POLICY_FIELD_TIMESTAMP_TSC,
-                        _ => {
-                            return Err(CompileError::Semantic {
-                                span: *span,
-                                message: format!("unknown PolicyEvent field `{base}.{field}`"),
-                            });
-                        }
-                    };
-                    self.emit(Opcode::LoadPolicyField(field_id))?;
-                    return Ok(true);
-                }
-                if scope.probe_param.as_deref() == Some(base.as_str()) {
-                    let field_id = match field.as_str() {
-                        "timestamp_tsc" => PROBE_FIELD_TSC,
-                        "pid" => PROBE_FIELD_PID,
-                        "domain" => PROBE_FIELD_DOMAIN,
-                        "probe_id" => PROBE_FIELD_PROBE_ID,
-                        "provider" => PROBE_FIELD_PROVIDER,
-                        "cpu_id" => PROBE_FIELD_CPU_ID,
-                        "flags" => PROBE_FIELD_FLAGS,
-                        "arg0" => PROBE_FIELD_ARG0,
-                        "arg1" => PROBE_FIELD_ARG1,
-                        "arg2" => PROBE_FIELD_ARG2,
-                        "arg3" => PROBE_FIELD_ARG3,
-                        _ => {
-                            return Err(CompileError::Semantic {
-                                span: *span,
-                                message: format!("unknown ProbeEvent field `{base}.{field}`"),
-                            });
-                        }
-                    };
-                    self.emit(Opcode::LoadProbeField(field_id))?;
-                    return Ok(true);
-                }
-                Err(CompileError::Semantic {
-                    span: *span,
-                    message: format!("field access `{base}.{field}` is only valid on event/probe parameter"),
-                })
+                self.emit_field_access(base, field, *span, scope)
             }
             Expr::MethodCall {
                 base,
@@ -2149,213 +2463,8 @@ impl<'a> Codegen<'a> {
                 };
                 Ok(true)
             }
-            Expr::Binary { op, lhs, rhs, .. } => {
-                match op {
-                    BinOp::And => {
-                        self.emit_expr(lhs, scope)?;
-                        let j_false = self.emit(Opcode::JumpIfFalse(0))?;
-                        self.emit_expr(rhs, scope)?;
-                        self.emit(Opcode::PushInt(0))?;
-                        self.emit(Opcode::Ne)?;
-                        let j_end = self.emit(Opcode::Jump(0))?;
-                        let l_false = self.builder.current_pc();
-                        self.patch(j_false, Opcode::JumpIfFalse(l_false))?;
-                        self.emit(Opcode::PushInt(0))?;
-                        let l_end = self.builder.current_pc();
-                        self.patch(j_end, Opcode::Jump(l_end))?;
-                        return Ok(true);
-                    }
-                    BinOp::Or => {
-                        self.emit_expr(lhs, scope)?;
-                        let j_eval_rhs = self.emit(Opcode::JumpIfFalse(0))?;
-                        self.emit(Opcode::PushInt(1))?;
-                        let j_end = self.emit(Opcode::Jump(0))?;
-                        let l_eval_rhs = self.builder.current_pc();
-                        self.patch(j_eval_rhs, Opcode::JumpIfFalse(l_eval_rhs))?;
-                        self.emit_expr(rhs, scope)?;
-                        self.emit(Opcode::PushInt(0))?;
-                        self.emit(Opcode::Ne)?;
-                        let l_end = self.builder.current_pc();
-                        self.patch(j_end, Opcode::Jump(l_end))?;
-                        return Ok(true);
-                    }
-                    _ => {}
-                }
-                self.emit_expr(lhs, scope)?;
-                self.emit_expr(rhs, scope)?;
-                let opcode = match op {
-                    BinOp::Add => Opcode::Add,
-                    BinOp::Sub => Opcode::Sub,
-                    BinOp::Mul => Opcode::Mul,
-                    BinOp::Div => Opcode::Div,
-                    BinOp::Mod => Opcode::Mod,
-                    BinOp::BitAnd => Opcode::BitAnd,
-                    BinOp::BitOr => Opcode::BitOr,
-                    BinOp::BitXor => Opcode::BitXor,
-                    BinOp::Shl => Opcode::Shl,
-                    BinOp::Shr => Opcode::Shr,
-                    BinOp::Eq => Opcode::Eq,
-                    BinOp::Ne => Opcode::Ne,
-                    BinOp::Lt => Opcode::Lt,
-                    BinOp::Le => Opcode::Le,
-                    BinOp::Gt => Opcode::Gt,
-                    BinOp::Ge => Opcode::Ge,
-                    BinOp::And | BinOp::Or => unreachable!(),
-                };
-                self.emit(opcode)?;
-                Ok(true)
-            }
-            Expr::Call { name, args, span } => match name.as_str() {
-                "trace" => {
-                    for a in args {
-                        self.emit_expr(a, scope)?;
-                    }
-                    self.emit(Opcode::NativeTrace)?;
-                    Ok(false)
-                }
-                "emit_restart" => {
-                    let mode = eval_const_expr(&args[1], self.consts)? as u8;
-                    self.emit_expr(&args[0], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit(Opcode::EmitPolicyRestart(mode))?;
-                    Ok(false)
-                }
-                "emit_teardown" => {
-                    self.emit_expr(&args[0], scope)?;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit(Opcode::EmitPolicyTeardown)?;
-                    Ok(false)
-                }
-                "emit_start_program" => {
-                    for a in args {
-                        self.emit_expr(a, scope)?;
-                    }
-                    self.emit(Opcode::EmitPolicyStart)?;
-                    Ok(false)
-                }
-                "emit_rebind_endpoint" => {
-                    for a in args {
-                        self.emit_expr(a, scope)?;
-                    }
-                    self.emit(Opcode::EmitPolicyRebind(REBIND_SUB_ENDPOINT))?;
-                    Ok(false)
-                }
-                "emit_revoke_slot" => {
-                    self.emit_expr(&args[0], scope)?;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit(Opcode::EmitPolicyRebind(REBIND_SUB_REVOKE_SLOT))?;
-                    Ok(false)
-                }
-                "probe_tsc" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_TSC))?;
-                    Ok(true)
-                }
-                "probe_pid" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_PID))?;
-                    Ok(true)
-                }
-                "probe_domain" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_DOMAIN))?;
-                    Ok(true)
-                }
-                "probe_id" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_PROBE_ID))?;
-                    Ok(true)
-                }
-                "probe_provider" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_PROVIDER))?;
-                    Ok(true)
-                }
-                "probe_cpu" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_CPU_ID))?;
-                    Ok(true)
-                }
-                "probe_flags" => {
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_FLAGS))?;
-                    Ok(true)
-                }
-                "probe_arg" => {
-                    let idx = eval_const_expr(&args[0], self.consts)? as u8;
-                    self.emit(Opcode::LoadProbeField(PROBE_FIELD_ARG0 + idx))?;
-                    Ok(true)
-                }
-                "scratch_set" => {
-                    let map_id = eval_const_expr(&args[0], self.consts)? as u8;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit(Opcode::ScratchSet(map_id))?;
-                    Ok(true)
-                }
-                "scratch_delete" => {
-                    let map_id = eval_const_expr(&args[0], self.consts)? as u8;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit(Opcode::ScratchDelete(map_id))?;
-                    Ok(false)
-                }
-                "agg_count" | "emit_count" => {
-                    let agg_id = eval_const_expr(&args[0], self.consts)? as u16;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit_expr(&args[3], scope)?;
-                    self.emit(Opcode::EmitProbeCount(agg_id))?;
-                    Ok(false)
-                }
-                "agg_quantize" | "emit_quantize" => {
-                    let agg_id = eval_const_expr(&args[0], self.consts)? as u16;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit_expr(&args[3], scope)?;
-                    self.emit(Opcode::EmitProbeQuantize(agg_id))?;
-                    Ok(false)
-                }
-                "agg_lquantize" | "emit_lquantize" => {
-                    let agg_id = eval_const_expr(&args[0], self.consts)? as u16;
-                    let base = eval_const_expr(&args[4], self.consts)?;
-                    let step = eval_const_expr(&args[5], self.consts)? as u32;
-                    let steps = eval_const_expr(&args[6], self.consts)? as u8;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit_expr(&args[3], scope)?;
-                    self.emit_i64(base)?;
-                    self.emit(Opcode::EmitProbeLQuantize {
-                        steps,
-                        agg_id,
-                        step,
-                    })?;
-                    Ok(false)
-                }
-                "agg_scalar" | "emit_scalar" => {
-                    let agg_id = eval_const_expr(&args[0], self.consts)? as u16;
-                    self.emit_expr(&args[1], scope)?;
-                    self.emit_expr(&args[2], scope)?;
-                    self.emit_expr(&args[3], scope)?;
-                    self.emit(Opcode::EmitProbeScalar {
-                        scalar_op: SCALAR_OP_STATS,
-                        agg_id,
-                    })?;
-                    Ok(false)
-                }
-                _ => {
-                    if !self.fn_map.contains_key(name) {
-                        return Err(CompileError::UnknownFunction {
-                            name: name.clone(),
-                            span: *span,
-                        });
-                    }
-                    for a in args {
-                        self.emit_expr(a, scope)?;
-                    }
-                    let argc = args.len() as u8;
-                    let pc = self.emit(Opcode::Call { target: 0, argc })?;
-                    self.call_patches.push(CallPatch {
-                        pc,
-                        target_name: name.clone(),
-                        argc,
-                        span: *span,
-                    });
-                    Ok(true)
-                }
-            },
+            Expr::Binary { op, lhs, rhs, .. } => self.emit_binary_expr(*op, lhs, rhs, scope),
+            Expr::Call { name, args, span } => self.emit_call_expr(name, args, *span, scope),
             Expr::InvokeMacro(inv) => Err(CompileError::UnhandledInvokeStatus { span: inv.span }),
             Expr::AwaitIpcRecv { span, .. } => Err(CompileError::Semantic {
                 span: *span,

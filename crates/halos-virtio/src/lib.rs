@@ -1,22 +1,22 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), no_std)]
 
-//! Unified HALOS v0.6.0 VirtIO 1.2 Split-Virtqueue Transport & Device Driver
+//! Unified HALOS v0.6.0 `VirtIO` 1.2 Split-Virtqueue Transport & Device Driver
 //! Suite (`IOMMU-IO-SPEC-v0_6_0.md §4, §7`, `ARCH-QA-LOG QA-027 §3`).
 //!
 //! 100% `#![no_std]`, `#![forbid(unsafe_code)]`, and zero external crates:
-//! - [`split_vq`]: Pure VirtIO 1.2 Split Virtqueue (§2.7) descriptor ring,
+//! - [`split_vq`]: Pure `VirtIO` 1.2 Split Virtqueue (§2.7) descriptor ring,
 //!   out-of-order completion tracking, `EVENT_IDX` notification suppression,
 //!   and wrapping `u16` arithmetic.
 //! - [`transport`]: Unified [`VirtqueueTransport`] abstraction implemented
-//!   identically by [`DeviceIoTransport`] (direct IOMMU PCIe MMIO + directional
+//!   identically by [`DeviceIoTransport`] (direct IOMMU `PCIe` MMIO + directional
 //!   `IoVa` DMA) and [`IoQueueTransport`] (Firecracker kernel-mediated
 //!   `IO_QUEUE_SETUP`/`SUBMIT`/`COMPLETE` + `CAP_IRQ`).
-//! - [`blk`]: Pipelined (`MAX_BLK_INFLIGHT = 32`) VirtIO Block driver (`0x1042`).
-//! - [`console`]: VirtIO Console driver (`0x1043`, single-port & multiport
+//! - [`blk`]: Pipelined (`MAX_BLK_INFLIGHT = 32`) `VirtIO` Block driver (`0x1042`).
+//! - [`console`]: `VirtIO` Console driver (`0x1043`, single-port & multiport
 //!   `"halos.htrace.v2"` control framing).
-//! - [`rng`]: VirtIO Entropy (`0x1044`) `DevWrite`-only CSPRNG driver.
-//! - [`net`]: VirtIO Net (`0x1041`) 12-byte `virtio_net_hdr_v1` driver with
+//! - [`rng`]: `VirtIO` Entropy (`0x1044`) `DevWrite`-only CSPRNG driver.
+//! - [`net`]: `VirtIO` Net (`0x1041`) 12-byte `virtio_net_hdr_v1` driver with
 //!   disjoint `DevWrite` RX / `DevRead` TX buffers.
 
 pub mod blk;

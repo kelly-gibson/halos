@@ -62,7 +62,7 @@ pub enum MemError {
     /// Rehydration `CapturedFrameHeader` `schema_hash` or `frame_bytes` does not
     /// match the target manifest's `.note.halos` v2 descriptor (`QA-018` §2).
     FrameSchemaMismatch,
-    /// Manifest CSpace schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
+    /// Manifest `CSpace` schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
     InvalidCSpaceLayout,
     /// Attempted to park a `ValidatedUserSliceMut` backed by the core-local
     /// `CorePollStack` (`PML4[255]`, `QA-018` §4).
@@ -84,7 +84,7 @@ pub enum MemError {
     TextRelocationForbidden { index: usize },
     /// Initial handle count exceeded `MAX_START_HANDLES`.
     TooManyHandles,
-    /// Capability validation or CSpace binding failed.
+    /// Capability validation or `CSpace` binding failed.
     Cap(CapError),
     /// Referenced `RegionId` does not exist in the process's region table.
     RegionNotFound(RegionId),

@@ -7,3 +7,6 @@ description = "HALOS v0.6.0 unprivileged 4 KiB CoW Merkle storage service (Super
 [dependencies]
 halos-abi = { path = "../halos-abi" }
 halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

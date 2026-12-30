@@ -23,8 +23,8 @@ use halos_abi::BundleView;
 use halos_sign::{
     ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE, ARCH_FLAG_QUALIFICATION_IMAGE, ARCH_FLAG_REQ_HARDWARE_IOMMU,
     ARCH_FLAG_X86_64, SIG_TRAILER_SIZE, SignBundleParams, SignedBundleTrailerV2, SigningKey,
-    VerifyingKey, has_sig_trailer, sign_bundle_trailer_v2, validate_arch_flags,
-    verify_bundle_digests, verify_signed_bundle_v2,
+    VerifyingKey, has_sig_trailer, sign_bundle_trailer_v2, sign_kernel_v2, validate_arch_flags,
+    verify_bundle_digests, verify_detached_kernel_v2, verify_signed_bundle_v2,
 };
 
 enum Command {
@@ -44,6 +44,18 @@ enum Command {
         in_path: PathBuf,
         min_rollback_svn: u64,
     },
+    SignKernel {
+        key_path: PathBuf,
+        in_path: PathBuf,
+        out_path: PathBuf,
+        params: SignBundleParams,
+    },
+    VerifyKernel {
+        pubkey_path: PathBuf,
+        in_path: PathBuf,
+        sig_path: PathBuf,
+        min_rollback_svn: u64,
+    },
     Hash {
         file_path: PathBuf,
     },
@@ -56,6 +68,10 @@ fn usage() -> &'static str {
      [--svn <u64>] [--arch-flags <u32|0xhex>] [--req-iommu] [--allow-paravirt-ioqueue] [--qual] \
      [--build-epoch <u64>]\n  \
      halos-sign verify-bundle --pubkey <pub-path> --in <bundle.signed.img> [--min-svn <u64>]\n  \
+     halos-sign sign-kernel --key <sec-path> --in <kernel.elf> --out <kernel.sig> \
+     [--svn <u64>] [--arch-flags <u32|0xhex>] [--req-iommu] [--allow-paravirt-ioqueue] [--qual] \
+     [--build-epoch <u64>]\n  \
+     halos-sign verify-kernel --pubkey <pub-path> --in <kernel.elf> --sig <kernel.sig> [--min-svn <u64>]\n  \
      halos-sign hash <file>"
 }
 
@@ -224,6 +240,165 @@ fn default_build_epoch_from_env() -> Result<u64, String> {
     }
 }
 
+fn parse_keygen_args<I: Iterator<Item = String>>(iter: &mut I) -> Result<Command, String> {
+    let (mut seed_hex, mut out_sec, mut out_pub) = (None, None, None);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--seed-hex" => seed_hex = Some(next_flag_value(iter, "--seed-hex")?),
+            "--out-sec" => {
+                out_sec = Some(PathBuf::from(next_flag_value(iter, "--out-sec")?));
+            }
+            "--out-pub" => {
+                out_pub = Some(PathBuf::from(next_flag_value(iter, "--out-pub")?));
+            }
+            other => return Err(format!("unknown keygen argument '{other}'\n{}", usage())),
+        }
+    }
+    Ok(Command::Keygen {
+        seed_hex: require_flag(seed_hex, "--seed-hex")?,
+        out_sec: require_flag(out_sec, "--out-sec")?,
+        out_pub: require_flag(out_pub, "--out-pub")?,
+    })
+}
+
+fn parse_sign_args<I: Iterator<Item = String>>(
+    iter: &mut I,
+    sub: &str,
+) -> Result<(PathBuf, PathBuf, PathBuf, SignBundleParams), String> {
+    let (mut key_path, mut in_path, mut out_path) = (None, None, None);
+    let mut rollback_svn: u64 = 1;
+    let mut explicit_arch_flags: Option<u32> = None;
+    let mut extra_flags: u32 = 0;
+    let mut build_epoch: Option<u64> = None;
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--key" => key_path = Some(PathBuf::from(next_flag_value(iter, "--key")?)),
+            "--in" => in_path = Some(PathBuf::from(next_flag_value(iter, "--in")?)),
+            "--out" => out_path = Some(PathBuf::from(next_flag_value(iter, "--out")?)),
+            "--svn" | "--rollback-svn" => {
+                let raw = next_flag_value(iter, &arg)?;
+                rollback_svn = parse_u64_dec(&raw, &arg)?;
+            }
+            "--arch-flags" => {
+                let raw = next_flag_value(iter, "--arch-flags")?;
+                explicit_arch_flags = Some(parse_u32_radix(&raw, "--arch-flags")?);
+            }
+            "--req-iommu" => extra_flags |= ARCH_FLAG_REQ_HARDWARE_IOMMU,
+            "--allow-paravirt-ioqueue" => extra_flags |= ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE,
+            "--qual" => extra_flags |= ARCH_FLAG_QUALIFICATION_IMAGE,
+            "--build-epoch" => {
+                let raw = next_flag_value(iter, "--build-epoch")?;
+                build_epoch = Some(parse_u64_dec(&raw, "--build-epoch")?);
+            }
+            other => {
+                return Err(format!("unknown {sub} argument '{other}'\n{}", usage()));
+            }
+        }
+    }
+
+    let target_arch_flags = match explicit_arch_flags {
+        Some(flags) => flags | extra_flags,
+        None => ARCH_FLAG_X86_64 | extra_flags,
+    };
+    validate_arch_flags(target_arch_flags)
+        .map_err(|e| format!("invalid --arch-flags 0x{target_arch_flags:08x}: {e:?}"))?;
+    if rollback_svn == 0 {
+        return Err("--svn / --rollback-svn must be >= 1".to_owned());
+    }
+    let build_epoch = match build_epoch {
+        Some(v) => v,
+        None => default_build_epoch_from_env()?,
+    };
+
+    Ok((
+        require_flag(key_path, "--key")?,
+        require_flag(in_path, "--in")?,
+        require_flag(out_path, "--out")?,
+        SignBundleParams {
+            rollback_svn,
+            target_arch_flags,
+            build_epoch,
+        },
+    ))
+}
+
+fn parse_verify_kernel_args<I: Iterator<Item = String>>(iter: &mut I) -> Result<Command, String> {
+    let (mut pubkey_path, mut in_path, mut sig_path) = (None, None, None);
+    let mut min_rollback_svn: u64 = 1;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--pubkey" => pubkey_path = Some(PathBuf::from(next_flag_value(iter, "--pubkey")?)),
+            "--in" => in_path = Some(PathBuf::from(next_flag_value(iter, "--in")?)),
+            "--sig" => sig_path = Some(PathBuf::from(next_flag_value(iter, "--sig")?)),
+            "--min-svn" | "--min-rollback-svn" => {
+                let raw = next_flag_value(iter, &arg)?;
+                min_rollback_svn = parse_u64_dec(&raw, &arg)?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown verify-kernel argument '{other}'\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+    Ok(Command::VerifyKernel {
+        pubkey_path: require_flag(pubkey_path, "--pubkey")?,
+        in_path: require_flag(in_path, "--in")?,
+        sig_path: require_flag(sig_path, "--sig")?,
+        min_rollback_svn: min_rollback_svn.max(1),
+    })
+}
+
+fn parse_sign_bundle_args<I: Iterator<Item = String>>(iter: &mut I) -> Result<Command, String> {
+    let (key_path, in_path, out_path, params) = parse_sign_args(iter, "sign-bundle")?;
+    Ok(Command::SignBundle {
+        key_path,
+        in_path,
+        out_path,
+        params,
+    })
+}
+
+fn parse_sign_kernel_args<I: Iterator<Item = String>>(iter: &mut I) -> Result<Command, String> {
+    let (key_path, in_path, out_path, params) = parse_sign_args(iter, "sign-kernel")?;
+    Ok(Command::SignKernel {
+        key_path,
+        in_path,
+        out_path,
+        params,
+    })
+}
+
+fn parse_verify_bundle_args<I: Iterator<Item = String>>(iter: &mut I) -> Result<Command, String> {
+    let (mut pubkey_path, mut in_path) = (None, None);
+    let mut min_rollback_svn: u64 = 1;
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--pubkey" => {
+                pubkey_path = Some(PathBuf::from(next_flag_value(iter, "--pubkey")?));
+            }
+            "--in" => in_path = Some(PathBuf::from(next_flag_value(iter, "--in")?)),
+            "--min-svn" | "--min-rollback-svn" => {
+                let raw = next_flag_value(iter, &arg)?;
+                min_rollback_svn = parse_u64_dec(&raw, &arg)?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown verify-bundle argument '{other}'\n{}",
+                    usage()
+                ));
+            }
+        }
+    }
+    Ok(Command::VerifyBundle {
+        pubkey_path: require_flag(pubkey_path, "--pubkey")?,
+        in_path: require_flag(in_path, "--in")?,
+        min_rollback_svn: min_rollback_svn.max(1),
+    })
+}
+
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let mut iter = args.into_iter();
     let _prog = iter.next();
@@ -233,115 +408,11 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
     };
 
     match sub.as_str() {
-        "keygen" => {
-            let (mut seed_hex, mut out_sec, mut out_pub) = (None, None, None);
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "--seed-hex" => seed_hex = Some(next_flag_value(&mut iter, "--seed-hex")?),
-                    "--out-sec" => {
-                        out_sec = Some(PathBuf::from(next_flag_value(&mut iter, "--out-sec")?))
-                    }
-                    "--out-pub" => {
-                        out_pub = Some(PathBuf::from(next_flag_value(&mut iter, "--out-pub")?))
-                    }
-                    other => return Err(format!("unknown keygen argument '{other}'\n{}", usage())),
-                }
-            }
-            Ok(Command::Keygen {
-                seed_hex: require_flag(seed_hex, "--seed-hex")?,
-                out_sec: require_flag(out_sec, "--out-sec")?,
-                out_pub: require_flag(out_pub, "--out-pub")?,
-            })
-        }
-        "sign-bundle" => {
-            let (mut key_path, mut in_path, mut out_path) = (None, None, None);
-            let mut rollback_svn: u64 = 1;
-            let mut explicit_arch_flags: Option<u32> = None;
-            let mut extra_flags: u32 = 0;
-            let mut build_epoch: Option<u64> = None;
-
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "--key" => key_path = Some(PathBuf::from(next_flag_value(&mut iter, "--key")?)),
-                    "--in" => in_path = Some(PathBuf::from(next_flag_value(&mut iter, "--in")?)),
-                    "--out" => out_path = Some(PathBuf::from(next_flag_value(&mut iter, "--out")?)),
-                    "--svn" | "--rollback-svn" => {
-                        let raw = next_flag_value(&mut iter, &arg)?;
-                        rollback_svn = parse_u64_dec(&raw, &arg)?;
-                    }
-                    "--arch-flags" => {
-                        let raw = next_flag_value(&mut iter, "--arch-flags")?;
-                        explicit_arch_flags = Some(parse_u32_radix(&raw, "--arch-flags")?);
-                    }
-                    "--req-iommu" => extra_flags |= ARCH_FLAG_REQ_HARDWARE_IOMMU,
-                    "--allow-paravirt-ioqueue" => extra_flags |= ARCH_FLAG_ALLOW_PARAVIRT_IOQUEUE,
-                    "--qual" => extra_flags |= ARCH_FLAG_QUALIFICATION_IMAGE,
-                    "--build-epoch" => {
-                        let raw = next_flag_value(&mut iter, "--build-epoch")?;
-                        build_epoch = Some(parse_u64_dec(&raw, "--build-epoch")?);
-                    }
-                    other => {
-                        return Err(format!(
-                            "unknown sign-bundle argument '{other}'\n{}",
-                            usage()
-                        ));
-                    }
-                }
-            }
-
-            let target_arch_flags = match explicit_arch_flags {
-                Some(flags) => flags | extra_flags,
-                None => ARCH_FLAG_X86_64 | extra_flags,
-            };
-            validate_arch_flags(target_arch_flags).map_err(|e| {
-                format!("invalid --arch-flags 0x{target_arch_flags:08x}: {e:?}")
-            })?;
-            if rollback_svn == 0 {
-                return Err("--svn / --rollback-svn must be >= 1".to_owned());
-            }
-            let build_epoch = match build_epoch {
-                Some(v) => v,
-                None => default_build_epoch_from_env()?,
-            };
-
-            Ok(Command::SignBundle {
-                key_path: require_flag(key_path, "--key")?,
-                in_path: require_flag(in_path, "--in")?,
-                out_path: require_flag(out_path, "--out")?,
-                params: SignBundleParams {
-                    rollback_svn,
-                    target_arch_flags,
-                    build_epoch,
-                },
-            })
-        }
-        "verify-bundle" => {
-            let (mut pubkey_path, mut in_path) = (None, None);
-            let mut min_rollback_svn: u64 = 1;
-            while let Some(arg) = iter.next() {
-                match arg.as_str() {
-                    "--pubkey" => {
-                        pubkey_path = Some(PathBuf::from(next_flag_value(&mut iter, "--pubkey")?))
-                    }
-                    "--in" => in_path = Some(PathBuf::from(next_flag_value(&mut iter, "--in")?)),
-                    "--min-svn" | "--min-rollback-svn" => {
-                        let raw = next_flag_value(&mut iter, &arg)?;
-                        min_rollback_svn = parse_u64_dec(&raw, &arg)?;
-                    }
-                    other => {
-                        return Err(format!(
-                            "unknown verify-bundle argument '{other}'\n{}",
-                            usage()
-                        ));
-                    }
-                }
-            }
-            Ok(Command::VerifyBundle {
-                pubkey_path: require_flag(pubkey_path, "--pubkey")?,
-                in_path: require_flag(in_path, "--in")?,
-                min_rollback_svn: min_rollback_svn.max(1),
-            })
-        }
+        "keygen" => parse_keygen_args(&mut iter),
+        "sign-bundle" => parse_sign_bundle_args(&mut iter),
+        "verify-bundle" => parse_verify_bundle_args(&mut iter),
+        "sign-kernel" => parse_sign_kernel_args(&mut iter),
+        "verify-kernel" => parse_verify_kernel_args(&mut iter),
         "hash" => {
             let file_path = iter
                 .next()
@@ -356,6 +427,64 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String
         "--help" | "-h" => Err(usage().to_owned()),
         other => Err(format!("unknown subcommand '{other}'\n{}", usage())),
     }
+}
+
+fn run_sign_kernel(
+    key_path: &Path,
+    in_path: &Path,
+    out_path: &Path,
+    params: SignBundleParams,
+) -> Result<(), String> {
+    let mut seed = read_key_32(key_path, "secret key")?;
+    let sk = SigningKey::from_bytes(seed);
+    zeroize_bytes(&mut seed);
+    let kernel_bytes = fs::read(in_path)
+        .map_err(|e| format!("failed to read kernel ELF '{}': {e}", in_path.display()))?;
+    let (sig_bytes, digest) = sign_kernel_v2(&sk, &kernel_bytes, params)
+        .map_err(|e| format!("HLOSSIG2 kernel signing failed: {e:?}"))?;
+    write_parent_dirs(out_path)?;
+    fs::write(out_path, sig_bytes)
+        .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
+    println!(
+        "halos-sign: signed kernel {} -> {} ({} bytes, HLOSSIG2 svn={} flags=0x{:02x} epoch={} blake3={} pubkey={})",
+        in_path.display(),
+        out_path.display(),
+        sig_bytes.len(),
+        params.rollback_svn,
+        params.target_arch_flags,
+        params.build_epoch,
+        to_hex(&digest),
+        to_hex(sk.verifying_key().as_bytes()),
+    );
+    Ok(())
+}
+
+fn run_verify_kernel(
+    pubkey_path: &Path,
+    in_path: &Path,
+    sig_path: &Path,
+    min_rollback_svn: u64,
+) -> Result<(), String> {
+    let pubkey = read_key_32(pubkey_path, "public key")?;
+    VerifyingKey::from_bytes(&pubkey)
+        .map_err(|e| format!("invalid Ed25519 verifying key: {e:?}"))?;
+    let kernel_bytes = fs::read(in_path)
+        .map_err(|e| format!("failed to read kernel ELF '{}': {e}", in_path.display()))?;
+    let sig_bytes = fs::read(sig_path)
+        .map_err(|e| format!("failed to read kernel signature '{}': {e}", sig_path.display()))?;
+    let (trailer, digest) =
+        verify_detached_kernel_v2(&kernel_bytes, &sig_bytes, Some(&pubkey), min_rollback_svn)
+            .map_err(|e| format!("Ed25519 HLOSSIG2 kernel verification failed: {e:?}"))?;
+    println!(
+        "halos-sign: OK kernel {} (HLOSSIG2 Ed25519 + BLAKE3 verified, svn={} flags=0x{:02x} epoch={} blake3={} key_id={})",
+        in_path.display(),
+        trailer.rollback_svn,
+        trailer.target_arch_flags,
+        trailer.build_epoch,
+        to_hex(&digest),
+        to_hex(&trailer.key_id),
+    );
+    Ok(())
 }
 
 fn run(cmd: Command) -> Result<(), String> {
@@ -437,6 +566,18 @@ fn run(cmd: Command) -> Result<(), String> {
             );
             Ok(())
         }
+        Command::SignKernel {
+            key_path,
+            in_path,
+            out_path,
+            params,
+        } => run_sign_kernel(&key_path, &in_path, &out_path, params),
+        Command::VerifyKernel {
+            pubkey_path,
+            in_path,
+            sig_path,
+            min_rollback_svn,
+        } => run_verify_kernel(&pubkey_path, &in_path, &sig_path, min_rollback_svn),
         Command::Hash { file_path } => {
             let bytes = fs::read(&file_path)
                 .map_err(|e| format!("failed to read '{}': {e}", file_path.display()))?;
@@ -530,7 +671,7 @@ mod tests {
 
         // Tamper 1 bit in arch flags -> rejected!
         let mut tampered_flags = signed.clone();
-        tampered_flags[bundle.len() + 24] ^= ARCH_FLAG_QUALIFICATION_IMAGE as u8;
+        tampered_flags[bundle.len() + 24] ^= ARCH_FLAG_QUALIFICATION_IMAGE.to_le_bytes()[0];
         assert!(verify_bundle_bytes(&pk, &tampered_flags, 1).is_err());
 
         // Tamper 1 bit in signature -> rejected!
@@ -631,7 +772,7 @@ mod tests {
     #[test]
     fn read_key_32_rejects_truncated_31_char_plus_newline_and_enforces_0600() {
         let tmp_dir = std::env::temp_dir().join(format!("halos-sign-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
         let trunc_path = tmp_dir.join("trunc.key");
         fs::write(&trunc_path, format!("{}\n", "a".repeat(31))).unwrap();
         assert!(read_key_32(&trunc_path, "secret key").is_err());
@@ -652,6 +793,64 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn sign_and_verify_kernel_cli_round_trip() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("halos-sign-kernel-test-{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let sec_path = tmp_dir.join("k.sec");
+        let pub_path = tmp_dir.join("k.pub");
+        let kernel_path = tmp_dir.join("halos.elf");
+        let sig_path = tmp_dir.join("halos.sig");
+        fs::write(&kernel_path, b"\x7fELF-fake-halos-kernel-image-for-cli-test").unwrap();
+
+        run(Command::Keygen {
+            seed_hex: "5d".repeat(32),
+            out_sec: sec_path.clone(),
+            out_pub: pub_path.clone(),
+        })
+        .expect("keygen");
+
+        let sign_cmd = parse_args([
+            "halos-sign".to_owned(),
+            "sign-kernel".to_owned(),
+            "--key".to_owned(),
+            sec_path.to_string_lossy().into_owned(),
+            "--in".to_owned(),
+            kernel_path.to_string_lossy().into_owned(),
+            "--out".to_owned(),
+            sig_path.to_string_lossy().into_owned(),
+            "--svn".to_owned(),
+            "2".to_owned(),
+            "--req-iommu".to_owned(),
+            "--build-epoch".to_owned(),
+            "1700000000".to_owned(),
+        ])
+        .expect("parse sign-kernel");
+        run(sign_cmd).expect("sign-kernel");
+        assert_eq!(fs::read(&sig_path).unwrap().len(), SIG_TRAILER_SIZE);
+
+        let verify_cmd = parse_args([
+            "halos-sign".to_owned(),
+            "verify-kernel".to_owned(),
+            "--pubkey".to_owned(),
+            pub_path.to_string_lossy().into_owned(),
+            "--in".to_owned(),
+            kernel_path.to_string_lossy().into_owned(),
+            "--sig".to_owned(),
+            sig_path.to_string_lossy().into_owned(),
+            "--min-svn".to_owned(),
+            "2".to_owned(),
+        ])
+        .expect("parse verify-kernel");
+        run(verify_cmd).expect("verify-kernel");
+
+        // Downgrade check (`min_svn = 3 > 2`) rejected
+        assert!(run_verify_kernel(&pub_path, &kernel_path, &sig_path, 3).is_err());
+
+        fs::remove_dir_all(&tmp_dir).unwrap();
     }
 }

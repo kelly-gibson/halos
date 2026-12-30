@@ -190,6 +190,8 @@ pub struct ArenaRecycler {
 // accesses are strictly serialized by `self.lock` with `Acquire`/`Release`
 // ordering. Returned payload slots are pairwise disjoint while live.
 unsafe impl Sync for ArenaRecycler {}
+// SAFETY: `ArenaRecycler` exclusively owns its `[base, base + len)` backing
+// region and serializes all metadata access under `self.lock`.
 unsafe impl Send for ArenaRecycler {}
 
 impl ArenaRecycler {
@@ -204,9 +206,9 @@ impl ArenaRecycler {
     /// Panics if `base.addr() + len` overflows `usize`.
     pub fn new(base: *mut u8, len: usize) -> Self {
         let base_addr = base.addr();
-        let end_addr = base_addr
-            .checked_add(len)
-            .expect("recycler range must not wrap the address space");
+        let Some(end_addr) = base_addr.checked_add(len) else {
+            panic!("recycler range must not wrap the address space");
+        };
 
         // Use 4 KiB quanta for production heaps (>= 64 KiB, scaling to ~256 MiB
         // within u16 slab indices) and 1 KiB quanta for compact test heaps.
@@ -260,21 +262,43 @@ impl ArenaRecycler {
 
         let payload_len = len - payload_off;
         // Derive every metadata & payload pointer directly from `base` so
-        // strict provenance (`-Zmiri-strict-provenance`) is preserved 100%.
-        let slabs_ptr = base.wrapping_add(slabs_off).cast::<SlabDesc>();
-        let chunk_map_ptr = base.wrapping_add(map_off).cast::<u16>();
-        let payload_base = base.wrapping_add(payload_off);
-
-        // SAFETY: `slabs_off + actual_chunks * size_of::<SlabDesc>()` and
-        // `map_off + actual_chunks * size_of::<u16>()` are strictly below
-        // `payload_off <= len`, properly aligned, non-overlapping, and
-        // exclusively owned by `self`.
-        unsafe {
-            for i in 0..actual_chunks {
-                slabs_ptr.add(i).write(SlabDesc::EMPTY);
-                chunk_map_ptr.add(i).write(SLAB_NONE);
+        // strict provenance (`-Zmiri-strict-provenance`) is preserved 100%,
+        // using `align_to_mut::<MaybeUninit<T>>` so every cast has equal alignment.
+        let slabs_byte_len = actual_chunks * size_of::<SlabDesc>();
+        let map_byte_len = actual_chunks * size_of::<u16>();
+        let slabs_ptr = {
+            let raw_ptr = base
+                .wrapping_add(slabs_off)
+                .cast::<core::mem::MaybeUninit<u8>>();
+            // SAFETY: `[slabs_off, slabs_off + slabs_byte_len)` is disjoint from
+            // `chunk_map` and `payload`, exclusively owned by `self`, and valid for writes.
+            let raw_slice = unsafe { core::slice::from_raw_parts_mut(raw_ptr, slabs_byte_len) };
+            // SAFETY: `MaybeUninit<SlabDesc>` imposes no validity invariants on raw bytes.
+            let (prefix, middle, _suffix) =
+                unsafe { raw_slice.align_to_mut::<core::mem::MaybeUninit<SlabDesc>>() };
+            assert!(prefix.is_empty() && middle.len() == actual_chunks);
+            for slot in middle.iter_mut() {
+                slot.write(SlabDesc::EMPTY);
             }
-        }
+            middle.as_mut_ptr().cast::<SlabDesc>()
+        };
+        let chunk_map_ptr = {
+            let raw_ptr = base
+                .wrapping_add(map_off)
+                .cast::<core::mem::MaybeUninit<u8>>();
+            // SAFETY: `[map_off, map_off + map_byte_len)` is disjoint from
+            // `slabs` and `payload`, exclusively owned by `self`, and valid for writes.
+            let raw_slice = unsafe { core::slice::from_raw_parts_mut(raw_ptr, map_byte_len) };
+            // SAFETY: `MaybeUninit<u16>` imposes no validity invariants on raw bytes.
+            let (prefix, middle, _suffix) =
+                unsafe { raw_slice.align_to_mut::<core::mem::MaybeUninit<u16>>() };
+            assert!(prefix.is_empty() && middle.len() == actual_chunks);
+            for slot in middle.iter_mut() {
+                slot.write(SLAB_NONE);
+            }
+            middle.as_mut_ptr().cast::<u16>()
+        };
+        let payload_base = base.wrapping_add(payload_off);
 
         Self {
             base,
@@ -369,14 +393,18 @@ impl ArenaRecycler {
     unsafe fn chunk_map_get(&self, chunk: usize) -> u16 {
         assert!(chunk < self.max_chunks);
         // SAFETY: Caller holds `self.lock` and `chunk < self.max_chunks`.
-        unsafe { self.chunk_map_ptr.add(chunk).read() }
+        let ptr = unsafe { self.chunk_map_ptr.add(chunk) };
+        // SAFETY: `ptr` points to an initialized `chunk_map` entry.
+        unsafe { ptr.read() }
     }
 
     #[inline]
     unsafe fn chunk_map_set(&self, chunk: usize, slab_idx: u16) {
         assert!(chunk < self.max_chunks);
         // SAFETY: Caller holds `self.lock` and `chunk < self.max_chunks`.
-        unsafe { self.chunk_map_ptr.add(chunk).write(slab_idx) };
+        let ptr = unsafe { self.chunk_map_ptr.add(chunk) };
+        // SAFETY: `ptr` points to an exclusively locked `chunk_map` entry.
+        unsafe { ptr.write(slab_idx) };
     }
 
     /// Carve a fresh out-of-band slab for `(class_idx, class_size)` from `bump_offset`,
@@ -421,7 +449,7 @@ impl ArenaRecycler {
         }
         let run_offset_u32 = u32::try_from(aligned_offset).ok()?;
 
-        let slab_idx = state.slab_count as u16;
+        let slab_idx = u16::try_from(state.slab_count).ok()?;
         state.slab_count += 1;
         state.bump_offset = aligned_offset + run_bytes;
 
@@ -430,25 +458,30 @@ impl ArenaRecycler {
         let initial_occupied: u64 = if slot_count >= 64 {
             0u64
         } else {
-            !0u64 << (slot_count as u32)
+            let shift = u32::try_from(slot_count).ok()?;
+            !0u64 << shift
         };
 
         let start_chunk = aligned_offset >> self.quantum_shift;
         let num_chunks = run_bytes >> self.quantum_shift;
+        let class_idx_u8 = u8::try_from(class_idx).ok()?;
+        let slot_count_u8 = u8::try_from(slot_count).ok()?;
 
-        // SAFETY: `self.lock` is held, `slab_idx < self.max_chunks`, and
-        // `start_chunk + num_chunks <= self.max_chunks`.
+        // SAFETY: `self.lock` is held and `slab_idx < self.max_chunks`.
+        let slab_entry_ptr = unsafe { self.slab_ptr(slab_idx) };
+        // SAFETY: `slab_entry_ptr` points to an exclusively locked `SlabDesc` slot.
         unsafe {
-            self.slab_ptr(slab_idx).write(SlabDesc {
+            slab_entry_ptr.write(SlabDesc {
                 occupied: initial_occupied,
                 run_offset: run_offset_u32,
                 next_partial: state.partial_heads[class_idx],
-                class_idx: class_idx as u8,
-                slot_count: slot_count as u8,
+                class_idx: class_idx_u8,
+                slot_count: slot_count_u8,
             });
-            for c in start_chunk..(start_chunk + num_chunks) {
-                self.chunk_map_set(c, slab_idx);
-            }
+        }
+        for c in start_chunk..(start_chunk + num_chunks) {
+            // SAFETY: `self.lock` is held and `start_chunk + num_chunks <= self.max_chunks`.
+            unsafe { self.chunk_map_set(c, slab_idx) };
         }
         state.partial_heads[class_idx] = slab_idx;
         Some(slab_idx)
@@ -472,17 +505,19 @@ impl ArenaRecycler {
         let state = unsafe { &mut *self.state.get() };
 
         if let Some((class_idx, class_size)) = size_class_for(layout) {
-            let slab_idx = if state.partial_heads[class_idx] != SLAB_NONE {
-                state.partial_heads[class_idx]
-            } else {
+            let slab_idx = if state.partial_heads[class_idx] == SLAB_NONE {
                 match self.carve_slab_locked(state, class_idx, class_size) {
                     Some(idx) => idx,
                     None => return core::ptr::null_mut(),
                 }
+            } else {
+                state.partial_heads[class_idx]
             };
 
             // SAFETY: `slab_idx < state.slab_count <= self.max_chunks` and `self.lock` is held.
-            let slab = unsafe { &mut *self.slab_ptr(slab_idx) };
+            let slab_entry_ptr = unsafe { self.slab_ptr(slab_idx) };
+            // SAFETY: `self.lock` guarantees exclusive access to this initialized `SlabDesc`.
+            let slab = unsafe { &mut *slab_entry_ptr };
             let slot = slab.occupied.trailing_ones() as usize;
             assert!(
                 slot < slab.slot_count as usize,
@@ -508,30 +543,22 @@ impl ArenaRecycler {
             return self.payload_base.wrapping_add(byte_offset);
         }
 
-        // Oversized size or alignment (> 4096): monotonic quantum-granularity bump
-        // fallback capped at `slab_limit`, tagging `[start_chunk]` (`LIVE`) and
-        // `[start_chunk + 1 .. end_chunk]` (`TAIL`) in `chunk_map` for release-mode
-        // oversized double-free and interior-pointer detection.
         let quantum = self.quantum();
         let slab_limit = self.max_chunks << self.quantum_shift;
         let payload_addr = self.payload_base.addr();
-        let current_addr = match payload_addr.checked_add(state.bump_offset) {
-            Some(a) => a,
-            None => return core::ptr::null_mut(),
+        let Some(current_addr) = payload_addr.checked_add(state.bump_offset) else {
+            return core::ptr::null_mut();
         };
         let eff_align = layout.align().max(quantum);
-        let aligned_addr = match align_up(current_addr, eff_align) {
-            Some(a) => a,
-            None => return core::ptr::null_mut(),
+        let Some(aligned_addr) = align_up(current_addr, eff_align) else {
+            return core::ptr::null_mut();
         };
         let aligned_offset = aligned_addr - payload_addr;
-        let num_chunks = match layout.size().checked_add(quantum - 1) {
-            Some(n) => n >> self.quantum_shift,
-            None => return core::ptr::null_mut(),
+        let Some(num_chunks) = layout.size().checked_add(quantum - 1).map(|n| n >> self.quantum_shift) else {
+            return core::ptr::null_mut();
         };
-        let alloc_bytes = match num_chunks.checked_mul(quantum) {
-            Some(b) => b,
-            None => return core::ptr::null_mut(),
+        let Some(alloc_bytes) = num_chunks.checked_mul(quantum) else {
+            return core::ptr::null_mut();
         };
         let next_offset = match aligned_offset.checked_add(alloc_bytes) {
             Some(n) if n <= slab_limit => n,
@@ -539,13 +566,11 @@ impl ArenaRecycler {
         };
         let start_chunk = aligned_offset >> self.quantum_shift;
         let end_chunk = start_chunk + num_chunks;
-        // SAFETY: `self.lock` is held, `layout.size() > 0` implies `num_chunks >= 1`,
-        // and `next_offset <= slab_limit` implies `end_chunk <= self.max_chunks`.
-        unsafe {
-            self.chunk_map_set(start_chunk, CHUNK_OVERSIZED_LIVE);
-            for c in (start_chunk + 1)..end_chunk {
-                self.chunk_map_set(c, CHUNK_OVERSIZED_TAIL);
-            }
+        // SAFETY: `self.lock` is held and `start_chunk < end_chunk <= self.max_chunks`.
+        unsafe { self.chunk_map_set(start_chunk, CHUNK_OVERSIZED_LIVE) };
+        for c in (start_chunk + 1)..end_chunk {
+            // SAFETY: `self.lock` is held and `c < end_chunk <= self.max_chunks`.
+            unsafe { self.chunk_map_set(c, CHUNK_OVERSIZED_TAIL) };
         }
         state.bump_offset = next_offset;
         state.used_bytes = state.used_bytes.saturating_add(layout.size());
@@ -564,6 +589,82 @@ impl ArenaRecycler {
             unsafe { core::ptr::write_bytes(ptr, 0, layout.size()) };
         }
         ptr
+    }
+
+    fn dealloc_oversized(&self, ptr_addr: usize, offset: usize, slab_limit: usize, layout: Layout) {
+        let quantum = self.quantum();
+        assert!(
+            ptr_addr.is_multiple_of(layout.align()),
+            "ArenaRecycler: misaligned oversized pointer at offset {offset:#x}"
+        );
+        assert!(
+            offset.is_multiple_of(quantum),
+            "ArenaRecycler: oversized interior-pointer free at offset {offset:#x} (quantum {quantum})"
+        );
+        assert!(
+            offset < slab_limit,
+            "ArenaRecycler: oversized pointer outside payload bounds at offset {offset:#x}"
+        );
+        let Some(rounded) = layout.size().checked_add(quantum - 1) else {
+            panic!("ArenaRecycler: oversized dealloc length overflow");
+        };
+        let num_chunks = rounded >> self.quantum_shift;
+        let Some(alloc_bytes) = num_chunks.checked_mul(quantum) else {
+            panic!("ArenaRecycler: oversized dealloc length overflow");
+        };
+        let Some(block_end) = offset.checked_add(alloc_bytes) else {
+            panic!("ArenaRecycler: oversized dealloc length overflow");
+        };
+
+        let _guard = SpinGuard::acquire(&self.lock);
+        // SAFETY: Exclusive access guaranteed by `self.lock`.
+        let state = unsafe { &mut *self.state.get() };
+
+        let start_chunk = offset >> self.quantum_shift;
+        // SAFETY: `offset < slab_limit` implies `start_chunk < self.max_chunks` and `self.lock` is held.
+        let head_tag = unsafe { self.chunk_map_get(start_chunk) };
+        assert!(
+            head_tag != CHUNK_OVERSIZED_FREED,
+            "ArenaRecycler: oversized double-free at offset {offset:#x}"
+        );
+        assert!(
+            head_tag != CHUNK_OVERSIZED_TAIL,
+            "ArenaRecycler: oversized interior-pointer free at offset {offset:#x}"
+        );
+        assert!(
+            head_tag == CHUNK_OVERSIZED_LIVE,
+            "ArenaRecycler: oversized dealloc targeted non-oversized quantum at offset {offset:#x}"
+        );
+        assert!(
+            block_end <= slab_limit,
+            "ArenaRecycler: oversized pointer outside payload bounds"
+        );
+        assert!(
+            block_end <= state.bump_offset,
+            "ArenaRecycler: oversized pointer beyond bump cursor"
+        );
+        let end_chunk = start_chunk + num_chunks;
+        for c in (start_chunk + 1)..end_chunk {
+            // SAFETY: `block_end <= slab_limit` implies `c < end_chunk <= self.max_chunks`.
+            let tail_tag = unsafe { self.chunk_map_get(c) };
+            assert!(
+                tail_tag == CHUNK_OVERSIZED_TAIL,
+                "ArenaRecycler: oversized dealloc size mismatch at chunk {c}"
+            );
+        }
+        if end_chunk < self.max_chunks {
+            // SAFETY: `end_chunk < self.max_chunks` and `self.lock` is held.
+            let next_tag = unsafe { self.chunk_map_get(end_chunk) };
+            assert!(
+                next_tag != CHUNK_OVERSIZED_TAIL,
+                "ArenaRecycler: oversized dealloc truncated layout at offset {offset:#x}"
+            );
+        }
+        for c in start_chunk..end_chunk {
+            // SAFETY: `c < end_chunk <= self.max_chunks` and `self.lock` is held.
+            unsafe { self.chunk_map_set(c, CHUNK_OVERSIZED_FREED) };
+        }
+        state.used_bytes = state.used_bytes.saturating_sub(layout.size());
     }
 
     /// Return a previously allocated block to its out-of-band bitmap slab.
@@ -588,90 +689,14 @@ impl ArenaRecycler {
 
         let ptr_addr = ptr.addr();
         let payload_addr = self.payload_base.addr();
-        let offset = ptr_addr
-            .checked_sub(payload_addr)
-            .expect("ArenaRecycler: pointer below payload_base");
+        let Some(offset) = ptr_addr.checked_sub(payload_addr) else {
+            panic!("ArenaRecycler: pointer below payload_base");
+        };
 
         let slab_limit = self.max_chunks << self.quantum_shift;
 
         let Some((expected_class_idx, class_size)) = size_class_for(layout) else {
-            // Oversized bump-only allocation: unconditionally verify alignment,
-            // quantum boundary, `CHUNK_OVERSIZED_LIVE` head tag, and all
-            // `CHUNK_OVERSIZED_TAIL` quanta before transitioning to `CHUNK_OVERSIZED_FREED`.
-            let quantum = self.quantum();
-            assert!(
-                ptr_addr.is_multiple_of(layout.align()),
-                "ArenaRecycler: misaligned oversized pointer at offset {offset:#x}"
-            );
-            assert!(
-                offset.is_multiple_of(quantum),
-                "ArenaRecycler: oversized interior-pointer free at offset {offset:#x} (quantum {quantum})"
-            );
-            assert!(
-                offset < slab_limit,
-                "ArenaRecycler: oversized pointer outside payload bounds at offset {offset:#x}"
-            );
-            let num_chunks = layout
-                .size()
-                .checked_add(quantum - 1)
-                .expect("ArenaRecycler: oversized dealloc length overflow")
-                >> self.quantum_shift;
-            let alloc_bytes = num_chunks
-                .checked_mul(quantum)
-                .expect("ArenaRecycler: oversized dealloc length overflow");
-            let block_end = offset
-                .checked_add(alloc_bytes)
-                .expect("ArenaRecycler: oversized dealloc length overflow");
-
-            let _guard = SpinGuard::acquire(&self.lock);
-            // SAFETY: Exclusive access guaranteed by `self.lock`.
-            let state = unsafe { &mut *self.state.get() };
-
-            let start_chunk = offset >> self.quantum_shift;
-            // SAFETY: `offset < slab_limit` implies `start_chunk < self.max_chunks` and `self.lock` is held.
-            let head_tag = unsafe { self.chunk_map_get(start_chunk) };
-            assert!(
-                head_tag != CHUNK_OVERSIZED_FREED,
-                "ArenaRecycler: oversized double-free at offset {offset:#x}"
-            );
-            assert!(
-                head_tag != CHUNK_OVERSIZED_TAIL,
-                "ArenaRecycler: oversized interior-pointer free at offset {offset:#x}"
-            );
-            assert!(
-                head_tag == CHUNK_OVERSIZED_LIVE,
-                "ArenaRecycler: oversized dealloc targeted non-oversized quantum at offset {offset:#x}"
-            );
-            assert!(
-                block_end <= slab_limit,
-                "ArenaRecycler: oversized pointer outside payload bounds"
-            );
-            assert!(
-                block_end <= state.bump_offset,
-                "ArenaRecycler: oversized pointer beyond bump cursor"
-            );
-            let end_chunk = start_chunk + num_chunks;
-            for c in (start_chunk + 1)..end_chunk {
-                // SAFETY: `block_end <= slab_limit` implies `c < end_chunk <= self.max_chunks`.
-                let tail_tag = unsafe { self.chunk_map_get(c) };
-                assert!(
-                    tail_tag == CHUNK_OVERSIZED_TAIL,
-                    "ArenaRecycler: oversized dealloc size mismatch at chunk {c}"
-                );
-            }
-            if end_chunk < self.max_chunks {
-                // SAFETY: `end_chunk < self.max_chunks` and `self.lock` is held.
-                let next_tag = unsafe { self.chunk_map_get(end_chunk) };
-                assert!(
-                    next_tag != CHUNK_OVERSIZED_TAIL,
-                    "ArenaRecycler: oversized dealloc truncated layout at offset {offset:#x}"
-                );
-            }
-            for c in start_chunk..end_chunk {
-                // SAFETY: `c < end_chunk <= self.max_chunks` and `self.lock` is held.
-                unsafe { self.chunk_map_set(c, CHUNK_OVERSIZED_FREED) };
-            }
-            state.used_bytes = state.used_bytes.saturating_sub(layout.size());
+            self.dealloc_oversized(ptr_addr, offset, slab_limit, layout);
             return;
         };
 
@@ -694,15 +719,17 @@ impl ArenaRecycler {
         );
 
         // SAFETY: `slab_idx < state.slab_count <= self.max_chunks` and `self.lock` is held.
-        let slab = unsafe { &mut *self.slab_ptr(slab_idx) };
+        let slab_entry_ptr = unsafe { self.slab_ptr(slab_idx) };
+        // SAFETY: `self.lock` guarantees exclusive access to this initialized `SlabDesc`.
+        let slab = unsafe { &mut *slab_entry_ptr };
         assert!(
             slab.class_idx as usize == expected_class_idx,
             "ArenaRecycler: cross-class free at offset {offset:#x} (slab class {}, layout class {expected_class_idx})",
             slab.class_idx
         );
-        let rel = offset
-            .checked_sub(slab.run_offset as usize)
-            .expect("ArenaRecycler: pointer precedes slab run_offset");
+        let Some(rel) = offset.checked_sub(slab.run_offset as usize) else {
+            panic!("ArenaRecycler: pointer precedes slab run_offset");
+        };
         assert!(
             rel.is_multiple_of(class_size),
             "ArenaRecycler: interior-pointer free at offset {offset:#x} (class_size {class_size})"
@@ -743,7 +770,7 @@ static PROCESS_RECYCLER: AtomicPtr<ArenaRecycler> = AtomicPtr::new(core::ptr::nu
 pub fn init_process_recycler(
     recycler: &'static ArenaRecycler,
 ) -> Result<(), ArenaAlreadyInitialized> {
-    let ptr = (recycler as *const ArenaRecycler).cast_mut();
+    let ptr = core::ptr::from_ref::<ArenaRecycler>(recycler).cast_mut();
     PROCESS_RECYCLER
         .compare_exchange(
             core::ptr::null_mut(),
@@ -773,6 +800,9 @@ pub fn process_recycler() -> Option<&'static ArenaRecycler> {
 #[derive(Copy, Clone, Debug, Default)]
 pub struct RecyclerGlobal;
 
+// SAFETY: `RecyclerGlobal` delegates directly to the thread-safe `ArenaRecycler`
+// published via `init_process_recycler`, which upholds all `GlobalAlloc` alignment,
+// disjointness, and reclamation invariants.
 unsafe impl GlobalAlloc for RecyclerGlobal {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
@@ -838,14 +868,20 @@ mod tests {
             assert!(!p1.is_null(), "class {class_size} first alloc");
             assert_eq!(p1.addr() % class_size, 0);
             assert!(p1.addr() >= recycler.payload_base_addr());
-            unsafe { core::ptr::write_bytes(p1, (i as u8) + 1, req_size) };
+            let fill_byte = u8::try_from(i).unwrap() + 1;
+            // SAFETY: `p1` is a live, exclusively allocated buffer of at least `req_size` bytes.
+            unsafe { core::ptr::write_bytes(p1, fill_byte, req_size) };
             for off in 0..req_size {
-                assert_eq!(unsafe { *p1.add(off) }, (i as u8) + 1);
+                // SAFETY: `off < req_size` is within the allocated block `p1`.
+                let byte_ptr = unsafe { p1.add(off) };
+                // SAFETY: `byte_ptr` was initialized above.
+                assert_eq!(unsafe { *byte_ptr }, fill_byte);
             }
 
             let hwm_after_first = recycler.high_water_bytes();
             assert_eq!(recycler.used_bytes(), class_size);
 
+            // SAFETY: `p1` was allocated from `recycler` with `layout` and is not used after free.
             unsafe { recycler.dealloc_raw(p1, layout) };
             assert_eq!(recycler.used_bytes(), 0);
             assert_eq!(recycler.free_list_bytes(), prev_free + class_size);
@@ -856,9 +892,13 @@ mod tests {
             assert_eq!(recycler.high_water_bytes(), hwm_after_first);
             assert_eq!(recycler.free_list_bytes(), prev_free);
             for off in 0..req_size {
-                assert_eq!(unsafe { *p2.add(off) }, 0, "alloc_zeroed must clear block");
+                // SAFETY: `off < req_size` is within the zeroed block `p2`.
+                let byte_ptr = unsafe { p2.add(off) };
+                // SAFETY: `byte_ptr` was zero-initialized by `alloc_zeroed`.
+                assert_eq!(unsafe { *byte_ptr }, 0, "alloc_zeroed must clear block");
             }
 
+            // SAFETY: `p2` was allocated from `recycler` with `layout` and is not used after free.
             unsafe { recycler.dealloc_raw(p2, layout) };
             prev_free += class_size;
         }
@@ -878,24 +918,25 @@ mod tests {
         let b = recycler.alloc_raw(l64);
         assert!(!a.is_null() && !b.is_null());
 
-        unsafe {
-            recycler.dealloc_raw(a, l64);
-            recycler.dealloc_raw(b, l64);
-            // Simulate a buggy process overwriting freed payload memory with 0xFF/0xDEADBEEF:
-            // Because SlabDesc and chunk_to_slab live strictly out-of-band below
-            // payload_base, allocator state is 100% immune!
-            core::ptr::write_bytes(a, 0xFF, 64);
-            core::ptr::write_bytes(b, 0xDE, 64);
-        }
+        // SAFETY: `a` was allocated from `recycler` with `l64`.
+        unsafe { recycler.dealloc_raw(a, l64) };
+        // SAFETY: `b` was allocated from `recycler` with `l64`.
+        unsafe { recycler.dealloc_raw(b, l64) };
+        // Simulate a buggy process overwriting freed payload memory: metadata lives
+        // out-of-band below `payload_base`, so allocator state is 100% immune.
+        // SAFETY: `a` points to 64 writable bytes inside the live test backing buffer.
+        unsafe { core::ptr::write_bytes(a, 0xFF, 64) };
+        // SAFETY: `b` points to 64 writable bytes inside the live test backing buffer.
+        unsafe { core::ptr::write_bytes(b, 0xDE, 64) };
 
         let r1 = recycler.alloc_raw(l64);
         let r2 = recycler.alloc_raw(l64);
         assert_eq!(r1, a);
         assert_eq!(r2, b);
-        unsafe {
-            recycler.dealloc_raw(r1, l64);
-            recycler.dealloc_raw(r2, l64);
-        }
+        // SAFETY: `r1` was allocated from `recycler` with `l64`.
+        unsafe { recycler.dealloc_raw(r1, l64) };
+        // SAFETY: `r2` was allocated from `recycler` with `l64`.
+        unsafe { recycler.dealloc_raw(r2, l64) };
         assert_eq!(recycler.used_bytes(), 0);
     }
 
@@ -915,15 +956,16 @@ mod tests {
         assert!(recycler.alloc_raw(l4k).is_null());
 
         // Free p0: full slab returns to partial_heads and re-hands out p0.
+        // SAFETY: `p0` was allocated from `recycler` with `l4k`.
         unsafe { recycler.dealloc_raw(p0, l4k) };
         let p0_again = recycler.alloc_raw(l4k);
         assert_eq!(p0_again, p0);
         assert!(recycler.alloc_raw(l4k).is_null());
 
-        unsafe {
-            recycler.dealloc_raw(p0_again, l4k);
-            recycler.dealloc_raw(p1, l4k);
-        }
+        // SAFETY: `p0_again` was allocated from `recycler` with `l4k`.
+        unsafe { recycler.dealloc_raw(p0_again, l4k) };
+        // SAFETY: `p1` was allocated from `recycler` with `l4k`.
+        unsafe { recycler.dealloc_raw(p1, l4k) };
         assert_eq!(recycler.used_bytes(), 0);
     }
 
@@ -938,6 +980,7 @@ mod tests {
             let p = recycler.alloc_raw(zst);
             assert!(!p.is_null());
             assert_eq!(p.addr() % align, 0);
+            // SAFETY: Zero-sized deallocation is a documented no-op.
             unsafe { recycler.dealloc_raw(p, zst) };
         }
         assert_eq!(recycler.high_water_bytes(), 0);
@@ -952,7 +995,9 @@ mod tests {
         assert!(big.addr() >= recycler.payload_base_addr());
         assert!(big.addr() + 5000 <= recycler.payload_base_addr() + recycler.payload_capacity());
         assert_eq!(recycler.used_bytes(), 5000);
+        // SAFETY: `big` is a live 5000-byte allocation from `recycler`.
         unsafe { core::ptr::write_bytes(big, 0x5A, 5000) };
+        // SAFETY: `big` was allocated from `recycler` with `big_layout`.
         unsafe { recycler.dealloc_raw(big, big_layout) };
         assert_eq!(recycler.used_bytes(), 0);
 
@@ -997,37 +1042,41 @@ mod tests {
         let p2 = recycler.alloc_raw(l256);
         let p3 = recycler.alloc_raw(l1024);
         assert!(!p0.is_null() && !p1.is_null() && !p2.is_null() && !p3.is_null());
-        unsafe {
-            recycler.dealloc_raw(p0, l16);
-            recycler.dealloc_raw(p1, l64);
-            recycler.dealloc_raw(p2, l256);
-            recycler.dealloc_raw(p3, l1024);
-        }
+        // SAFETY: `p0..p3` were allocated from `recycler` with matching layouts.
+        unsafe { recycler.dealloc_raw(p0, l16) };
+        // SAFETY: `p1` was allocated from `recycler` with `l64`.
+        unsafe { recycler.dealloc_raw(p1, l64) };
+        // SAFETY: `p2` was allocated from `recycler` with `l256`.
+        unsafe { recycler.dealloc_raw(p2, l256) };
+        // SAFETY: `p3` was allocated from `recycler` with `l1024`.
+        unsafe { recycler.dealloc_raw(p3, l1024) };
         let steady_hwm = recycler.high_water_bytes();
         assert!(steady_hwm <= 16 * 1024);
 
         for cycle in 0..CYCLES {
-            let tag = (cycle & 0xFF) as u8;
+            let tag = u8::try_from(cycle & 0xFF).unwrap();
             let a = recycler.alloc_raw(l16);
             let b = recycler.alloc_raw(l64);
             let c = recycler.alloc_raw(l256);
             let d = recycler.alloc_raw(l1024);
             assert!(!a.is_null() && !b.is_null() && !c.is_null() && !d.is_null());
 
-            unsafe {
-                *a = tag;
-                *a.add(15) = tag;
-                *b = tag;
-                *b.add(63) = tag;
-                *c = tag;
-                *c.add(199) = tag;
-                *d = tag;
-                *d.add(899) = tag;
-                recycler.dealloc_raw(d, l1024);
-                recycler.dealloc_raw(c, l256);
-                recycler.dealloc_raw(b, l64);
-                recycler.dealloc_raw(a, l16);
-            }
+            // SAFETY: Each pointer owns its full layout-sized slot exclusively.
+            unsafe { core::ptr::write_bytes(a, tag, 16) };
+            // SAFETY: `b` owns 64 writable bytes.
+            unsafe { core::ptr::write_bytes(b, tag, 64) };
+            // SAFETY: `c` owns 200 writable bytes.
+            unsafe { core::ptr::write_bytes(c, tag, 200) };
+            // SAFETY: `d` owns 900 writable bytes.
+            unsafe { core::ptr::write_bytes(d, tag, 900) };
+            // SAFETY: `d` was allocated with `l1024`.
+            unsafe { recycler.dealloc_raw(d, l1024) };
+            // SAFETY: `c` was allocated with `l256`.
+            unsafe { recycler.dealloc_raw(c, l256) };
+            // SAFETY: `b` was allocated with `l64`.
+            unsafe { recycler.dealloc_raw(b, l64) };
+            // SAFETY: `a` was allocated with `l16`.
+            unsafe { recycler.dealloc_raw(a, l16) };
         }
 
         // Flat steady-state memory: ZERO bump growth across 10,000 cycles!
@@ -1047,7 +1096,9 @@ mod tests {
 
         assert!(process_recycler().is_none());
         let l32 = Layout::from_size_align(32, 16).unwrap();
+        // SAFETY: `l32` has non-zero size; uninitialized `RecyclerGlobal` returns null.
         assert!(unsafe { RecyclerGlobal.alloc(l32) }.is_null());
+        // SAFETY: `l32` has non-zero size; uninitialized `RecyclerGlobal` returns null.
         assert!(unsafe { RecyclerGlobal.alloc_zeroed(l32) }.is_null());
 
         let rec: &'static ArenaRecycler =
@@ -1055,18 +1106,25 @@ mod tests {
         assert_eq!(init_process_recycler(rec), Ok(()));
         assert_eq!(init_process_recycler(rec), Err(ArenaAlreadyInitialized));
 
+        // SAFETY: `l32` is a valid non-zero layout backed by `RECYCLER`.
         let p1 = unsafe { RecyclerGlobal.alloc_zeroed(l32) };
         assert!(!p1.is_null());
         for off in 0..32 {
-            assert_eq!(unsafe { *p1.add(off) }, 0);
+            // SAFETY: `off < 32` is within `p1`.
+            let byte_ptr = unsafe { p1.add(off) };
+            // SAFETY: `byte_ptr` was zero-initialized by `alloc_zeroed`.
+            assert_eq!(unsafe { *byte_ptr }, 0);
         }
         let hwm = rec.high_water_bytes();
+        // SAFETY: `p1` was allocated by `RecyclerGlobal` with `l32`.
         unsafe { RecyclerGlobal.dealloc(p1, l32) };
 
+        // SAFETY: `l32` is a valid non-zero layout backed by `RECYCLER`.
         let p2 = unsafe { RecyclerGlobal.alloc(l32) };
         assert_eq!(p2, p1);
         assert_eq!(rec.high_water_bytes(), hwm);
         assert_eq!(rec.recycled_bytes(), 32);
+        // SAFETY: `p2` was allocated by `RecyclerGlobal` with `l32`.
         unsafe { RecyclerGlobal.dealloc(p2, l32) };
         assert_eq!(rec.used_bytes(), 0);
     }
@@ -1081,10 +1139,10 @@ mod tests {
         let l64 = Layout::from_size_align(64, 16).unwrap();
         let a = recycler.alloc_raw(l64);
         assert!(!a.is_null());
-        unsafe {
-            recycler.dealloc_raw(a, l64);
-            recycler.dealloc_raw(a, l64);
-        }
+        // SAFETY: First free of valid allocation `a`.
+        unsafe { recycler.dealloc_raw(a, l64) };
+        // SAFETY: Intentional double-free tested for unconditional release panic.
+        unsafe { recycler.dealloc_raw(a, l64) };
     }
 
     #[test]
@@ -1096,11 +1154,12 @@ mod tests {
         let a = recycler.alloc_raw(l64);
         let b = recycler.alloc_raw(l64);
         assert!(!a.is_null() && !b.is_null());
-        unsafe {
-            recycler.dealloc_raw(a, l64);
-            recycler.dealloc_raw(b, l64);
-            recycler.dealloc_raw(a, l64);
-        }
+        // SAFETY: First free of `a`.
+        unsafe { recycler.dealloc_raw(a, l64) };
+        // SAFETY: First free of `b`.
+        unsafe { recycler.dealloc_raw(b, l64) };
+        // SAFETY: Intentional ABA double-free tested for unconditional release panic.
+        unsafe { recycler.dealloc_raw(a, l64) };
     }
 
     #[test]
@@ -1112,6 +1171,7 @@ mod tests {
         let l128 = Layout::from_size_align(128, 16).unwrap();
         let a = recycler.alloc_raw(l64);
         assert!(!a.is_null());
+        // SAFETY: Intentional cross-class free tested for unconditional release panic.
         unsafe { recycler.dealloc_raw(a, l128) };
     }
 
@@ -1123,7 +1183,10 @@ mod tests {
         let l64 = Layout::from_size_align(64, 16).unwrap();
         let a = recycler.alloc_raw(l64);
         assert!(!a.is_null());
-        unsafe { recycler.dealloc_raw(a.add(8), l64) };
+        // SAFETY: Offset 8 lies strictly within the 64-byte allocation `a`.
+        let interior = unsafe { a.add(8) };
+        // SAFETY: Intentional interior-pointer free tested for unconditional release panic.
+        unsafe { recycler.dealloc_raw(interior, l64) };
     }
 
     #[test]
@@ -1134,10 +1197,10 @@ mod tests {
         let big_layout = Layout::from_size_align(8192, 64).unwrap();
         let big = recycler.alloc_raw(big_layout);
         assert!(!big.is_null());
-        unsafe {
-            recycler.dealloc_raw(big, big_layout);
-            recycler.dealloc_raw(big, big_layout);
-        }
+        // SAFETY: First free of `big`.
+        unsafe { recycler.dealloc_raw(big, big_layout) };
+        // SAFETY: Intentional oversized double-free tested for unconditional release panic.
+        unsafe { recycler.dealloc_raw(big, big_layout) };
     }
 
     #[test]
@@ -1149,11 +1212,12 @@ mod tests {
         let big_a = recycler.alloc_raw(big_layout);
         let big_b = recycler.alloc_raw(big_layout);
         assert!(!big_a.is_null() && !big_b.is_null());
-        unsafe {
-            recycler.dealloc_raw(big_a, big_layout);
-            recycler.dealloc_raw(big_b, big_layout);
-            recycler.dealloc_raw(big_a, big_layout);
-        }
+        // SAFETY: First free of `big_a`.
+        unsafe { recycler.dealloc_raw(big_a, big_layout) };
+        // SAFETY: First free of `big_b`.
+        unsafe { recycler.dealloc_raw(big_b, big_layout) };
+        // SAFETY: Intentional oversized ABA double-free tested for release panic.
+        unsafe { recycler.dealloc_raw(big_a, big_layout) };
     }
 
     #[test]
@@ -1164,7 +1228,10 @@ mod tests {
         let big_layout = Layout::from_size_align(8192, 64).unwrap();
         let big = recycler.alloc_raw(big_layout);
         assert!(!big.is_null());
-        unsafe { recycler.dealloc_raw(big.add(4096), big_layout) };
+        // SAFETY: Offset 4096 lies strictly inside the 8192-byte allocation `big`.
+        let interior = unsafe { big.add(4096) };
+        // SAFETY: Intentional oversized interior-pointer free tested for release panic.
+        unsafe { recycler.dealloc_raw(interior, big_layout) };
     }
 
     #[test]
@@ -1174,42 +1241,39 @@ mod tests {
         let l4k = Layout::from_size_align(4096, 4096).unwrap();
         let l64 = Layout::from_size_align(64, 16).unwrap();
 
-        // Free one 4096 B slot -> free_list_bytes = 4096, recycled_bytes = 0.
         let p4k = recycler.alloc_raw(l4k);
         assert!(!p4k.is_null());
+        // SAFETY: `p4k` was allocated from `recycler` with `l4k`.
         unsafe { recycler.dealloc_raw(p4k, l4k) };
         assert_eq!(recycler.free_list_bytes(), 4096);
         assert_eq!(recycler.recycled_bytes(), 0);
 
-        // Allocate TWO fresh never-used 64 B slots (second comes from existing slab!):
-        // MUST NOT touch class 8's free_list_bytes or misreport recycled_bytes!
         let a64 = recycler.alloc_raw(l64);
         let b64 = recycler.alloc_raw(l64);
         assert!(!a64.is_null() && !b64.is_null());
         assert_eq!(recycler.free_list_bytes(), 4096);
         assert_eq!(recycler.recycled_bytes(), 0);
 
-        // Free one 64 B slot -> exact sum 4096 + 64 = 4160.
+        // SAFETY: `a64` was allocated from `recycler` with `l64`.
         unsafe { recycler.dealloc_raw(a64, l64) };
         assert_eq!(recycler.free_list_bytes(), 4096 + 64);
 
-        // Re-allocate one 64 B slot -> reuses freed 64 B slot; 4096 B slot still free!
         let c64 = recycler.alloc_raw(l64);
         assert_eq!(c64, a64);
         assert_eq!(recycler.free_list_bytes(), 4096);
         assert_eq!(recycler.recycled_bytes(), 64);
 
-        // Re-allocate the 4096 B slot -> free_list_bytes drops to 0, recycled = 4160.
         let q4k = recycler.alloc_raw(l4k);
         assert_eq!(q4k, p4k);
         assert_eq!(recycler.free_list_bytes(), 0);
         assert_eq!(recycler.recycled_bytes(), 4096 + 64);
 
-        unsafe {
-            recycler.dealloc_raw(b64, l64);
-            recycler.dealloc_raw(c64, l64);
-            recycler.dealloc_raw(q4k, l4k);
-        }
+        // SAFETY: `b64` was allocated with `l64`.
+        unsafe { recycler.dealloc_raw(b64, l64) };
+        // SAFETY: `c64` was allocated with `l64`.
+        unsafe { recycler.dealloc_raw(c64, l64) };
+        // SAFETY: `q4k` was allocated with `l4k`.
+        unsafe { recycler.dealloc_raw(q4k, l4k) };
         assert_eq!(recycler.used_bytes(), 0);
         assert_eq!(recycler.free_list_bytes(), 4096 + 128);
     }
@@ -1233,13 +1297,17 @@ mod tests {
                         let layout = layouts[(iter + tid as usize) % layouts.len()];
                         let ptr = rec.alloc_raw(layout);
                         assert!(!ptr.is_null());
-                        let tag = tid.wrapping_mul(31).wrapping_add(iter as u8);
-                        unsafe {
-                            core::ptr::write_bytes(ptr, tag, layout.size());
-                            assert_eq!(*ptr, tag);
-                            assert_eq!(*ptr.add(layout.size() - 1), tag);
-                            rec.dealloc_raw(ptr, layout);
-                        }
+                        let tag = tid.wrapping_mul(31).wrapping_add(u8::try_from(iter).unwrap());
+                        // SAFETY: `ptr` owns `layout.size()` writable bytes exclusively.
+                        unsafe { core::ptr::write_bytes(ptr, tag, layout.size()) };
+                        // SAFETY: First byte of `ptr` was initialized above.
+                        assert_eq!(unsafe { *ptr }, tag);
+                        // SAFETY: `layout.size() - 1` lies within `ptr`.
+                        let last_ptr = unsafe { ptr.add(layout.size() - 1) };
+                        // SAFETY: Last byte of `ptr` was initialized above.
+                        assert_eq!(unsafe { *last_ptr }, tag);
+                        // SAFETY: `ptr` was allocated from `rec` with `layout`.
+                        unsafe { rec.dealloc_raw(ptr, layout) };
                     }
                 });
             }

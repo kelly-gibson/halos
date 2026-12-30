@@ -17,23 +17,108 @@ use halos_sentinel_core::{
 };
 
 fn dom(id: u64) -> DomainId {
-    DomainId::new(id).unwrap()
+    let Some(v) = DomainId::new(id) else {
+        panic!("invalid DomainId {id}");
+    };
+    v
 }
 
 fn grp(id: u64) -> GroupId {
-    GroupId::new(id).unwrap()
+    let Some(v) = GroupId::new(id) else {
+        panic!("invalid GroupId {id}");
+    };
+    v
 }
 
 fn ep(id: u64) -> EndpointId {
-    EndpointId::new(id).unwrap()
+    let Some(v) = EndpointId::new(id) else {
+        panic!("invalid EndpointId {id}");
+    };
+    v
 }
 
 fn pid(id: u64) -> ProcessId {
-    ProcessId::new(id).unwrap()
+    let Some(v) = ProcessId::new(id) else {
+        panic!("invalid ProcessId {id}");
+    };
+    v
 }
 
 fn epoch(e: u64) -> Epoch {
-    Epoch::new(e).unwrap()
+    let Some(v) = Epoch::new(e) else {
+        panic!("invalid Epoch {e}");
+    };
+    v
+}
+
+fn heap_bank() -> Box<[u8; TOPOLOGY_BANK_BYTES]> {
+    let Ok(boxed) = vec![0u8; TOPOLOGY_BANK_BYTES].into_boxed_slice().try_into() else {
+        panic!("bank size mismatch");
+    };
+    boxed
+}
+
+fn advance_states(ctrl: &mut CoreController, p: ProcessId, steps: &[LifecycleState]) {
+    for &st in steps {
+        assert!(ctrl.topology_mut().transition_state(p, st).is_ok());
+    }
+}
+
+fn assert_hydrated_bank_matches(
+    recovered: &mut CoreController,
+    orig: &CoreController,
+    custom_bounds: &CorePolicyBounds,
+    bank_a: &[u8; TOPOLOGY_BANK_BYTES],
+    pids: [ProcessId; 3],
+) {
+    let [p1, p2, p3] = pids;
+    let Ok(hdr) = recovered.hydrate_from_bank(&bank_a[..], TopologyBankId::BankA, 1) else {
+        panic!("hydrate BankA");
+    };
+    assert_eq!(hdr.bank_id, TopologyBankId::BankA as u32);
+    assert_eq!(hdr.commit_seq, 1);
+    assert_eq!(hdr.authoring_core_epoch, 1);
+    assert_eq!(recovered.next_pid(), orig.next_pid());
+    assert_eq!(recovered.policy_bounds(), custom_bounds);
+    assert_eq!(recovered.topology().domain_count(), 2);
+    assert_eq!(recovered.topology().group_count(), 1);
+    assert_eq!(recovered.topology().node_count(), 3);
+    assert_eq!(recovered.topology().edge_count(), 3);
+    assert_eq!(recovered.topology().get_node(p1), orig.topology().get_node(p1));
+    assert_eq!(recovered.topology().get_node(p2), orig.topology().get_node(p2));
+    assert_eq!(recovered.topology().get_node(p3), orig.topology().get_node(p3));
+    assert_eq!(
+        recovered.topology().group_members(grp(1)),
+        Ok(&[Some(p2), Some(p3)][..])
+    );
+    assert!(recovered.verify_invariants().is_ok());
+
+    assert_eq!(
+        recovered.hydrate_from_bank(&bank_a[..], TopologyBankId::BankB, 1),
+        Err(CoreError::InvalidTopologyBank)
+    );
+    assert_eq!(
+        recovered.hydrate_from_bank(&bank_a[..], TopologyBankId::BankA, 2),
+        Err(CoreError::InvalidTopologyBank)
+    );
+
+    let mut bad_hdr = heap_bank();
+    bad_hdr.copy_from_slice(bank_a);
+    bad_hdr[24] ^= 0x02;
+    assert_eq!(
+        recovered.hydrate_from_bank(&bad_hdr[..], TopologyBankId::BankA, 1),
+        Err(CoreError::TopologyBankIntegrityMismatch)
+    );
+    assert_eq!(recovered.topology().node_count(), 3);
+
+    let mut bad_payload = heap_bank();
+    bad_payload.copy_from_slice(bank_a);
+    bad_payload[TOPOLOGY_BANK_HEADER_SIZE + 8] ^= 0x80;
+    assert_eq!(
+        recovered.hydrate_from_bank(&bad_payload[..], TopologyBankId::BankA, 1),
+        Err(CoreError::TopologyBankIntegrityMismatch)
+    );
+    assert_eq!(recovered.topology().node_count(), 3);
 }
 
 fn budget(arena: u64) -> ResourceBudget {
@@ -77,33 +162,33 @@ fn serialize_and_hydrate_topology_bank_roundtrip_and_tamper_rejection() {
         .unwrap();
     ctrl.topology_mut().link_processes(p2, p3).unwrap();
 
-    // Advance p1 to Running, p2 to Validated, p3 to Crashed -> Restarting (Epoch 2).
-    for st in [
-        LifecycleState::Parsing,
-        LifecycleState::Validated,
-        LifecycleState::Constructed,
-        LifecycleState::Active,
-        LifecycleState::Running,
-    ] {
-        ctrl.topology_mut().transition_state(p1, st).unwrap();
-    }
-    for st in [LifecycleState::Parsing, LifecycleState::Validated] {
-        ctrl.topology_mut().transition_state(p2, st).unwrap();
-    }
-    for st in [
-        LifecycleState::Parsing,
-        LifecycleState::Validated,
-        LifecycleState::Constructed,
-        LifecycleState::Active,
-        LifecycleState::Running,
-        LifecycleState::Crashed,
-        LifecycleState::Restarting,
-    ] {
-        ctrl.topology_mut().transition_state(p3, st).unwrap();
-    }
+    advance_states(
+        &mut ctrl,
+        p1,
+        &[
+            LifecycleState::Parsing,
+            LifecycleState::Validated,
+            LifecycleState::Constructed,
+            LifecycleState::Active,
+            LifecycleState::Running,
+        ],
+    );
+    advance_states(&mut ctrl, p2, &[LifecycleState::Parsing, LifecycleState::Validated]);
+    advance_states(
+        &mut ctrl,
+        p3,
+        &[
+            LifecycleState::Parsing,
+            LifecycleState::Validated,
+            LifecycleState::Constructed,
+            LifecycleState::Active,
+            LifecycleState::Running,
+            LifecycleState::Crashed,
+            LifecycleState::Restarting,
+        ],
+    );
     assert_eq!(ctrl.topology().get_node(p3).unwrap().epoch, epoch(2));
 
-    // Check bank selection before first commit (BankA, seq 1) and after (BankB, seq 2).
     let initial_hdr = KernelRecoveryHeader {
         magic: TOPOLOGY_HDR_MAGIC,
         active_bank: TOPOLOGY_ACTIVE_BANK_NONE,
@@ -111,7 +196,7 @@ fn serialize_and_hydrate_topology_bank_roundtrip_and_tamper_rejection() {
         committed_seq: 0,
         current_core_epoch: 1,
         last_fault_kind: 0,
-        _reserved: 0,
+        reserved: 0,
     };
     assert_eq!(
         CoreController::next_inactive_bank(&initial_hdr).unwrap(),
@@ -122,7 +207,7 @@ fn serialize_and_hydrate_topology_bank_roundtrip_and_tamper_rejection() {
         Err(CoreError::InvalidRecoveryHeader)
     );
 
-    let mut bank_a = Box::new([0u8; TOPOLOGY_BANK_BYTES]);
+    let mut bank_a = heap_bank();
     let written = ctrl
         .serialize_to_bank(TopologyBankId::BankA, 1, epoch(1), &mut bank_a)
         .expect("serialize BankA");
@@ -145,205 +230,11 @@ fn serialize_and_hydrate_topology_bank_roundtrip_and_tamper_rejection() {
         (TopologyBankId::BankA, 1)
     );
 
-    // Hydrate into a fresh CoreController on Epoch 2.
     let mut recovered = CoreController::with_default_policy();
-    let hdr = recovered
-        .hydrate_from_bank(&bank_a[..], TopologyBankId::BankA, 1)
-        .expect("hydrate BankA");
-    assert_eq!(hdr.bank_id, TopologyBankId::BankA as u32);
-    assert_eq!(hdr.commit_seq, 1);
-    assert_eq!(hdr.authoring_core_epoch, 1);
-    assert_eq!(recovered.next_pid(), ctrl.next_pid());
-    assert_eq!(recovered.policy_bounds(), &custom_bounds);
-    assert_eq!(recovered.topology().domain_count(), 2);
-    assert_eq!(recovered.topology().group_count(), 1);
-    assert_eq!(recovered.topology().node_count(), 3);
-    assert_eq!(recovered.topology().edge_count(), 3);
-    assert_eq!(
-        recovered.topology().get_node(p1),
-        ctrl.topology().get_node(p1)
-    );
-    assert_eq!(
-        recovered.topology().get_node(p2),
-        ctrl.topology().get_node(p2)
-    );
-    assert_eq!(
-        recovered.topology().get_node(p3),
-        ctrl.topology().get_node(p3)
-    );
-    assert_eq!(
-        recovered.topology().group_members(grp(1)).unwrap(),
-        &[Some(p2), Some(p3)]
-    );
-    recovered.verify_invariants().expect("invariants valid");
-
-    // Wrong expected bank or seq fails without mutating `recovered`.
-    assert_eq!(
-        recovered.hydrate_from_bank(&bank_a[..], TopologyBankId::BankB, 1),
-        Err(CoreError::InvalidTopologyBank)
-    );
-    assert_eq!(
-        recovered.hydrate_from_bank(&bank_a[..], TopologyBankId::BankA, 2),
-        Err(CoreError::InvalidTopologyBank)
-    );
-
-    // 1-bit flip in authenticated header prefix [0..40] (e.g. authoring_core_epoch 1 -> 3).
-    let mut bad_hdr = bank_a.clone();
-    bad_hdr[24] ^= 0x02;
-    assert_eq!(
-        recovered.hydrate_from_bank(&bad_hdr[..], TopologyBankId::BankA, 1),
-        Err(CoreError::TopologyBankIntegrityMismatch)
-    );
-    assert_eq!(recovered.topology().node_count(), 3);
-
-    // 1-bit flip in payload body fails constant-time BLAKE3 check without mutating `recovered`.
-    let mut bad_payload = bank_a.clone();
-    bad_payload[TOPOLOGY_BANK_HEADER_SIZE + 8] ^= 0x80;
-    assert_eq!(
-        recovered.hydrate_from_bank(&bad_payload[..], TopologyBankId::BankA, 1),
-        Err(CoreError::TopologyBankIntegrityMismatch)
-    );
-    assert_eq!(recovered.topology().node_count(), 3);
+    assert_hydrated_bank_matches(&mut recovered, &ctrl, &custom_bounds, &bank_a, [p1, p2, p3]);
 }
 
-#[test]
-fn reconcile_live_snapshots_covers_all_process_states_and_recovery_helpers() {
-    let mut ctrl = CoreController::with_default_policy();
-    ctrl.topology_mut().create_domain(dom(1), true).unwrap();
-
-    // Create 9 nodes exercising every ProcessState + missing + epoch mismatch.
-    for i in 1..=9u64 {
-        let (p, _, _) = ctrl
-            .begin_start_program(dom(1), budget(65_536), Some(ep(100 + i)), 1, &[])
-            .unwrap();
-        assert_eq!(p, pid(i));
-    }
-
-    // Set exact pre-recovery LifecycleStates:
-    // p1: Validated   (kernel Constructed -> Active + ActivateProcess)
-    // p2: Restarting  (Epoch 2, kernel Constructed -> Active + ActivateProcess)
-    // p3: Constructed (kernel Runnable -> Running)
-    // p4: Active      (kernel QuiescentAwait -> Running)
-    // p5: Running     (kernel ParkedOnEndpoint -> Running)
-    // p6: Running     (kernel Faulted -> kept Running; pending_kernel_event_pids)
-    // p7: Running     (kernel Exited  -> kept Running; pending_kernel_event_pids)
-    // p8: Running     (missing from kernel snapshot -> missing_pids)
-    // p9: Running     (kernel epoch mismatch -> epoch_mismatches)
-    let advance = |c: &mut CoreController, p: ProcessId, target: &[LifecycleState]| {
-        for &st in target {
-            c.topology_mut().transition_state(p, st).unwrap();
-        }
-    };
-    advance(&mut ctrl, pid(1), &[LifecycleState::Parsing, LifecycleState::Validated]);
-    advance(
-        &mut ctrl,
-        pid(2),
-        &[
-            LifecycleState::Parsing,
-            LifecycleState::Validated,
-            LifecycleState::Constructed,
-            LifecycleState::Active,
-            LifecycleState::Running,
-            LifecycleState::Crashed,
-            LifecycleState::Restarting,
-        ],
-    );
-    advance(
-        &mut ctrl,
-        pid(3),
-        &[
-            LifecycleState::Parsing,
-            LifecycleState::Validated,
-            LifecycleState::Constructed,
-        ],
-    );
-    advance(
-        &mut ctrl,
-        pid(4),
-        &[
-            LifecycleState::Parsing,
-            LifecycleState::Validated,
-            LifecycleState::Constructed,
-            LifecycleState::Active,
-        ],
-    );
-    for p in [pid(5), pid(6), pid(7), pid(8), pid(9)] {
-        advance(
-            &mut ctrl,
-            p,
-            &[
-                LifecycleState::Parsing,
-                LifecycleState::Validated,
-                LifecycleState::Constructed,
-                LifecycleState::Active,
-                LifecycleState::Running,
-            ],
-        );
-    }
-
-    let snap = |p: u64, e: u64, state: ProcessState| ProcessSnapshotRecord {
-        pid: pid(p),
-        epoch: epoch(e),
-        domain: dom(1),
-        state,
-        priority: 1,
-        entry_endpoint: 100 + p,
-    };
-
-    let snapshots = [
-        snap(1, 1, ProcessState::Constructed),
-        snap(2, 2, ProcessState::Constructed),
-        snap(3, 1, ProcessState::Runnable),
-        snap(4, 1, ProcessState::QuiescentAwait),
-        snap(5, 1, ProcessState::ParkedOnEndpoint),
-        snap(6, 1, ProcessState::Faulted),
-        snap(7, 1, ProcessState::Exited),
-        // pid(8) omitted -> missing
-        snap(9, 7, ProcessState::Running), // epoch mismatch (topo=1, kernel=7)
-    ];
-
-    let mut report = ReconcileReport::empty();
-    ctrl.reconcile_live_snapshots(&snapshots, &mut report)
-        .expect("reconcile");
-
-    assert_eq!(report.activation_count, 2);
-    assert_eq!(
-        report.activations(),
-        &[
-            Some(ActivateProcess {
-                pid: pid(1),
-                epoch: epoch(1),
-                entry_endpoint: Some(ep(101)),
-            }),
-            Some(ActivateProcess {
-                pid: pid(2),
-                epoch: epoch(2),
-                entry_endpoint: Some(ep(102)),
-            }),
-        ]
-    );
-    assert_eq!(ctrl.topology().get_node(pid(1)).unwrap().state, LifecycleState::Active);
-    assert_eq!(ctrl.topology().get_node(pid(2)).unwrap().state, LifecycleState::Active);
-
-    assert_eq!(report.running_confirmed, 3);
-    assert_eq!(ctrl.topology().get_node(pid(3)).unwrap().state, LifecycleState::Running);
-    assert_eq!(ctrl.topology().get_node(pid(4)).unwrap().state, LifecycleState::Running);
-    assert_eq!(ctrl.topology().get_node(pid(5)).unwrap().state, LifecycleState::Running);
-
-    assert_eq!(
-        report.pending_kernel_event_pids(),
-        &[Some(pid(6)), Some(pid(7))]
-    );
-    assert_eq!(ctrl.topology().get_node(pid(6)).unwrap().state, LifecycleState::Running);
-    assert_eq!(ctrl.topology().get_node(pid(7)).unwrap().state, LifecycleState::Running);
-
-    assert_eq!(report.missing_pids(), &[Some(pid(8))]);
-    assert_eq!(
-        report.epoch_mismatches(),
-        &[Some((pid(9), epoch(1), epoch(7)))]
-    );
-
-    // CoreRecovered event + atomic Logic rebind command helpers.
+fn assert_recovery_helpers() {
     let ev = CoreController::build_core_recovered_event(
         pid(1),
         epoch(2),
@@ -355,15 +246,16 @@ fn reconcile_live_snapshots_covers_all_process_states_and_recovery_helpers() {
     assert_eq!(ev.epoch, epoch(2));
     assert_eq!(ev.reason_code, FaultKind::PageFault as u32);
 
-    let rebind = CoreController::build_logic_rebind_cmd(LogicRebindEndpoints {
+    let Ok(rebind) = CoreController::build_logic_rebind_cmd(LogicRebindEndpoints {
         logic_pid: pid(4),
         logic_epoch: epoch(1),
         req_ep_slot: CapSlot(1),
         req_ep_id: ep(501),
         reply_ep_slot: CapSlot(2),
         reply_ep_id: ep(502),
-    })
-    .expect("logic rebind");
+    }) else {
+        panic!("logic rebind");
+    };
     assert_eq!(rebind.mutation_count, 2);
     assert_eq!(
         rebind.mutations[0].op,
@@ -380,7 +272,6 @@ fn reconcile_live_snapshots_covers_all_process_states_and_recovery_helpers() {
         })
     );
 
-    // Rejects immutable slot 0 (`HEAP`) and duplicate slots.
     assert_eq!(
         CoreController::build_logic_rebind_cmd(LogicRebindEndpoints {
             logic_pid: pid(4),
@@ -403,6 +294,106 @@ fn reconcile_live_snapshots_covers_all_process_states_and_recovery_helpers() {
         }),
         Err(CoreError::InvalidActionBatch)
     );
+}
+
+#[test]
+fn reconcile_live_snapshots_covers_all_process_states_and_recovery_helpers() {
+    let mut ctrl = CoreController::with_default_policy();
+    ctrl.topology_mut().create_domain(dom(1), true).unwrap();
+
+    for i in 1..=9u64 {
+        let (p, _, _) = ctrl
+            .begin_start_program(dom(1), budget(65_536), Some(ep(100 + i)), 1, &[])
+            .unwrap();
+        assert_eq!(p, pid(i));
+    }
+
+    advance_states(&mut ctrl, pid(1), &[LifecycleState::Parsing, LifecycleState::Validated]);
+    advance_states(
+        &mut ctrl,
+        pid(2),
+        &[
+            LifecycleState::Parsing,
+            LifecycleState::Validated,
+            LifecycleState::Constructed,
+            LifecycleState::Active,
+            LifecycleState::Running,
+            LifecycleState::Crashed,
+            LifecycleState::Restarting,
+        ],
+    );
+    advance_states(
+        &mut ctrl,
+        pid(3),
+        &[LifecycleState::Parsing, LifecycleState::Validated, LifecycleState::Constructed],
+    );
+    advance_states(
+        &mut ctrl,
+        pid(4),
+        &[
+            LifecycleState::Parsing,
+            LifecycleState::Validated,
+            LifecycleState::Constructed,
+            LifecycleState::Active,
+        ],
+    );
+    for p in [pid(5), pid(6), pid(7), pid(8), pid(9)] {
+        advance_states(
+            &mut ctrl,
+            p,
+            &[
+                LifecycleState::Parsing,
+                LifecycleState::Validated,
+                LifecycleState::Constructed,
+                LifecycleState::Active,
+                LifecycleState::Running,
+            ],
+        );
+    }
+
+    let snap = |p: u64, e: u64, state: ProcessState| ProcessSnapshotRecord {
+        pid: pid(p),
+        epoch: epoch(e),
+        domain: dom(1),
+        state,
+        priority: 1,
+        entry_endpoint: 100 + p,
+    };
+    let snapshots = [
+        snap(1, 1, ProcessState::Constructed),
+        snap(2, 2, ProcessState::Constructed),
+        snap(3, 1, ProcessState::Runnable),
+        snap(4, 1, ProcessState::QuiescentAwait),
+        snap(5, 1, ProcessState::ParkedOnEndpoint),
+        snap(6, 1, ProcessState::Faulted),
+        snap(7, 1, ProcessState::Exited),
+        snap(9, 7, ProcessState::Running),
+    ];
+
+    let mut report = ReconcileReport::empty();
+    ctrl.reconcile_live_snapshots(&snapshots, &mut report)
+        .expect("reconcile");
+
+    assert_eq!(report.activation_count, 2);
+    assert_eq!(
+        report.activations(),
+        &[
+            Some(ActivateProcess { pid: pid(1), epoch: epoch(1), entry_endpoint: Some(ep(101)) }),
+            Some(ActivateProcess { pid: pid(2), epoch: epoch(2), entry_endpoint: Some(ep(102)) }),
+        ]
+    );
+    assert_eq!(ctrl.topology().get_node(pid(1)).unwrap().state, LifecycleState::Active);
+    assert_eq!(ctrl.topology().get_node(pid(2)).unwrap().state, LifecycleState::Active);
+    assert_eq!(report.running_confirmed, 3);
+    assert_eq!(ctrl.topology().get_node(pid(3)).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(pid(4)).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(pid(5)).unwrap().state, LifecycleState::Running);
+    assert_eq!(report.pending_kernel_event_pids(), &[Some(pid(6)), Some(pid(7))]);
+    assert_eq!(ctrl.topology().get_node(pid(6)).unwrap().state, LifecycleState::Running);
+    assert_eq!(ctrl.topology().get_node(pid(7)).unwrap().state, LifecycleState::Running);
+    assert_eq!(report.missing_pids(), &[Some(pid(8))]);
+    assert_eq!(report.epoch_mismatches(), &[Some((pid(9), epoch(1), epoch(7)))]);
+    assert_recovery_helpers();
 }
 
 fn resign_bank_blake3(bank: &mut [u8; TOPOLOGY_BANK_BYTES]) {
@@ -432,7 +423,7 @@ fn hydrate_from_bank_is_atomic_on_invariant_violation_and_rejects_bad_next_pid_o
         .create_edge(p2, p1, EdgeKind::Link)
         .unwrap();
 
-    let mut valid_bank = Box::new([0u8; TOPOLOGY_BANK_BYTES]);
+    let mut valid_bank = heap_bank();
     src.serialize_to_bank(TopologyBankId::BankA, 1, epoch(1), &mut valid_bank)
         .expect("serialize valid bank");
 
@@ -537,35 +528,11 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
         assert_eq!(p, pid(i));
     }
 
-    let advance = |c: &mut CoreController, p: ProcessId, steps: &[LifecycleState]| {
-        for &st in steps {
-            c.topology_mut().transition_state(p, st).unwrap();
-        }
-    };
-
-    // p1: Loading,     snap Constructed  -> Active + ActivateProcess
-    // p2: Parsing,     snap Constructed  -> Active + ActivateProcess
-    // p3: Loading,     snap Running      -> Running + running_confirmed
-    // p4: Parsing,     snap Runnable     -> Running + running_confirmed
-    // p5: Loading,     snap Suspended    -> Active + running_confirmed
-    // p6: Parsing,     snap Suspended    -> Active + running_confirmed
-    // p7: Loading,     absent            -> missing_pids
-    // p8: Parsing,     absent            -> missing_pids
-    // p9: Validated,   absent            -> missing_pids
-    // p10: Crashed,    absent            -> NOT in missing_pids
-    // p11: Constructed, snap ShellReserved -> missing_pids (regressed)
-    // p12: Active,     snap ShellReserved -> missing_pids (regressed)
-    // p13: Running,    snap ShellReserved -> missing_pids (regressed)
-    // p14: Loading,    snap ShellReserved -> NOT in missing_pids (normal shell)
     for p in [pid(2), pid(4), pid(6), pid(8)] {
-        advance(&mut ctrl, p, &[LifecycleState::Parsing]);
+        advance_states(&mut ctrl, p, &[LifecycleState::Parsing]);
     }
-    advance(
-        &mut ctrl,
-        pid(9),
-        &[LifecycleState::Parsing, LifecycleState::Validated],
-    );
-    advance(
+    advance_states(&mut ctrl, pid(9), &[LifecycleState::Parsing, LifecycleState::Validated]);
+    advance_states(
         &mut ctrl,
         pid(10),
         &[
@@ -577,16 +544,12 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
             LifecycleState::Crashed,
         ],
     );
-    advance(
+    advance_states(
         &mut ctrl,
         pid(11),
-        &[
-            LifecycleState::Parsing,
-            LifecycleState::Validated,
-            LifecycleState::Constructed,
-        ],
+        &[LifecycleState::Parsing, LifecycleState::Validated, LifecycleState::Constructed],
     );
-    advance(
+    advance_states(
         &mut ctrl,
         pid(12),
         &[
@@ -596,7 +559,7 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
             LifecycleState::Active,
         ],
     );
-    advance(
+    advance_states(
         &mut ctrl,
         pid(13),
         &[
@@ -616,7 +579,6 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
         priority: 1,
         entry_endpoint: 200 + p,
     };
-
     let snapshots = [
         snap(1, ProcessState::Constructed),
         snap(2, ProcessState::Constructed),
@@ -624,7 +586,6 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
         snap(4, ProcessState::Runnable),
         snap(5, ProcessState::Suspended),
         snap(6, ProcessState::Suspended),
-        // 7, 8, 9, 10 omitted
         snap(11, ProcessState::ShellReserved),
         snap(12, ProcessState::ShellReserved),
         snap(13, ProcessState::ShellReserved),
@@ -639,16 +600,8 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
     assert_eq!(
         report.activations(),
         &[
-            Some(ActivateProcess {
-                pid: pid(1),
-                epoch: Epoch::INITIAL,
-                entry_endpoint: Some(ep(201)),
-            }),
-            Some(ActivateProcess {
-                pid: pid(2),
-                epoch: Epoch::INITIAL,
-                entry_endpoint: Some(ep(202)),
-            }),
+            Some(ActivateProcess { pid: pid(1), epoch: Epoch::INITIAL, entry_endpoint: Some(ep(201)) }),
+            Some(ActivateProcess { pid: pid(2), epoch: Epoch::INITIAL, entry_endpoint: Some(ep(202)) }),
         ]
     );
     assert_eq!(ctrl.topology().get_node(pid(1)).unwrap().state, LifecycleState::Active);
@@ -658,17 +611,9 @@ fn reconcile_live_snapshots_advances_loading_parsing_and_flags_missing_or_shell_
     assert_eq!(ctrl.topology().get_node(pid(5)).unwrap().state, LifecycleState::Active);
     assert_eq!(ctrl.topology().get_node(pid(6)).unwrap().state, LifecycleState::Active);
     assert_eq!(report.running_confirmed, 4);
-
     assert_eq!(
         report.missing_pids(),
-        &[
-            Some(pid(7)),
-            Some(pid(8)),
-            Some(pid(9)),
-            Some(pid(11)),
-            Some(pid(12)),
-            Some(pid(13)),
-        ]
+        &[Some(pid(7)), Some(pid(8)), Some(pid(9)), Some(pid(11)), Some(pid(12)), Some(pid(13))]
     );
     assert_eq!(ctrl.topology().get_node(pid(14)).unwrap().state, LifecycleState::Loading);
 }

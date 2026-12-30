@@ -10,36 +10,73 @@ on:
 env:
   CARGO_TERM_COLOR: always
   SOURCE_DATE_EPOCH: "1700000000"
+  LC_ALL: C
+  TZ: UTC
 
 jobs:
   verify:
-    name: Full 11-Gate Verification (Workspace, Tools, Miri, PVH SMP, M3-M7)
+    name: Full 12-Gate HALOS v0.6.0 Verification & Release TCB Audit
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust nightly toolchain
-        uses: dtolnay/rust-toolchain@nightly
+      - name: Install pinned Rust nightly toolchain (nightly-2026-12-05)
+        uses: dtolnay/rust-toolchain@nightly-2026-12-05
         with:
-          components: rustfmt,clippy,llvm-tools-preview,rust-src,miri
-          targets: x86_64-unknown-none
+          components: rust-src,miri,clippy,rustfmt,llvm-tools-preview
+          targets: x86_64-unknown-none,x86_64-unknown-uefi
 
-      - name: Cache Cargo registry and targets
+      - name: Cache Cargo registry and build targets
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             .
             crates
+            boot/halos-uefi-loader
             tools/mkinitrd
             tools/halos-runec
             tools/halos-sign
             tools/halos-trace-replay
+            tests/loom-kmem
+            fuzz
 
-      - name: Install QEMU x86_64
+      - name: Cache SHA-256-pinned formal and VMM toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/halos-formal
+            ~/.cache/halos-vmm
+            ~/.cargo/bin/cargo-fuzz
+          key: halos-v060-tools-${{ hashFiles('scripts/ensure_formal_tools.sh', 'scripts/ensure_vmm_tools.sh') }}
+
+      - name: Install QEMU x86_64, OVMF UEFI firmware, OpenJDK, and build utilities
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 \
+            ovmf \
+            openjdk-21-jre-headless \
+            binutils \
+            curl \
+            python3
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+          fi
 
-      - name: Run full 11-gate HALOS verification harness
-        run: HALOS_QEMU_SMP=2 ./scripts/verify_halos_env.sh
+      - name: Ensure cargo-fuzz is installed
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            cargo install --locked cargo-fuzz
+          fi
+
+      - name: Provision and SHA-256-verify formal tools (TLC, Alloy 6) and VMM binaries (Firecracker, Cloud Hypervisor)
+        run: |
+          ./scripts/ensure_formal_tools.sh
+          ./scripts/ensure_vmm_tools.sh
+
+      - name: Run full 12-gate HALOS v0.6.0 verification harness (fail-closed)
+        run: ./scripts/verify_halos_env.sh
+
+      - name: Run hardened release TCB, zero-crate & Ring-0 stack audit (fail-closed)
+        run: ./scripts/audit_tcb.sh --release

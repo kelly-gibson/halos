@@ -262,7 +262,6 @@ impl PartialEq for DefineRestartScopeBuf {
 impl Eq for DefineRestartScopeBuf {}
 
 /// Topology graph configuration request (purely structural links, monitors, and scopes).
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TopologyRequest {
     LinkProcesses(LinkProcesses),

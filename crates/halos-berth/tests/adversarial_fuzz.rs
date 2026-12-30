@@ -178,16 +178,14 @@ fn verify_accepted_manifest(manifest: &ManifestBuf, image_len: usize) {
         ));
         assert!(seg.mem_size > 0);
         assert!(seg.file_size <= seg.mem_size);
-        let src_end = seg
-            .source_offset
-            .checked_add(seg.file_size)
-            .expect("source_offset + file_size overflow");
+        let Some(src_end) = seg.source_offset.checked_add(seg.file_size) else {
+            panic!("source_offset + file_size overflow");
+        };
         assert!(src_end <= image_len as u64);
 
-        let seg_end = seg
-            .virt_addr
-            .checked_add(seg.mem_size)
-            .expect("virt_addr + mem_size overflow");
+        let Some(seg_end) = seg.virt_addr.checked_add(seg.mem_size) else {
+            panic!("virt_addr + mem_size overflow");
+        };
         let ps = page_floor(seg.virt_addr);
         let pe = page_ceil(seg_end);
         assert!(ps >= FRAME_SIZE as u64);
@@ -219,10 +217,9 @@ fn verify_accepted_manifest(manifest: &ManifestBuf, image_len: usize) {
     );
 
     for reloc in manifest.relocations() {
-        let end = reloc
-            .at_virt_addr
-            .checked_add(8)
-            .expect("relocation end overflow");
+        let Some(end) = reloc.at_virt_addr.checked_add(8) else {
+            panic!("relocation end overflow");
+        };
         let ok = segs.iter().any(|s| {
             s.perms.permits_relocation()
                 && reloc.at_virt_addr >= s.virt_addr
@@ -230,9 +227,62 @@ fn verify_accepted_manifest(manifest: &ManifestBuf, image_len: usize) {
         });
         assert!(
             ok,
-            "accepted relocation {:?} violates NO-TEXT-RELOC-EVER",
-            reloc
+            "accepted relocation {reloc:?} violates NO-TEXT-RELOC-EVER",
         );
+    }
+}
+
+fn mutate_hostile_elf(seed_elf: &[u8], iter: usize, rng: &mut XorShift64) -> Vec<u8> {
+    match iter % 5 {
+        0 => {
+            let mut b = seed_elf.to_vec();
+            rng.flip_bits(&mut b, 16);
+            b
+        }
+        1 => {
+            let mut b = seed_elf.to_vec();
+            let target = match rng.next_usize(3) {
+                0 => rng.next_usize(300),
+                1 => 0x500 + rng.next_usize(120),
+                _ => 0x600 + rng.next_usize(40),
+            };
+            let val = match rng.next_usize(6) {
+                0 => 0u64,
+                1 => u64::MAX,
+                2 => 7u64,
+                3 => USER_VA_LIMIT,
+                4 => 0x0040_1000,
+                _ => rng.next_u64(),
+            };
+            if target + 8 <= b.len() {
+                b[target..target + 8].copy_from_slice(&val.to_le_bytes());
+            }
+            b
+        }
+        2 => seed_elf[..rng.next_usize(seed_elf.len())].to_vec(),
+        3 => {
+            let mut b = seed_elf.to_vec();
+            let ph_idx = rng.next_usize(5);
+            let ph_off = 64 + ph_idx * 56;
+            let malicious_type = match rng.next_usize(6) {
+                0 => 3u32,
+                1 => 0x6474_E551u32,
+                2 => 7u32,
+                3 => 4u32,
+                4 => 0x6474_E552u32,
+                _ => 1u32,
+            };
+            put_u32(&mut b, ph_off, malicious_type);
+            put_u32(&mut b, ph_off + 4, (rng.next_u64() & 0xF) as u32);
+            b
+        }
+        _ => {
+            let mut b = rng.random_bytes(512);
+            if b.len() >= 4 && (iter & 1) == 0 {
+                b[0..4].copy_from_slice(b"\x7fELF");
+            }
+            b
+        }
     }
 }
 
@@ -273,57 +323,7 @@ fn fuzz_berth_5000_hostile_elf64_images() {
     let mut rejected = 0usize;
 
     for iter in 0..5_000usize {
-        let mut buf = match iter % 5 {
-            0 => {
-                let mut b = seed_elf.clone();
-                rng.flip_bits(&mut b, 16);
-                b
-            }
-            1 => {
-                let mut b = seed_elf.clone();
-                let target = match rng.next_usize(3) {
-                    0 => rng.next_usize(300),
-                    1 => 0x500 + rng.next_usize(120),
-                    _ => 0x600 + rng.next_usize(40),
-                };
-                let val = match rng.next_usize(6) {
-                    0 => 0u64,
-                    1 => u64::MAX,
-                    2 => 7u64,
-                    3 => USER_VA_LIMIT,
-                    4 => 0x0040_1000,
-                    _ => rng.next_u64(),
-                };
-                if target + 8 <= b.len() {
-                    b[target..target + 8].copy_from_slice(&val.to_le_bytes());
-                }
-                b
-            }
-            2 => seed_elf[..rng.next_usize(seed_elf.len())].to_vec(),
-            3 => {
-                let mut b = seed_elf.clone();
-                let ph_idx = rng.next_usize(5);
-                let ph_off = 64 + ph_idx * 56;
-                let malicious_type = match rng.next_usize(6) {
-                    0 => 3u32,
-                    1 => 0x6474_E551u32,
-                    2 => 7u32,
-                    3 => 4u32,
-                    4 => 0x6474_E552u32,
-                    _ => 1u32,
-                };
-                put_u32(&mut b, ph_off, malicious_type);
-                put_u32(&mut b, ph_off + 4, (rng.next_u64() & 0xF) as u32);
-                b
-            }
-            _ => {
-                let mut b = rng.random_bytes(512);
-                if b.len() >= 4 && (iter & 1) == 0 {
-                    b[0..4].copy_from_slice(b"\x7fELF");
-                }
-                b
-            }
-        };
+        let mut buf = mutate_hostile_elf(&seed_elf, iter, &mut rng);
 
         let pid7 = ProcessId::new(7).unwrap();
         let ep3 = Epoch::new(3).unwrap();
@@ -331,17 +331,14 @@ fn fuzz_berth_5000_hostile_elf64_images() {
         let wire_res = parse_image_to_wire(pid7, ep3, &buf, &mut wire_buf);
         assert!(wire_res.is_ok(), "parse_image_to_wire overflowed 8 KiB buf");
 
-        match res {
-            Ok(()) => {
-                accepted += 1;
-                verify_accepted_manifest(&manifest, buf.len());
-            }
-            Err(_) => {
-                rejected += 1;
-                assert_eq!(manifest.segment_count, 0);
-                assert_eq!(manifest.relocation_count, 0);
-                assert_eq!(manifest.cspace_slot_count, 0);
-            }
+        if res.is_ok() {
+            accepted += 1;
+            verify_accepted_manifest(&manifest, buf.len());
+        } else {
+            rejected += 1;
+            assert_eq!(manifest.segment_count, 0);
+            assert_eq!(manifest.relocation_count, 0);
+            assert_eq!(manifest.cspace_slot_count, 0);
         }
 
         std::hint::black_box(&mut buf);

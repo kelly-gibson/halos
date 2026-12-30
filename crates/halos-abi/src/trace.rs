@@ -1,4 +1,4 @@
-//! Shared HTrace observability capability ABI types (`TraceClass`, `TraceScope`,
+//! Shared `HTrace` observability capability ABI types (`TraceClass`, `TraceScope`,
 //! `TraceScopeCeiling`), session configuration/notification packing
 //! (`TraceSessionStatus`, `TraceNotifyBindOp`, `validate_trace_ring_pages`),
 //! autonomous daemon control commands (`TraceCtrlCmd`, `TraceCtrlReply`,
@@ -279,13 +279,16 @@ impl HtraceSymbolRecord {
         if bytes.len() > HTRACE_SYMBOL_MAX_NAME_LEN {
             return None;
         }
+        let Ok(name_len) = u8::try_from(bytes.len()) else {
+            return None;
+        };
         let mut name_utf8 = [0u8; HTRACE_SYMBOL_MAX_NAME_LEN];
         name_utf8[..bytes.len()].copy_from_slice(bytes);
         Some(Self {
             pid,
             epoch,
             domain,
-            name_len: bytes.len() as u8,
+            name_len,
             name_utf8,
             image_blake3,
         })
@@ -485,18 +488,21 @@ macro_rules! impl_u8_bitflags {
             }
 
             /// Bitwise union of two rights sets.
+            #[must_use]
             #[inline]
             pub const fn union(self, other: Self) -> Self {
                 Self(self.0 | other.0)
             }
 
             /// Bitwise intersection of two rights sets.
+            #[must_use]
             #[inline]
             pub const fn intersection(self, other: Self) -> Self {
                 Self(self.0 & other.0)
             }
 
             /// Bitwise set difference (`self \ other`).
+            #[must_use]
             #[inline]
             pub const fn difference(self, other: Self) -> Self {
                 Self(self.0 & !other.0)
@@ -511,26 +517,26 @@ macro_rules! impl_u8_bitflags {
     };
 }
 
-/// Hand-rolled `const fn` capability rights bitflags for HTrace observability
+/// Hand-rolled `const fn` capability rights bitflags for `HTrace` observability
 /// (`READ_RING`, `CONFIGURE`; `HTRACE-SPEC-v0_6_0.md §4`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct TraceClass(pub u8);
 
 impl TraceClass {
-    /// Empty HTrace rights set (authorises nothing).
+    /// Empty `HTrace` rights set (authorises nothing).
     pub const NONE: Self = Self(0);
     /// Drain scope-confined `ProbeEvent` records from the session's per-CPU trace rings.
     pub const READ_RING: Self = Self(1 << 0);
     /// Enable/disable providers on this session's `provider_mask`.
     pub const CONFIGURE: Self = Self(1 << 1);
-    /// All defined HTrace capability rights (`READ_RING | CONFIGURE`).
+    /// All defined `HTrace` capability rights (`READ_RING | CONFIGURE`).
     pub const ALL: Self = Self(0x03);
 }
 
 impl_u8_bitflags!(TraceClass);
 
-/// Maximum HTrace observation scope ceiling permitted for a failure domain
+/// Maximum `HTrace` observation scope ceiling permitted for a failure domain
 /// (`SENTINEL-SPEC-v0_6_0.md §3.3`, `HTRACE-SPEC-v0_6_0.md §4.1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]

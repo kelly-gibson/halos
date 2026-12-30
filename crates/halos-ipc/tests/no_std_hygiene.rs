@@ -75,7 +75,7 @@ impl CapReclaimer for NoopReclaimer {
 /// in `const` / `static` `.bss` context (zero `CapSecret`, zero MACs).
 const CONST_RING: AuditRing<u32, 8> = AuditRing::new();
 const CONST_RUN_QUEUE: BitmapRunQueue = BitmapRunQueue::new();
-static CONST_RUNTIME: KernelRuntime = KernelRuntime::new();
+static CONST_RUNTIME: KernelRuntime = KernelRuntime::EMPTY;
 
 #[test]
 fn no_std_constants_and_const_constructors_match_spec() {
@@ -279,7 +279,7 @@ fn copy_only_ipc_message_recv_meta_and_syscall_status_mapping() {
 
 #[test]
 fn kernel_runtime_smoke_works_in_no_std() {
-    let mut rt = KernelRuntime::new();
+    let mut rt = KernelRuntime::EMPTY;
     let mut reclaimer = NoopReclaimer;
     let dom = rt
         .create_root_domain(DomainId::new(1).unwrap(), DomainPolicy::SENTINEL_CORE_ROOT)
@@ -324,7 +324,7 @@ fn kernel_runtime_smoke_works_in_no_std() {
         frame_bytes: 128,
         resume_state: 0,
         arena_bump_off: 0,
-        poll_entry: VirtAddr(0x401000),
+        poll_entry: VirtAddr(0x0040_1000),
         frame_va: VirtAddr(0x4000_00A0),
     });
     rt.commit_constructed(

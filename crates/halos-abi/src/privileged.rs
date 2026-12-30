@@ -47,8 +47,7 @@ pub enum SegmentPerms {
 
 impl SegmentPerms {
     /// Normative alias matching `HALOS-MEMORY-SPEC §4.4, §6.1`.
-    #[allow(non_upper_case_globals)]
-    pub const ReadOnlyAfterReloc: Self = Self::RelRo;
+    pub const READ_ONLY_AFTER_RELOC: Self = Self::RelRo;
 
     /// Convert a raw `u32` wire discriminant (`0..=3`) into [`SegmentPerms`].
     #[inline]
@@ -308,7 +307,7 @@ impl ManifestBuf {
 
     /// Zero-stack-copy decoder reading a wire-encoded [`ManifestBuf`] directly
     /// into `self` from `r`, zeroing any unused tail slots so reused buffers
-    /// never retain stale segments, relocations, or CSpace slot specs.
+    /// never retain stale segments, relocations, or `CSpace` slot specs.
     pub fn decode_into(&mut self, r: &mut WireReader<'_>) -> Result<(), WireError> {
         self.pid = ProcessId::decode(r)?;
         self.epoch = Epoch::decode(r)?;
@@ -461,7 +460,6 @@ pub enum DecodedBerthEvent {
 }
 
 /// Event emitted from Berth back to Sentinel-Core.
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BerthEvent {
     ImageParsed(ImageParsed),
@@ -773,7 +771,6 @@ mod kernel_cmd {
     }
 
     /// Privileged Sentinel-Core → Kernel primitive command bundle.
-    #[allow(clippy::large_enum_variant)]
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub enum KernelCommand {
         CreateProcess(CreateProcessCmd),

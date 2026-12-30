@@ -12,10 +12,10 @@ use core::arch::{asm, global_asm};
 use core::mem::{align_of, offset_of, size_of};
 use core::sync::atomic::{AtomicU32, Ordering};
 use halos_abi::USER_SPACE_VA_LIMIT;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
 
 use crate::arch::gdt::{USER_CS_RAW, USER_SS_RAW};
 use crate::arch::percpu::PerCpu;
+use crate::arch::x86::{Cr0, Cr0Flags, Cr4, Cr4Flags, interrupts};
 
 /// Clean Ring-3 `RFLAGS` for preemptive execution (`IF = 1`, reserved bit 1 = `1`).
 pub const USER_PREEMPT_RFLAGS: u64 = 0x0202;
@@ -109,8 +109,8 @@ impl TrapFrame {
     #[inline]
     #[must_use]
     pub fn sanitize_for_ring3(&mut self) -> bool {
-        self.cs = USER_CS_RAW as u64;
-        self.ss = USER_SS_RAW as u64;
+        self.cs = u64::from(USER_CS_RAW);
+        self.ss = u64::from(USER_SS_RAW);
         self.rflags = (self.rflags & !FORBIDDEN_USER_RFLAGS_MASK) | USER_PREEMPT_RFLAGS;
         self.rip < (USER_SPACE_VA_LIMIT as u64) && (self.rsp >> 47) == 0
     }
@@ -192,8 +192,8 @@ impl SavedRegs {
     #[inline]
     #[must_use]
     pub fn sanitize_for_ring3(&mut self) -> bool {
-        self.cs = USER_CS_RAW as u64;
-        self.ss = USER_SS_RAW as u64;
+        self.cs = u64::from(USER_CS_RAW);
+        self.ss = u64::from(USER_SS_RAW);
         self.rflags = (self.rflags & !FORBIDDEN_USER_RFLAGS_MASK) | USER_PREEMPT_RFLAGS;
         self.rip < (USER_SPACE_VA_LIMIT as u64) && (self.rsp >> 47) == 0
     }
@@ -293,19 +293,30 @@ const _: () = {
 
 /// Enable hardware x87/SSE support (`CR0.MP=1`, `CR0.EM=0`, `CR0.TS=0`, `CR4.OSFXSR=1`,
 /// `CR4.OSXMMEXCPT=1`) and probe hardware `MXCSR_MASK` via `FXSAVE64`.
-pub fn init_fpu() {
-    unsafe {
-        Cr0::update(|flags| {
-            flags.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
-            flags.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
-        });
-        Cr4::update(|flags| {
-            flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
-        });
-        asm!("fninit", options(nomem, nostack, preserves_flags));
+    pub fn init_fpu() {
+        // SAFETY: Ring-0 CPU bring-up configures x87/SSE control bits in CR0.
+        unsafe {
+            Cr0::update(|flags| {
+                flags.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
+                flags.insert(Cr0Flags::MONITOR_COPROCESSOR | Cr0Flags::NUMERIC_ERROR);
+            });
+        }
+        // SAFETY: Ring-0 CPU bring-up enables FXSAVE/FXRSTOR and SSE exceptions in CR4.
+        unsafe {
+            Cr4::update(|flags| {
+                flags.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE);
+            });
+        }
+        // SAFETY: x87/SSE are now enabled above; `fninit` resets x87 FPU state.
+        unsafe {
+            asm!("fninit", options(nomem, nostack, preserves_flags));
+        }
 
         let mut probe = FxSaveArea([0u8; 512]);
-        fxsave(&mut probe);
+        // SAFETY: CR0/CR4 OSFXSR was enabled above and `probe` is 16-byte aligned.
+        unsafe {
+            fxsave(&mut probe);
+        }
         let hw_mask = u32::from_le_bytes([probe.0[28], probe.0[29], probe.0[30], probe.0[31]]);
         let mask = if hw_mask == 0 {
             DEFAULT_MXCSR_MASK
@@ -314,7 +325,6 @@ pub fn init_fpu() {
         };
         MXCSR_MASK.store(mask, Ordering::Release);
     }
-}
 
 /// Save current x87/SSE hardware state into 16-byte-aligned `area`.
 ///
@@ -322,7 +332,8 @@ pub fn init_fpu() {
 /// [`init_fpu`] must have been called prior to invoking `fxsave64`.
 #[inline]
 pub unsafe fn fxsave(area: &mut FxSaveArea) {
-    debug_assert_eq!((area.0.as_ptr() as usize) % 16, 0);
+    assert_eq!((area.0.as_ptr() as usize) % 16, 0);
+    // SAFETY: Caller guarantees `init_fpu` has run; `area` is 16-byte aligned 512-byte storage.
     unsafe {
         asm!(
             "fxsave64 [{ptr}]",
@@ -338,8 +349,9 @@ pub unsafe fn fxsave(area: &mut FxSaveArea) {
 /// [`init_fpu`] must have been called and `area` must contain valid `FXSAVE64` state.
 #[inline]
 pub unsafe fn fxrstor(area: &mut FxSaveArea) {
-    debug_assert_eq!((area.0.as_ptr() as usize) % 16, 0);
+    assert_eq!((area.0.as_ptr() as usize) % 16, 0);
     area.sanitize();
+    // SAFETY: Caller guarantees `init_fpu` has run; `area` is 16-byte aligned and MXCSR-sanitized.
     unsafe {
         asm!(
             "fxrstor64 [{ptr}]",
@@ -360,10 +372,12 @@ pub unsafe fn fxrstor(area: &mut FxSaveArea) {
 #[inline]
 pub unsafe fn return_to_ring3(cpu: &'static PerCpu, regs: &SavedRegs) -> ! {
     assert!(
-        !x86_64::instructions::interrupts::are_enabled(),
+        !interrupts::are_enabled(),
         "return_to_ring3 requires IF=0"
     );
     let staging_ptr = cpu.stage_regs_for_iret(regs);
+    // SAFETY: Caller guarantees IF=0, target user CR3 & FPU loaded, sanitized Ring-3 `regs`,
+    // and `staging_ptr` lives in static `.bss` disjoint from `cpu.kernel_rsp`.
     unsafe {
         _halos_return_to_ring3(staging_ptr, cpu.kernel_rsp);
     }
@@ -378,13 +392,15 @@ pub unsafe fn return_to_ring3(cpu: &'static PerCpu, regs: &SavedRegs) -> ! {
 #[inline]
 pub unsafe fn enter_scheduler_loop(cpu: &'static PerCpu, entry: extern "C" fn(*const ()) -> !) {
     assert!(
-        !x86_64::instructions::interrupts::are_enabled(),
+        !interrupts::are_enabled(),
         "enter_scheduler_loop requires IF=0"
     );
     let caller_rsp_slot = cpu.sched_caller_rsp.as_ptr();
+    // SAFETY: Caller guarantees IF=0, single entry on `cpu`, valid `cpu.kernel_rsp`, and
+    // `'static` `cpu` / `caller_rsp_slot`.
     unsafe {
         _halos_enter_scheduler_loop(
-            (cpu as *const PerCpu).cast::<()>(),
+            core::ptr::from_ref::<PerCpu>(cpu).cast::<()>(),
             cpu.kernel_rsp,
             entry,
             caller_rsp_slot,
@@ -404,11 +420,16 @@ pub unsafe fn jump_to_scheduler_loop(
     entry: extern "C" fn(*const ()) -> !,
 ) -> ! {
     assert!(
-        !x86_64::instructions::interrupts::are_enabled(),
+        !interrupts::are_enabled(),
         "jump_to_scheduler_loop requires IF=0"
     );
+    // SAFETY: Caller guarantees IF=0, `CR3 = master_pml4`, and valid `'static` `cpu` + `kernel_rsp`.
     unsafe {
-        _halos_jump_to_scheduler_loop((cpu as *const PerCpu).cast::<()>(), cpu.kernel_rsp, entry);
+        _halos_jump_to_scheduler_loop(
+            core::ptr::from_ref::<PerCpu>(cpu).cast::<()>(),
+            cpu.kernel_rsp,
+            entry,
+        );
     }
 }
 
@@ -425,9 +446,11 @@ pub unsafe fn exit_scheduler_loop(saved_caller_rsp: u64) -> ! {
         "exit_scheduler_loop called without saved caller RSP"
     );
     assert!(
-        !x86_64::instructions::interrupts::are_enabled(),
+        !interrupts::are_enabled(),
         "exit_scheduler_loop requires IF=0"
     );
+    // SAFETY: Caller guarantees `saved_caller_rsp` came from an active `enter_scheduler_loop`
+    // on this CPU with IF=0 and `CR3 = master_pml4`.
     unsafe {
         _halos_exit_scheduler_loop(saved_caller_rsp);
     }
@@ -460,6 +483,7 @@ global_asm!(
  * and returns to CPL=3 via IRETQ (IF=1).
  */
 .global _halos_return_to_ring3
+.type _halos_return_to_ring3, @function
 .balign 16
 _halos_return_to_ring3:
     mov rsp, rsi
@@ -489,11 +513,13 @@ _halos_return_to_ring3:
 1:
     swapgs
     iretq
+.size _halos_return_to_ring3, . - _halos_return_to_ring3
 
 /*
  * _halos_enter_scheduler_loop(rdi = cpu, rsi = kernel_rsp_top, rdx = entry, rcx = caller_rsp_slot)
  */
 .global _halos_enter_scheduler_loop
+.type _halos_enter_scheduler_loop, @function
 .balign 16
 _halos_enter_scheduler_loop:
     push rbx
@@ -507,22 +533,26 @@ _halos_enter_scheduler_loop:
     xor rbp, rbp
     call rdx
     ud2
+.size _halos_enter_scheduler_loop, . - _halos_enter_scheduler_loop
 
 /*
  * _halos_jump_to_scheduler_loop(rdi = cpu, rsi = kernel_rsp_top, rdx = entry) -> !
  */
 .global _halos_jump_to_scheduler_loop
+.type _halos_jump_to_scheduler_loop, @function
 .balign 16
 _halos_jump_to_scheduler_loop:
     mov rsp, rsi
     xor rbp, rbp
     call rdx
     ud2
+.size _halos_jump_to_scheduler_loop, . - _halos_jump_to_scheduler_loop
 
 /*
  * _halos_exit_scheduler_loop(rdi = saved_caller_rsp) -> !
  */
 .global _halos_exit_scheduler_loop
+.type _halos_exit_scheduler_loop, @function
 .balign 16
 _halos_exit_scheduler_loop:
     mov rsp, rdi
@@ -533,5 +563,6 @@ _halos_exit_scheduler_loop:
     pop rbp
     pop rbx
     ret
+.size _halos_exit_scheduler_loop, . - _halos_exit_scheduler_loop
 "#
 );

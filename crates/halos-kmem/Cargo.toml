@@ -6,5 +6,5 @@ description = "Zero-dependency Ring-0 physical frame allocator, dynamic FrameMet
 
 [dependencies]
 
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+[lints]
+workspace = true

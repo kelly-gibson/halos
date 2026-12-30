@@ -1,19 +1,24 @@
 #!/usr/bin/env bash
-# Portable 9-gate HALOS v0.6.0 Unified Verification Harness:
+# Portable 12-gate HALOS v0.6.0 Unified Verification Harness:
 #   1. Host workspace unit + RFC 8032 Ed25519 + adversarial fuzz tests, --release
 #      allocator/cap panic gate, & ALL 4 host tools (`halos-runec`, `mkinitrd`,
 #      `halos-sign`, `halos-trace-replay`)
 #   2. Workspace, ALL 4 tools, root PVH kernel (default + `require-signed-boot`),
-#      & ALL 10 Ring-3 service/app binaries Clippy (`-D warnings`, default +
+#      `boot/halos-uefi-loader` (`x86_64-unknown-uefi`, default + `require-signed-boot`),
+#      & ALL 13 Ring-3 service/app binaries Clippy (`-D warnings`, default +
 #      `--features fault-injection` where supported)
 #   3. Bare-metal `#![no_std]` cross-checks (`x86_64-unknown-none`) + negative
-#      compile-time `require-signed-boot` trust-anchor proofs (unset pubkey &
-#      blocklisted RFC 8032 Test-1 pubkey both rejected via `compile_error!`)
+#      compile-time `require-signed-boot` trust-anchor proofs on BOTH Ring-0 `halos`
+#      and `boot/halos-uefi-loader` (unset pubkey & blocklisted RFC 8032 Test-1
+#      pubkey rejected via `compile_error!`)
 #   4. Miri strict-provenance UB / atomic ordering audit (`halos-kmem`, `halos-rt`,
 #      `halos-cap`, `halos-mem`, `halos-trace`) & Loom exhaustive concurrency proofs
 #   5. Bare-metal Xen PVH kernel builds (dev + release `require-signed-boot`) +
 #      4-core KVM & 2-core TCG SMP QEMU `kernel-test` (38/38)
-#   6. Formal specs presence check (4 TLA+ & 3 Alloy 6 models; optional TLC/Alloy)
+#   6. Unconditional Fail-Closed Formal Verification & Fuzzing:
+#      SHA-256-pinned TLC (`7` TLA+ models, >0 distinct states, 0 errors/deadlocks),
+#      Alloy 6 (`3` Alloy models, all `check` UNSAT & all `run` SAT), &
+#      out-of-TCB `cargo-fuzz` (`5` ASan targets with seeded corpora, 0 crashes)
 #   7. Unified PRODUCTION multi-service OS image (`production.toml`, release,
 #      non-blocklisted ephemeral key, `fault-injection` OFF, NO `--qual`):
 #      4-core SMP KVM live boot (all 8 services Running, idles cleanly in `sti; hlt`,
@@ -24,10 +29,19 @@
 #      rehydration, OTP + policy hot-swap, `CoreRecovery`, HTrace hot-swap +
 #      scope confinement + revocation, authorized `CapInvoke 0x30` shutdown with
 #      `leaked_frames=0`, & offline `halos-trace-replay --expect-milestone QUAL --expect-signed`
-#   9. Bit-for-bit reproducible unified production build (Tiers 1–3: release kernel
-#      ELF, all 5 `.unit`s, full `HALOS_BUNDLE` v2 + `HLOSSIG2`) & all 4 negative
-#      live PVH signed-boot proofs (`UnsignedBundleRejected`, `PublicKeyMismatch`,
-#      `InvalidSignature|DigestMismatch`, `RollbackSvnTooLow`)
+#   9. 100-Iteration Real External Host SIGKILL VFS Power-Cut Gate (`verify_vfs_powercut.sh`)
+#  10. Live 4-Core SMP Q35 + Intel VT-d OVMF UEFI Signed Boot (`boot/halos-uefi-loader`),
+#      Binary `HTRACE02` Replay, & 3 Negative Supply-Chain Proofs (Tampered Bundle,
+#      Tampered Kernel, Stateful NVRAM `HalosRollbackSvn` `SVN=2 -> SVN=1` Rejection)
+#  11. True Dual-Root (`workspace-alpha` vs `workspace-beta`) Bit-for-Bit Reproducible
+#      Unified Production Build (Tiers 1–4: kernel ELF + sig, UEFI loader PE32+,
+#      12 Ring-3 ELFs, 5 `.unit`s, full `HALOS_BUNDLE` v2 + `HLOSSIG2`, 0 path leaks)
+#      & all 4 negative live PVH signed-boot proofs
+#  12. Live 4-vCPU Firecracker `v1.19.0` (`--enable-pci` + `ParavirtIoQueue` `IoQueue`
+#      `0x05` + `SuperblockV2` BLAKE3 check), Live 4-vCPU Cloud Hypervisor `v55.0`
+#      (`iommu=virtio` + `HardwareIommu` `DeviceIo` `0x03` + `SuperblockV2` + offline
+#      `HTRACE02` replay), Negative Firecracker `HardwareIommuNeverDowngrades` proof,
+#      & Xen PVH DomU config audit (`verify_vmm_gates.sh`)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -48,7 +62,7 @@ PROD_PUB_FILE="$REPO_ROOT/target/halos-system-bundle-production.pub"
 PROD_BUNDLE="$REPO_ROOT/target/halos-system-bundle-production.signed.img"
 
 # Derive the corresponding non-blocklisted pubkey up-front for Clippy & kernel-build gates
-cargo +nightly build \
+cargo build \
   --manifest-path "$REPO_ROOT/tools/halos-sign/Cargo.toml" \
   --target "$HOST_TRIPLE" \
   --release \
@@ -78,13 +92,13 @@ expect_compile_error() {
   echo "  [OK] negative compile-time gate '${label}' rejected fail-closed (rc=${rc})."
 }
 
-echo "=== [1/10] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
-cargo +nightly test \
+echo "=== [1/12] Workspace, --release Allocator/Cap Panic Gate & All 4 Host Tool Tests ==="
+cargo test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
   --workspace \
   -- --test-threads=1
-cargo +nightly test \
+cargo test \
   --release \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
@@ -98,14 +112,19 @@ for tool_crate in \
   tools/halos-sign \
   tools/halos-trace-replay
 do
-  cargo +nightly test \
+  cargo test \
     --manifest-path "$REPO_ROOT/${tool_crate}/Cargo.toml" \
     --target "$HOST_TRIPLE"
 done
+cargo test \
+  --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  --lib \
+  -Z panic-abort-tests
 
 echo ""
-echo "=== [2/10] Workspace, All 4 Tools, Root Kernel & All 13 Ring-3 Binaries Clippy (-D warnings) ==="
-cargo +nightly clippy \
+echo "=== [2/12] Workspace, All 4 Tools, Root Kernel, UEFI Loader & All 13 Ring-3 Binaries Clippy (-D warnings) ==="
+cargo clippy \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target "$HOST_TRIPLE" \
   --workspace \
@@ -117,24 +136,42 @@ for tool_crate in \
   tools/halos-sign \
   tools/halos-trace-replay
 do
-  cargo +nightly clippy \
+  cargo clippy \
     --manifest-path "$REPO_ROOT/${tool_crate}/Cargo.toml" \
     --target "$HOST_TRIPLE" \
     --all-targets \
     -- -D warnings
 done
-cargo +nightly clippy \
+cargo clippy \
   --target x86_64-halos.json \
   -Z build-std=core,compiler_builtins \
   -Z build-std-features=compiler-builtins-mem \
   -Z panic-abort-tests \
   --all-targets \
   -- -D warnings
-HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo +nightly clippy \
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo clippy \
   --target x86_64-halos.json \
   --features require-signed-boot \
   -Z build-std=core,compiler_builtins \
   -Z build-std-features=compiler-builtins-mem \
+  --bins \
+  -- -D warnings
+cargo clippy \
+  --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+  --target "$HOST_TRIPLE" \
+  --lib \
+  --tests \
+  -Z panic-abort-tests \
+  -- -D warnings
+cargo clippy \
+  --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+  --target x86_64-unknown-uefi \
+  --bins \
+  -- -D warnings
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo clippy \
+  --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+  --target x86_64-unknown-uefi \
+  --features require-signed-boot \
   --bins \
   -- -D warnings
 for ring3_entry in \
@@ -142,7 +179,7 @@ for ring3_entry in \
   "services/berth:fi" \
   "services/sentinel-logic:fi" \
   "services/virtio-blk:fi" \
-  "services/virtio-console:no" \
+  "services/virtio-console:fi" \
   "services/virtio-rng:no" \
   "services/virtio-net:no" \
   "services/vfs-svc:no" \
@@ -154,7 +191,7 @@ for ring3_entry in \
 do
   ring3_crate="${ring3_entry%%:*}"
   has_fi="${ring3_entry##*:}"
-  cargo +nightly clippy \
+  cargo clippy \
     --manifest-path "$REPO_ROOT/${ring3_crate}/Cargo.toml" \
     --target "$USER_TARGET" \
     --target-dir "$REPO_ROOT/target/ring3-clippy" \
@@ -163,7 +200,7 @@ do
     --bins \
     -- -D warnings
   if [ "$has_fi" = "fi" ]; then
-    cargo +nightly clippy \
+    cargo clippy \
       --manifest-path "$REPO_ROOT/${ring3_crate}/Cargo.toml" \
       --target "$USER_TARGET" \
       --target-dir "$REPO_ROOT/target/ring3-clippy-fi" \
@@ -176,43 +213,43 @@ do
 done
 
 echo ""
-echo "=== [3/10] Bare-Metal #![no_std] & Negative Compile-Time require-signed-boot Proofs ==="
-cargo +nightly check \
+echo "=== [3/12] Bare-Metal #![no_std] & Negative Compile-Time require-signed-boot Proofs ==="
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   --workspace
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-abi --no-default-features
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-berth
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-kmem
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-rt --no-default-features
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-sign
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-trace
-cargo +nightly check \
+cargo check \
   --manifest-path "$WORKSPACE_MANIFEST" \
   --target x86_64-unknown-none \
   -p halos-virtio
 
 # Negative compile-time proof 1: unset HALOS_BOOT_PUBKEY_HEX MUST fail under require-signed-boot
 expect_compile_error "require-signed-boot-unset-pubkey" \
-  env -u HALOS_BOOT_PUBKEY_HEX cargo +nightly check \
+  env -u HALOS_BOOT_PUBKEY_HEX cargo check \
     --target x86_64-halos.json \
     --target-dir "${TMP_KEYS}/neg-unset" \
     --features require-signed-boot \
@@ -223,7 +260,7 @@ expect_compile_error "require-signed-boot-unset-pubkey" \
 # Negative compile-time proof 2: RFC 8032 Test-1 blocklisted pubkey MUST fail without opt-in feature
 expect_compile_error "require-signed-boot-blocklisted-rfc8032-test1" \
   env HALOS_BOOT_PUBKEY_HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" \
-  cargo +nightly check \
+  cargo check \
     --target x86_64-halos.json \
     --target-dir "${TMP_KEYS}/neg-rfc8032" \
     --features require-signed-boot \
@@ -231,9 +268,27 @@ expect_compile_error "require-signed-boot-blocklisted-rfc8032-test1" \
     -Z build-std-features=compiler-builtins-mem \
     --bins
 
+# Negative compile-time proof 3 & 4: `boot/halos-uefi-loader` rejects unset & blocklisted pubkeys
+expect_compile_error "uefi-require-signed-boot-unset-pubkey" \
+  env -u HALOS_BOOT_PUBKEY_HEX cargo check \
+    --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+    --target x86_64-unknown-uefi \
+    --target-dir "${TMP_KEYS}/neg-uefi-unset" \
+    --features require-signed-boot \
+    --bins
+
+expect_compile_error "uefi-require-signed-boot-blocklisted-rfc8032-test1" \
+  env HALOS_BOOT_PUBKEY_HEX="d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a" \
+  cargo check \
+    --manifest-path "$REPO_ROOT/boot/halos-uefi-loader/Cargo.toml" \
+    --target x86_64-unknown-uefi \
+    --target-dir "${TMP_KEYS}/neg-uefi-rfc8032" \
+    --features require-signed-boot \
+    --bins
+
 echo ""
-echo "=== [4/10] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
-MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
+echo "=== [4/12] Miri Strict-Provenance Audit & Loom Exhaustive Concurrency Proofs ==="
+MIRIFLAGS="-Zmiri-strict-provenance" cargo miri test \
   --manifest-path "$WORKSPACE_MANIFEST" \
   -p halos-kmem \
   -p halos-rt \
@@ -243,74 +298,250 @@ MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test \
   -p halos-virtio \
   --target "$HOST_TRIPLE" \
   -- --test-threads=1
-RUSTFLAGS="--cfg loom" cargo +nightly test \
+RUSTFLAGS="--cfg loom" cargo test \
   --release \
   --manifest-path "$REPO_ROOT/tests/loom-kmem/Cargo.toml" \
   --target "$HOST_TRIPLE" \
   -- --test-threads=1
 
 echo ""
-echo "=== [5/10] Bare-Metal Xen PVH Kernel Build & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Kernel Tests ==="
-cargo +nightly kernel-build
-HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo +nightly kernel-build --release --features require-signed-boot
-HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
+echo "=== [5/12] Bare-Metal Xen PVH Kernel Build & ${QEMU_SMP}-Core KVM + 2-Core TCG SMP QEMU Kernel Tests ==="
+cargo kernel-build
+HALOS_BOOT_PUBKEY_HEX="$EPHEMERAL_PUBKEY_HEX" cargo kernel-build --release --features require-signed-boot
+HALOS_QEMU_SMP="$QEMU_SMP" cargo kernel-test
 echo ""
-echo "--- [5b/9] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
-HALOS_NO_KVM=1 HALOS_QEMU_SMP=2 HALOS_QEMU_TIMEOUT_S=90 cargo +nightly kernel-test
+echo "--- [5b/12] Deterministic 2-Core Software TCG SMP QEMU Kernel Tests (HALOS_NO_KVM=1 HALOS_QEMU_SMP=2) ---"
+HALOS_NO_KVM=1 HALOS_QEMU_SMP=2 HALOS_QEMU_TIMEOUT_S=90 cargo kernel-test
 echo ""
-echo "--- [5c/9] ${QEMU_SMP}-Core KVM No-IOMMU Fail-Closed & Mediated IoQueue Kernel Tests (HALOS_IOMMU_MODE=none) ---"
-HALOS_IOMMU_MODE=none HALOS_QEMU_SMP="$QEMU_SMP" cargo +nightly kernel-test
+echo "--- [5c/12] ${QEMU_SMP}-Core KVM No-IOMMU Fail-Closed & Mediated IoQueue Kernel Tests (HALOS_IOMMU_MODE=none) ---"
+HALOS_IOMMU_MODE=none HALOS_QEMU_SMP="$QEMU_SMP" cargo kernel-test
 
 echo ""
-echo "=== [6/10] Formal Specs Check (TLA+ & Alloy 6) ==="
+echo "=== [6/12] Unconditional Formal Verification (7 TLA+ TLC + 3 Alloy 6) & 5-Target cargo-fuzz Suite ==="
+TLA_MODELS=(
+  Lifecycle
+  ConstructorAtomicity
+  CapFlow
+  CoreRecovery
+  PollStackIsolation
+  TlbShootdown
+  IommuDmaSafety
+)
+ALLOY_MODELS=(
+  CSpaceIsolation
+  TopologyInvariants
+  RegionOwnership
+)
+FUZZ_TARGETS=(
+  fuzz_elf_note_halos
+  fuzz_rune_unit
+  fuzz_wire_codec
+  fuzz_vfs_ondisk
+  fuzz_hlossig2
+)
+
 for spec_file in \
   specs/README.md \
-  specs/tla/Lifecycle.tla \
-  specs/tla/Lifecycle.cfg \
-  specs/tla/ConstructorAtomicity.tla \
-  specs/tla/ConstructorAtomicity.cfg \
-  specs/tla/CapFlow.tla \
-  specs/tla/CapFlow.cfg \
-  specs/tla/CoreRecovery.tla \
-  specs/tla/CoreRecovery.cfg \
-  specs/alloy/CSpaceIsolation.als \
-  specs/alloy/TopologyInvariants.als \
-  specs/alloy/RegionOwnership.als
+  scripts/ensure_formal_tools.sh \
+  fuzz/Cargo.toml \
+  fuzz/Cargo.lock
 do
   if [ ! -s "$REPO_ROOT/$spec_file" ]; then
-    echo "FAIL: missing or empty formal specification: $spec_file" >&2
+    echo "FAIL: missing or empty formal/fuzz artifact: $spec_file" >&2
     exit 1
   fi
 done
-echo "  [OK] All 4 TLA+ models (+ .cfg) and 3 Alloy 6 models present & non-empty."
-
-if [ -n "${TLA2TOOLS_JAR:-}" ]; then
-  if [ ! -f "$TLA2TOOLS_JAR" ]; then
-    echo "FAIL: TLA2TOOLS_JAR points to missing file: $TLA2TOOLS_JAR" >&2
+for model in "${TLA_MODELS[@]}"; do
+  for ext in tla cfg; do
+    if [ ! -s "$REPO_ROOT/specs/tla/${model}.${ext}" ]; then
+      echo "FAIL: missing or empty TLA+ specification: specs/tla/${model}.${ext}" >&2
+      exit 1
+    fi
+  done
+done
+for model in "${ALLOY_MODELS[@]}"; do
+  if [ ! -s "$REPO_ROOT/specs/alloy/${model}.als" ]; then
+    echo "FAIL: missing or empty Alloy 6 specification: specs/alloy/${model}.als" >&2
     exit 1
   fi
-  echo "  [TLC] Running tlc2.TLC model checks via $TLA2TOOLS_JAR..."
-  for model in Lifecycle ConstructorAtomicity CapFlow CoreRecovery; do
-    java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
+done
+for target in "${FUZZ_TARGETS[@]}"; do
+  if [ ! -s "$REPO_ROOT/fuzz/fuzz_targets/${target}.rs" ]; then
+    echo "FAIL: missing or empty fuzz target: fuzz/fuzz_targets/${target}.rs" >&2
+    exit 1
+  fi
+  if [ ! -d "$REPO_ROOT/fuzz/corpus/${target}" ] || [ -z "$(ls -A "$REPO_ROOT/fuzz/corpus/${target}")" ]; then
+    echo "FAIL: missing or empty seeded corpus directory: fuzz/corpus/${target}" >&2
+    exit 1
+  fi
+done
+
+# 6a. Provision & verify exact SHA-256 hashes of TLC, Alloy 6, OpenJDK, and cargo-fuzz (fail-closed!)
+"$REPO_ROOT/scripts/ensure_formal_tools.sh"
+eval "$("$REPO_ROOT/scripts/ensure_formal_tools.sh" --print-env)"
+
+# 6b. Unconditional TLC model checking across ALL 7 TLA+ models (deadlock checking ENABLED)
+echo "  [TLC] Running exhaustive model checks across all ${#TLA_MODELS[@]} TLA+ specifications..."
+for model in "${TLA_MODELS[@]}"; do
+  tlc_log="${TMP_KEYS}/tlc-${model}.log"
+  tlc_meta="${TMP_KEYS}/tlc-meta-${model}"
+  mkdir -p "$tlc_meta"
+  if ! "$JAVA_BIN" -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
       -workers auto \
+      -cleanup \
+      -noGenerateSpecTE \
+      -metadir "$tlc_meta" \
       -config "$REPO_ROOT/specs/tla/${model}.cfg" \
-      "$REPO_ROOT/specs/tla/${model}.tla"
-  done
-fi
-
-if [ -n "${ALLOY_JAR:-}" ]; then
-  if [ ! -f "$ALLOY_JAR" ]; then
-    echo "FAIL: ALLOY_JAR points to missing file: $ALLOY_JAR" >&2
+      "$REPO_ROOT/specs/tla/${model}.tla" >"$tlc_log" 2>&1; then
+    echo "FAIL: TLC failed on specs/tla/${model}.tla:" >&2
+    cat "$tlc_log" >&2
     exit 1
   fi
-  echo "  [ALLOY] Running Alloy 6 checks via $ALLOY_JAR..."
-  for model in CSpaceIsolation TopologyInvariants RegionOwnership; do
-    java -jar "$ALLOY_JAR" exec -o - "$REPO_ROOT/specs/alloy/${model}.als"
-  done
+  python3 -B - "$tlc_log" "$model" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+model = sys.argv[2]
+if "Model checking completed. No error has been found." not in text:
+    print(f"FAIL: TLC {model} did not report clean completion!", file=sys.stderr)
+    print(text, file=sys.stderr)
+    sys.exit(1)
+if re.search(r"(?:^Error:|Deadlock reached|Invariant .* is violated|Temporal properties were violated)", text, re.M):
+    print(f"FAIL: TLC {model} reported error/deadlock/violation!", file=sys.stderr)
+    print(text, file=sys.stderr)
+    sys.exit(1)
+m = re.search(r"(\d+)\s+states generated,\s+(\d+)\s+distinct states found,\s+(\d+)\s+states left on queue\.", text)
+if not m:
+    print(f"FAIL: TLC {model} missing state-count summary line!", file=sys.stderr)
+    print(text, file=sys.stderr)
+    sys.exit(1)
+gen, distinct, left = int(m.group(1)), int(m.group(2)), int(m.group(3))
+if distinct <= 0 or left != 0:
+    print(f"FAIL: TLC {model} vacuous or incomplete search (distinct={distinct}, left={left})!", file=sys.stderr)
+    sys.exit(1)
+print(f"  [OK] TLC {model:<22}: {distinct:>9} distinct states ({gen:>10} generated), 0 errors, 0 deadlocks")
+PY
+  rm -rf "$tlc_meta"
+done
+
+# 6c. Unconditional Alloy 6 headless CLI verification across ALL 3 Alloy models
+ALLOY_JAVA_FLAGS=()
+if "$JAVA_BIN" --enable-native-access=ALL-UNNAMED -version >/dev/null 2>&1; then
+  ALLOY_JAVA_FLAGS+=(--enable-native-access=ALL-UNNAMED)
 fi
+echo "  [ALLOY 6] Running exhaustive SAT verification across all ${#ALLOY_MODELS[@]} Alloy 6 specifications..."
+for model in "${ALLOY_MODELS[@]}"; do
+  alloy_log="${TMP_KEYS}/alloy-${model}.log"
+  alloy_out="${TMP_KEYS}/alloy-out-${model}"
+  mkdir -p "$alloy_out"
+  if ! "$JAVA_BIN" "${ALLOY_JAVA_FLAGS[@]}" -jar "$ALLOY_JAR" \
+      exec -s glucose -n -f -t none -o "$alloy_out" \
+      "$REPO_ROOT/specs/alloy/${model}.als" >"$alloy_log" 2>&1; then
+    echo "FAIL: Alloy 6 CLI failed on specs/alloy/${model}.als:" >&2
+    cat "$alloy_log" >&2
+    exit 1
+  fi
+  python3 -B - "$alloy_log" "$alloy_out/receipt.json" "$REPO_ROOT/specs/alloy/${model}.als" "$model" <<'PY'
+import json, pathlib, re, sys
+log_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+receipt_path = pathlib.Path(sys.argv[2])
+als_text = pathlib.Path(sys.argv[3]).read_text(encoding="utf-8")
+model = sys.argv[4]
+
+if re.search(r"(?:Syntax error|Type error|\[main\] ERROR alloy|^Error$)", log_text, re.M):
+    print(f"FAIL: Alloy 6 reported error on {model}:", file=sys.stderr)
+    print(log_text, file=sys.stderr)
+    sys.exit(1)
+if not receipt_path.is_file():
+    print(f"FAIL: Alloy 6 did not produce receipt.json for {model}:", file=sys.stderr)
+    print(log_text, file=sys.stderr)
+    sys.exit(1)
+
+data = json.loads(receipt_path.read_text(encoding="utf-8"))
+cmds = data.get("commands", {})
+if not cmds:
+    print(f"FAIL: Alloy 6 executed 0 commands for {model}!", file=sys.stderr)
+    sys.exit(1)
+
+als_no_comments = re.sub(r"//.*", "", als_text)
+expected_checks = len(re.findall(r"^\s*check\s+\w+", als_no_comments, re.M))
+expected_runs = len(re.findall(r"^\s*run\s+\w+", als_no_comments, re.M))
+
+checks = 0
+runs = 0
+failures = []
+for name, info in cmds.items():
+    ctype = info.get("type")
+    sols = info.get("solution", [])
+    if ctype == "check":
+        checks += 1
+        if sols:
+            failures.append(f"check '{name}' found COUNTEREXAMPLE (SAT)")
+    elif ctype == "run":
+        runs += 1
+        if not sols:
+            failures.append(f"run '{name}' is VACUOUS (UNSAT)")
+    else:
+        failures.append(f"unknown command type '{ctype}' for '{name}'")
+
+if checks != expected_checks or runs != expected_runs or checks == 0 or runs == 0:
+    failures.append(
+        f"command count mismatch (executed {checks} checks/{runs} runs, expected {expected_checks} checks/{expected_runs} runs)"
+    )
+
+if failures:
+    print(f"FAIL: Alloy 6 verification failed for {model}: " + "; ".join(failures), file=sys.stderr)
+    print(log_text, file=sys.stderr)
+    sys.exit(1)
+
+print(f"  [OK] Alloy 6 {model:<20}: {checks} checks UNSAT (0 counterexamples), {runs} runs SAT")
+PY
+  rm -rf "$alloy_out"
+done
+
+# 6d. Unconditional out-of-TCB `cargo-fuzz` build & bounded deterministic execution (all 5 targets)
+echo "  [FUZZ] Building and running all ${#FUZZ_TARGETS[@]} out-of-TCB cargo-fuzz ASan targets..."
+"$CARGO_FUZZ_BIN" build --fuzz-dir "$REPO_ROOT/fuzz" >/dev/null
+FUZZ_RUNS="${HALOS_FUZZ_RUNS:-2000}"
+FUZZ_MAX_TIME="${HALOS_FUZZ_MAX_TIME:-10}"
+for target in "${FUZZ_TARGETS[@]}"; do
+  fuzz_log="${TMP_KEYS}/fuzz-${target}.log"
+  fuzz_work="${TMP_KEYS}/fuzz-work-${target}"
+  fuzz_art="${TMP_KEYS}/fuzz-art-${target}"
+  mkdir -p "$fuzz_work" "$fuzz_art"
+  if ! "$CARGO_FUZZ_BIN" run --fuzz-dir "$REPO_ROOT/fuzz" "$target" \
+      "$fuzz_work" "$REPO_ROOT/fuzz/corpus/${target}" -- \
+      "-runs=${FUZZ_RUNS}" "-max_total_time=${FUZZ_MAX_TIME}" -seed=42 \
+      "-artifact_prefix=${fuzz_art}/" >"$fuzz_log" 2>&1; then
+    echo "FAIL: cargo-fuzz target '${target}' crashed or failed:" >&2
+    tail -n 60 "$fuzz_log" >&2
+    exit 1
+  fi
+  if [ -n "$(ls -A "$fuzz_art")" ]; then
+    echo "FAIL: cargo-fuzz target '${target}' emitted crash/leak artifacts in ${fuzz_art}:" >&2
+    ls -la "$fuzz_art" >&2
+    tail -n 40 "$fuzz_log" >&2
+    exit 1
+  fi
+  python3 -B - "$fuzz_log" "$target" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+target = sys.argv[2]
+m = re.search(r"Done\s+(\d+)\s+runs\s+in\s+(\d+)\s+second", text)
+if not m:
+    print(f"FAIL: cargo-fuzz {target} missing 'Done N runs' completion line!", file=sys.stderr)
+    print(text[-2000:], file=sys.stderr)
+    sys.exit(1)
+runs, secs = int(m.group(1)), int(m.group(2))
+if runs <= 0:
+    print(f"FAIL: cargo-fuzz {target} executed 0 runs!", file=sys.stderr)
+    sys.exit(1)
+print(f"  [OK] cargo-fuzz {target:<22}: {runs:>5} runs in {secs:>2}s (0 crashes, 0 ASan/leak errors)")
+PY
+  rm -rf "$fuzz_work" "$fuzz_art"
+done
 
 echo ""
-echo "=== [7/10] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP KVM Idle Proof + Binary HTRACE02 Replay + audit_tcb.sh --release) ==="
+echo "=== [7/12] Unified PRODUCTION Multi-Service OS Image (${QEMU_SMP}-Core SMP KVM Idle Proof + Binary HTRACE02 Replay + audit_tcb.sh --release) ==="
 "$REPO_ROOT/scripts/build_system_bundle.sh" \
   --profile production \
   --release \
@@ -331,7 +562,7 @@ HALOS_QEMU_TIMEOUT_S=6 \
 HALOS_DISK="$PROD_DISK" \
 HALOS_HTRACE_OUT="$PROD_HTRACE" \
 HALOS_INITRD="$PROD_BUNDLE" \
-  cargo +nightly kernel-run --release --features require-signed-boot >"$PROD_LOG" 2>&1
+  cargo kernel-run --release --features require-signed-boot >"$PROD_LOG" 2>&1
 PROD_RC=$?
 set -e
 cat "$PROD_LOG"
@@ -340,7 +571,7 @@ if [ "$PROD_RC" -ne 124 ]; then
   echo "FAIL: production OS image exited prematurely with rc=${PROD_RC} (expected rc=124 idle timeout in sti; hlt)!" >&2
   exit 1
 fi
-python3 - "$PROD_LOG" "$QEMU_SMP" <<'PY'
+python3 -B - "$PROD_LOG" "$QEMU_SMP" <<'PY'
 import pathlib, sys
 text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 expected_smp = int(sys.argv[2])
@@ -357,7 +588,7 @@ if "[SHUTDOWN]" in text or "SystemShutdown" in text:
 print(f"  [OK] Production COM1 UART: 0 [R3-TRACE] bytes, SMP={expected_smp}/{expected_smp}, HLOSSIG2 qual=false, 0 faults, idling cleanly in sti; hlt.")
 PY
 
-cargo +nightly build \
+cargo build \
   --manifest-path "$REPO_ROOT/tools/halos-trace-replay/Cargo.toml" \
   --target "$HOST_TRIPLE" \
   --release \
@@ -370,20 +601,28 @@ cargo +nightly build \
   --format text
 
 echo ""
-echo "--- [7b/10] Hardened Release TCB & Binary Symbol Audit (audit_tcb.sh --release) ---"
+echo "--- [7b/12] Hardened Release TCB & Binary Symbol Audit (audit_tcb.sh --release) ---"
 "$REPO_ROOT/scripts/audit_tcb.sh" --release
 
 echo ""
-echo "=== [8/10] Unified QUALIFICATION Multi-Service OS Image (2-Boot ${QEMU_SMP}-Core SMP KVM Persistence, Mid-Tx Crash, CoreRecovery, Binary HTRACE02 & Offline Replay) ==="
+echo "=== [8/12] Unified QUALIFICATION Multi-Service OS Image (2-Boot ${QEMU_SMP}-Core SMP KVM Persistence, Mid-Tx Crash, CoreRecovery, Binary HTRACE02 & Offline Replay) ==="
 HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_m4_persistence.sh"
 
 echo ""
-echo "=== [9/10] 100-Iteration Real External Host SIGKILL VFS Power-Cut Gate (verify_vfs_powercut.sh) ==="
+echo "=== [9/12] 100-Iteration Real External Host SIGKILL VFS Power-Cut Gate (verify_vfs_powercut.sh) ==="
 HALOS_SKIP_BUNDLE_BUILD=1 HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_vfs_powercut.sh"
 
 echo ""
-echo "=== [10/10] Bit-for-Bit Reproducible Unified Production Build (Tiers 1-3) & All 4 Negative Live PVH Signed-Boot Proofs ==="
+echo "=== [10/12] Live ${QEMU_SMP}-Core SMP Q35 + Intel VT-d OVMF UEFI Signed Boot, Binary HTRACE02 Replay, & 3 Negative Supply-Chain Proofs (verify_uefi_boot.sh) ==="
+HALOS_QEMU_SMP="$QEMU_SMP" "$REPO_ROOT/scripts/verify_uefi_boot.sh"
+
+echo ""
+echo "=== [11/12] True Dual-Root Bit-for-Bit Reproducible Unified Production Build (Tiers 1-4, 0 Path Leaks) & All 4 Negative Live PVH Signed-Boot Proofs ==="
 "$REPO_ROOT/scripts/verify_reproducible_build.sh"
 
 echo ""
-echo "ALL 10 UNIFIED HALOS v0.6.0 VERIFICATION GATES PASSED."
+echo "=== [12/12] Live 4-vCPU Firecracker (IoQueue) & Cloud Hypervisor (virtio-iommu + HTRACE02) KVM Gates, Negative Anti-Downgrade Proof, & Xen PVH Audit ==="
+HALOS_VMM_SIGN_SEED="$PROD_SIGN_SEED" "$REPO_ROOT/scripts/verify_vmm_gates.sh"
+
+echo ""
+echo "ALL 12 UNIFIED HALOS v0.6.0 VERIFICATION GATES PASSED."

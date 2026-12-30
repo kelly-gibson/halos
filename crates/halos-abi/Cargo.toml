@@ -25,3 +25,6 @@ halos-hash = { path = "../halos-hash" }
 [[test]]
 name = "adversarial_fuzz"
 required-features = ["privileged"]
+
+[lints]
+workspace = true

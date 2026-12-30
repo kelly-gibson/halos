@@ -86,7 +86,11 @@ impl PvhBootInfo {
         if end > direct_map_limit() {
             return Err(PvhInfoError::OutOfDirectMap(start_info_phys));
         }
-        let ptr = phys_to_virt(start_info_phys) as usize as *const HvmStartInfo;
+        let va = usize::try_from(phys_to_virt(start_info_phys))
+            .map_err(|_| PvhInfoError::OutOfDirectMap(start_info_phys))?;
+        let ptr = va as *const HvmStartInfo;
+        // SAFETY: Caller guarantees `start_info_phys` points to a valid PVH `HvmStartInfo`
+        // within the direct-mapped physical window, verified above.
         let info = unsafe { &*ptr };
         if info.magic != HVM_START_MAGIC_VALUE {
             return Err(PvhInfoError::BadMagic(info.magic));
@@ -122,10 +126,16 @@ impl PvhBootInfo {
         if paddr == 0 || paddr >= dm_limit || max_len == 0 {
             return 0;
         }
-        let limit = (dm_limit - paddr).min(max_len as u64) as usize;
-        let base = phys_to_virt(paddr) as usize as *const u8;
+        let limit = usize::try_from((dm_limit - paddr).min(max_len as u64)).unwrap_or(max_len);
+        let Ok(va) = usize::try_from(phys_to_virt(paddr)) else {
+            return 0;
+        };
+        let base = va as *const u8;
         for i in 0..limit {
-            let b = unsafe { *base.add(i) };
+            // SAFETY: `paddr + i < dm_limit`, so `base.add(i)` stays within the direct map.
+            let byte_ptr = unsafe { base.add(i) };
+            // SAFETY: `byte_ptr` points to a mapped direct-map byte of the loader C-string.
+            let b = unsafe { *byte_ptr };
             if b == 0 {
                 return (i + 1) as u64;
             }
@@ -148,7 +158,12 @@ impl PvhBootInfo {
         if end > direct_map_limit() {
             return &[];
         }
-        let ptr = phys_to_virt(self.info.memmap_paddr) as usize as *const HvmMemmapTableEntry;
+        let Ok(va) = usize::try_from(phys_to_virt(self.info.memmap_paddr)) else {
+            return &[];
+        };
+        let ptr = va as *const HvmMemmapTableEntry;
+        // SAFETY: `memmap_paddr..memmap_paddr+byte_len` is validated within `direct_map_limit`
+        // and reserved immutable for the kernel lifetime.
         unsafe { slice::from_raw_parts(ptr, count) }
     }
 
@@ -166,7 +181,12 @@ impl PvhBootInfo {
         if end > direct_map_limit() {
             return &[];
         }
-        let ptr = phys_to_virt(self.info.modlist_paddr) as usize as *const HvmModlistEntry;
+        let Ok(va) = usize::try_from(phys_to_virt(self.info.modlist_paddr)) else {
+            return &[];
+        };
+        let ptr = va as *const HvmModlistEntry;
+        // SAFETY: `modlist_paddr..modlist_paddr+byte_len` is validated within `direct_map_limit`
+        // and reserved immutable for the kernel lifetime.
         unsafe { slice::from_raw_parts(ptr, count) }
     }
 }

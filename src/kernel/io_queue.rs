@@ -1,7 +1,7 @@
-//! Firecracker / vIOMMU-less MicroVM Kernel-Mediated Paravirtual `IoQueue`
+//! Firecracker / vIOMMU-less `MicroVM` Kernel-Mediated Paravirtual `IoQueue`
 //! Subsystem (`IOMMU-IO-SPEC-v0_6_0.md §4, §6.2–§6.3`, `QA-028 §4`).
 //!
-//! Confines VirtIO 1.2 `COMMON_CFG` and hardware Split Virtqueue descriptor rings
+//! Confines `VirtIO` 1.2 `COMMON_CFG` and hardware Split Virtqueue descriptor rings
 //! strictly inside Ring 0 while keeping 100% of device protocol logic in Ring 3:
 //! - `IO_QUEUE_SETUP (0x16)`: allocates `1..=64` zeroed `FrameState::IoQueuePool`
 //!   frames mapped RW+NX into driver `ProcessMemory.regions`, strips
@@ -133,45 +133,146 @@ struct AllocVqParams<'a> {
 }
 
 impl AllocVqFrames {
-    fn alloc(params: AllocVqParams<'_>) -> Result<(Self, u32), AllocVqError> {
-        let AllocVqParams {
-            bdf,
-            dom,
-            queue_size,
-            notify_off,
-            iommu_domain_id,
+    fn alloc_zero_frame(
+        owner_tag: u32,
+        frame_alloc: &'static FrameAllocator,
+    ) -> Result<OwnedPhysFrame, SyscallStatus> {
+        let f = frame_alloc
+            .alloc_frame_from(crate::arch::core_id(), FrameState::IoQueuePool)
+            .ok_or(SyscallStatus::OutOfMemory)?;
+        let phys = f.phys_addr();
+        if phys + (FRAME_SIZE as u64) > direct_map_limit() {
+            let mut c = OwnedFrameChain::empty(FrameState::IoQueuePool);
+            frame_alloc.link_frame_chain(&mut c, f, owner_tag);
+            frame_alloc.transition_frame_chain_state(
+                &mut c,
+                FrameState::IoQueuePool,
+                FrameState::UserRam,
+            );
+            frame_alloc.free_frame_chain(c, FrameState::UserRam);
+            return Err(SyscallStatus::OutOfMemory);
+        }
+        let dst = usize::try_from(phys_to_virt(phys)).unwrap_or(0) as *mut u8;
+        // SAFETY: `phys + FRAME_SIZE <= direct_map_limit()` is checked above and `f` is uniquely owned.
+        unsafe {
+            ptr::write_bytes(dst, 0, FRAME_SIZE);
+        }
+        Ok(f)
+    }
+
+    fn map_iommu_vring(
+        did: u16,
+        params: &mut AllocVqParams<'_>,
+        frames: (OwnedPhysFrame, OwnedPhysFrame, OwnedPhysFrame),
+        pt_before: u32,
+    ) -> Result<(OwnedPhysFrame, OwnedPhysFrame, OwnedPhysFrame, u64, u64, u64), AllocVqError> {
+        let (desc_frame, avail_frame, used_frame) = frames;
+        let frame_alloc = params.frame_alloc;
+        let owner_tag = params.owner_tag;
+
+        let (d_iova, _pt1) = match iommu::map_dma_grant(
+            did,
+            &[desc_frame.id()],
+            DmaPerm::DevRead,
             owner_tag,
             frame_alloc,
-            deferred_io,
-        } = params;
-        let alloc_zero = || -> Result<OwnedPhysFrame, SyscallStatus> {
-            let f = frame_alloc
-                .alloc_frame_from(crate::arch::core_id(), FrameState::IoQueuePool)
-                .ok_or(SyscallStatus::OutOfMemory)?;
-            let phys = f.phys_addr();
-            if phys + (FRAME_SIZE as u64) > direct_map_limit() {
-                let mut c = OwnedFrameChain::empty(FrameState::IoQueuePool);
-                frame_alloc.link_frame_chain(&mut c, f, owner_tag);
+        ) {
+            Ok(pair) => pair,
+            Err(status) => {
+                free_ioqueue_single_frame(desc_frame, frame_alloc);
+                free_ioqueue_single_frame(avail_frame, frame_alloc);
+                free_ioqueue_single_frame(used_frame, frame_alloc);
+                let slpt_pt_added =
+                    iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
+                return Err(AllocVqError {
+                    status,
+                    deferred_vring_frames: 0,
+                    slpt_pt_added,
+                });
+            }
+        };
+        let (a_iova, _pt2) = match iommu::map_dma_grant(
+            did,
+            &[avail_frame.id()],
+            DmaPerm::DevRead,
+            owner_tag,
+            frame_alloc,
+        ) {
+            Ok(pair) => pair,
+            Err(status) => {
+                if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(params.bdf, d_iova, 1) {
+                    params.deferred_io.push_iotlb_flush(d_id, u_idx);
+                }
+                let mut mapped = OwnedFrameChain::empty(FrameState::IoQueuePool);
+                frame_alloc.link_frame_chain(&mut mapped, desc_frame, owner_tag);
                 frame_alloc.transition_frame_chain_state(
-                    &mut c,
+                    &mut mapped,
                     FrameState::IoQueuePool,
                     FrameState::UserRam,
                 );
-                frame_alloc.free_frame_chain(c, FrameState::UserRam);
-                return Err(SyscallStatus::OutOfMemory);
+                params.deferred_io.push_dma_chain(params.dom, mapped, frame_alloc);
+                free_ioqueue_single_frame(avail_frame, frame_alloc);
+                free_ioqueue_single_frame(used_frame, frame_alloc);
+                let slpt_pt_added =
+                    iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
+                return Err(AllocVqError {
+                    status,
+                    deferred_vring_frames: 1,
+                    slpt_pt_added,
+                });
             }
-            unsafe {
-                ptr::write_bytes(phys_to_virt(phys) as usize as *mut u8, 0, FRAME_SIZE);
-            }
-            Ok(f)
         };
+        // VirtIO-PCI devices both read (e.g. `used->flags` / `used->idx`
+        // during interrupt delivery) and write the split used ring, so
+        // mapping `used_frame` `DevWrite`-only causes a VT-d read fault.
+        let (u_iova, _pt3) = match iommu::map_dma_grant(
+            did,
+            &[used_frame.id()],
+            DmaPerm::Bidirectional,
+            owner_tag,
+            frame_alloc,
+        ) {
+            Ok(pair) => pair,
+            Err(status) => {
+                if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(params.bdf, d_iova, 1) {
+                    params.deferred_io.push_iotlb_flush(d_id, u_idx);
+                }
+                if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(params.bdf, a_iova, 1) {
+                    params.deferred_io.push_iotlb_flush(d_id, u_idx);
+                }
+                let mut mapped = OwnedFrameChain::empty(FrameState::IoQueuePool);
+                frame_alloc.link_frame_chain(&mut mapped, desc_frame, owner_tag);
+                frame_alloc.link_frame_chain(&mut mapped, avail_frame, owner_tag);
+                frame_alloc.transition_frame_chain_state(
+                    &mut mapped,
+                    FrameState::IoQueuePool,
+                    FrameState::UserRam,
+                );
+                params.deferred_io.push_dma_chain(params.dom, mapped, frame_alloc);
+                free_ioqueue_single_frame(used_frame, frame_alloc);
+                let slpt_pt_added =
+                    iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
+                return Err(AllocVqError {
+                    status,
+                    deferred_vring_frames: 2,
+                    slpt_pt_added,
+                });
+            }
+        };
+        Ok((desc_frame, avail_frame, used_frame, d_iova.0, a_iova.0, u_iova.0))
+    }
 
-        let desc_frame = alloc_zero().map_err(|status| AllocVqError {
-            status,
-            deferred_vring_frames: 0,
-            slpt_pt_added: 0,
+    fn alloc(mut params: AllocVqParams<'_>) -> Result<(Self, u32), AllocVqError> {
+        let frame_alloc = params.frame_alloc;
+        let owner_tag = params.owner_tag;
+        let desc_frame = Self::alloc_zero_frame(owner_tag, frame_alloc).map_err(|status| {
+            AllocVqError {
+                status,
+                deferred_vring_frames: 0,
+                slpt_pt_added: 0,
+            }
         })?;
-        let avail_frame = match alloc_zero() {
+        let avail_frame = match Self::alloc_zero_frame(owner_tag, frame_alloc) {
             Ok(f) => f,
             Err(status) => {
                 free_ioqueue_single_frame(desc_frame, frame_alloc);
@@ -182,7 +283,7 @@ impl AllocVqFrames {
                 });
             }
         };
-        let used_frame = match alloc_zero() {
+        let used_frame = match Self::alloc_zero_frame(owner_tag, frame_alloc) {
             Ok(f) => f,
             Err(status) => {
                 free_ioqueue_single_frame(desc_frame, frame_alloc);
@@ -195,117 +296,31 @@ impl AllocVqFrames {
             }
         };
 
-        let pt_before = iommu_domain_id.map_or(0, iommu::domain_slpt_frame_count);
-        let (desc_dev_addr, avail_dev_addr, used_dev_addr) = if let Some(did) = iommu_domain_id {
-            let (d_iova, _pt1) = match iommu::map_dma_grant(
-                did,
-                &[desc_frame.id()],
-                DmaPerm::DevRead,
-                owner_tag,
-                frame_alloc,
-            ) {
-                Ok(pair) => pair,
-                Err(status) => {
-                    // None of the 3 vring frames was mapped into SLPT; safe to free immediately.
-                    free_ioqueue_single_frame(desc_frame, frame_alloc);
-                    free_ioqueue_single_frame(avail_frame, frame_alloc);
-                    free_ioqueue_single_frame(used_frame, frame_alloc);
-                    let slpt_pt_added =
-                        iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
-                    return Err(AllocVqError {
-                        status,
-                        deferred_vring_frames: 0,
-                        slpt_pt_added,
-                    });
-                }
+        let pt_before = params
+            .iommu_domain_id
+            .map_or(0, iommu::domain_slpt_frame_count);
+        let (desc_frame, avail_frame, used_frame, desc_dev_addr, avail_dev_addr, used_dev_addr) =
+            if let Some(did) = params.iommu_domain_id {
+                Self::map_iommu_vring(
+                    did,
+                    &mut params,
+                    (desc_frame, avail_frame, used_frame),
+                    pt_before,
+                )?
+            } else {
+                let d_pa = desc_frame.phys_addr();
+                let a_pa = avail_frame.phys_addr();
+                let u_pa = used_frame.phys_addr();
+                (desc_frame, avail_frame, used_frame, d_pa, a_pa, u_pa)
             };
-            let (a_iova, _pt2) = match iommu::map_dma_grant(
-                did,
-                &[avail_frame.id()],
-                DmaPerm::DevRead,
-                owner_tag,
-                frame_alloc,
-            ) {
-                Ok(pair) => pair,
-                Err(status) => {
-                    // MF-1: `desc_frame` IS already mapped in SLPT! Unmap phase-1 and defer
-                    // its free strictly until AFTER hardware IOTLB invalidation outside lock!
-                    if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(bdf, d_iova, 1) {
-                        deferred_io.push_iotlb_flush(d_id, u_idx);
-                    }
-                    let mut mapped = OwnedFrameChain::empty(FrameState::IoQueuePool);
-                    frame_alloc.link_frame_chain(&mut mapped, desc_frame, owner_tag);
-                    frame_alloc.transition_frame_chain_state(
-                        &mut mapped,
-                        FrameState::IoQueuePool,
-                        FrameState::UserRam,
-                    );
-                    deferred_io.push_dma_chain(dom, mapped, frame_alloc);
-                    free_ioqueue_single_frame(avail_frame, frame_alloc);
-                    free_ioqueue_single_frame(used_frame, frame_alloc);
-                    let slpt_pt_added =
-                        iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
-                    return Err(AllocVqError {
-                        status,
-                        deferred_vring_frames: 1,
-                        slpt_pt_added,
-                    });
-                }
-            };
-            // VirtIO-PCI devices both read (e.g. `used->flags` / `used->idx`
-            // during interrupt delivery) and write the split used ring, so
-            // mapping `used_frame` `DevWrite`-only causes a VT-d read fault.
-            let (u_iova, _pt3) = match iommu::map_dma_grant(
-                did,
-                &[used_frame.id()],
-                DmaPerm::Bidirectional,
-                owner_tag,
-                frame_alloc,
-            ) {
-                Ok(pair) => pair,
-                Err(status) => {
-                    // MF-1: Both `desc_frame` and `avail_frame` are mapped in SLPT! Unmap
-                    // phase-1 and defer their frees strictly until AFTER IOTLB invalidation!
-                    if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(bdf, d_iova, 1) {
-                        deferred_io.push_iotlb_flush(d_id, u_idx);
-                    }
-                    if let Some((d_id, u_idx)) = iommu::unmap_dma_grant_phase1(bdf, a_iova, 1) {
-                        deferred_io.push_iotlb_flush(d_id, u_idx);
-                    }
-                    let mut mapped = OwnedFrameChain::empty(FrameState::IoQueuePool);
-                    frame_alloc.link_frame_chain(&mut mapped, desc_frame, owner_tag);
-                    frame_alloc.link_frame_chain(&mut mapped, avail_frame, owner_tag);
-                    frame_alloc.transition_frame_chain_state(
-                        &mut mapped,
-                        FrameState::IoQueuePool,
-                        FrameState::UserRam,
-                    );
-                    deferred_io.push_dma_chain(dom, mapped, frame_alloc);
-                    free_ioqueue_single_frame(used_frame, frame_alloc);
-                    let slpt_pt_added =
-                        iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
-                    return Err(AllocVqError {
-                        status,
-                        deferred_vring_frames: 2,
-                        slpt_pt_added,
-                    });
-                }
-            };
-            (d_iova.0, a_iova.0, u_iova.0)
-        } else {
-            (
-                desc_frame.phys_addr(),
-                avail_frame.phys_addr(),
-                used_frame.phys_addr(),
-            )
-        };
-        let slpt_pt_added = iommu_domain_id
+        let slpt_pt_added = params
+            .iommu_domain_id
             .map_or(0, |did| iommu::domain_slpt_frame_count(did).saturating_sub(pt_before));
 
         Ok((
             Self {
-                queue_size,
-                notify_off,
+                queue_size: params.queue_size,
+                notify_off: params.notify_off,
                 desc_frame,
                 avail_frame,
                 used_frame,
@@ -370,7 +385,7 @@ impl KernelSplitVq {
         self.num_free = alloc.queue_size;
         for i in 0..(alloc.queue_size as usize) {
             self.next_free[i] = if i + 1 < (alloc.queue_size as usize) {
-                (i + 1) as u16
+                u16::try_from(i + 1).unwrap_or(u16::MAX)
             } else {
                 u16::MAX
             };
@@ -390,18 +405,18 @@ impl KernelSplitVq {
     }
 
     #[inline]
-    fn desc_phys(&self) -> u64 {
-        self.desc_frame.as_ref().expect("active vq desc_frame").phys_addr()
+    fn desc_phys(&self) -> Option<u64> {
+        self.desc_frame.as_ref().map(OwnedPhysFrame::phys_addr)
     }
 
     #[inline]
-    fn avail_phys(&self) -> u64 {
-        self.avail_frame.as_ref().expect("active vq avail_frame").phys_addr()
+    fn avail_phys(&self) -> Option<u64> {
+        self.avail_frame.as_ref().map(OwnedPhysFrame::phys_addr)
     }
 
     #[inline]
-    fn used_phys(&self) -> u64 {
-        self.used_frame.as_ref().expect("active vq used_frame").phys_addr()
+    fn used_phys(&self) -> Option<u64> {
+        self.used_frame.as_ref().map(OwnedPhysFrame::phys_addr)
     }
 
     fn alloc_desc(&mut self) -> Option<u16> {
@@ -415,11 +430,17 @@ impl KernelSplitVq {
     }
 
     fn free_desc_chain(&mut self, head: u16) {
-        let desc_table = phys_to_virt(self.desc_phys()) as usize as *const VirtqDesc;
+        let Some(desc_phys) = self.desc_phys() else {
+            return;
+        };
+        let desc_table = usize::try_from(phys_to_virt(desc_phys)).unwrap_or(0) as *const VirtqDesc;
         let mut cur = head;
         let mut steps = 0u16;
         while cur < self.queue_size && steps < self.queue_size {
-            let d = unsafe { ptr::read_volatile(desc_table.add(cur as usize)) };
+            let entry_ptr = desc_table.wrapping_add(usize::from(cur));
+            // SAFETY: `cur < self.queue_size <= MAX_IO_QUEUE_SIZE` fits within the 4 KiB
+            // direct-mapped descriptor table frame owned by `self.desc_frame`.
+            let d = unsafe { ptr::read_volatile(entry_ptr) };
             let has_next = (d.flags & VIRTQ_DESC_F_NEXT) != 0;
             let next_id = d.next;
             self.next_free[cur as usize] = self.free_head;
@@ -441,7 +462,9 @@ impl KernelSplitVq {
         if descs.is_empty() || descs.len() > (self.num_free as usize) {
             return Err(SyscallStatus::CapacityExceeded);
         }
-        let desc_table = phys_to_virt(self.desc_phys()) as usize as *mut VirtqDesc;
+        let desc_phys = self.desc_phys().ok_or(SyscallStatus::InvalidState)?;
+        let avail_phys = self.avail_phys().ok_or(SyscallStatus::InvalidState)?;
+        let desc_table = usize::try_from(phys_to_virt(desc_phys)).unwrap_or(0) as *mut VirtqDesc;
         let mut ids = [0u16; 32];
         if descs.len() > ids.len() {
             return Err(SyscallStatus::CapacityExceeded);
@@ -458,9 +481,12 @@ impl KernelSplitVq {
             } else {
                 0
             };
+            let entry_ptr = desc_table.wrapping_add(usize::from(ids[i]));
+            // SAFETY: `ids[i] < self.queue_size <= MAX_IO_QUEUE_SIZE` fits within the 4 KiB
+            // direct-mapped descriptor table frame owned by `self.desc_frame`.
             unsafe {
                 ptr::write_volatile(
-                    desc_table.add(ids[i] as usize),
+                    entry_ptr,
                     VirtqDesc {
                         addr,
                         len,
@@ -473,31 +499,45 @@ impl KernelSplitVq {
         self.in_flight[head as usize] = true;
         self.cookies[head as usize] = cookie;
 
-        let avail_va = phys_to_virt(self.avail_phys()) as usize;
+        let avail_va = usize::try_from(phys_to_virt(avail_phys)).unwrap_or(0);
         let ring_slot = (self.avail_idx % self.queue_size) as usize;
+        let ring_ptr = (avail_va + 4 + ring_slot * 2) as *mut u16;
+        // SAFETY: `ring_slot < self.queue_size <= MAX_IO_QUEUE_SIZE` fits within the 4 KiB
+        // direct-mapped avail ring frame owned by `self.avail_frame`.
         unsafe {
-            ptr::write_volatile((avail_va + 4 + ring_slot * 2) as *mut u16, head);
-            fence(Ordering::Release);
-            self.avail_idx = self.avail_idx.wrapping_add(1);
-            ptr::write_volatile((avail_va + 2) as *mut u16, self.avail_idx);
+            ptr::write_volatile(ring_ptr, head);
+        }
+        fence(Ordering::Release);
+        self.avail_idx = self.avail_idx.wrapping_add(1);
+        let idx_ptr = (avail_va + 2) as *mut u16;
+        // SAFETY: Offset `2` (`avail.idx`) is 2-byte aligned inside the direct-mapped avail frame.
+        unsafe {
+            ptr::write_volatile(idx_ptr, self.avail_idx);
         }
         fence(Ordering::SeqCst);
         Ok(())
     }
 
     fn pop_used(&mut self) -> Option<IoQueueCqe> {
-        let used_va = phys_to_virt(self.used_phys()) as usize;
+        let used_phys = self.used_phys()?;
+        let used_va = usize::try_from(phys_to_virt(used_phys)).unwrap_or(0);
         fence(Ordering::Acquire);
-        let hw_used_idx = unsafe { ptr::read_volatile((used_va + 2) as *const u16) };
+        let idx_ptr = (used_va + 2) as *const u16;
+        // SAFETY: Offset `2` (`used.idx`) is 2-byte aligned inside the direct-mapped used frame.
+        let hw_used_idx = unsafe { ptr::read_volatile(idx_ptr) };
         if hw_used_idx == self.last_used_idx {
             return None;
         }
         let slot = (self.last_used_idx % self.queue_size) as usize;
-        let elem_ptr = (used_va + 4 + slot * core::mem::size_of::<VirtqUsedElem>()) as *const VirtqUsedElem;
+        let elem_ptr =
+            (used_va + 4 + slot * core::mem::size_of::<VirtqUsedElem>()) as *const VirtqUsedElem;
+        // SAFETY: `slot < self.queue_size <= MAX_IO_QUEUE_SIZE` fits inside the 4 KiB used frame.
         let elem = unsafe { ptr::read_volatile(elem_ptr) };
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
-        let head = elem.id as u16;
+        let Ok(head) = u16::try_from(elem.id) else {
+            return None;
+        };
         if head >= self.queue_size || !self.in_flight[head as usize] {
             return None;
         }
@@ -538,32 +578,46 @@ const fn largest_pow2_le(n: u16) -> Option<u16> {
 
 #[inline]
 fn common_read8(va: u64, off: usize) -> u8 {
-    unsafe { ptr::read_volatile((va as usize + off) as *const u8) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *const u8;
+    // SAFETY: Caller passes a valid kernel-mapped VirtIO MMIO `common_cfg` base and offset.
+    unsafe { ptr::read_volatile(ptr) }
 }
 #[inline]
 fn common_write8(va: u64, off: usize, val: u8) {
-    unsafe { ptr::write_volatile((va as usize + off) as *mut u8, val) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *mut u8;
+    // SAFETY: Caller passes a valid kernel-mapped VirtIO MMIO `common_cfg` base and offset.
+    unsafe { ptr::write_volatile(ptr, val) }
 }
 #[inline]
 fn common_read16(va: u64, off: usize) -> u16 {
-    unsafe { ptr::read_volatile((va as usize + off) as *const u16) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *const u16;
+    // SAFETY: Caller passes a valid aligned kernel-mapped VirtIO MMIO `common_cfg` register.
+    unsafe { ptr::read_volatile(ptr) }
 }
 #[inline]
 fn common_write16(va: u64, off: usize, val: u16) {
-    unsafe { ptr::write_volatile((va as usize + off) as *mut u16, val) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *mut u16;
+    // SAFETY: Caller passes a valid aligned kernel-mapped VirtIO MMIO `common_cfg` register.
+    unsafe { ptr::write_volatile(ptr, val) }
 }
 #[inline]
 fn common_read32(va: u64, off: usize) -> u32 {
-    unsafe { ptr::read_volatile((va as usize + off) as *const u32) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *const u32;
+    // SAFETY: Caller passes a valid aligned kernel-mapped VirtIO MMIO `common_cfg` register.
+    unsafe { ptr::read_volatile(ptr) }
 }
 #[inline]
 fn common_write32(va: u64, off: usize, val: u32) {
-    unsafe { ptr::write_volatile((va as usize + off) as *mut u32, val) }
+    let ptr = usize::try_from(va).unwrap_or(0).wrapping_add(off) as *mut u32;
+    // SAFETY: Caller passes a valid aligned kernel-mapped VirtIO MMIO `common_cfg` register.
+    unsafe { ptr::write_volatile(ptr, val) }
 }
 #[inline]
 fn common_write64(va: u64, off: usize, val: u64) {
-    common_write32(va, off, val as u32);
-    common_write32(va, off + 4, (val >> 32) as u32);
+    let lo = u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0);
+    let hi = u32::try_from(val >> 32).unwrap_or(0);
+    common_write32(va, off, lo);
+    common_write32(va, off + 4, hi);
 }
 
 struct IoQueueDeviceSlot {
@@ -613,12 +667,6 @@ struct IoQueueTable {
 }
 
 impl IoQueueTable {
-    const fn new() -> Self {
-        Self {
-            slots: [const { IoQueueDeviceSlot::empty() }; MAX_IO_QUEUE_DEVICES],
-        }
-    }
-
     fn find_idx_by_bdf(&self, bdf: PciBdf) -> Option<usize> {
         self.slots
             .iter()
@@ -636,7 +684,9 @@ impl IoQueueTable {
     }
 }
 
-static IO_QUEUE_TABLE: IrqSpinLock<IoQueueTable> = IrqSpinLock::new(IoQueueTable::new());
+static IO_QUEUE_TABLE: IrqSpinLock<IoQueueTable> = IrqSpinLock::new(IoQueueTable {
+    slots: [const { IoQueueDeviceSlot::empty() }; MAX_IO_QUEUE_DEVICES],
+});
 
 /// Returns `true` if any active paravirtual `IoQueue` device slot exists.
 pub fn has_active_devices() -> bool {
@@ -695,27 +745,21 @@ pub fn attach_msix_vector(bdf: PciBdf, irq_src_idx: u16) {
     }
 }
 
-/// Execute `cap_invoke::IO_QUEUE_SETUP (0x16)` (`IOMMU-IO-SPEC §4.2, §6.2–§6.3`, `QA-028 §4`).
-#[allow(clippy::too_many_lines)]
-pub fn setup_io_queue(
-    owner: (ProcessId, Epoch, PciBdf, u16, NonZeroEpoch),
+fn validate_setup_request(
+    bdf: PciBdf,
+    grant_epoch: NonZeroEpoch,
     user_ptrs: (u64, usize, u64, usize),
     notify_ep_resolved: Option<(EndpointHandle, EndpointId)>,
-    mem: &mut ProcessMemory<X86PublishedRoot>,
-    domains: &mut DomainTable,
-    hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
-) -> Result<u64, SyscallStatus> {
-    let (pid, epoch, bdf, max_desc_grant, grant_epoch) = owner;
+    mem: &ProcessMemory<X86PublishedRoot>,
+    mapper: &X86PageMapper,
+) -> Result<(IoQueueSetupReq, pci::PciFunctionDesc, VirtioPciCaps), SyscallStatus> {
     let (req_ptr, req_len, out_ptr, out_cap) = user_ptrs;
-    let (mapper, frame_alloc, deferred_io) = hw;
-
     if req_len != IO_QUEUE_SETUP_REQ_WIRE_SIZE {
         return Err(SyscallStatus::InvalidArgument);
     }
     if out_cap < IO_QUEUE_SETUP_INFO_WIRE_SIZE {
         return Err(SyscallStatus::CapacityExceeded);
     }
-
     let req_slice = validate_io_user_read(mem, mapper, req_ptr, IO_QUEUE_SETUP_REQ_WIRE_SIZE)?;
     let mut req_wire = [0u8; IO_QUEUE_SETUP_REQ_WIRE_SIZE];
     uaccess::copy_from_validated(&req_slice, &mut req_wire)
@@ -732,14 +776,11 @@ pub fn setup_io_queue(
     {
         return Err(SyscallStatus::InvalidArgument);
     }
-    if req.notify_ep_slot != u32::MAX && !CapSlot(req.notify_ep_slot).is_valid() {
+    if req.notify_ep_slot != u32::MAX
+        && (!CapSlot(req.notify_ep_slot).is_valid() || notify_ep_resolved.is_none())
+    {
         return Err(SyscallStatus::InvalidCapability);
     }
-    if req.notify_ep_slot != u32::MAX && notify_ep_resolved.is_none() {
-        return Err(SyscallStatus::InvalidCapability);
-    }
-
-    // Pre-validate output buffer before mutating hardware or page tables.
     let _ = validate_io_user_write(mem, mapper, out_ptr, IO_QUEUE_SETUP_INFO_WIRE_SIZE)?;
 
     let desc = pci::find_by_bdf(bdf).ok_or(SyscallStatus::NotFound)?;
@@ -750,7 +791,6 @@ pub fn setup_io_queue(
     if vc.kernel_common_va == 0 || vc.kernel_notify_va == 0 {
         return Err(SyscallStatus::NotFound);
     }
-
     {
         let table = IO_QUEUE_TABLE.lock();
         if let Some(existing_idx) = table.find_idx_by_bdf(bdf) {
@@ -763,30 +803,27 @@ pub fn setup_io_queue(
             return Err(SyscallStatus::CapacityExceeded);
         }
     }
-
     let region_limit = MAX_REGIONS.min(mem.max_regions() as usize);
     if mem.region_count() >= region_limit {
         return Err(SyscallStatus::CapacityExceeded);
     }
+    Ok((req, desc, vc))
+}
 
-    let pool_pages = req.pool_pages as usize;
-    let pool_bytes = pool_pages * FRAME_SIZE;
-    let range = mem
-        .reserve_non_overlapping(pool_bytes)
-        .ok_or(SyscallStatus::OutOfMemory)?;
-    let pool_user_va = range.start.as_usize() as u64;
+fn alloc_and_map_pool_pages(
+    pid: ProcessId,
+    range: PageRange,
+    pool_pages: usize,
+    pool_frames: &mut [PhysFrameId; MAX_IO_QUEUE_POOL_PAGES],
+    mem: &mut ProcessMemory<X86PublishedRoot>,
+    domains: &mut DomainTable,
+    hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
+) -> Result<OwnedFrameChain, SyscallStatus> {
+    let (mapper, frame_alloc, deferred_io) = hw;
     let dom = mem.domain;
-
-    // Reset hardware cleanly BEFORE configuring queues.
-    if !pci::reset_device(bdf, false) {
-        return Err(SyscallStatus::InvalidState);
-    }
-
-    // 1. Allocate `pool_pages` zeroed `FrameState::IoQueuePool` frames & map into Ring 3.
-    let mut pool_frames = [PhysFrameId(0); MAX_IO_QUEUE_POOL_PAGES];
+    let owner_tag = u32::try_from(pid.get()).unwrap_or(u32::MAX);
     let mut pool_chain = OwnedFrameChain::empty(FrameState::IoQueuePool);
     let mut mapped_pages = 0usize;
-    let mut total_pt_charged = 0u32;
     let mut alloc_err: Option<SyscallStatus> = None;
 
     for (i, pf_slot) in pool_frames.iter_mut().enumerate().take(pool_pages) {
@@ -837,12 +874,11 @@ pub fn setup_io_queue(
         }
         if actual_pt < needed_pt {
             domains.credit_frames(dom, needed_pt - actual_pt);
-        } else if actual_pt > needed_pt {
-            let _ = domains.charge_frames(dom, actual_pt - needed_pt);
+        } else if actual_pt > needed_pt && domains.charge_frames(dom, actual_pt - needed_pt).is_err() {
+            // Defensive accounting adjustment; `needed_pt` is already an upper bound.
         }
-        total_pt_charged = total_pt_charged.saturating_add(actual_pt);
         mem.record_charged_frames(1 + actual_pt);
-        frame_alloc.link_frame_chain(&mut pool_chain, frame, pid.get() as u32);
+        frame_alloc.link_frame_chain(&mut pool_chain, frame, owner_tag);
         *pf_slot = fid;
         mapped_pages += 1;
     }
@@ -867,10 +903,420 @@ pub fn setup_io_queue(
         }
         return Err(err);
     }
+    Ok(pool_chain)
+}
 
+fn attach_ioqueue_iommu_pool(
+    bdf: PciBdf,
+    pid: ProcessId,
+    dom: DomainHandle,
+    pool_frames: &[PhysFrameId],
+    domains: &mut DomainTable,
+    frame_alloc: &'static FrameAllocator,
+    iommu_domain_id: &mut Option<u16>,
+) -> Result<Option<IoVa>, SyscallStatus> {
+    const ROOT_SLPT_PRECHARGE: u32 = 1;
+    if !iommu::is_active() {
+        return Ok(None);
+    }
+    let owner_tag = u32::try_from(pid.get()).unwrap_or(u32::MAX);
+    domains
+        .charge_frames(dom, ROOT_SLPT_PRECHARGE)
+        .map_err(halos_cap::CapError::to_syscall_status)?;
+    let (did, init_pt) = match iommu::attach_device_domain(bdf, owner_tag, frame_alloc) {
+        Ok(pair) => pair,
+        Err(err) => {
+            domains.credit_frames(dom, ROOT_SLPT_PRECHARGE);
+            return Err(err);
+        }
+    };
+    if init_pt < ROOT_SLPT_PRECHARGE {
+        domains.credit_frames(dom, ROOT_SLPT_PRECHARGE - init_pt);
+    }
+    *iommu_domain_id = Some(did);
+
+    domains
+        .charge_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES)
+        .map_err(halos_cap::CapError::to_syscall_status)?;
+    let pt_before = iommu::domain_slpt_frame_count(did);
+    let (iova, map_pt) = match iommu::map_dma_grant(
+        did,
+        pool_frames,
+        DmaPerm::Bidirectional,
+        owner_tag,
+        frame_alloc,
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let actual_added = iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
+            if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
+                domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
+            }
+            return Err(err);
+        }
+    };
+    let actual_added = iommu::domain_slpt_frame_count(did)
+        .saturating_sub(pt_before)
+        .max(map_pt);
+    if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
+        domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
+    }
+    Ok(Some(iova))
+}
+
+fn negotiate_virtio_common_cfg(
+    cva: u64,
+    req: &IoQueueSetupReq,
+) -> Result<(u8, u64), SyscallStatus> {
+    let mut status = VIRTIO_STATUS_ACK;
+    common_write8(cva, COMMON_DEVICE_STATUS, status);
+    status |= VIRTIO_STATUS_DRIVER;
+    common_write8(cva, COMMON_DEVICE_STATUS, status);
+
+    common_write32(cva, COMMON_DEV_FEAT_SEL, 0);
+    let lo = common_read32(cva, COMMON_DEV_FEAT);
+    common_write32(cva, COMMON_DEV_FEAT_SEL, 1);
+    let hi = common_read32(cva, COMMON_DEV_FEAT);
+    let dev_feats = (u64::from(hi) << 32) | u64::from(lo);
+
+    if (dev_feats & VIRTIO_F_VERSION_1) == 0 {
+        common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
+        return Err(SyscallStatus::PermissionDenied);
+    }
+
+    let mut allow_mask = KERNEL_SAFE_BASE_FEATURES & !VIRTIO_RING_F_INDIRECT_DESC;
+    if iommu::is_active() {
+        allow_mask |= VIRTIO_F_ACCESS_PLATFORM;
+    } else {
+        allow_mask &= !VIRTIO_F_ACCESS_PLATFORM;
+    }
+    let mut desired = (req.requested_features | VIRTIO_F_VERSION_1) & allow_mask;
+    if iommu::is_active() && (dev_feats & VIRTIO_F_ACCESS_PLATFORM) != 0 {
+        desired |= VIRTIO_F_ACCESS_PLATFORM;
+    }
+    let negotiated = dev_feats & desired;
+
+    common_write32(cva, COMMON_DRV_FEAT_SEL, 0);
+    let neg_lo = u32::try_from(negotiated & 0xFFFF_FFFF).unwrap_or(0);
+    let neg_hi = u32::try_from(negotiated >> 32).unwrap_or(0);
+    common_write32(cva, COMMON_DRV_FEAT, neg_lo);
+    common_write32(cva, COMMON_DRV_FEAT_SEL, 1);
+    common_write32(cva, COMMON_DRV_FEAT, neg_hi);
+
+    status |= VIRTIO_STATUS_FEATURES_OK;
+    common_write8(cva, COMMON_DEVICE_STATUS, status);
+    fence(Ordering::SeqCst);
+    if (common_read8(cva, COMMON_DEVICE_STATUS) & VIRTIO_STATUS_FEATURES_OK) == 0 {
+        common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    if common_read16(cva, COMMON_NUM_QUEUES) < req.queue_count {
+        common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    Ok((status, negotiated))
+}
+
+struct ProgramVqsConfig<'a> {
+    bdf: PciBdf,
+    pid: ProcessId,
+    dom: DomainHandle,
+    cva: u64,
+    req: &'a IoQueueSetupReq,
+    max_desc_grant: u16,
+    auto_msix: bool,
+    iommu_domain_id: Option<u16>,
+}
+
+fn program_kernel_vqs(
+    cfg: &ProgramVqsConfig<'_>,
+    domains: &mut DomainTable,
+    hw: (&'static FrameAllocator, &mut DeferredIoReclaim),
+    queues: &mut [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV],
+    actual_queue_sizes: &mut [u16; MAX_IO_QUEUES_PER_DEV],
+) -> Result<(), SyscallStatus> {
+    const WORST_CASE_VQ_SLPT_PT_FRAMES: u32 = 9;
+    let (frame_alloc, deferred_io) = hw;
+    let grant_cap = cfg.max_desc_grant.min(MAX_IO_QUEUE_SIZE);
+    let owner_tag = u32::try_from(cfg.pid.get()).unwrap_or(u32::MAX);
+
+    for q_idx in 0..cfg.req.queue_count {
+        common_write16(cfg.cva, COMMON_QUEUE_SELECT, q_idx);
+        let hw_max = common_read16(cfg.cva, COMMON_QUEUE_SIZE);
+        let req_sz = if cfg.req.queue_sizes[q_idx as usize] == 0 {
+            grant_cap
+        } else {
+            cfg.req.queue_sizes[q_idx as usize].min(grant_cap)
+        };
+        let actual_sz =
+            largest_pow2_le(req_sz.min(hw_max)).ok_or(SyscallStatus::InvalidArgument)?;
+        let notify_off = common_read16(cfg.cva, COMMON_QUEUE_NOTIFY_OFF);
+        let slpt_pre = if cfg.iommu_domain_id.is_some() {
+            WORST_CASE_VQ_SLPT_PT_FRAMES
+        } else {
+            0
+        };
+        domains
+            .charge_frames(cfg.dom, 3 + slpt_pre)
+            .map_err(halos_cap::CapError::to_syscall_status)?;
+
+        let (vq, pt_added) = match AllocVqFrames::alloc(AllocVqParams {
+            bdf: cfg.bdf,
+            dom: cfg.dom,
+            queue_size: actual_sz,
+            notify_off,
+            iommu_domain_id: cfg.iommu_domain_id,
+            owner_tag,
+            frame_alloc,
+            deferred_io,
+        }) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let credit_now = 3u32
+                    .saturating_sub(err.deferred_vring_frames)
+                    .saturating_add(slpt_pre.saturating_sub(err.slpt_pt_added));
+                if credit_now > 0 {
+                    domains.credit_frames(cfg.dom, credit_now);
+                }
+                return Err(err.status);
+            }
+        };
+        if pt_added < slpt_pre {
+            domains.credit_frames(cfg.dom, slpt_pre - pt_added);
+        }
+
+        common_write16(cfg.cva, COMMON_QUEUE_SIZE, actual_sz);
+        if cfg.auto_msix {
+            common_write16(cfg.cva, COMMON_QUEUE_MSIX_VEC, q_idx);
+        }
+        common_write64(cfg.cva, COMMON_QUEUE_DESC_LO, vq.desc_dev_addr);
+        common_write64(cfg.cva, COMMON_QUEUE_DRIVER_LO, vq.avail_dev_addr);
+        common_write64(cfg.cva, COMMON_QUEUE_DEVICE_LO, vq.used_dev_addr);
+        fence(Ordering::SeqCst);
+        common_write16(cfg.cva, COMMON_QUEUE_ENABLE, 1);
+
+        actual_queue_sizes[q_idx as usize] = actual_sz;
+        queues[q_idx as usize] = Some(vq);
+    }
+    Ok(())
+}
+
+fn rollback_setup_failure(
+    bdf: PciBdf,
+    dom: DomainHandle,
+    iommu_domain_id: Option<u16>,
+    pool_region_id: RegionId,
+    queues: [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV],
+    mem: &mut ProcessMemory<X86PublishedRoot>,
+    hw: (&mut X86PageMapper, &FrameAllocator, &mut DeferredIoReclaim),
+) {
+    let (mapper, frame_alloc, deferred_io) = hw;
+    let _ = irq::unbind_all_for_bdf(bdf);
+    let hw_reset_ok = pci::reset_device(bdf, false);
+    let detached_iommu = if iommu_domain_id.is_some() {
+        iommu::detach_device_domain_phase1(bdf)
+    } else {
+        None
+    };
+    let reset_ok = detached_iommu.is_some() || hw_reset_ok;
+    if let Some(detached) = detached_iommu {
+        deferred_io.push_detached_domain(dom, detached);
+    }
+    let mut vring_chain = OwnedFrameChain::empty(FrameState::IoQueuePool);
+    for q in queues.into_iter().flatten() {
+        q.link_into_chain(&mut vring_chain, frame_alloc);
+    }
+    if !vring_chain.is_empty() {
+        if reset_ok {
+            frame_alloc.transition_frame_chain_state(
+                &mut vring_chain,
+                FrameState::IoQueuePool,
+                FrameState::UserRam,
+            );
+            deferred_io.push_dma_chain(dom, vring_chain, frame_alloc);
+        } else {
+            frame_alloc.transition_frame_chain_state(
+                &mut vring_chain,
+                FrameState::IoQueuePool,
+                FrameState::VmmResetQuarantined,
+            );
+            let _ = vring_chain.leak_quarantined();
+        }
+    }
+    if let Some(mut detached_reg) = mem.detach_region(pool_region_id) {
+        if let Ok(Some((pcid, ever))) =
+            mapper.unmap_published_range_deferred(&mut mem.space.root, detached_reg.pages)
+        {
+            deferred_io.push_shootdown(pcid, ever);
+        }
+        if let Some(mut c) = detached_reg.take_frames() {
+            let count = c.len();
+            if reset_ok {
+                frame_alloc.transition_frame_chain_state(
+                    &mut c,
+                    FrameState::IoQueuePool,
+                    FrameState::UserRam,
+                );
+                mem.record_credited_frames(count);
+                deferred_io.push_dma_chain(dom, c, frame_alloc);
+            } else {
+                frame_alloc.transition_frame_chain_state(
+                    &mut c,
+                    FrameState::IoQueuePool,
+                    FrameState::VmmResetQuarantined,
+                );
+                let _ = c.leak_quarantined();
+            }
+        }
+    }
+}
+
+struct InstalledIoQueueSlot {
+    bdf: PciBdf,
+    pid: ProcessId,
+    epoch: Epoch,
+    dom: DomainHandle,
+    grant_epoch: NonZeroEpoch,
+    vc: VirtioPciCaps,
+    pool_bytes_u32: u32,
+    pool_pages: usize,
+    pool_frames: [PhysFrameId; MAX_IO_QUEUE_POOL_PAGES],
+    pool_iova_base: Option<IoVa>,
+    iommu_domain_id: Option<u16>,
+    queue_count: u16,
+    queues: [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV],
+}
+
+fn commit_io_queue_slot(
+    slot_data: InstalledIoQueueSlot,
+) -> Result<(), [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV]> {
+    let mut table = IO_QUEUE_TABLE.lock();
+    let Some(slot_idx) = table.alloc_idx() else {
+        return Err(slot_data.queues);
+    };
+    let dst = &mut table.slots[slot_idx];
+    dst.active = true;
+    dst.bdf = slot_data.bdf;
+    dst.owner_pid = Some(slot_data.pid);
+    dst.owner_epoch = slot_data.epoch;
+    dst.owner_domain = Some(slot_data.dom);
+    dst.grant_epoch = slot_data.grant_epoch;
+    dst.virtio = Some(slot_data.vc);
+    dst.pool_byte_len = slot_data.pool_bytes_u32;
+    dst.pool_page_count = slot_data.pool_pages;
+    dst.pool_frames = slot_data.pool_frames;
+    dst.pool_iova_base = slot_data.pool_iova_base;
+    dst.iommu_domain_id = slot_data.iommu_domain_id;
+    dst.queue_count = slot_data.queue_count;
+    for (i, q_opt) in slot_data.queues.into_iter().enumerate() {
+        if let Some(alloc) = q_opt {
+            dst.queues[i].install_in_place(alloc);
+        }
+    }
+    Ok(())
+}
+
+struct ConfigureIoQueueState<'a> {
+    iommu_domain_id: &'a mut Option<u16>,
+    pool_iova_base: &'a mut Option<IoVa>,
+    queues: &'a mut [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV],
+    mapper: &'a X86PageMapper,
+    frame_alloc: &'static FrameAllocator,
+    deferred_io: &'a mut DeferredIoReclaim,
+}
+
+fn configure_device_and_write_info(
+    owner: (ProcessId, Epoch, PciBdf, u16),
+    pool_meta: (u64, u32, RegionId, &[PhysFrameId]),
+    req: &IoQueueSetupReq,
+    dev_caps: (&pci::PciFunctionDesc, VirtioPciCaps, u64),
+    notify_ep_resolved: Option<(EndpointHandle, EndpointId)>,
+    mem_dom: (&ProcessMemory<X86PublishedRoot>, &mut DomainTable),
+    state: &mut ConfigureIoQueueState<'_>,
+) -> Result<(), SyscallStatus> {
+    let (pid, epoch, bdf, max_desc_grant) = owner;
+    let (pool_user_va, pool_bytes_u32, pool_region_id, pool_frames) = pool_meta;
+    let (desc, vc, out_ptr) = dev_caps;
+    let (mem, domains) = mem_dom;
+    let dom = mem.domain;
+
+    *state.pool_iova_base = attach_ioqueue_iommu_pool(
+        bdf,
+        pid,
+        dom,
+        pool_frames,
+        domains,
+        state.frame_alloc,
+        state.iommu_domain_id,
+    )?;
+    let cva = vc.kernel_common_va;
+    let (mut status, negotiated) = negotiate_virtio_common_cfg(cva, req)?;
+
+    let auto_msix = if let Some((ep_h, ep_id)) = notify_ep_resolved {
+        for q_idx in 0..req.queue_count {
+            let q_u8 = u8::try_from(q_idx).unwrap_or(0);
+            let _ = irq::bind_irq(bdf, q_idx, (pid, epoch), (ep_h, ep_id, q_u8))?;
+        }
+        desc.msix.is_some()
+    } else {
+        false
+    };
+
+    let mut actual_queue_sizes = [0u16; MAX_IO_QUEUES_PER_DEV];
+    program_kernel_vqs(
+        &ProgramVqsConfig {
+            bdf,
+            pid,
+            dom,
+            cva,
+            req,
+            max_desc_grant,
+            auto_msix,
+            iommu_domain_id: *state.iommu_domain_id,
+        },
+        domains,
+        (state.frame_alloc, state.deferred_io),
+        state.queues,
+        &mut actual_queue_sizes,
+    )?;
+
+    let info = IoQueueSetupInfo {
+        negotiated_features: negotiated,
+        pool_user_va,
+        pool_byte_len: pool_bytes_u32,
+        pool_region_id: u32::from(pool_region_id.0),
+        actual_queue_sizes,
+    };
+    let mut out_wire = [0u8; IO_QUEUE_SETUP_INFO_WIRE_SIZE];
+    info.encode_to_slice(&mut out_wire)
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+    let out_slice =
+        validate_io_user_write(mem, state.mapper, out_ptr, IO_QUEUE_SETUP_INFO_WIRE_SIZE)?;
+    uaccess::copy_to_validated(&out_slice, &out_wire)
+        .map_err(|_| SyscallStatus::InvalidArgument)?;
+
+    status |= VIRTIO_STATUS_DRIVER_OK;
+    common_write8(cva, COMMON_DEVICE_STATUS, status);
+    fence(Ordering::SeqCst);
+    if !pci::set_bus_master(bdf, true) {
+        return Err(SyscallStatus::InvalidState);
+    }
+    Ok(())
+}
+
+fn attach_ioqueue_pool_region(
+    epoch: Epoch,
+    bdf: PciBdf,
+    range: PageRange,
+    pool_chain: OwnedFrameChain,
+    mem: &mut ProcessMemory<X86PublishedRoot>,
+    hw: (&mut X86PageMapper, &FrameAllocator, &mut DeferredIoReclaim),
+) -> Result<RegionId, SyscallStatus> {
+    let (mapper, frame_alloc, deferred_io) = hw;
+    let dom = mem.domain;
     let pool_region = Region::new_io_queue_pool(RegionId(0), epoch, range, bdf, pool_chain);
-    let pool_region_id = match mem.attach_region(pool_region) {
-        Ok(id) => id,
+    match mem.attach_region(pool_region) {
+        Ok(id) => Ok(id),
         Err((_, mut reg)) => {
             if let Ok(Some((pcid, ever))) =
                 mapper.unmap_published_range_deferred(&mut mem.space.root, range)
@@ -887,345 +1333,137 @@ pub fn setup_io_queue(
                 mem.record_credited_frames(count);
                 deferred_io.push_dma_chain(dom, c, frame_alloc);
             }
-            return Err(SyscallStatus::CapacityExceeded);
+            Err(SyscallStatus::CapacityExceeded)
         }
-    };
+    }
+}
 
-    // Helper closure for full rollback of pool region + IOMMU + queues on setup failure.
+/// Execute `cap_invoke::IO_QUEUE_SETUP (0x16)` (`IOMMU-IO-SPEC §4.2, §6.2–§6.3`, `QA-028 §4`).
+pub fn setup_io_queue(
+    owner: (ProcessId, Epoch, PciBdf, u16, NonZeroEpoch),
+    user_ptrs: (u64, usize, u64, usize),
+    notify_ep_resolved: Option<(EndpointHandle, EndpointId)>,
+    mem: &mut ProcessMemory<X86PublishedRoot>,
+    domains: &mut DomainTable,
+    hw: (&mut X86PageMapper, &'static FrameAllocator, &mut DeferredIoReclaim),
+) -> Result<u64, SyscallStatus> {
+    let (pid, epoch, bdf, max_desc_grant, grant_epoch) = owner;
+    let (_, _, out_ptr, _) = user_ptrs;
+    let (mapper, frame_alloc, deferred_io) = hw;
+
+    let (req, desc, vc) =
+        validate_setup_request(bdf, grant_epoch, user_ptrs, notify_ep_resolved, mem, mapper)?;
+
+    let pool_pages = req.pool_pages as usize;
+    let pool_bytes = pool_pages * FRAME_SIZE;
+    let pool_bytes_u32 = u32::try_from(pool_bytes).map_err(|_| SyscallStatus::InvalidArgument)?;
+    let range = mem
+        .reserve_non_overlapping(pool_bytes)
+        .ok_or(SyscallStatus::OutOfMemory)?;
+    let pool_user_va = range.start.as_usize() as u64;
+    let dom = mem.domain;
+
+    if !pci::reset_device(bdf, false) {
+        return Err(SyscallStatus::InvalidState);
+    }
+
+    let mut pool_frames = [PhysFrameId(0); MAX_IO_QUEUE_POOL_PAGES];
+    let pool_chain = alloc_and_map_pool_pages(
+        pid,
+        range,
+        pool_pages,
+        &mut pool_frames,
+        mem,
+        domains,
+        (mapper, frame_alloc, deferred_io),
+    )?;
+    let pool_region_id = attach_ioqueue_pool_region(
+        epoch,
+        bdf,
+        range,
+        pool_chain,
+        mem,
+        (mapper, frame_alloc, deferred_io),
+    )?;
+
     let mut iommu_domain_id: Option<u16> = None;
     let mut pool_iova_base: Option<IoVa> = None;
     let mut queues: [Option<AllocVqFrames>; MAX_IO_QUEUES_PER_DEV] =
         [const { None }; MAX_IO_QUEUES_PER_DEV];
-    let mut actual_queue_sizes = [0u16; MAX_IO_QUEUES_PER_DEV];
 
-    let setup_result: Result<u64, SyscallStatus> = (|| {
-        // 2. QA-028 §4 Active-IOMMU Interop: if hardware IOMMU is active, bind a kernel-owned
-        //    IommuDomain for `bdf` and map `IoQueuePool` + kernel virtqueues strictly into it.
-        //    MF-1: Pre-charge worst-case SLPT frames BEFORE every allocation so quota exhaustion
-        //    never underflows `DomainPolicy.max_memory_frames`!
-        if iommu::is_active() {
-            const ROOT_SLPT_PRECHARGE: u32 = 1;
-            domains
-                .charge_frames(dom, ROOT_SLPT_PRECHARGE)
-                .map_err(|e| e.to_syscall_status())?;
-            let (did, init_pt) = match iommu::attach_device_domain(
-                bdf,
-                pid.get() as u32,
-                frame_alloc,
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    domains.credit_frames(dom, ROOT_SLPT_PRECHARGE);
-                    return Err(err);
-                }
-            };
-            if init_pt < ROOT_SLPT_PRECHARGE {
-                domains.credit_frames(dom, ROOT_SLPT_PRECHARGE - init_pt);
-            }
-            iommu_domain_id = Some(did);
-
-            domains
-                .charge_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES)
-                .map_err(|e| e.to_syscall_status())?;
-            let pt_before = iommu::domain_slpt_frame_count(did);
-            let (iova, map_pt) = match iommu::map_dma_grant(
-                did,
-                &pool_frames[..pool_pages],
-                DmaPerm::Bidirectional,
-                pid.get() as u32,
-                frame_alloc,
-            ) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let actual_added =
-                        iommu::domain_slpt_frame_count(did).saturating_sub(pt_before);
-                    if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
-                        domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
-                    }
-                    return Err(err);
-                }
-            };
-            let actual_added = iommu::domain_slpt_frame_count(did)
-                .saturating_sub(pt_before)
-                .max(map_pt);
-            if actual_added < WORST_CASE_SLPT_GRANT_PT_FRAMES {
-                domains.credit_frames(dom, WORST_CASE_SLPT_GRANT_PT_FRAMES - actual_added);
-            }
-            pool_iova_base = Some(iova);
-        }
-
-        // 3. VirtIO 1.2 feature negotiation (`COMMON_CFG`), strictly stripping `INDIRECT_DESC`.
-        let cva = vc.kernel_common_va;
-        let mut status = VIRTIO_STATUS_ACK;
-        common_write8(cva, COMMON_DEVICE_STATUS, status);
-        status |= VIRTIO_STATUS_DRIVER;
-        common_write8(cva, COMMON_DEVICE_STATUS, status);
-
-        common_write32(cva, COMMON_DEV_FEAT_SEL, 0);
-        let lo = common_read32(cva, COMMON_DEV_FEAT);
-        common_write32(cva, COMMON_DEV_FEAT_SEL, 1);
-        let hi = common_read32(cva, COMMON_DEV_FEAT);
-        let dev_feats = (u64::from(hi) << 32) | u64::from(lo);
-
-        if (dev_feats & VIRTIO_F_VERSION_1) == 0 {
-            common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(SyscallStatus::PermissionDenied);
-        }
-
-        let mut allow_mask = KERNEL_SAFE_BASE_FEATURES & !VIRTIO_RING_F_INDIRECT_DESC;
-        if iommu::is_active() {
-            allow_mask |= VIRTIO_F_ACCESS_PLATFORM;
-        } else {
-            allow_mask &= !VIRTIO_F_ACCESS_PLATFORM;
-        }
-        let mut desired = (req.requested_features | VIRTIO_F_VERSION_1) & allow_mask;
-        if iommu::is_active() && (dev_feats & VIRTIO_F_ACCESS_PLATFORM) != 0 {
-            desired |= VIRTIO_F_ACCESS_PLATFORM;
-        }
-        let negotiated = dev_feats & desired;
-
-        common_write32(cva, COMMON_DRV_FEAT_SEL, 0);
-        common_write32(cva, COMMON_DRV_FEAT, negotiated as u32);
-        common_write32(cva, COMMON_DRV_FEAT_SEL, 1);
-        common_write32(cva, COMMON_DRV_FEAT, (negotiated >> 32) as u32);
-
-        status |= VIRTIO_STATUS_FEATURES_OK;
-        common_write8(cva, COMMON_DEVICE_STATUS, status);
-        fence(Ordering::SeqCst);
-        if (common_read8(cva, COMMON_DEVICE_STATUS) & VIRTIO_STATUS_FEATURES_OK) == 0 {
-            common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(SyscallStatus::InvalidArgument);
-        }
-
-        let hw_queues = common_read16(cva, COMMON_NUM_QUEUES);
-        if hw_queues < req.queue_count {
-            common_write8(cva, COMMON_DEVICE_STATUS, status | VIRTIO_STATUS_FAILED);
-            return Err(SyscallStatus::InvalidArgument);
-        }
-
-        // 4. Optional auto-bind of `CAP_IRQ` when `notify_ep_slot != u32::MAX` (`QA-028 §4`).
-        let auto_msix = if let Some((ep_h, ep_id)) = notify_ep_resolved {
-            for q_idx in 0..req.queue_count {
-                let _ = irq::bind_irq(bdf, q_idx, (pid, epoch), (ep_h, ep_id, q_idx as u8))?;
-            }
-            desc.msix.is_some()
-        } else {
-            false
-        };
-
-        // 5. Allocate & program `1..=queue_count` kernel Split Virtqueues.
-        let grant_cap = max_desc_grant.min(MAX_IO_QUEUE_SIZE);
-        for q_idx in 0..req.queue_count {
-            common_write16(cva, COMMON_QUEUE_SELECT, q_idx);
-            let hw_max = common_read16(cva, COMMON_QUEUE_SIZE);
-            let req_sz = if req.queue_sizes[q_idx as usize] == 0 {
-                grant_cap
-            } else {
-                req.queue_sizes[q_idx as usize].min(grant_cap)
-            };
-            let actual_sz = largest_pow2_le(req_sz.min(hw_max))
-                .ok_or(SyscallStatus::InvalidArgument)?;
-            let notify_off = common_read16(cva, COMMON_QUEUE_NOTIFY_OFF);
-
-            // MF-1: Pre-charge 3 ring frames (`desc`, `avail`, `used`) + worst-case SLPT
-            // PT frames (3 separate 1-page maps × 3 levels = 9) BEFORE `AllocVqFrames::alloc`
-            // so NO `?` can ever drop an `OwnedPhysFrame` on the stack!
-            const WORST_CASE_VQ_SLPT_PT_FRAMES: u32 = 9;
-            let slpt_pre = if iommu_domain_id.is_some() {
-                WORST_CASE_VQ_SLPT_PT_FRAMES
-            } else {
-                0
-            };
-            domains
-                .charge_frames(dom, 3 + slpt_pre)
-                .map_err(|e| e.to_syscall_status())?;
-
-            let (vq, pt_added) = match AllocVqFrames::alloc(AllocVqParams {
-                bdf,
-                dom,
-                queue_size: actual_sz,
-                notify_off,
-                iommu_domain_id,
-                owner_tag: pid.get() as u32,
-                frame_alloc,
-                deferred_io,
-            }) {
-                Ok(pair) => pair,
-                Err(err) => {
-                    let credit_now = 3u32
-                        .saturating_sub(err.deferred_vring_frames)
-                        .saturating_add(slpt_pre.saturating_sub(err.slpt_pt_added));
-                    if credit_now > 0 {
-                        domains.credit_frames(dom, credit_now);
-                    }
-                    return Err(err.status);
-                }
-            };
-            if pt_added < slpt_pre {
-                domains.credit_frames(dom, slpt_pre - pt_added);
-            }
-
-            common_write16(cva, COMMON_QUEUE_SIZE, actual_sz);
-            if auto_msix {
-                common_write16(cva, COMMON_QUEUE_MSIX_VEC, q_idx);
-            }
-            common_write64(cva, COMMON_QUEUE_DESC_LO, vq.desc_dev_addr);
-            common_write64(cva, COMMON_QUEUE_DRIVER_LO, vq.avail_dev_addr);
-            common_write64(cva, COMMON_QUEUE_DEVICE_LO, vq.used_dev_addr);
-            fence(Ordering::SeqCst);
-            common_write16(cva, COMMON_QUEUE_ENABLE, 1);
-
-            actual_queue_sizes[q_idx as usize] = actual_sz;
-            queues[q_idx as usize] = Some(vq);
-        }
-
-        // 6. Write 32-byte `IoQueueSetupInfo` to Ring 3 BEFORE asserting `DRIVER_OK` & `BUS_MASTER`.
-        let info = IoQueueSetupInfo {
-            negotiated_features: negotiated,
-            pool_user_va,
-            pool_byte_len: pool_bytes as u32,
-            pool_region_id: pool_region_id.0 as u32,
-            actual_queue_sizes,
-        };
-        let mut out_wire = [0u8; IO_QUEUE_SETUP_INFO_WIRE_SIZE];
-        info.encode_to_slice(&mut out_wire)
-            .map_err(|_| SyscallStatus::InvalidArgument)?;
-        let out_slice = validate_io_user_write(mem, mapper, out_ptr, IO_QUEUE_SETUP_INFO_WIRE_SIZE)?;
-        uaccess::copy_to_validated(&out_slice, &out_wire)
-            .map_err(|_| SyscallStatus::InvalidArgument)?;
-
-        // 7. Activate hardware (`DRIVER_OK` + `PCI_CMD_BUS_MASTER = 1`).
-        status |= VIRTIO_STATUS_DRIVER_OK;
-        common_write8(cva, COMMON_DEVICE_STATUS, status);
-        fence(Ordering::SeqCst);
-        if !pci::set_bus_master(bdf, true) {
-            return Err(SyscallStatus::InvalidState);
-        }
-
-        Ok(negotiated)
-    })();
-
-    let _negotiated_features = match setup_result {
-        Ok(f) => f,
-        Err(err) => {
-            let _ = irq::unbind_all_for_bdf(bdf);
-            let hw_reset_ok = pci::reset_device(bdf, false);
-            // MF-6: NEVER run synchronous QI / Command-Buffer flush under `KERNEL_STATE`;
-            // defer detached IOMMU domain + vring & pool frames into `deferred_io` so
-            // `reclaim_outside_lock` flushes IOTLB + frees SLPT strictly BEFORE freeing RAM!
-            let detached_iommu = if iommu_domain_id.is_some() {
-                iommu::detach_device_domain_phase1(bdf)
-            } else {
-                None
-            };
-            let reset_ok = detached_iommu.is_some() || hw_reset_ok;
-            if let Some(detached) = detached_iommu {
-                deferred_io.push_detached_domain(dom, detached);
-            }
-            let mut vring_chain = OwnedFrameChain::empty(FrameState::IoQueuePool);
-            for q in queues.into_iter().flatten() {
-                q.link_into_chain(&mut vring_chain, frame_alloc);
-            }
-            if !vring_chain.is_empty() {
-                if reset_ok {
-                    frame_alloc.transition_frame_chain_state(
-                        &mut vring_chain,
-                        FrameState::IoQueuePool,
-                        FrameState::UserRam,
-                    );
-                    deferred_io.push_dma_chain(dom, vring_chain, frame_alloc);
-                } else {
-                    frame_alloc.transition_frame_chain_state(
-                        &mut vring_chain,
-                        FrameState::IoQueuePool,
-                        FrameState::VmmResetQuarantined,
-                    );
-                    let _ = vring_chain.leak_quarantined();
-                }
-            }
-            if let Some(mut detached_reg) = mem.detach_region(pool_region_id) {
-                if let Ok(Some((pcid, ever))) =
-                    mapper.unmap_published_range_deferred(&mut mem.space.root, detached_reg.pages)
-                {
-                    deferred_io.push_shootdown(pcid, ever);
-                }
-                if let Some(mut c) = detached_reg.take_frames() {
-                    let count = c.len();
-                    if reset_ok {
-                        frame_alloc.transition_frame_chain_state(
-                            &mut c,
-                            FrameState::IoQueuePool,
-                            FrameState::UserRam,
-                        );
-                        mem.record_credited_frames(count);
-                        deferred_io.push_dma_chain(dom, c, frame_alloc);
-                    } else {
-                        frame_alloc.transition_frame_chain_state(
-                            &mut c,
-                            FrameState::IoQueuePool,
-                            FrameState::VmmResetQuarantined,
-                        );
-                        let _ = c.leak_quarantined();
-                    }
-                }
-            }
-            return Err(err);
-        }
+    let mut cfg_state = ConfigureIoQueueState {
+        iommu_domain_id: &mut iommu_domain_id,
+        pool_iova_base: &mut pool_iova_base,
+        queues: &mut queues,
+        mapper,
+        frame_alloc,
+        deferred_io,
     };
+    let cfg_res = configure_device_and_write_info(
+        (pid, epoch, bdf, max_desc_grant),
+        (
+            pool_user_va,
+            pool_bytes_u32,
+            pool_region_id,
+            &pool_frames[..pool_pages],
+        ),
+        &req,
+        (&desc, vc, out_ptr),
+        notify_ep_resolved,
+        (mem, domains),
+        &mut cfg_state,
+    );
+    if let Err(err) = cfg_res {
+        rollback_setup_failure(
+            bdf,
+            dom,
+            iommu_domain_id,
+            pool_region_id,
+            queues,
+            mem,
+            (mapper, frame_alloc, deferred_io),
+        );
+        return Err(err);
+    }
 
-    let mut table = IO_QUEUE_TABLE.lock();
-    let slot_idx = table
-        .alloc_idx()
-        .expect("IO_QUEUE_TABLE slot pre-checked under KERNEL_STATE");
-    let dst = &mut table.slots[slot_idx];
-    dst.active = true;
-    dst.bdf = bdf;
-    dst.owner_pid = Some(pid);
-    dst.owner_epoch = epoch;
-    dst.owner_domain = Some(dom);
-    dst.grant_epoch = grant_epoch;
-    dst.virtio = Some(vc);
-    dst.pool_byte_len = pool_bytes as u32;
-    dst.pool_page_count = pool_pages;
-    dst.pool_frames = pool_frames;
-    dst.pool_iova_base = pool_iova_base;
-    dst.iommu_domain_id = iommu_domain_id;
-    dst.queue_count = req.queue_count;
-    for (i, q_opt) in queues.into_iter().enumerate() {
-        if let Some(alloc) = q_opt {
-            dst.queues[i].install_in_place(alloc);
-        }
+    let slot_data = InstalledIoQueueSlot {
+        bdf,
+        pid,
+        epoch,
+        dom,
+        grant_epoch,
+        vc,
+        pool_bytes_u32,
+        pool_pages,
+        pool_frames,
+        pool_iova_base,
+        iommu_domain_id,
+        queue_count: req.queue_count,
+        queues,
+    };
+    if let Err(returned_queues) = commit_io_queue_slot(slot_data) {
+        rollback_setup_failure(
+            bdf,
+            dom,
+            iommu_domain_id,
+            pool_region_id,
+            returned_queues,
+            mem,
+            (mapper, frame_alloc, deferred_io),
+        );
+        return Err(SyscallStatus::CapacityExceeded);
     }
 
     Ok(pool_user_va)
 }
 
-/// Execute `cap_invoke::IO_QUEUE_SUBMIT (0x17)` (`IOMMU-IO-SPEC §4.2, §6.2–§6.3`).
-pub fn submit_io_queue(
-    owner: (ProcessId, Epoch, PciBdf, NonZeroEpoch),
-    args: (u64, u64, u64, u64),
+fn decode_submit_chains(
+    chains_ptr: u64,
+    chain_count: usize,
+    parsed_chains: &mut [IoQueueChainWire; MAX_IO_QUEUE_SUBMIT_CHAINS],
     mem: &ProcessMemory<X86PublishedRoot>,
     mapper: &X86PageMapper,
-) -> Result<u64, SyscallStatus> {
-    let (pid, epoch, bdf, grant_epoch) = owner;
-    let (queue_idx_raw, chains_ptr, chain_count_raw, flags) = args;
-
-    if (flags & !IO_SUBMIT_FLAG_NO_DOORBELL) != 0 {
-        return Err(SyscallStatus::InvalidArgument);
-    }
-    let queue_idx = u16::try_from(queue_idx_raw).map_err(|_| SyscallStatus::InvalidArgument)?;
-    let chain_count = usize::try_from(chain_count_raw).map_err(|_| SyscallStatus::InvalidArgument)?;
-    if chain_count == 0 || chain_count > MAX_IO_QUEUE_SUBMIT_CHAINS {
-        return Err(SyscallStatus::InvalidArgument);
-    }
-
-    // 1. Safely decode all `chain_count` variable-length `IoQueueChainWire` records
-    //    from Ring-3 RAM via `ValidatedUserSlice` before locking `IO_QUEUE_TABLE`.
-    let mut parsed_chains = [IoQueueChainWire {
-        header: IoQueueChainHeader::default(),
-        segs: [IoQueueBufSeg::default(); MAX_IO_QUEUE_CHAIN_SEGS],
-    }; MAX_IO_QUEUE_SUBMIT_CHAINS];
-
+) -> Result<(), SyscallStatus> {
     let mut cur_va = chains_ptr;
     for dst_chain in parsed_chains.iter_mut().take(chain_count) {
         let hdr_slice =
@@ -1257,8 +1495,118 @@ pub fn submit_io_queue(
             .checked_add(segs_bytes as u64)
             .ok_or(SyscallStatus::InvalidArgument)?;
     }
+    Ok(())
+}
 
-    // 2. Validate every segment strictly within `IoQueuePool` bounds and stage descriptors.
+fn count_submit_descriptors(
+    chains: &[IoQueueChainWire],
+    pool_len: u32,
+    has_iova: bool,
+) -> Result<usize, SyscallStatus> {
+    let mut total = 0usize;
+    for chain in chains {
+        let segs = chain.active_segs().ok_or(SyscallStatus::InvalidArgument)?;
+        for seg in segs {
+            if seg.byte_len == 0 {
+                return Err(SyscallStatus::InvalidArgument);
+            }
+            let end = seg
+                .pool_offset
+                .checked_add(seg.byte_len)
+                .ok_or(SyscallStatus::InvalidArgument)?;
+            if end > pool_len {
+                return Err(SyscallStatus::PermissionDenied);
+            }
+            if seg.buf_flags != IO_BUF_FLAG_DEV_READ && seg.buf_flags != IO_BUF_FLAG_DEV_WRITE {
+                return Err(SyscallStatus::InvalidArgument);
+            }
+            if has_iova {
+                total += 1;
+            } else {
+                let first_pg = (seg.pool_offset as usize) / FRAME_SIZE;
+                let last_pg = ((end - 1) as usize) / FRAME_SIZE;
+                total += (last_pg - first_pg) + 1;
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn push_submit_chain(
+    vq: &mut KernelSplitVq,
+    chain: &IoQueueChainWire,
+    pool_iova: Option<IoVa>,
+    pool_frames: &[PhysFrameId],
+    pool_page_count: usize,
+) -> Result<(), SyscallStatus> {
+    let segs = chain.active_segs().ok_or(SyscallStatus::InvalidArgument)?;
+    let mut flat_descs = [(0u64, 0u32, false); 32];
+    let mut flat_len = 0usize;
+
+    for seg in segs {
+        let dev_write = seg.buf_flags == IO_BUF_FLAG_DEV_WRITE;
+        if let Some(iova_base) = pool_iova {
+            if flat_len >= flat_descs.len() {
+                return Err(SyscallStatus::CapacityExceeded);
+            }
+            flat_descs[flat_len] = (
+                iova_base.0 + u64::from(seg.pool_offset),
+                seg.byte_len,
+                dev_write,
+            );
+            flat_len += 1;
+        } else {
+            let mut rem = seg.byte_len as usize;
+            let mut off = seg.pool_offset as usize;
+            while rem > 0 {
+                if flat_len >= flat_descs.len() {
+                    return Err(SyscallStatus::CapacityExceeded);
+                }
+                let pg_idx = off / FRAME_SIZE;
+                let pg_off = off % FRAME_SIZE;
+                if pg_idx >= pool_page_count {
+                    return Err(SyscallStatus::PermissionDenied);
+                }
+                let chunk = rem.min(FRAME_SIZE - pg_off);
+                let chunk_u32 =
+                    u32::try_from(chunk).map_err(|_| SyscallStatus::InvalidArgument)?;
+                let phys = pool_frames[pg_idx].byte_addr() + (pg_off as u64);
+                flat_descs[flat_len] = (phys, chunk_u32, dev_write);
+                flat_len += 1;
+                off += chunk;
+                rem -= chunk;
+            }
+        }
+    }
+    vq.push_chain(chain.header.req_cookie, &flat_descs[..flat_len])
+}
+
+/// Execute `cap_invoke::IO_QUEUE_SUBMIT (0x17)` (`IOMMU-IO-SPEC §4.2, §6.2–§6.3`).
+pub fn submit_io_queue(
+    owner: (ProcessId, Epoch, PciBdf, NonZeroEpoch),
+    args: (u64, u64, u64, u64),
+    mem: &ProcessMemory<X86PublishedRoot>,
+    mapper: &X86PageMapper,
+) -> Result<u64, SyscallStatus> {
+    let (pid, epoch, bdf, grant_epoch) = owner;
+    let (queue_idx_raw, chains_ptr, chain_count_raw, flags) = args;
+
+    if (flags & !IO_SUBMIT_FLAG_NO_DOORBELL) != 0 {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+    let queue_idx = u16::try_from(queue_idx_raw).map_err(|_| SyscallStatus::InvalidArgument)?;
+    let chain_count =
+        usize::try_from(chain_count_raw).map_err(|_| SyscallStatus::InvalidArgument)?;
+    if chain_count == 0 || chain_count > MAX_IO_QUEUE_SUBMIT_CHAINS {
+        return Err(SyscallStatus::InvalidArgument);
+    }
+
+    let mut parsed_chains = [IoQueueChainWire {
+        header: IoQueueChainHeader::default(),
+        segs: [IoQueueBufSeg::default(); MAX_IO_QUEUE_CHAIN_SEGS],
+    }; MAX_IO_QUEUE_SUBMIT_CHAINS];
+    decode_submit_chains(chains_ptr, chain_count, &mut parsed_chains, mem, mapper)?;
+
     let mut table = IO_QUEUE_TABLE.lock();
     let idx = table
         .find_idx_by_bdf(bdf)
@@ -1278,33 +1626,8 @@ pub fn submit_io_queue(
     let notify_va = vc.kernel_notify_va;
     let notify_mult = vc.notify_off_multiplier;
 
-    // Validate all chains & compute exact descriptor count upfront (atomic batch check).
-    let mut total_descs_needed = 0usize;
-    for chain in &parsed_chains[..chain_count] {
-        let segs = chain.active_segs().ok_or(SyscallStatus::InvalidArgument)?;
-        for seg in segs {
-            if seg.byte_len == 0 {
-                return Err(SyscallStatus::InvalidArgument);
-            }
-            let end = seg
-                .pool_offset
-                .checked_add(seg.byte_len)
-                .ok_or(SyscallStatus::InvalidArgument)?;
-            if end > pool_len {
-                return Err(SyscallStatus::PermissionDenied);
-            }
-            if seg.buf_flags != IO_BUF_FLAG_DEV_READ && seg.buf_flags != IO_BUF_FLAG_DEV_WRITE {
-                return Err(SyscallStatus::InvalidArgument);
-            }
-            if pool_iova.is_some() {
-                total_descs_needed += 1;
-            } else {
-                let first_pg = (seg.pool_offset as usize) / FRAME_SIZE;
-                let last_pg = ((end - 1) as usize) / FRAME_SIZE;
-                total_descs_needed += (last_pg - first_pg) + 1;
-            }
-        }
-    }
+    let total_descs_needed =
+        count_submit_descriptors(&parsed_chains[..chain_count], pool_len, pool_iova.is_some())?;
 
     let vq = &mut dev.queues[queue_idx as usize];
     if !vq.active {
@@ -1315,52 +1638,17 @@ pub fn submit_io_queue(
     }
 
     for chain in &parsed_chains[..chain_count] {
-        let segs = chain.active_segs().ok_or(SyscallStatus::InvalidArgument)?;
-        let mut flat_descs = [(0u64, 0u32, false); 32];
-        let mut flat_len = 0usize;
-
-        for seg in segs {
-            let dev_write = seg.buf_flags == IO_BUF_FLAG_DEV_WRITE;
-            if let Some(iova_base) = pool_iova {
-                if flat_len >= flat_descs.len() {
-                    return Err(SyscallStatus::CapacityExceeded);
-                }
-                flat_descs[flat_len] = (
-                    iova_base.0 + (seg.pool_offset as u64),
-                    seg.byte_len,
-                    dev_write,
-                );
-                flat_len += 1;
-            } else {
-                // Firecracker / vIOMMU-less physical mode: split across non-contiguous 4 KiB pool frames.
-                let mut rem = seg.byte_len as usize;
-                let mut off = seg.pool_offset as usize;
-                while rem > 0 {
-                    if flat_len >= flat_descs.len() {
-                        return Err(SyscallStatus::CapacityExceeded);
-                    }
-                    let pg_idx = off / FRAME_SIZE;
-                    let pg_off = off % FRAME_SIZE;
-                    if pg_idx >= pool_page_count {
-                        return Err(SyscallStatus::PermissionDenied);
-                    }
-                    let chunk = rem.min(FRAME_SIZE - pg_off);
-                    let phys = pool_frames[pg_idx].byte_addr() + (pg_off as u64);
-                    flat_descs[flat_len] = (phys, chunk as u32, dev_write);
-                    flat_len += 1;
-                    off += chunk;
-                    rem -= chunk;
-                }
-            }
-        }
-        vq.push_chain(chain.header.req_cookie, &flat_descs[..flat_len])?;
+        push_submit_chain(vq, chain, pool_iova, &pool_frames, pool_page_count)?;
     }
 
     // Ring supervisor `NOTIFY_CFG` doorbell unless `IO_SUBMIT_FLAG_NO_DOORBELL` is set.
     if (flags & IO_SUBMIT_FLAG_NO_DOORBELL) == 0 {
-        let doorbell =
-            (notify_va as usize) + (vq.notify_off as usize) * (notify_mult as usize);
+        let doorbell = usize::try_from(notify_va)
+            .unwrap_or(0)
+            .wrapping_add((vq.notify_off as usize) * (notify_mult as usize));
         fence(Ordering::SeqCst);
+        // SAFETY: `notify_va + notify_off * notify_off_multiplier` points to the kernel-mapped
+        // VirtIO MMIO doorbell register verified at PCI capability discovery.
         unsafe {
             ptr::write_volatile(doorbell as *mut u16, queue_idx);
         }
@@ -1506,24 +1794,22 @@ fn finalize_extracted_slot(
             frame_alloc.link_frame_chain(&mut chain, u, 0);
         }
     }
-    let vring_chain = if !chain.is_empty() {
-        if safe_to_free {
-            frame_alloc.transition_frame_chain_state(
-                &mut chain,
-                FrameState::IoQueuePool,
-                FrameState::UserRam,
-            );
-            Some((ext.owner_domain, chain))
-        } else {
-            frame_alloc.transition_frame_chain_state(
-                &mut chain,
-                FrameState::IoQueuePool,
-                FrameState::VmmResetQuarantined,
-            );
-            let _ = chain.leak_quarantined();
-            None
-        }
+    let vring_chain = if chain.is_empty() {
+        None
+    } else if safe_to_free {
+        frame_alloc.transition_frame_chain_state(
+            &mut chain,
+            FrameState::IoQueuePool,
+            FrameState::UserRam,
+        );
+        Some((ext.owner_domain, chain))
     } else {
+        frame_alloc.transition_frame_chain_state(
+            &mut chain,
+            FrameState::IoQueuePool,
+            FrameState::VmmResetQuarantined,
+        );
+        let _ = chain.leak_quarantined();
         None
     };
 
@@ -1541,7 +1827,7 @@ fn finalize_extracted_slot(
 }
 
 /// Generation-bound Phase-1 quiesce (`NEW-MF-1` / `MF-6`): unbinds IRQs, clears
-/// `BUS_MASTER = 0`, resets VirtIO hardware, and clears IOMMU Context Entry
+/// `BUS_MASTER = 0`, resets `VirtIO` hardware, and clears IOMMU Context Entry
 /// STRICTLY iff an active `IO_QUEUE_TABLE` slot matches BOTH `bdf` AND `grant_epoch`.
 ///
 /// If no active slot matches `(bdf, grant_epoch)` (unactivated grant, already detached
@@ -1568,7 +1854,7 @@ pub fn halt_and_detach_for_process(
     frame_alloc: &FrameAllocator,
     mut on_outcome: impl FnMut(IoQueueDetachOutcome),
 ) {
-    loop {
+    for _ in 0..MAX_IO_QUEUE_DEVICES {
         let ext = {
             let mut table = IO_QUEUE_TABLE.lock();
             let Some(idx) = table

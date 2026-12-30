@@ -81,10 +81,10 @@ impl TopologyStateFrames {
             }
         }
 
-        let header_frame = claimed[0]
-            .as_ref()
-            .expect("header frame claimed above")
-            .id();
+        let Some(header_frame) = claimed[0].as_ref().map(OwnedPhysFrame::id) else {
+            rollback(&mut claimed);
+            return Err(MemError::OutOfFrames);
+        };
         let raw_cold = cold.to_le_bytes();
         if let Err(err) = mapper.write_frame(header_frame, 0, &raw_cold) {
             rollback(&mut claimed);
@@ -93,8 +93,9 @@ impl TopologyStateFrames {
 
         let mut frames = [PhysFrameId(0); TOPOLOGY_REGION_PAGES];
         for (dst, slot) in frames.iter_mut().zip(claimed.iter_mut()) {
-            let owned = slot.take().expect("all 33 frames claimed above");
-            *dst = frame_alloc.seal_kernel_static(owned, FrameState::UserRam);
+            if let Some(owned) = slot.take() {
+                *dst = frame_alloc.seal_kernel_static(owned, FrameState::UserRam);
+            }
         }
         Ok(Self { frames })
     }
@@ -192,6 +193,27 @@ fn attach_topology_regions<R>(
     Ok((hdr_id, banks_id, hdr_range, banks_va))
 }
 
+fn map_topology_state_pages_staging<M: PageMapper>(
+    root: &mut M::StagingRoot,
+    banks_va: usize,
+    topo: &TopologyStateFrames,
+    mapper: &mut M,
+) -> Result<(), MemError> {
+    mapper.map_staging_page(
+        root,
+        VirtAddr(TOPOLOGY_REGION_VA),
+        topo.header_frame(),
+        Protection::ReadOnly,
+        CacheMode::WriteBack,
+    )?;
+
+    for (i, &frame) in topo.all_frames()[1..].iter().enumerate() {
+        let va = VirtAddr(banks_va + i * FRAME_SIZE);
+        mapper.map_staging_page(root, va, frame, Protection::ReadWrite, CacheMode::WriteBack)?;
+    }
+    Ok(())
+}
+
 /// Map the 33-frame `KernelStatic` `TopologyStateRegion` into an unpublished
 /// `SupervisorCore` [`ProcessMemory<M::StagingRoot>`] (**0 IPIs**, **0 `DomainTable`
 /// `UserRam` quota charge**, **100% `RegionOwnership` bijection**):
@@ -204,31 +226,34 @@ pub fn map_topology_state_region_staging<M: PageMapper>(
 ) -> Result<(RegionId, RegionId), MemError> {
     let (hdr_id, banks_id, _hdr_range, banks_va) = attach_topology_regions(mem)?;
 
-    if let Err(err) = mapper.map_staging_page(
-        &mut mem.space.root,
-        VirtAddr(TOPOLOGY_REGION_VA),
-        topo.header_frame(),
-        Protection::ReadOnly,
-        CacheMode::WriteBack,
-    ) {
+    if let Err(err) =
+        map_topology_state_pages_staging(&mut mem.space.root, banks_va, topo, mapper)
+    {
         let _ = mem.detach_region(banks_id);
         let _ = mem.detach_region(hdr_id);
         return Err(err);
     }
 
-    for (i, &frame) in topo.all_frames()[1..].iter().enumerate() {
-        let va = VirtAddr(banks_va + i * FRAME_SIZE);
-        if let Err(err) = mapper.map_staging_page(
-            &mut mem.space.root,
-            va,
-            frame,
-            Protection::ReadWrite,
-            CacheMode::WriteBack,
-        ) {
-            let _ = mem.detach_region(banks_id);
-            let _ = mem.detach_region(hdr_id);
-            return Err(err);
-        }
+    Ok((hdr_id, banks_id))
+}
+
+/// In-place variant of [`map_topology_state_region_staging`] for constructor
+/// staging storage holding `Option<M::StagingRoot>`.
+pub(crate) fn map_topology_state_region_opt_staging<M: PageMapper>(
+    mem: &mut ProcessMemory<Option<M::StagingRoot>>,
+    mapper: &mut M,
+    topo: &TopologyStateFrames,
+) -> Result<(RegionId, RegionId), MemError> {
+    let (hdr_id, banks_id, _hdr_range, banks_va) = attach_topology_regions(mem)?;
+
+    let res = match mem.space.root.as_mut() {
+        Some(root) => map_topology_state_pages_staging(root, banks_va, topo, mapper),
+        None => Err(MemError::InvalidAddressSpaceBounds),
+    };
+    if let Err(err) = res {
+        let _ = mem.detach_region(banks_id);
+        let _ = mem.detach_region(hdr_id);
+        return Err(err);
     }
 
     Ok((hdr_id, banks_id))
@@ -265,11 +290,11 @@ pub fn map_topology_state_region_published<M: PageMapper>(
             Protection::ReadWrite,
             CacheMode::WriteBack,
         ) {
-            let _ = mapper.unmap_published_range(&mut mem.space.root, hdr_range);
+            let _unmapped_hdr = mapper.unmap_published_range(&mut mem.space.root, hdr_range);
             if i > 0
                 && let Some(partial) = PageRange::new(VirtAddr(banks_va), i * FRAME_SIZE)
             {
-                let _ = mapper.unmap_published_range(&mut mem.space.root, partial);
+                let _unmapped_partial = mapper.unmap_published_range(&mut mem.space.root, partial);
             }
             let _ = mem.detach_region(banks_id);
             let _ = mem.detach_region(hdr_id);

@@ -17,7 +17,7 @@ impl XorShift64 {
         if bound == 0 {
             0
         } else {
-            (self.next_u64() as usize) % bound
+            usize::from_le_bytes(self.next_u64().to_le_bytes()) % bound
         }
     }
 

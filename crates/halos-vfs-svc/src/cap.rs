@@ -246,9 +246,9 @@ impl<const MAX_GRANTS: usize> MountGrantTable<MAX_GRANTS> {
             reg.client_epoch,
             reg.cap_slot,
         ) {
-            let existing = self.entries[idx]
-                .to_entry()
-                .expect("found index must be occupied");
+            let Some(existing) = self.entries[idx].to_entry() else {
+                return Err(StorageError::IntegrityError);
+            };
             if existing.grant.volume_epoch < reg.volume_epoch {
                 self.entries[idx] = GrantSlot::from_entry(new_entry);
                 return Ok(());
@@ -292,9 +292,9 @@ impl<const MAX_GRANTS: usize> MountGrantTable<MAX_GRANTS> {
             reg.client_epoch,
             reg.cap_slot,
         ) {
-            let existing = self.entries[idx]
-                .to_entry()
-                .expect("found index must be occupied");
+            let Some(existing) = self.entries[idx].to_entry() else {
+                return Err(StorageError::IntegrityError);
+            };
             let existing_is_stale = live_epoch_of(existing.grant.volume_id)
                 .is_none_or(|live_ep| existing.grant.volume_epoch < live_ep);
             if existing.grant.volume_epoch < reg.volume_epoch || existing_is_stale {
@@ -303,12 +303,11 @@ impl<const MAX_GRANTS: usize> MountGrantTable<MAX_GRANTS> {
             }
             return Err(StorageError::SlotOccupied);
         }
-        let free = match self.find_free() {
-            Some(idx) => idx,
-            None => {
-                let _ = self.evict_stale(live_epoch_of);
-                self.find_free().ok_or(StorageError::GrantTableFull)?
-            }
+        let free = if let Some(idx) = self.find_free() {
+            idx
+        } else {
+            let _ = self.evict_stale(live_epoch_of);
+            self.find_free().ok_or(StorageError::GrantTableFull)?
         };
         self.entries[free] = GrantSlot::from_entry(new_entry);
         self.count += 1;

@@ -1,4 +1,4 @@
-//! Unified `#![forbid(unsafe_code)]` VirtIO 1.2 Network Driver (`0x1AF4:0x1041`,
+//! Unified `#![forbid(unsafe_code)]` `VirtIO` 1.2 Network Driver (`0x1AF4:0x1041`,
 //! `VirtIO 1.2 §5.1`, `IOMMU-IO-SPEC-v0_6_0.md §7.4`).
 //!
 //! Enforces strictly disjoint directional DMA buffers:
@@ -17,11 +17,13 @@ pub const VIRTIO_NET_F_STATUS: u64 = 1 << 16;
 
 pub const VIRTIO_NET_S_LINK_UP: u16 = 1;
 
-/// Canonical byte size of VirtIO 1.2 `virtio_net_hdr_v1` (`§5.1.6`, 12 bytes LE).
+/// Canonical byte size of `VirtIO` 1.2 `virtio_net_hdr_v1` (`§5.1.6`, 12 bytes LE).
 pub const VIRTIO_NET_HDR_V1_SIZE: usize = 12;
+const VIRTIO_NET_HDR_V1_SIZE_U32: u32 = 12;
 
 /// Maximum Ethernet frame payload bytes (including 802.1Q VLAN tag).
 pub const MAX_NET_FRAME_BYTES: usize = 1522;
+const MAX_NET_FRAME_BYTES_U32: u32 = 1522;
 
 /// Fixed per-slot stride (`2048` B >= `12 + 1522`) in RX (`DevWrite`) and TX (`DevRead`) rings.
 pub const NET_SLOT_STRIDE: u32 = 2048;
@@ -31,7 +33,7 @@ pub const NET_TXQ: u16 = 1;
 
 const MAX_NET_SLOTS: usize = 32;
 
-/// Canonical 12-byte little-endian VirtIO 1.2 `virtio_net_hdr_v1` (`§5.1.6`).
+/// Canonical 12-byte little-endian `VirtIO` 1.2 `virtio_net_hdr_v1` (`§5.1.6`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct VirtioNetHdrV1 {
     pub flags: u8,
@@ -81,7 +83,7 @@ impl VirtioNetHdrV1 {
     }
 }
 
-/// Transport-agnostic VirtIO 1.2 Network driver (`DeviceIo` & `IoQueue`).
+/// Transport-agnostic `VirtIO` 1.2 Network driver (`DeviceIo` & `IoQueue`).
 #[derive(Debug)]
 pub struct VirtioNet<T: VirtqueueTransport> {
     transport: T,
@@ -174,7 +176,7 @@ impl<T: VirtqueueTransport> VirtioNet<T> {
 
     #[inline]
     fn slot_offset(slot: usize) -> u32 {
-        (slot as u32) * NET_SLOT_STRIDE
+        u32::try_from(slot).unwrap_or(0) * NET_SLOT_STRIDE
     }
 
     /// Post a `DevWrite`-only receive buffer onto `rxq` (`q0`).
@@ -189,11 +191,11 @@ impl<T: VirtqueueTransport> VirtioNet<T> {
             &[TransportBuf {
                 dir: BufDir::DevWrite,
                 offset: off,
-                len: (VIRTIO_NET_HDR_V1_SIZE + MAX_NET_FRAME_BYTES) as u32,
+                len: VIRTIO_NET_HDR_V1_SIZE_U32 + MAX_NET_FRAME_BYTES_U32,
             }],
         )?;
         self.rx_in_use[slot] = true;
-        Ok(slot as u16)
+        u16::try_from(slot).map_err(|_| VirtioError::InvalidConfig)
     }
 
     /// Poll one received frame from `rxq` (`q0`), decoding its 12-byte
@@ -241,7 +243,7 @@ impl<T: VirtqueueTransport> VirtioNet<T> {
         if frame_len > 0 {
             self.transport.read_buf(
                 BufDir::DevWrite,
-                off + VIRTIO_NET_HDR_V1_SIZE as u32,
+                off + VIRTIO_NET_HDR_V1_SIZE_U32,
                 &mut dst[..frame_len],
             )?;
         }
@@ -259,22 +261,23 @@ impl<T: VirtqueueTransport> VirtioNet<T> {
             .ok_or(VirtioError::QueueFull)?;
         let off = Self::slot_offset(slot);
         let hdr = VirtioNetHdrV1::default();
+        let frame_len_u32 = u32::try_from(frame.len()).map_err(|_| VirtioError::InvalidArgument)?;
         self.transport
             .write_buf(BufDir::DevRead, off, &hdr.to_le_bytes())?;
         self.transport
-            .write_buf(BufDir::DevRead, off + VIRTIO_NET_HDR_V1_SIZE as u32, frame)?;
+            .write_buf(BufDir::DevRead, off + VIRTIO_NET_HDR_V1_SIZE_U32, frame)?;
         self.transport.submit_chain(
             NET_TXQ,
             slot as u64,
             &[TransportBuf {
                 dir: BufDir::DevRead,
                 offset: off,
-                len: (VIRTIO_NET_HDR_V1_SIZE + frame.len()) as u32,
+                len: VIRTIO_NET_HDR_V1_SIZE_U32 + frame_len_u32,
             }],
         )?;
         self.tx_in_use[slot] = true;
         self.tx_cookies[slot] = cookie;
-        Ok(slot as u16)
+        u16::try_from(slot).map_err(|_| VirtioError::InvalidConfig)
     }
 
     /// Reclaim completed TX frames without blocking, writing caller cookies into `out_cookies`.

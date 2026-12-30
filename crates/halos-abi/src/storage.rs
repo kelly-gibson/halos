@@ -10,7 +10,7 @@ use crate::cap::MountRights;
 use crate::types::{CAP_SLOT_HEAP, CapSlot, DomainId, Epoch, ProcessId, VolumeId};
 use crate::wire::{WireCodec, WireError, WireReader, WireWriter};
 
-/// Fixed 4 KiB storage block size (`8 × 512`-byte VirtIO disk sectors).
+/// Fixed 4 KiB storage block size (`8 × 512`-byte `VirtIO` disk sectors).
 pub const BLK_BLOCK_SIZE: usize = 4096;
 
 /// Maximum concurrent pipelined requests supported by `services/virtio-blk`
@@ -24,6 +24,8 @@ pub const MAX_VFS_VOLUMES: usize = 28;
 /// Maximum inline file range payload bytes carried in a single Tier-B IPC
 /// `VfsRequest` / `VfsResponse` (`15 × 4 KiB = 61,440` B; `VFS-SPEC §5.2`).
 pub const VFS_MAX_INLINE_DATA: usize = 61_440;
+const VFS_MAX_INLINE_DATA_U32: u32 = 61_440;
+const VFS_MAX_PROOF_DEPTH_U32: u32 = 16;
 
 /// Flag bit for `VfsRequestHeader::WriteFileRange`: truncate `file.byte_len`
 /// to `offset + data_len` after writing (`VFS-SPEC §5.2`).
@@ -190,7 +192,7 @@ impl WireCodec for FileId {
     }
 }
 
-/// Stable 64-bit CoW snapshot identifier within a single [`VolumeId`] (`VFS-SPEC §2.2`, `QA-031 §3a`).
+/// Stable 64-bit `CoW` snapshot identifier within a single [`VolumeId`] (`VFS-SPEC §2.2`, `QA-031 §3a`).
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Hash, Debug, Default)]
 pub struct SnapshotId(pub u64);
@@ -234,7 +236,7 @@ pub enum StorageError {
     EpochOverflow = 9,
     /// Retaining an extent would overflow `u16::MAX` / `u32::MAX`.
     RefcountOverflow = 10,
-    /// Persistent CoW extent pool has no shadow-free blocks available.
+    /// Persistent `CoW` extent pool has no shadow-free blocks available.
     OutOfSpace = 11,
     /// Volume inode catalog reached configured fixed capacity.
     FileTableFull = 12,
@@ -248,7 +250,7 @@ pub enum StorageError {
     DuplicateSnapshot = 16,
     /// Bounded circular WAL ring has no free slot even after checkpointing.
     WalFull = 17,
-    /// Superblock, WAL frame, or referenced CoW extent failed cryptographic/structural checks.
+    /// Superblock, WAL frame, or referenced `CoW` extent failed cryptographic/structural checks.
     WalCorrupt = 18,
     /// Attempted to rebind a volume or grant to an epoch older than its current epoch.
     EpochRegression = 19,
@@ -262,7 +264,7 @@ pub enum StorageError {
     FileTooLarge = 23,
     /// Read/scrub/proof verification detected a BLAKE3 digest mismatch on stable storage.
     IntegrityError = 24,
-    /// On-disk CoW metadata tree structure failed invariant verification.
+    /// On-disk `CoW` metadata tree structure failed invariant verification.
     VolumeCorrupt = 25,
 }
 
@@ -422,7 +424,7 @@ pub enum VfsRequestHeader {
         offset: u64,
         max_len: u32,
     },
-    /// CoW write/overwrite `[offset .. offset + data_len)` (`MountRights::ReadWrite`).
+    /// `CoW` write/overwrite `[offset .. offset + data_len)` (`MountRights::ReadWrite`).
     WriteFileRange {
         cap_slot: CapSlot,
         file_id: FileId,
@@ -440,7 +442,7 @@ pub enum VfsRequestHeader {
         cap_slot: CapSlot,
         file_id: FileId,
     },
-    /// O(1) CoW snapshot creation (`SnapshotAdmin`).
+    /// O(1) `CoW` snapshot creation (`SnapshotAdmin`).
     CreateSnapshot {
         cap_slot: CapSlot,
         snap_id: SnapshotId,
@@ -458,7 +460,7 @@ pub enum VfsRequestHeader {
         cap_slot: CapSlot,
         snap_id: SnapshotId,
     },
-    /// Delete snapshot and release unshared CoW extents (`SnapshotAdmin`).
+    /// Delete snapshot and release unshared `CoW` extents (`SnapshotAdmin`).
     DeleteSnapshot {
         cap_slot: CapSlot,
         snap_id: SnapshotId,
@@ -472,7 +474,7 @@ pub enum VfsRequestHeader {
     },
     /// Full BLAKE3 block-read scrub across all volume extents (`ReadOnly`).
     Scrub { cap_slot: CapSlot },
-    /// Force immediate CoW checkpoint + O(1) WAL tail reclaim (`SnapshotAdmin`).
+    /// Force immediate `CoW` checkpoint + O(1) WAL tail reclaim (`SnapshotAdmin`).
     Checkpoint { cap_slot: CapSlot },
     /// Zero all volume extents on disk and advance volume `Epoch` (`SnapshotAdmin`).
     ExpireDomain { cap_slot: CapSlot },
@@ -529,6 +531,29 @@ impl VfsRequestHeader {
     }
 }
 
+fn check_read_max_len(max_len: u32) -> Result<(), WireError> {
+    if max_len == 0 || (max_len as usize) > VFS_MAX_INLINE_DATA {
+        return Err(WireError::CountExceedsMax {
+            count: max_len,
+            max: VFS_MAX_INLINE_DATA_U32,
+        });
+    }
+    Ok(())
+}
+
+fn check_write_header_args(flags: u32, data_len: u32) -> Result<(), WireError> {
+    if (flags & !VFS_WRITE_FLAGS_KNOWN) != 0 {
+        return Err(WireError::InvalidFlags(flags));
+    }
+    if (data_len as usize) > VFS_MAX_INLINE_DATA {
+        return Err(WireError::CountExceedsMax {
+            count: data_len,
+            max: VFS_MAX_INLINE_DATA_U32,
+        });
+    }
+    Ok(())
+}
+
 impl WireCodec for VfsRequestHeader {
     fn encode(&self, w: &mut WireWriter<'_>) -> Result<(), WireError> {
         match *self {
@@ -538,12 +563,7 @@ impl WireCodec for VfsRequestHeader {
                 offset,
                 max_len,
             } => {
-                if max_len == 0 || (max_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: max_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_read_max_len(max_len)?;
                 w.write_u32(1)?;
                 cap_slot.encode(w)?;
                 file_id.encode(w)?;
@@ -557,15 +577,7 @@ impl WireCodec for VfsRequestHeader {
                 flags,
                 data_len,
             } => {
-                if (flags & !VFS_WRITE_FLAGS_KNOWN) != 0 {
-                    return Err(WireError::InvalidFlags(flags));
-                }
-                if (data_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: data_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_write_header_args(flags, data_len)?;
                 w.write_u32(2)?;
                 cap_slot.encode(w)?;
                 file_id.encode(w)?;
@@ -595,12 +607,7 @@ impl WireCodec for VfsRequestHeader {
                 offset,
                 max_len,
             } => {
-                if max_len == 0 || (max_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: max_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_read_max_len(max_len)?;
                 w.write_u32(6)?;
                 cap_slot.encode(w)?;
                 snap_id.encode(w)?;
@@ -649,12 +656,7 @@ impl WireCodec for VfsRequestHeader {
                 let file_id = FileId::decode(r)?;
                 let offset = r.read_u64()?;
                 let max_len = r.read_u32()?;
-                if max_len == 0 || (max_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: max_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_read_max_len(max_len)?;
                 Ok(Self::ReadFileRange {
                     cap_slot,
                     file_id,
@@ -667,16 +669,8 @@ impl WireCodec for VfsRequestHeader {
                 let file_id = FileId::decode(r)?;
                 let offset = r.read_u64()?;
                 let flags = r.read_u32()?;
-                if (flags & !VFS_WRITE_FLAGS_KNOWN) != 0 {
-                    return Err(WireError::InvalidFlags(flags));
-                }
                 let data_len = r.read_u32()?;
-                if (data_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: data_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_write_header_args(flags, data_len)?;
                 Ok(Self::WriteFileRange {
                     cap_slot,
                     file_id,
@@ -703,12 +697,7 @@ impl WireCodec for VfsRequestHeader {
                 let file_id = FileId::decode(r)?;
                 let offset = r.read_u64()?;
                 let max_len = r.read_u32()?;
-                if max_len == 0 || (max_len as usize) > VFS_MAX_INLINE_DATA {
-                    return Err(WireError::CountExceedsMax {
-                        count: max_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
-                    });
-                }
+                check_read_max_len(max_len)?;
                 Ok(Self::ReadSnapshotRange {
                     cap_slot,
                     snap_id,
@@ -758,8 +747,8 @@ pub fn encode_vfs_request(req: &VfsRequest<'_>, dst: &mut [u8]) -> Result<usize,
     let expected = req.header.expected_payload_len();
     if req.data.len() != expected {
         return Err(WireError::CountExceedsMax {
-            count: req.data.len().min(u32::MAX as usize) as u32,
-            max: expected as u32,
+            count: u32::try_from(req.data.len()).unwrap_or(u32::MAX),
+            max: u32::try_from(expected).unwrap_or(u32::MAX),
         });
     }
     let mut w = WireWriter::new(dst);
@@ -848,7 +837,7 @@ impl WireCodec for VfsResponseHeader {
                 if (data_len as usize) > VFS_MAX_INLINE_DATA {
                     return Err(WireError::CountExceedsMax {
                         count: data_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
+                        max: VFS_MAX_INLINE_DATA_U32,
                     });
                 }
                 w.write_u32(1)?;
@@ -879,7 +868,7 @@ impl WireCodec for VfsResponseHeader {
                 if usize::from(proof_depth) > VFS_MAX_PROOF_DEPTH {
                     return Err(WireError::CountExceedsMax {
                         count: u32::from(proof_depth),
-                        max: VFS_MAX_PROOF_DEPTH as u32,
+                        max: VFS_MAX_PROOF_DEPTH_U32,
                     });
                 }
                 w.write_u32(4)?;
@@ -914,7 +903,7 @@ impl WireCodec for VfsResponseHeader {
                 if (data_len as usize) > VFS_MAX_INLINE_DATA {
                     return Err(WireError::CountExceedsMax {
                         count: data_len,
-                        max: VFS_MAX_INLINE_DATA as u32,
+                        max: VFS_MAX_INLINE_DATA_U32,
                     });
                 }
                 Ok(Self::ReadData {
@@ -937,7 +926,7 @@ impl WireCodec for VfsResponseHeader {
                 if usize::from(proof_depth) > VFS_MAX_PROOF_DEPTH {
                     return Err(WireError::CountExceedsMax {
                         count: u32::from(proof_depth),
-                        max: VFS_MAX_PROOF_DEPTH as u32,
+                        max: VFS_MAX_PROOF_DEPTH_U32,
                     });
                 }
                 let leaf_count = r.read_u32()?;
@@ -969,8 +958,8 @@ pub fn encode_vfs_response(resp: &VfsResponse<'_>, dst: &mut [u8]) -> Result<usi
     let expected = resp.header.expected_payload_len();
     if resp.data.len() != expected {
         return Err(WireError::CountExceedsMax {
-            count: resp.data.len().min(u32::MAX as usize) as u32,
-            max: expected as u32,
+            count: u32::try_from(resp.data.len()).unwrap_or(u32::MAX),
+            max: u32::try_from(expected).unwrap_or(u32::MAX),
         });
     }
     if let VfsResponseHeader::FileProof { proof_depth, .. } = resp.header {

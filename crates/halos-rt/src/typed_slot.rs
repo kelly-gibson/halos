@@ -116,7 +116,7 @@ define_cap_role!(
 );
 
 define_cap_role!(
-    /// Validated paravirt/VirtIO `IoQueue` capability slot.
+    /// Validated paravirt/`VirtIO` `IoQueue` capability slot.
     IoQueueRole => ExpectedCapKind::IoQueue,
     rights: 0,
     flags: 0,
@@ -124,7 +124,7 @@ define_cap_role!(
 );
 
 define_cap_role!(
-    /// HTrace session capability slot (`rights_mask = TraceClass` bits).
+    /// `HTrace` session capability slot (`rights_mask = TraceClass` bits).
     TraceSessionRole => ExpectedCapKind::TraceSession,
     rights: 0,
     flags: 0,
@@ -257,7 +257,7 @@ impl<R: CapRole> TypedSlot<R> {
     #[inline]
     pub const fn spec(self, rights_mask: u8, flags: u8) -> CSpaceSlotSpec {
         CSpaceSlotSpec {
-            slot: self.slot.0 as u8,
+            slot: self.slot.0.to_le_bytes()[0],
             expected_kind: R::EXPECTED_KIND,
             rights_mask,
             flags,

@@ -26,6 +26,22 @@ pub const FRAME_SIZE: usize = 4096;
 /// Intrusive singly-linked frame chain terminator (`HALOS-MEMORY-SPEC §4.2`, `QA-001`).
 pub const FRAME_LIST_END: u64 = u64::MAX;
 
+#[inline]
+fn frame_idx(raw: u64) -> usize {
+    let Ok(idx) = usize::try_from(raw) else {
+        panic!("halos-kmem: frame id exceeds usize");
+    };
+    idx
+}
+
+#[inline]
+fn chain_idx(raw: u64) -> usize {
+    let Ok(idx) = usize::try_from(raw) else {
+        panic!("halos-kmem: chain index exceeds usize");
+    };
+    idx
+}
+
 /// Identity of the executing CPU core, for hint-slot selection. Best-effort by
 /// contract: a wrong answer degrades scan locality, never correctness.
 ///
@@ -95,7 +111,7 @@ impl PhysFrameId {
     /// Zero-based index into `[FrameMeta; N]`.
     #[inline]
     pub fn index(self) -> usize {
-        usize::try_from(self.0).expect("halos-kmem: frame id exceeds usize")
+        frame_idx(self.0)
     }
 }
 
@@ -181,6 +197,11 @@ impl OwnedFrameChain {
         );
         self.head_id()
     }
+
+    #[inline]
+    const fn into_parts(self) -> (u64, u32, FrameState) {
+        (self.head, self.len, self.state)
+    }
 }
 
 /// Move-only linear ownership token for one allocated 4 KiB physical RAM frame
@@ -218,6 +239,11 @@ impl OwnedPhysFrame {
     pub fn leak_static(self) -> PhysFrameId {
         let OwnedPhysFrame(raw) = self;
         PhysFrameId(raw)
+    }
+
+    #[inline]
+    const fn consume_raw(self) -> u64 {
+        self.0
     }
 }
 
@@ -310,7 +336,7 @@ pub struct FrameMeta {
     /// Auxiliary flags byte.
     pub flags: AtomicU8,
     /// Explicit zeroed padding to 16 bytes.
-    pub _pad: [u8; 2],
+    pub pad: [u8; 2],
 }
 
 #[cfg(not(loom))]
@@ -329,7 +355,7 @@ impl FrameMeta {
             owner_tag: AtomicU32::new(0),
             state: AtomicU8::new(state as u8),
             flags: AtomicU8::new(0),
-            _pad: [0; 2],
+            pad: [0; 2],
         }
     }
 
@@ -342,7 +368,7 @@ impl FrameMeta {
             owner_tag: AtomicU32::new(0),
             state: AtomicU8::new(state as u8),
             flags: AtomicU8::new(0),
-            _pad: [0; 2],
+            pad: [0; 2],
         }
     }
 
@@ -511,7 +537,7 @@ impl FrameAllocator {
     /// Reserve a single frame permanently as [`FrameState::Reserved`] during
     /// single-threaded boot initialization (idempotent if already reserved).
     pub fn reserve_frame(&self, id: PhysFrameId) {
-        let idx = usize::try_from(id.0).expect("halos-kmem: frame id exceeds usize");
+        let idx = frame_idx(id.0);
         assert!(
             idx < self.frame_count,
             "halos-kmem: reserve_frame out of bounds ({idx} >= {})",
@@ -529,10 +555,10 @@ impl FrameAllocator {
     /// Reserve a half-open range of frames `[start, start + count)` as
     /// [`FrameState::Reserved`] during boot initialization.
     pub fn reserve_range(&self, start: PhysFrameId, count: usize) {
-        let start_idx = usize::try_from(start.0).expect("halos-kmem: frame id exceeds usize");
-        let end_idx = start_idx
-            .checked_add(count)
-            .expect("halos-kmem: reserve_range overflow");
+        let start_idx = frame_idx(start.0);
+        let Some(end_idx) = start_idx.checked_add(count) else {
+            panic!("halos-kmem: reserve_range overflow");
+        };
         assert!(
             end_idx <= self.frame_count,
             "halos-kmem: reserve_range out of bounds ({end_idx} > {})",
@@ -713,8 +739,8 @@ impl FrameAllocator {
     /// Resets `FrameMeta[idx]` **BEFORE** clearing the bitmap bit with
     /// `Ordering::Release`.
     pub fn free_frame(&self, frame: OwnedPhysFrame, expected: FrameState) {
-        let OwnedPhysFrame(raw) = frame;
-        let idx = usize::try_from(raw).expect("halos-kmem: frame id exceeds usize");
+        let raw = frame.consume_raw();
+        let idx = frame_idx(raw);
         assert!(
             idx < self.frame_count,
             "halos-kmem: out-of-bounds frame free ({idx} >= {})",
@@ -761,8 +787,8 @@ impl FrameAllocator {
         frame: OwnedPhysFrame,
         owner_tag: u32,
     ) {
-        let OwnedPhysFrame(raw) = frame;
-        let idx = usize::try_from(raw).expect("halos-kmem: frame id exceeds usize");
+        let raw = frame.consume_raw();
+        let idx = frame_idx(raw);
         assert!(
             idx < self.frame_count,
             "halos-kmem: link_frame_chain out of bounds ({idx} >= {})",
@@ -797,10 +823,9 @@ impl FrameAllocator {
             FRAME_LIST_END,
             "halos-kmem: frame {idx} already linked (next_frame = {prev_next:#x})"
         );
-        let new_len = chain
-            .len
-            .checked_add(1)
-            .expect("halos-kmem: frame chain length overflow");
+        let Some(new_len) = chain.len.checked_add(1) else {
+            panic!("halos-kmem: frame chain length overflow");
+        };
         meta.next_frame.store(chain.head, Ordering::Relaxed);
         meta.owner_tag.store(owner_tag, Ordering::Relaxed);
         chain.head = raw;
@@ -832,22 +857,22 @@ impl FrameAllocator {
             *dst = src;
             return;
         }
-        let new_len = dst
-            .len
-            .checked_add(src.len)
-            .expect("halos-kmem: append_frame_chain length overflow");
+        let Some(new_len) = dst.len.checked_add(src.len) else {
+            panic!("halos-kmem: append_frame_chain length overflow");
+        };
         let mut cur = src.head;
         let mut steps = 0u32;
         loop {
-            let idx = usize::try_from(cur).expect("halos-kmem: frame id exceeds usize");
+            let idx = frame_idx(cur);
             assert!(
                 idx < self.frame_count,
                 "halos-kmem: append_frame_chain out of bounds ({idx} >= {})",
                 self.frame_count
             );
-            steps = steps
-                .checked_add(1)
-                .expect("halos-kmem: append_frame_chain step overflow");
+            let Some(next_steps) = steps.checked_add(1) else {
+                panic!("halos-kmem: append_frame_chain step overflow");
+            };
+            steps = next_steps;
             assert!(
                 steps <= src.len,
                 "halos-kmem: append_frame_chain cycle detected on frame {idx}"
@@ -875,20 +900,20 @@ impl FrameAllocator {
     /// [`OwnedPhysFrame`] tokens from intrusive chains — no public `from_raw`
     /// escape hatch exists (`QA-001`).
     pub fn free_frame_chain(&self, chain: OwnedFrameChain, expected: FrameState) -> usize {
+        let (head, len, state) = chain.into_parts();
         assert!(
             expected.is_directly_freeable(),
             "halos-kmem: illegal free_frame_chain expected state {expected:?}"
         );
         assert_eq!(
-            chain.state, expected,
-            "halos-kmem: free_frame_chain state mismatch (chain {:?}, expected {expected:?})",
-            chain.state
+            state, expected,
+            "halos-kmem: free_frame_chain state mismatch (chain {state:?}, expected {expected:?})",
         );
-        let expected_len = chain.len as usize;
-        let mut cur = chain.head;
+        let expected_len = len as usize;
+        let mut cur = head;
         let mut freed = 0usize;
         while cur != FRAME_LIST_END {
-            let idx = usize::try_from(cur).expect("halos-kmem: chain index exceeds usize");
+            let idx = chain_idx(cur);
             assert!(
                 idx < self.frame_count,
                 "halos-kmem: free_frame_chain out of bounds ({idx} >= {})",
@@ -917,7 +942,7 @@ impl FrameAllocator {
     /// Unconditionally forbids `Free`, `Reserved`, and `KernelStatic` in BOTH
     /// `from` and `to`, and forbids un-quarantining `VmmResetQuarantined`.
     pub fn transition_frame_state(&self, id: PhysFrameId, from: FrameState, to: FrameState) {
-        let idx = usize::try_from(id.0).expect("halos-kmem: frame id exceeds usize");
+        let idx = frame_idx(id.0);
         assert!(
             idx < self.frame_count,
             "halos-kmem: transition_frame_state out of bounds ({idx} >= {})",
@@ -966,8 +991,8 @@ impl FrameAllocator {
     /// enabling atomic stage-then-seal multi-frame kernel allocations (e.g.,
     /// `TopologyStateRegion`).
     pub fn seal_kernel_static(&self, frame: OwnedPhysFrame, expected: FrameState) -> PhysFrameId {
-        let OwnedPhysFrame(raw) = frame;
-        let idx = usize::try_from(raw).expect("halos-kmem: frame id exceeds usize");
+        let raw = frame.consume_raw();
+        let idx = frame_idx(raw);
         assert!(
             idx < self.frame_count,
             "halos-kmem: seal_kernel_static out of bounds ({idx} >= {})",
@@ -1035,7 +1060,7 @@ impl FrameAllocator {
         let mut cur = chain.head;
         let mut count = 0usize;
         while cur != FRAME_LIST_END {
-            let idx = usize::try_from(cur).expect("halos-kmem: chain index exceeds usize");
+            let idx = chain_idx(cur);
             assert!(
                 idx < self.frame_count,
                 "halos-kmem: transition_frame_chain_state out of bounds ({idx} >= {})",
@@ -1062,7 +1087,7 @@ impl FrameAllocator {
     /// Set the diagnostic `owner_tag` on an owned frame.
     #[inline]
     pub fn set_owner_tag(&self, frame: &OwnedPhysFrame, owner_tag: u32) {
-        let idx = usize::try_from(frame.0).expect("halos-kmem: frame id exceeds usize");
+        let idx = frame_idx(frame.0);
         assert!(idx < self.frame_count, "halos-kmem: frame out of bounds");
         self.meta[idx].owner_tag.store(owner_tag, Ordering::Relaxed);
     }
@@ -1070,7 +1095,7 @@ impl FrameAllocator {
     /// Set the auxiliary `flags` byte on an owned frame.
     #[inline]
     pub fn set_flags(&self, frame: &OwnedPhysFrame, flags: u8) {
-        let idx = usize::try_from(frame.0).expect("halos-kmem: frame id exceeds usize");
+        let idx = frame_idx(frame.0);
         assert!(idx < self.frame_count, "halos-kmem: frame out of bounds");
         self.meta[idx].flags.store(flags, Ordering::Relaxed);
     }
@@ -1417,7 +1442,7 @@ mod tests {
         let raw = f.id().0;
         alloc.free_frame(f, FrameState::UserRam);
         // Simulate a corrupted metadata state + duplicate free inside crate tests.
-        alloc.meta[raw as usize]
+        alloc.meta[usize::try_from(raw).unwrap()]
             .state
             .store(FrameState::UserRam as u8, Ordering::Relaxed);
         alloc.free_frame(OwnedPhysFrame(raw), FrameState::UserRam);
@@ -1472,16 +1497,18 @@ mod tests {
                         };
                         let idx = f.id().index();
                         let stamp = ((core as u64) << 32) | (iter as u64 + 1);
-                        alloc.set_owner_tag(&f, (core as u32) + 1);
+                        alloc.set_owner_tag(&f, u32::try_from(core).unwrap() + 1);
                         // Non-atomic read/write to the physical page simulated in PAGES[idx].
                         // Miri flags a data race here if `free_frame` -> `alloc_frame_from`
                         // lacks a Release -> Acquire happens-before edge!
-                        unsafe {
-                            let cell = PAGES.0[idx].get();
-                            let _prev = core::ptr::read(cell);
-                            core::ptr::write(cell, stamp);
-                            assert_eq!(core::ptr::read(cell), stamp);
-                        }
+                        let cell = PAGES.0[idx].get();
+                        // SAFETY: `OwnedPhysFrame(idx)` grants exclusive access to `PAGES.0[idx]`.
+                        let _prev = unsafe { core::ptr::read(cell) };
+                        // SAFETY: `OwnedPhysFrame(idx)` grants exclusive write access to `PAGES.0[idx]`.
+                        unsafe { core::ptr::write(cell, stamp) };
+                        // SAFETY: `OwnedPhysFrame(idx)` still owns `PAGES.0[idx]` until `free_frame`.
+                        let observed = unsafe { core::ptr::read(cell) };
+                        assert_eq!(observed, stamp);
                         alloc.free_frame(f, FrameState::UserRam);
                     }
                 });

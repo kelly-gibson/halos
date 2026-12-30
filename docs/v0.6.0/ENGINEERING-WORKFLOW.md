@@ -6,7 +6,8 @@
 **Companion Documents:**
 - `docs/v0.6.0/HALOS-v0_6_0-REARCHITECTURE-PLAN.md` (Master Milestone Plan `v0.6-M1..M7` & 100% Audit Traceability Matrix)
 - `docs/v0.6.0/ARCH-QA-LOG.md` (Permanent Principal Architect Ruling Log)
-- All 10 Normative v0.6.0 Specifications in `docs/v0.6.0/`
+- `docs/v0.6.0/CODING-STANDARDS-P10.md` (`HALOS-P10` NASA/JPL *Power of Ten* Rust & Microkernel Coding Standards)
+- All Normative v0.6.0 Specifications in `docs/v0.6.0/`
 
 ---
 
@@ -135,7 +136,7 @@ The Coordinator NEVER trusts subagent test claims blindly. Before committing eac
    - `cargo clippy --target x86_64-unknown-none -p halos -- -D warnings`
 3. **Host Unit, Miri Strict-Provenance, & Loom Concurrency Gate:**
    - `cargo test --workspace`
-   - `MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-12-04 miri test` across `halos-kmem`, `halos-rt`, `halos-cap`, `halos-mem`, `halos-ipc`, `halos-trace`, `halos-rune-vm`, `halos-vfs-svc`
+   - `MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly-2026-12-05 miri test` across `halos-kmem`, `halos-rt`, `halos-cap`, `halos-mem`, `halos-ipc`, `halos-trace`, `halos-rune-vm`, `halos-vfs-svc`
    - `RUSTFLAGS="--cfg loom" cargo test -p halos-kmem --release` (atomic handoff & publication proofs)
 4. **Live Multi-Core KVM & TCG System Qualification Gates:**
    - **4-Core SMP KVM (`HALOS_QEMU_SMP=4`):** Proves true concurrent Ring-3 execution across BSP + APs `1..3` (and `-machine q35,iommu=on -device intel-iommu,intremap=on` from `v0.6-M5` onward).

@@ -40,14 +40,14 @@ macro_rules! halos_entry_stackful {
 }
 
 /// Emit the naked x86_64 `_start` entry shim for a stackful Ring-3 binary whose
-/// entry function takes a validated [`StackfulStartInfo`] by value (`QA-029 §1`).
+/// entry function takes a validated `&[`[`StackfulStartInfo`]`]` by reference (`QA-029 §1`).
 ///
 /// Allows service `src/main.rs` stubs to remain free of explicit `unsafe` blocks
 /// and delegates 100% of service logic to `#![forbid(unsafe_code)]` modules.
 #[macro_export]
 macro_rules! halos_entry_stackful_safe {
     ($main:path) => {
-        const _: fn($crate::StackfulStartInfo) -> ! = $main;
+        const _: fn(&$crate::StackfulStartInfo) -> ! = $main;
 
         extern "C" fn __halos_safe_stackful_entry(initial_sp: *const u64) -> ! {
             // SAFETY: Entered exclusively by `_start` with `initial_sp` pointing
@@ -57,7 +57,7 @@ macro_rules! halos_entry_stackful_safe {
             else {
                 $crate::trap_invalid_poll()
             };
-            $main(start_info)
+            $main(&start_info)
         }
 
         $crate::halos_entry_stackful!(__halos_safe_stackful_entry);
@@ -214,8 +214,9 @@ pub const fn encode_auxv_handle(handle: StartHandle) -> u64 {
 /// [`StartHandle`].
 #[inline]
 pub const fn decode_auxv_handle(raw: u64) -> Option<StartHandle> {
-    let slot = raw as u32;
-    let kind_raw = (raw >> 32) as u32;
+    let le = raw.to_le_bytes();
+    let slot = u32::from_le_bytes([le[0], le[1], le[2], le[3]]);
+    let kind_raw = u32::from_le_bytes([le[4], le[5], le[6], le[7]]);
     match HandleKind::from_u32(kind_raw) {
         Some(kind) => Some(StartHandle { slot, kind }),
         None => None,
@@ -223,7 +224,7 @@ pub const fn decode_auxv_handle(raw: u64) -> Option<StartHandle> {
 }
 
 /// Find the `nth` (0-indexed) handle in `handles` whose kind equals `kind`,
-/// returning its opaque CSpace [`CapSlot`].
+/// returning its opaque `CSpace` [`CapSlot`].
 #[inline]
 pub fn find_handle_nth(handles: &[StartHandle], kind: HandleKind, nth: usize) -> Option<CapSlot> {
     handles
@@ -245,13 +246,17 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
         return None;
     }
 
+    // SAFETY: Caller guarantees `initial_sp` points to a readable, aligned System V stack frame.
     let argc_u64 = unsafe { initial_sp.read() };
     let argc = usize::try_from(argc_u64).ok()?;
     if argc > MAX_ARGC_SCAN {
         return None;
     }
     let argv_null_off = 1usize.checked_add(argc)?;
-    if unsafe { initial_sp.add(argv_null_off).read() } != 0 {
+    // SAFETY: Caller guarantees `argv[0..=argc]` lies within the initial stack frame.
+    let argv_null_ptr = unsafe { initial_sp.add(argv_null_off) };
+    // SAFETY: `argv_null_ptr` points to the terminating `argv[argc]` slot.
+    if unsafe { argv_null_ptr.read() } != 0 {
         return None;
     }
 
@@ -261,7 +266,10 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
         if env_scanned > MAX_ENVP_SCAN {
             return None;
         }
-        let word = unsafe { initial_sp.add(cur).read() };
+        // SAFETY: Caller guarantees `envp` is NUL-terminated within the initial stack frame.
+        let env_ptr = unsafe { initial_sp.add(cur) };
+        // SAFETY: `env_ptr` points to a valid `envp` word.
+        let word = unsafe { env_ptr.read() };
         cur = cur.checked_add(1)?;
         if word == 0 {
             break;
@@ -277,8 +285,14 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
     let mut found_null = false;
 
     for _ in 0..MAX_AUXV_PAIRS {
-        let tag = unsafe { initial_sp.add(cur).read() };
-        let val = unsafe { initial_sp.add(cur + 1).read() };
+        // SAFETY: Caller guarantees `auxv` is terminated by `(AT_NULL, 0)` within the stack frame.
+        let tag_ptr = unsafe { initial_sp.add(cur) };
+        // SAFETY: `tag_ptr` points to a readable `auxv` tag word.
+        let tag = unsafe { tag_ptr.read() };
+        // SAFETY: Every `auxv` entry is a `(tag, val)` pair of two `u64` words.
+        let val_ptr = unsafe { initial_sp.add(cur + 1) };
+        // SAFETY: `val_ptr` points to the paired `auxv` value word.
+        let val = unsafe { val_ptr.read() };
         cur = cur.checked_add(2)?;
 
         match tag {
@@ -302,7 +316,7 @@ pub unsafe fn parse_stackful_auxv(initial_sp: *const u64) -> Option<StackfulStar
             t if t >= AT_HALOS_HANDLE_BASE
                 && t < AT_HALOS_HANDLE_BASE + (MAX_START_HANDLES as u64) =>
             {
-                let idx = (t - AT_HALOS_HANDLE_BASE) as usize;
+                let idx = usize::try_from(t - AT_HALOS_HANDLE_BASE).ok()?;
                 let decoded = decode_auxv_handle(val)?;
                 handles[idx] = decoded;
                 seen_mask |= 1u64 << idx;
@@ -407,6 +421,7 @@ mod tests {
             },
         ];
         let image = build_halos_mem_stack_image(0x1000_0000, 65536, &expected_handles);
+        // SAFETY: `image` is a valid, NUL/AT_NULL-terminated System V initial stack image.
         let parsed = unsafe { parse_stackful_auxv(image.as_ptr()) }
             .expect("valid halos-mem stack image must parse");
 
@@ -443,6 +458,7 @@ mod tests {
             AT_NULL,
             0,
         ];
+        // SAFETY: `words` is a valid, aligned System V initial stack image terminated by `AT_NULL`.
         let parsed = unsafe { parse_stackful_auxv(words.as_ptr()) }.expect("parse with argv/envp");
         assert_eq!(parsed.heap_start, 0x2000_0000);
         assert_eq!(parsed.heap_len, 4096);
@@ -451,9 +467,11 @@ mod tests {
 
     #[test]
     fn parse_stackful_auxv_rejects_null_and_malformed_inputs() {
+        // SAFETY: Null pointer is explicitly handled and returns `None`.
         assert!(unsafe { parse_stackful_auxv(core::ptr::null()) }.is_none());
 
         let no_heap: [u64; 5] = [0, 0, 0, AT_NULL, 0];
+        // SAFETY: `no_heap` is an aligned, `AT_NULL`-terminated stack image.
         assert!(unsafe { parse_stackful_auxv(no_heap.as_ptr()) }.is_none());
 
         let bad_kind: [u64; 13] = [
@@ -471,6 +489,7 @@ mod tests {
             AT_NULL,
             0,
         ];
+        // SAFETY: `bad_kind` is an aligned, `AT_NULL`-terminated stack image.
         assert!(unsafe { parse_stackful_auxv(bad_kind.as_ptr()) }.is_none());
 
         let too_many: [u64; 11] = [
@@ -486,6 +505,7 @@ mod tests {
             AT_NULL,
             0,
         ];
+        // SAFETY: `too_many` is an aligned, `AT_NULL`-terminated stack image.
         assert!(unsafe { parse_stackful_auxv(too_many.as_ptr()) }.is_none());
     }
 

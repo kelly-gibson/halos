@@ -1,4 +1,4 @@
-//! HALOS v0.6.0 Production 4 KiB CoW Merkle Storage Engine (`halos-vfs-svc`,
+//! HALOS v0.6.0 Production 4 `KiB` `CoW` Merkle Storage Engine (`halos-vfs-svc`,
 //! `VFS-SPEC-v0_6_0.md`, `ARCH-QA-LOG QA-031`).
 //!
 //! Strictly `#![no_std]` and `#![forbid(unsafe_code)]`, with zero heap allocation

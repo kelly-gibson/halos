@@ -66,7 +66,7 @@ pub fn syscall_raw(
     (ret_val, status)
 }
 
-/// Send an IPC message on CSpace `slot` (`OpSelector::EndpointSend`, Table 5.2a)
+/// Send an IPC message on `CSpace` `slot` (`OpSelector::EndpointSend`, Table 5.2a)
 /// with optional wire-encoded [`CapTransfer`] (`Copy`, `Move`, or `LeaseUntilReply`)
 /// and flags.
 ///
@@ -92,10 +92,10 @@ pub fn syscall_send(
     };
     let (ret, status) = syscall_raw(
         OpSelector::EndpointSend,
-        slot.0 as u64,
+        u64::from(slot.0),
         payload.as_ptr().expose_provenance() as u64,
         payload.len() as u64,
-        tag as u64,
+        u64::from(tag),
         xfer_ptr,
         flags,
     );
@@ -103,13 +103,13 @@ pub fn syscall_send(
     // elide the encoded bytes before Ring 0 reads them.
     let _ = core::hint::black_box(&xfer_buf);
     if status == SyscallStatus::Ok {
-        Ok(ret as usize)
+        usize::try_from(ret).map_err(|_| SyscallStatus::IntegrityError)
     } else {
         Err(status)
     }
 }
 
-/// Receive an IPC message from CSpace `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
+/// Receive an IPC message from `CSpace` `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
 /// decoding the kernel-stamped 40-byte [`RecvMeta`] envelope via
 /// [`WireCodec::decode_exact`] on BOTH `SyscallStatus::Ok` AND
 /// `SyscallStatus::CapacityExceeded` (so callers can read `meta.len` to resize
@@ -131,7 +131,7 @@ pub fn syscall_recv_with_meta(
     let mut meta_buf = [0u8; RECV_META_WIRE_SIZE];
     let (_ret, status) = syscall_raw(
         OpSelector::EndpointRecv,
-        slot.0 as u64,
+        u64::from(slot.0),
         buf.as_mut_ptr().expose_provenance() as u64,
         buf.len() as u64,
         mode as u64,
@@ -155,7 +155,7 @@ pub fn syscall_recv_with_meta(
     }
 }
 
-/// Receive an IPC message from CSpace `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
+/// Receive an IPC message from `CSpace` `slot` (`OpSelector::EndpointRecv`, Table 5.2a),
 /// returning the kernel-authenticated 40-byte [`RecvMeta`] envelope (decoded safely
 /// via [`WireCodec::decode_exact`] without `transmute`).
 ///
@@ -170,11 +170,11 @@ pub fn syscall_recv(
     mode: RecvMode,
     buf: &mut [u8],
 ) -> Result<RecvMeta, SyscallStatus> {
-    let mut _ignored_meta = None;
-    syscall_recv_with_meta(slot, mode, buf, &mut _ignored_meta)
+    let mut ignored_meta = None;
+    syscall_recv_with_meta(slot, mode, buf, &mut ignored_meta)
 }
 
-/// Invoke a scoped capability in CSpace `slot` (`OpSelector::CapInvoke`, Table 5.2b)
+/// Invoke a scoped capability in `CSpace` `slot` (`OpSelector::CapInvoke`, Table 5.2b)
 /// with 4 extra register arguments (`RDX`, `R10`, `R8`, `R9`).
 #[inline]
 pub fn syscall_cap_invoke5(
@@ -187,7 +187,7 @@ pub fn syscall_cap_invoke5(
 ) -> Result<u64, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::CapInvoke,
-        slot.0 as u64,
+        u64::from(slot.0),
         sub_sel,
         arg2,
         arg3,
@@ -201,7 +201,7 @@ pub fn syscall_cap_invoke5(
     }
 }
 
-/// Invoke a scoped capability in CSpace `slot` (`OpSelector::CapInvoke`)
+/// Invoke a scoped capability in `CSpace` `slot` (`OpSelector::CapInvoke`)
 /// with 3 extra register arguments (`RDX`, `R10`, `R8`).
 #[inline]
 pub fn syscall_cap_invoke(
@@ -234,12 +234,12 @@ pub fn syscall_create_endpoint(
         ep_id.get(),
         owner_domain.get(),
         peer_domain.map_or(0, DomainId::get),
-        bulk_quota as u64,
+        u64::from(bulk_quota),
     )?;
     EndpointId::new(raw).ok_or(SyscallStatus::IntegrityError)
 }
 
-/// Discover a hardware PCIe function's canonical [`PciBdf`] (`cap_invoke::FIND_PCI_DEVICE`, `QA-008`).
+/// Discover a hardware `PCIe` function's canonical [`PciBdf`] (`cap_invoke::FIND_PCI_DEVICE`, `QA-008`).
 ///
 /// Requires a `SupervisorCore` capability with `CapClass::OBSERVE`.
 /// Pass `device_id = 0` to match by `class_code_mask` alone, and `class_code_mask = 0`
@@ -255,17 +255,18 @@ pub fn syscall_find_pci_device(
     let raw = syscall_cap_invoke5(
         auth_slot,
         cap_invoke::FIND_PCI_DEVICE,
-        vendor_id as u64,
-        device_id as u64,
-        instance_ordinal as u64,
-        class_code_mask as u64,
+        u64::from(vendor_id),
+        u64::from(device_id),
+        u64::from(instance_ordinal),
+        u64::from(class_code_mask),
     )?;
-    Ok(PciBdf::from_u32(raw as u32))
+    let raw_u32 = u32::try_from(raw).map_err(|_| SyscallStatus::IntegrityError)?;
+    Ok(PciBdf::from_u32(raw_u32))
 }
 
 // ── Hardware I/O & Mediated `IoQueue` Syscall Wrappers (`0x10..=0x19`) ────
 
-/// Map PCIe Memory BAR `bar_idx` (`0..=5`) into Ring 3 (excluding MSI-X Table/PBA
+/// Map `PCIe` Memory BAR `bar_idx` (`0..=5`) into Ring 3 (excluding MSI-X Table/PBA
 /// pages) and decode the 48-byte LE [`PciBarMapInfo`] (`cap_invoke::IO_MAP_MMIO = 0x10`,
 /// `IOMMU-IO-SPEC §6.2–§6.3`).
 #[inline]
@@ -292,7 +293,7 @@ pub fn syscall_io_map_mmio(
 }
 
 /// Safe linear wrapper combining [`syscall_io_map_mmio`] with [`MmioRegion`]
-/// construction so Ring-3 drivers never need `unsafe` to map a PCIe Memory BAR.
+/// construction so Ring-3 drivers never need `unsafe` to map a `PCIe` Memory BAR.
 #[inline]
 pub fn syscall_io_map_mmio_region(
     slot: TypedSlot<DeviceIoRole>,
@@ -346,7 +347,8 @@ pub fn syscall_io_alloc_dma_region(
     if num_pages == 0 || num_pages > MAX_DMA_PAGES_PER_GRANT {
         return Err(SyscallStatus::InvalidArgument);
     }
-    let grant = syscall_io_alloc_dma(slot, num_pages as u32, perm)?;
+    let pages_u32 = u32::try_from(num_pages).map_err(|_| SyscallStatus::InvalidArgument)?;
+    let grant = syscall_io_alloc_dma(slot, pages_u32, perm)?;
     // SAFETY: `syscall_io_alloc_dma` just created a fresh `RegionBacking::DmaPinned`
     // grant owned exclusively by this newly constructed linear `DmaRegion`.
     let region =
@@ -371,7 +373,7 @@ pub unsafe fn syscall_io_free_dma(
     region_id: u64,
 ) -> Result<usize, SyscallStatus> {
     let freed = syscall_cap_invoke(slot.slot(), cap_invoke::IO_FREE_DMA, region_id, 0, 0)?;
-    Ok(freed as usize)
+    usize::try_from(freed).map_err(|_| SyscallStatus::IntegrityError)
 }
 
 /// Safe linear wrapper consuming a [`DmaRegion`] allocated by
@@ -384,7 +386,7 @@ pub fn syscall_io_free_dma_region(
     slot: TypedSlot<DeviceIoRole>,
     region: DmaRegion,
 ) -> Result<usize, SyscallStatus> {
-    let Some(region_id) = region.region_id() else {
+    let Some(region_id) = region.into_region_id() else {
         return Err(SyscallStatus::InvalidArgument);
     };
     // SAFETY: `DmaRegion` is non-`Copy` and consumed by value here, so no safe
@@ -434,7 +436,7 @@ pub fn syscall_io_ack_irq(io_slot: CapSlot, irq_src_idx: u16) -> Result<(), Sysc
     Ok(())
 }
 
-/// Perform hardware FLR / VirtIO `device_status = 0` reset while preserving the
+/// Perform hardware FLR / `VirtIO` `device_status = 0` reset while preserving the
 /// active `IommuDomain` (`cap_invoke::IO_RESET_DEVICE = 0x15`).
 #[inline]
 pub fn syscall_io_reset_device(slot: TypedSlot<DeviceIoRole>) -> Result<(), SyscallStatus> {
@@ -515,7 +517,7 @@ pub fn syscall_io_queue_submit_wire(
         flags,
     )?;
     let _ = core::hint::black_box(chains_wire);
-    Ok(submitted as usize)
+    usize::try_from(submitted).map_err(|_| SyscallStatus::IntegrityError)
 }
 
 /// Encode and submit `1..=MAX_IO_QUEUE_SUBMIT_CHAINS` [`IoQueueChainWire`]
@@ -553,13 +555,14 @@ pub fn syscall_io_queue_complete(
         return Err(SyscallStatus::InvalidArgument);
     }
     let mut wire = [0u8; MAX_IO_QUEUE_CQE_BATCH * IO_QUEUE_CQE_WIRE_SIZE];
-    let drained = syscall_cap_invoke(
+    let drained_u64 = syscall_cap_invoke(
         slot.slot(),
         cap_invoke::IO_QUEUE_COMPLETE,
         u64::from(queue_idx),
         wire.as_mut_ptr().expose_provenance() as u64,
         out_cqes.len() as u64,
-    )? as usize;
+    )?;
+    let drained = usize::try_from(drained_u64).map_err(|_| SyscallStatus::IntegrityError)?;
     if drained > out_cqes.len() {
         return Err(SyscallStatus::IntegrityError);
     }
@@ -571,7 +574,7 @@ pub fn syscall_io_queue_complete(
     Ok(drained)
 }
 
-/// Safely read `1..=64` bytes from read-only VirtIO `DEVICE_CFG` at `cfg_offset`
+/// Safely read `1..=64` bytes from read-only `VirtIO` `DEVICE_CFG` at `cfg_offset`
 /// (`<= 256`) on a `DeviceIo(MMIO)` or `IoQueue` slot (`cap_invoke::IO_READ_DEVICE_CFG = 0x19`).
 #[inline]
 pub fn syscall_io_read_device_cfg(
@@ -588,11 +591,11 @@ pub fn syscall_io_read_device_cfg(
         u64::from(cfg_offset),
         dst.as_mut_ptr().expose_provenance() as u64,
         dst.len() as u64,
-    )? as usize;
-    Ok(copied)
+    )?;
+    usize::try_from(copied).map_err(|_| SyscallStatus::IntegrityError)
 }
 
-/// Configure or query a capability-owned HTrace session (`cap_invoke::TRACE_SESSION_CONFIGURE`).
+/// Configure or query a capability-owned `HTrace` session (`cap_invoke::TRACE_SESSION_CONFIGURE`).
 ///
 /// Pass `cap_invoke::TRACE_CONFIGURE_QUERY` in `provider_mask_or_query` to query
 /// without modifying the active mask. Optionally receives the 40-byte LE
@@ -617,7 +620,7 @@ pub fn syscall_trace_configure(
         ptr,
         cap,
     )?;
-    Ok(active as u32)
+    u32::try_from(active).map_err(|_| SyscallStatus::IntegrityError)
 }
 
 /// Drain scope-confined 64-byte `ProbeEvent` records from this session's per-CPU
@@ -647,7 +650,7 @@ pub fn syscall_trace_drain(
     Ok(cap_invoke::unpack_trace_drain_rax(rax))
 }
 
-/// Configure or query a capability-owned HTrace session (`cap_invoke::TRACE_SESSION_CONFIGURE = 0x20`)
+/// Configure or query a capability-owned `HTrace` session (`cap_invoke::TRACE_SESSION_CONFIGURE = 0x20`)
 /// with optional watermark wakeup binding (`R9 = pack_trace_notify_bind(...)`), decoding
 /// the canonical 40-byte LE [`TraceSessionStatus`] (`HTRACE-SPEC §4.2`, `QA-031 §3b`).
 ///
@@ -798,9 +801,9 @@ pub fn syscall_poll_park(
 ) -> Result<u64, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::PollPark,
-        next_state as u64,
+        u64::from(next_state),
         wait_ep_mask,
-        arena_bump_off as u64,
+        u64::from(arena_bump_off),
         0,
         0,
         0,
@@ -839,7 +842,7 @@ pub fn syscall_endpoint_wait(wait_ep_mask: u64, timeout_ns: u64) -> Result<u64, 
 pub fn syscall_exit(exit_code: i32) -> ! {
     let _ = syscall_raw(
         OpSelector::ProcessExit,
-        exit_code as i64 as u64,
+        i64::from(exit_code).cast_unsigned(),
         0,
         0,
         0,
@@ -857,7 +860,7 @@ pub fn syscall_exit(exit_code: i32) -> ! {
 pub fn finish_stackless_poll(disp: crate::pod::PollDisposition, arena_bump_off: u32) -> ! {
     match disp {
         crate::pod::PollDisposition::WaitEndpoints { mask, next_state } => {
-            let _ = syscall_poll_park(next_state, mask, arena_bump_off);
+            let _park_res = syscall_poll_park(next_state, mask, arena_bump_off);
             // SAFETY: `OpSelector::PollPark` unmaps `CorePollStack` and does not
             // resume inline on success; trap cleanly if a broken contract returns.
             unsafe { asm!("ud2", options(noreturn)) }
@@ -885,7 +888,7 @@ pub fn syscall_privileged(
 ) -> Result<u64, SyscallStatus> {
     let (ret, status) = syscall_raw(
         selector,
-        auth_slot.0 as u64,
+        u64::from(auth_slot.0),
         wire_payload.as_ptr().expose_provenance() as u64,
         wire_payload.len() as u64,
         0,
@@ -909,7 +912,7 @@ pub fn syscall_activate_process(
 ) -> Result<(), SyscallStatus> {
     let (_ret, status) = syscall_raw(
         OpSelector::ActivateProcess,
-        auth_slot.0 as u64,
+        u64::from(auth_slot.0),
         pid.get(),
         epoch.get(),
         entry_ep.map_or(0, EndpointId::get),
@@ -932,7 +935,7 @@ pub fn syscall_suspend_process(
 ) -> Result<(), SyscallStatus> {
     let (_ret, status) = syscall_raw(
         OpSelector::SuspendProcess,
-        auth_slot.0 as u64,
+        u64::from(auth_slot.0),
         pid.get(),
         epoch.get(),
         0,
@@ -956,7 +959,7 @@ pub fn syscall_destroy_process(
 ) -> Result<u64, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::DestroyProcess,
-        auth_slot.0 as u64,
+        u64::from(auth_slot.0),
         pid.get(),
         epoch.get(),
         0,
@@ -979,7 +982,7 @@ pub fn syscall_query_process_table(
 ) -> Result<usize, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::QueryProcessTable,
-        observe_slot.0 as u64,
+        u64::from(observe_slot.0),
         dst.as_mut_ptr().expose_provenance() as u64,
         dst.len() as u64,
         0,
@@ -987,7 +990,7 @@ pub fn syscall_query_process_table(
         0,
     );
     if status == SyscallStatus::Ok {
-        Ok(ret as usize)
+        usize::try_from(ret).map_err(|_| SyscallStatus::IntegrityError)
     } else {
         Err(status)
     }
@@ -1004,7 +1007,7 @@ pub fn syscall_capture_frame(
 ) -> Result<usize, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::CaptureFrame,
-        auth_slot.0 as u64,
+        u64::from(auth_slot.0),
         target_pid.get(),
         target_epoch.get(),
         dst.as_mut_ptr().expose_provenance() as u64,
@@ -1012,7 +1015,7 @@ pub fn syscall_capture_frame(
         0,
     );
     if status == SyscallStatus::Ok {
-        Ok(ret as usize)
+        usize::try_from(ret).map_err(|_| SyscallStatus::IntegrityError)
     } else {
         Err(status)
     }
@@ -1036,7 +1039,7 @@ pub fn syscall_system_shutdown(
     let _ = syscall_cap_invoke(
         shutdown_slot.slot(),
         cap_invoke::SYSTEM_SHUTDOWN,
-        shutdown_code as u64,
+        u64::from(shutdown_code),
         0,
         0,
     )?;
@@ -1055,8 +1058,8 @@ pub fn syscall_commit_topology_region(
 ) -> Result<u64, SyscallStatus> {
     let (ret, status) = syscall_raw(
         OpSelector::CommitTopologyRegion,
-        auth_slot.0 as u64,
-        bank_id as u64,
+        u64::from(auth_slot.0),
+        u64::from(bank_id),
         commit_seq,
         0,
         0,
@@ -1076,7 +1079,7 @@ pub const IMAGE_READ_CHUNK_BYTES: usize = 4_096;
 /// (`RDX`, `R10`, `R8`, `R9`, `SENTINEL §5.1`).
 pub const MAX_CAP_INVOKE_REG_ARGS: usize = 4;
 
-/// Read an entire immutable boot-module image from CSpace `slot` (`KernelCap::ImageRead`)
+/// Read an entire immutable boot-module image from `CSpace` `slot` (`KernelCap::ImageRead`)
 /// into `dst`, returning the exact number of bytes read.
 pub fn read_image_cap(slot: CapSlot, dst: &mut [u8]) -> Result<usize, SyscallStatus> {
     let img_len_u64 = syscall_cap_invoke(slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0)?;
@@ -1086,18 +1089,19 @@ pub fn read_image_cap(slot: CapSlot, dst: &mut [u8]) -> Result<usize, SyscallSta
     if img_len_u64 > dst.len() as u64 {
         return Err(SyscallStatus::CapacityExceeded);
     }
-    let img_len = img_len_u64 as usize;
+    let img_len = usize::try_from(img_len_u64).map_err(|_| SyscallStatus::IntegrityError)?;
     let mut offset = 0usize;
     while offset < img_len {
         let chunk = (img_len - offset).min(IMAGE_READ_CHUNK_BYTES);
         let dst_ptr = dst[offset..].as_mut_ptr().expose_provenance() as u64;
-        let n = syscall_cap_invoke(
+        let n_u64 = syscall_cap_invoke(
             slot,
             cap_invoke::IMAGE_READ_SLICE,
             offset as u64,
             dst_ptr,
             chunk as u64,
-        )? as usize;
+        )?;
+        let n = usize::try_from(n_u64).map_err(|_| SyscallStatus::IntegrityError)?;
         if n == 0 || n > chunk {
             return Err(SyscallStatus::InvalidArgument);
         }
@@ -1117,7 +1121,7 @@ pub fn syscall_bound_cap_invoke(slot: u32, selector: u32, args: &[u64]) -> (u64,
     let a3 = args.get(1).copied().unwrap_or(0);
     let a4 = args.get(2).copied().unwrap_or(0);
     let a5 = args.get(3).copied().unwrap_or(0);
-    match syscall_cap_invoke5(CapSlot(slot), selector as u64, a2, a3, a4, a5) {
+    match syscall_cap_invoke5(CapSlot(slot), u64::from(selector), a2, a3, a4, a5) {
         Ok(val) => (val, SyscallStatus::Ok as u32),
         Err(status) => (0, status as u32),
     }
@@ -1126,7 +1130,7 @@ pub fn syscall_bound_cap_invoke(slot: u32, selector: u32, args: &[u64]) -> (u64,
 /// Forward a Rune `bound_native::trace` record to hardware `OpSelector::Trace`.
 #[inline]
 pub fn syscall_bound_trace(record: &TraceRecord) {
-    let _ = syscall_trace(record);
+    let _trace_res = syscall_trace(record);
 }
 
 /// Production Ring-3 [`EndpointPoller`] backed by hardware `OpSelector::EndpointRecv` syscalls.

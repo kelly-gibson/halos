@@ -1,5 +1,5 @@
 //! Comprehensive unit, wraparound, multi-consumer isolation, multi-threaded
-//! SPMC seqlock concurrency (Miri-clean), and DTrace `quantize` boundary tests
+//! SPMC seqlock concurrency (Miri-clean), and `DTrace` `quantize` boundary tests
 //! for `halos-trace`.
 
 #![forbid(unsafe_code)]
@@ -15,11 +15,17 @@ use halos_trace::{
 };
 
 fn make_event(seq: u64, pid: u64, domain: u64) -> ProbeEvent {
+    let Some(pid_id) = ProcessId::new(pid) else {
+        panic!("invalid pid {pid}");
+    };
+    let Some(dom_id) = DomainId::new(domain) else {
+        panic!("invalid domain {domain}");
+    };
     let mut evt = ProbeEvent::new(
         ProbeProvider::SYSCALL,
         probe_id::SYSCALL_EXIT,
-        ProcessId::new(pid).unwrap(),
-        DomainId::new(domain).unwrap(),
+        pid_id,
+        dom_id,
         [seq, seq.wrapping_mul(3), seq ^ 0xA5A5_5A5A, pid + domain],
     );
     evt.timestamp_tsc = 1_000 + seq;
@@ -312,8 +318,8 @@ fn agg_v2_all_four_kinds_wire_roundtrip_and_conflict_rejection() {
     let mut tbl = AggregationTableV2::new();
     let k_count = AggKey::new(10, 1);
     let k_scalar = AggKey::new(10, 2);
-    let k_quant = AggKey::new(10, 3);
-    let k_lquant = AggKey::new(10, 4);
+    let k_log2 = AggKey::new(10, 3);
+    let k_linear = AggKey::new(10, 4);
 
     assert!(tbl.record_count(0, k_count, 5));
     assert!(tbl.record_count(0, k_count, 3));
@@ -327,20 +333,20 @@ fn agg_v2_all_four_kinds_wire_roundtrip_and_conflict_rejection() {
     assert_eq!(es.agg_kind, AggKind::ScalarStats);
     assert_eq!((es.count, es.sum, es.min, es.max), (2, 60, 20, 40));
 
-    assert!(tbl.record_quantize(2, k_quant, 0));
-    assert!(tbl.record_quantize(2, k_quant, 15));
-    assert!(tbl.record_quantize(2, k_quant, 1024));
-    let eq = *tbl.get(2, k_quant).unwrap();
+    assert!(tbl.record_quantize(2, k_log2, 0));
+    assert!(tbl.record_quantize(2, k_log2, 15));
+    assert!(tbl.record_quantize(2, k_log2, 1024));
+    let eq = *tbl.get(2, k_log2).unwrap();
     assert_eq!(eq.agg_kind, AggKind::QuantizeLog2);
     assert_eq!((eq.count, eq.sum, eq.min, eq.max), (3, 1039, 0, 1024));
     assert_eq!(eq.buckets[0], 1);
     assert_eq!(eq.buckets[4], 1);
     assert_eq!(eq.buckets[11], 1);
 
-    assert!(tbl.record_lquantize(3, k_lquant, 50, 100, step, 10));
-    assert!(tbl.record_lquantize(3, k_lquant, 150, 100, step, 10));
-    assert!(tbl.record_lquantize(3, k_lquant, 9999, 100, step, 10));
-    let el = *tbl.get(3, k_lquant).unwrap();
+    assert!(tbl.record_lquantize(3, k_linear, 50, 100, step, 10));
+    assert!(tbl.record_lquantize(3, k_linear, 150, 100, step, 10));
+    assert!(tbl.record_lquantize(3, k_linear, 9999, 100, step, 10));
+    let el = *tbl.get(3, k_linear).unwrap();
     assert_eq!(el.agg_kind, AggKind::LquantizeLinear);
     assert_eq!(el.buckets[0], 1);
     assert_eq!(el.buckets[1], 1);
@@ -348,10 +354,10 @@ fn agg_v2_all_four_kinds_wire_roundtrip_and_conflict_rejection() {
 
     // Kind and lquantize parameter conflicts increment dropped_keys without corrupting!
     assert!(!tbl.record_quantize(0, k_count, 99));
-    assert!(!tbl.record_lquantize(3, k_lquant, 150, 200, step, 10));
+    assert!(!tbl.record_lquantize(3, k_linear, 150, 200, step, 10));
     assert_eq!(tbl.dropped_keys(), 2);
     assert_eq!(*tbl.get(0, k_count).unwrap(), ec);
-    assert_eq!(*tbl.get(3, k_lquant).unwrap(), el);
+    assert_eq!(*tbl.get(3, k_linear).unwrap(), el);
 
     // 80 B summary & 592 B full wire round-trips + fail-closed corruption checks.
     let mut full = [0u8; AGG_V2_FULL_WIRE_SIZE];

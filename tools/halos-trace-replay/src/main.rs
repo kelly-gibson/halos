@@ -7,7 +7,7 @@
 //! halos-trace-replay --stream <htrace02.bin|-> \
 //!                    [--manifest <system.topology|bundle.img>] \
 //!                    [--unit <probe.unit>]... \
-//!                    [--expect-profile <production|qual>] \
+//!                    [--expect-profile <production|cloud-hypervisor|qual>] \
 //!                    [--expect-usdt <u32-hex>]... \
 //!                    [--format <text|json>]
 //! ```
@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ enum OutputFormat {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 enum ExpectProfile {
     Production,
+    CloudHypervisor,
     Qual,
 }
 
@@ -141,7 +143,9 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                assert!(write!(&mut out, "\\u{:04x}", c as u32).is_ok());
+            }
             c => out.push(c),
         }
     }
@@ -188,10 +192,11 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
                 let val = args.get(i).ok_or("missing profile after --expect-profile")?;
                 expect_profile = Some(match val.as_str() {
                     "production" => ExpectProfile::Production,
+                    "cloud-hypervisor" => ExpectProfile::CloudHypervisor,
                     "qual" => ExpectProfile::Qual,
                     other => {
                         return Err(format!(
-                            "unknown --expect-profile '{other}' (expected production|qual)"
+                            "unknown --expect-profile '{other}' (expected production|cloud-hypervisor|qual)"
                         ));
                     }
                 });
@@ -212,7 +217,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
             }
             "-h" | "--help" => {
                 return Err(
-                    "Usage: halos-trace-replay --stream <htrace02.bin|-> [--manifest <system.topology|bundle.img>] [--unit <probe.unit>]... [--expect-profile <production|qual>] [--expect-usdt <u32-hex>]... [--format <text|json>]"
+                    "Usage: halos-trace-replay --stream <htrace02.bin|-> [--manifest <system.topology|bundle.img>] [--unit <probe.unit>]... [--expect-profile <production|cloud-hypervisor|qual>] [--expect-usdt <u32-hex>]... [--format <text|json>]"
                         .to_owned(),
                 );
             }
@@ -233,6 +238,10 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, String> {
 }
 
 fn load_manifest_bytes(raw: &[u8]) -> Result<Box<SystemBootManifest>, String> {
+    const DEF_MODULE: ModuleId = match ModuleId::new(1) {
+        Some(m) => m,
+        None => unreachable!(),
+    };
     let topo_bytes: &[u8] = if raw.starts_with(&SYSTEM_TOPOLOGY_MAGIC) {
         raw
     } else if raw.starts_with(&BUNDLE_MAGIC) {
@@ -257,8 +266,7 @@ fn load_manifest_bytes(raw: &[u8]) -> Result<Box<SystemBootManifest>, String> {
         );
     };
 
-    let def = ModuleId::new(1).expect("non-zero");
-    let mut manifest = Box::new(SystemBootManifest::empty(def, def));
+    let mut manifest = Box::new(SystemBootManifest::empty(DEF_MODULE, DEF_MODULE));
     manifest
         .decode_exact_into(topo_bytes)
         .map_err(|e| format!("failed to decode SystemBootManifest: {e:?}"))?;
@@ -289,14 +297,14 @@ fn load_probe_unit(path: &PathBuf) -> Result<LoadedUnit, String> {
     })
 }
 
-fn sum_scratch_drops(maps: &[ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS]) -> u64 {
+fn sum_scratch_drops(maps: &[ScratchMap<DEFAULT_SCRATCH_MAP_CAP>]) -> u64 {
     maps.iter().fold(0u64, |acc, m| acc.saturating_add(m.drops()))
 }
 
 struct OfflineReplayContext<'a> {
     units_by_blake3: &'a BTreeMap<[u8; 32], LoadedUnit>,
     engine: TraceProbeEngine<MAX_UNIT_BYTES>,
-    scratch: [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS],
+    scratch: Vec<ScratchMap<DEFAULT_SCRATCH_MAP_CAP>>,
     agg: AggregationTableV2,
     active_unit_blake3: Option<[u8; 32]>,
     active_unit_loaded: bool,
@@ -309,15 +317,14 @@ struct OfflineReplayContext<'a> {
 
 impl<'a> OfflineReplayContext<'a> {
     fn new(units_by_blake3: &'a BTreeMap<[u8; 32], LoadedUnit>) -> Self {
+        let mut scratch = Vec::with_capacity(NUM_SCRATCH_MAPS);
+        for _ in 0..NUM_SCRATCH_MAPS {
+            scratch.push(ScratchMap::new());
+        }
         Self {
             units_by_blake3,
             engine: TraceProbeEngine::new(),
-            scratch: [
-                ScratchMap::new(),
-                ScratchMap::new(),
-                ScratchMap::new(),
-                ScratchMap::new(),
-            ],
+            scratch,
             agg: AggregationTableV2::new(),
             active_unit_blake3: None,
             active_unit_loaded: false,
@@ -370,7 +377,9 @@ impl<'a> OfflineReplayContext<'a> {
             return;
         };
         report.agg_snapshot_groups += 1;
-        report.latest_agg_entries = self.pending_agg_entries.clone();
+        report
+            .latest_agg_entries
+            .clone_from(&self.pending_agg_entries);
 
         if self.active_unit_loaded {
             let mut matched = true;
@@ -444,6 +453,194 @@ impl<'a> OfflineReplayContext<'a> {
         self.pending_agg_entries.clear();
         self.pending_agg_keys.clear();
     }
+    fn handle_probe_event_batch(
+        &mut self,
+        raw_events: &[u8],
+        sink: &mut NoopTraceSink,
+        report: &mut ReplayReport,
+    ) {
+        self.finalize_pending_agg_group(report);
+        for item in Htrace02ProbeEventIter::new(raw_events) {
+            let Ok(ev) = item else {
+                report
+                    .violations
+                    .push("malformed ProbeEvent inside verified ProbeEventBatch".to_owned());
+                continue;
+            };
+            report.probe_events_total += 1;
+
+            if u32::from(ev.provider) == ProbeProvider::USDT.bits()
+                && ev.probe_id == probe_id::USDT_USER
+            {
+                let b = ev.arg0.to_le_bytes();
+                let event_id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                report.usdt_events_seen.insert(event_id);
+                if event_id == 0x1000 {
+                    report.core_ready_args = Some((ev.arg1, ev.arg2));
+                } else if event_id == 0x6010 {
+                    if ev.arg1 == 0 {
+                        report.merkle_part0 = Some((ev.arg2, ev.arg3));
+                    } else if ev.arg1 == 1 {
+                        report.merkle_part1 = Some((ev.arg2, ev.arg3));
+                    }
+                }
+            }
+
+            if self.active_unit_loaded {
+                let Ok(scratch_arr): Result<&mut [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS], _> =
+                    self.scratch.as_mut_slice().try_into()
+                else {
+                    unreachable!("scratch has NUM_SCRATCH_MAPS elements");
+                };
+                if self
+                    .engine
+                    .eval_probe(&ev, scratch_arr, &mut self.agg, PROBE_EVAL_FUEL, sink)
+                    .is_err()
+                {
+                    self.epoch_vm_trap_drops = self.epoch_vm_trap_drops.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn handle_agg_snapshot_batch(
+        &mut self,
+        batch_hdr: Htrace02AggBatchHeader,
+        entries_wire: &[u8],
+        report: &mut ReplayReport,
+    ) {
+        report.agg_snapshot_frames += 1;
+        self.pending_agg_hdr = Some(batch_hdr);
+        for item in Htrace02AggEntryIter::new(entries_wire) {
+            let Ok(entry) = item else {
+                report
+                    .violations
+                    .push("malformed AggEntryV2 inside verified AggSnapshotBatch".to_owned());
+                continue;
+            };
+            match entry.agg_kind {
+                AggKind::Count => report.count_entries_seen += 1,
+                AggKind::ScalarStats => report.scalar_entries_seen += 1,
+                AggKind::QuantizeLog2 => report.quantize_entries_seen += 1,
+                AggKind::LquantizeLinear => report.lquantize_entries_seen += 1,
+            }
+            let pair = (entry.agg_id, entry.key.k0, entry.key.k1);
+            if !self.pending_agg_keys.insert(pair) {
+                report.violations.push(format!(
+                    "duplicate AggEntryV2 key across chunked AggSnapshotBatch: agg_id={} key=({}, {})",
+                    entry.agg_id, entry.key.k0, entry.key.k1
+                ));
+            }
+            self.pending_agg_entries.push(entry);
+        }
+    }
+
+    fn handle_drop_audit(
+        &mut self,
+        audit: &halos_trace::Htrace02DropAudit,
+        report: &mut ReplayReport,
+    ) {
+        self.finalize_pending_agg_group(report);
+        report.drop_audit_frames += 1;
+        report.max_ring_overwritten_missed = report
+            .max_ring_overwritten_missed
+            .max(audit.ring_overwritten_missed);
+        self.epoch_peak_vm_trap_drops = self.epoch_peak_vm_trap_drops.max(audit.vm_trap_drops);
+        if self.active_unit_loaded {
+            let mut ok_audit = true;
+            if audit.vm_trap_drops != self.epoch_vm_trap_drops {
+                report.violations.push(format!(
+                    "offline DropAudit vm_trap_drops mismatch: live={} vs offline={}",
+                    audit.vm_trap_drops, self.epoch_vm_trap_drops
+                ));
+                ok_audit = false;
+            }
+            if audit.agg_dropped_keys != self.agg.dropped_keys() {
+                report.violations.push(format!(
+                    "offline DropAudit agg_dropped_keys mismatch: live={} vs offline={}",
+                    audit.agg_dropped_keys,
+                    self.agg.dropped_keys()
+                ));
+                ok_audit = false;
+            }
+            if ok_audit {
+                report.offline_drop_audits_matched += 1;
+            }
+        }
+    }
+
+    fn handle_unit_hot_swap(
+        &mut self,
+        swap: &halos_trace::Htrace02UnitHotSwap,
+        report: &mut ReplayReport,
+    ) {
+        self.finalize_pending_agg_group(report);
+        report.unit_hot_swaps += 1;
+        report.total_vm_trap_drops = report
+            .total_vm_trap_drops
+            .saturating_add(self.epoch_peak_vm_trap_drops);
+        if let Some(prev) = self.active_unit_blake3
+            && prev != swap.old_unit_blake3
+        {
+            report.violations.push(format!(
+                "UnitHotSwap old_unit_blake3={} != active unit {}",
+                hex_encode(&swap.old_unit_blake3),
+                hex_encode(&prev)
+            ));
+        }
+        if swap.old_unit_blake3 == swap.new_unit_blake3 {
+            report
+                .violations
+                .push("UnitHotSwap old_unit_blake3 equals new_unit_blake3".to_owned());
+        }
+        self.activate_unit(swap.new_unit_blake3, report, "UnitHotSwap");
+    }
+}
+
+fn build_manifest_names_by_domain(
+    manifest: Option<&SystemBootManifest>,
+) -> BTreeMap<u64, BTreeSet<String>> {
+    let mut names: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let Some(m) = manifest else {
+        return names;
+    };
+    if let Some(root_dom) = m.domains().first()
+        && let Some(n) = root_dom.name_str()
+    {
+        names.entry(root_dom.id.get()).or_default().insert(n.to_owned());
+    }
+    for svc in m.services() {
+        if let Some(n) = svc.name_str() {
+            names.entry(svc.domain.get()).or_default().insert(n.to_owned());
+        }
+    }
+    names
+}
+
+fn finalize_replay_report(
+    report: &mut ReplayReport,
+    expect_profile: Option<ExpectProfile>,
+    expect_usdt: &[u32],
+) {
+    if let (Some((w0, w1)), Some((w2, w3))) = (report.merkle_part0, report.merkle_part1) {
+        let mut root = [0u8; 32];
+        root[0..8].copy_from_slice(&w0.to_le_bytes());
+        root[8..16].copy_from_slice(&w1.to_le_bytes());
+        root[16..24].copy_from_slice(&w2.to_le_bytes());
+        root[24..32].copy_from_slice(&w3.to_le_bytes());
+        report.merkle_root_hex = Some(hex_encode(&root));
+    }
+    for &id in expect_usdt {
+        if !report.usdt_events_seen.contains(&id) {
+            report
+                .violations
+                .push(format!("missing expected USDT event_id 0x{id:04x}"));
+        }
+    }
+    if let Some(profile) = expect_profile {
+        apply_profile_checks(profile, report);
+    }
+    report.ok = report.violations.is_empty();
 }
 
 fn verify_and_replay_stream(
@@ -467,26 +664,7 @@ fn verify_and_replay_stream(
         return report;
     }
 
-    let mut manifest_names_by_domain: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
-    if let Some(m) = manifest {
-        if let Some(root_dom) = m.domains().first()
-            && let Some(n) = root_dom.name_str()
-        {
-            manifest_names_by_domain
-                .entry(root_dom.id.get())
-                .or_default()
-                .insert(n.to_owned());
-        }
-        for svc in m.services() {
-            if let Some(n) = svc.name_str() {
-                manifest_names_by_domain
-                    .entry(svc.domain.get())
-                    .or_default()
-                    .insert(n.to_owned());
-            }
-        }
-    }
-
+    let manifest_names_by_domain = build_manifest_names_by_domain(manifest);
     let mut verifier = Htrace02StreamVerifier::new();
     let mut ctx = OfflineReplayContext::new(units_by_blake3);
     let mut seen_symbols: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -509,101 +687,17 @@ fn verify_and_replay_stream(
                 ctx.activate_unit(start.active_unit_blake3, &mut report, "SessionStart");
             }
             Htrace02PayloadRef::ProbeEventBatch(raw_events) => {
-                ctx.finalize_pending_agg_group(&mut report);
-                for item in Htrace02ProbeEventIter::new(raw_events) {
-                    let Ok(ev) = item else {
-                        report
-                            .violations
-                            .push("malformed ProbeEvent inside verified ProbeEventBatch".to_owned());
-                        continue;
-                    };
-                    report.probe_events_total += 1;
-
-                    if ev.provider as u32 == ProbeProvider::USDT.bits()
-                        && ev.probe_id == probe_id::USDT_USER
-                    {
-                        let event_id = ev.arg0 as u32;
-                        report.usdt_events_seen.insert(event_id);
-                        if event_id == 0x1000 {
-                            report.core_ready_args = Some((ev.arg1, ev.arg2));
-                        } else if event_id == 0x6010 {
-                            if ev.arg1 == 0 {
-                                report.merkle_part0 = Some((ev.arg2, ev.arg3));
-                            } else if ev.arg1 == 1 {
-                                report.merkle_part1 = Some((ev.arg2, ev.arg3));
-                            }
-                        }
-                    }
-
-                    if ctx.active_unit_loaded
-                        && ctx
-                            .engine
-                            .eval_probe(&ev, &mut ctx.scratch, &mut ctx.agg, PROBE_EVAL_FUEL, &mut sink)
-                            .is_err()
-                    {
-                        ctx.epoch_vm_trap_drops = ctx.epoch_vm_trap_drops.saturating_add(1);
-                    }
-                }
+                ctx.handle_probe_event_batch(raw_events, &mut sink, &mut report);
             }
             Htrace02PayloadRef::AggSnapshotBatch {
                 header: batch_hdr,
                 entries_wire,
                 ..
             } => {
-                report.agg_snapshot_frames += 1;
-                ctx.pending_agg_hdr = Some(*batch_hdr);
-                for item in Htrace02AggEntryIter::new(entries_wire) {
-                    let Ok(entry) = item else {
-                        report.violations.push(
-                            "malformed AggEntryV2 inside verified AggSnapshotBatch".to_owned(),
-                        );
-                        continue;
-                    };
-                    match entry.agg_kind {
-                        AggKind::Count => report.count_entries_seen += 1,
-                        AggKind::ScalarStats => report.scalar_entries_seen += 1,
-                        AggKind::QuantizeLog2 => report.quantize_entries_seen += 1,
-                        AggKind::LquantizeLinear => report.lquantize_entries_seen += 1,
-                    }
-                    let pair = (entry.agg_id, entry.key.k0, entry.key.k1);
-                    if !ctx.pending_agg_keys.insert(pair) {
-                        report.violations.push(format!(
-                            "duplicate AggEntryV2 key across chunked AggSnapshotBatch: agg_id={} key=({}, {})",
-                            entry.agg_id, entry.key.k0, entry.key.k1
-                        ));
-                    }
-                    ctx.pending_agg_entries.push(entry);
-                }
+                ctx.handle_agg_snapshot_batch(*batch_hdr, entries_wire, &mut report);
             }
             Htrace02PayloadRef::DropAudit(audit) => {
-                ctx.finalize_pending_agg_group(&mut report);
-                report.drop_audit_frames += 1;
-                report.max_ring_overwritten_missed = report
-                    .max_ring_overwritten_missed
-                    .max(audit.ring_overwritten_missed);
-                ctx.epoch_peak_vm_trap_drops =
-                    ctx.epoch_peak_vm_trap_drops.max(audit.vm_trap_drops);
-                if ctx.active_unit_loaded {
-                    let mut ok_audit = true;
-                    if audit.vm_trap_drops != ctx.epoch_vm_trap_drops {
-                        report.violations.push(format!(
-                            "offline DropAudit vm_trap_drops mismatch: live={} vs offline={}",
-                            audit.vm_trap_drops, ctx.epoch_vm_trap_drops
-                        ));
-                        ok_audit = false;
-                    }
-                    if audit.agg_dropped_keys != ctx.agg.dropped_keys() {
-                        report.violations.push(format!(
-                            "offline DropAudit agg_dropped_keys mismatch: live={} vs offline={}",
-                            audit.agg_dropped_keys,
-                            ctx.agg.dropped_keys()
-                        ));
-                        ok_audit = false;
-                    }
-                    if ok_audit {
-                        report.offline_drop_audits_matched += 1;
-                    }
-                }
+                ctx.handle_drop_audit(audit, &mut report);
             }
             Htrace02PayloadRef::TopologySymbolBatch(raw_syms) => {
                 ctx.finalize_pending_agg_group(&mut report);
@@ -624,26 +718,7 @@ fn verify_and_replay_stream(
                 }
             }
             Htrace02PayloadRef::UnitHotSwap(swap) => {
-                ctx.finalize_pending_agg_group(&mut report);
-                report.unit_hot_swaps += 1;
-                report.total_vm_trap_drops = report
-                    .total_vm_trap_drops
-                    .saturating_add(ctx.epoch_peak_vm_trap_drops);
-                if let Some(prev) = ctx.active_unit_blake3
-                    && prev != swap.old_unit_blake3
-                {
-                    report.violations.push(format!(
-                        "UnitHotSwap old_unit_blake3={} != active unit {}",
-                        hex_encode(&swap.old_unit_blake3),
-                        hex_encode(&prev)
-                    ));
-                }
-                if swap.old_unit_blake3 == swap.new_unit_blake3 {
-                    report.violations.push(
-                        "UnitHotSwap old_unit_blake3 equals new_unit_blake3".to_owned(),
-                    );
-                }
-                ctx.activate_unit(swap.new_unit_blake3, &mut report, "UnitHotSwap");
+                ctx.handle_unit_hot_swap(swap, &mut report);
             }
         }
     });
@@ -664,30 +739,7 @@ fn verify_and_replay_stream(
             .push("missing required HTRACE02 SessionStart (0x01) frame".to_owned());
     }
 
-    if let (Some((w0, w1)), Some((w2, w3))) = (report.merkle_part0, report.merkle_part1) {
-        let mut root = [0u8; 32];
-        root[0..8].copy_from_slice(&w0.to_le_bytes());
-        root[8..16].copy_from_slice(&w1.to_le_bytes());
-        root[16..24].copy_from_slice(&w2.to_le_bytes());
-        root[24..32].copy_from_slice(&w3.to_le_bytes());
-        report.merkle_root_hex = Some(hex_encode(&root));
-    }
-
-    // Apply optional `--expect-usdt` assertions.
-    for &id in expect_usdt {
-        if !report.usdt_events_seen.contains(&id) {
-            report
-                .violations
-                .push(format!("missing expected USDT event_id 0x{id:04x}"));
-        }
-    }
-
-    // Apply optional `--expect-profile` invariants (`QA-033 §3b`).
-    if let Some(profile) = expect_profile {
-        apply_profile_checks(profile, &mut report);
-    }
-
-    report.ok = report.violations.is_empty();
+    finalize_replay_report(&mut report, expect_profile, expect_usdt);
     report
 }
 
@@ -778,6 +830,14 @@ fn apply_profile_checks(profile: ExpectProfile, report: &mut ReplayReport) {
             if report.unique_symbol_names.len() < 12 {
                 report.violations.push(format!(
                     "production profile expects >= 12 resolved services/processes in TopologySymbolBatch, got {}",
+                    report.unique_symbol_names.len()
+                ));
+            }
+        }
+        ExpectProfile::CloudHypervisor => {
+            if report.unique_symbol_names.len() < 11 {
+                report.violations.push(format!(
+                    "cloud-hypervisor profile expects >= 11 resolved services/processes in TopologySymbolBatch, got {}",
                     report.unique_symbol_names.len()
                 ));
             }
@@ -898,11 +958,56 @@ fn render_json(report: &ReplayReport) -> String {
     )
 }
 
+fn append_agg_snapshot_text(
+    out: &mut String,
+    report: &ReplayReport,
+    pid_to_name: &BTreeMap<u64, &str>,
+) {
+    if report.latest_agg_entries.is_empty() {
+        return;
+    }
+    assert!(writeln!(
+        out,
+        "latest_agg_snapshot ({} entries, showing top 8):",
+        report.latest_agg_entries.len()
+    )
+    .is_ok());
+    for entry in report.latest_agg_entries.iter().take(8) {
+        let proc_name = pid_to_name.get(&entry.key.k0).copied().unwrap_or("?");
+        assert!(writeln!(
+            out,
+            "  agg_id={} kind={:?} key=({} [{}], 0x{:x}) count={} min={} max={} mean={}",
+            entry.agg_id,
+            entry.agg_kind,
+            entry.key.k0,
+            proc_name,
+            entry.key.k1,
+            entry.count,
+            entry.min,
+            entry.max,
+            entry.mean(),
+        )
+        .is_ok());
+        if entry.agg_kind == AggKind::QuantizeLog2 {
+            let max_b = entry.buckets.iter().copied().max().unwrap_or(1).max(1);
+            for (b, &cnt) in entry.buckets.iter().enumerate() {
+                if cnt > 0
+                    && let Some((lo, hi)) = quantize_bucket_bounds(b)
+                {
+                    let bars = usize::try_from(((cnt * 24) / max_b).clamp(1, 24)).unwrap_or(24);
+                    assert!(writeln!(out, "    [{lo}..{hi}]: {:<6} {}", cnt, "#".repeat(bars)).is_ok());
+                }
+            }
+        }
+    }
+}
+
 fn render_text(report: &ReplayReport) -> String {
     let mut out = String::new();
     out.push_str("=== HALOS v0.6.0 Binary HTRACE02 Replay & Verification Report ===\n");
-    out.push_str(&format!(
-        "status={} frames_verified={} session_epoch={:?} probe_events={} agg_groups={} hot_swaps={} vm_trap_drops={} ring_missed_max={}\n",
+    assert!(writeln!(
+        &mut out,
+        "status={} frames_verified={} session_epoch={:?} probe_events={} agg_groups={} hot_swaps={} vm_trap_drops={} ring_missed_max={}",
         if report.ok { "PASS" } else { "FAIL" },
         report.frames_verified,
         report.session_epoch,
@@ -911,29 +1016,34 @@ fn render_text(report: &ReplayReport) -> String {
         report.unit_hot_swaps,
         report.total_vm_trap_drops,
         report.max_ring_overwritten_missed,
-    ));
+    )
+    .is_ok());
     if let Some(start) = report.session_start {
-        out.push_str(&format!(
-            "session_start: cpus={} ring_slots_per_cpu={} provider_mask=0x{:02x} unit_blake3={}\n",
+        assert!(writeln!(
+            &mut out,
+            "session_start: cpus={} ring_slots_per_cpu={} provider_mask=0x{:02x} unit_blake3={}",
             start.online_cpus,
             start.ring_slots_per_cpu,
             start.provider_mask,
             hex_encode(&start.active_unit_blake3),
-        ));
+        )
+        .is_ok());
     }
     if report.offline_replay_enabled {
-        out.push_str(&format!(
-            "offline_trace_probe_replay: epochs={} agg_snapshots_matched={} drop_audits_matched={}\n",
+        assert!(writeln!(
+            &mut out,
+            "offline_trace_probe_replay: epochs={} agg_snapshots_matched={} drop_audits_matched={}",
             report.offline_epochs_checked,
             report.offline_snapshots_matched,
             report.offline_drop_audits_matched,
-        ));
+        )
+        .is_ok());
     }
     if let (Some(doms), Some(svcs)) = (report.manifest_domains, report.manifest_services) {
-        out.push_str(&format!("manifest: domains={doms} services={svcs}\n"));
+        assert!(writeln!(&mut out, "manifest: domains={doms} services={svcs}").is_ok());
     }
     if let Some(ref root) = report.merkle_root_hex {
-        out.push_str(&format!("merkle_root_32b: {root}\n"));
+        assert!(writeln!(&mut out, "merkle_root_32b: {root}").is_ok());
     }
 
     let pid_to_name: BTreeMap<u64, &str> = report
@@ -942,63 +1052,32 @@ fn render_text(report: &ReplayReport) -> String {
         .map(|s| (s.pid, s.name.as_str()))
         .collect();
 
-    out.push_str(&format!(
-        "resolved_symbols ({} unique names, {} (pid,epoch) records):\n",
+    assert!(writeln!(
+        &mut out,
+        "resolved_symbols ({} unique names, {} (pid,epoch) records):",
         report.unique_symbol_names.len(),
         report.symbols.len()
-    ));
+    )
+    .is_ok());
     for sym in &report.symbols {
-        out.push_str(&format!(
-            "  pid={:<3} epoch={:<2} domain={:<3} name={:<20} blake3={}..\n",
+        assert!(writeln!(
+            &mut out,
+            "  pid={:<3} epoch={:<2} domain={:<3} name={:<20} blake3={}..",
             sym.pid,
             sym.epoch,
             sym.domain,
             sym.name,
             &hex_encode(&sym.image_blake3)[..16],
-        ));
+        )
+        .is_ok());
     }
 
-    if !report.latest_agg_entries.is_empty() {
-        out.push_str(&format!(
-            "latest_agg_snapshot ({} entries, showing top 8):\n",
-            report.latest_agg_entries.len()
-        ));
-        for entry in report.latest_agg_entries.iter().take(8) {
-            let proc_name = pid_to_name.get(&entry.key.k0).copied().unwrap_or("?");
-            out.push_str(&format!(
-                "  agg_id={} kind={:?} key=({} [{}], 0x{:x}) count={} min={} max={} mean={}\n",
-                entry.agg_id,
-                entry.agg_kind,
-                entry.key.k0,
-                proc_name,
-                entry.key.k1,
-                entry.count,
-                entry.min,
-                entry.max,
-                entry.mean(),
-            ));
-            if entry.agg_kind == AggKind::QuantizeLog2 {
-                let max_b = entry.buckets.iter().copied().max().unwrap_or(1).max(1);
-                for (b, &cnt) in entry.buckets.iter().enumerate() {
-                    if cnt > 0
-                        && let Some((lo, hi)) = quantize_bucket_bounds(b)
-                    {
-                        let bars = ((cnt * 24) / max_b).max(1) as usize;
-                        out.push_str(&format!(
-                            "    [{lo}..{hi}]: {:<6} {}\n",
-                            cnt,
-                            "#".repeat(bars.min(24))
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    append_agg_snapshot_text(&mut out, report, &pid_to_name);
 
     if !report.violations.is_empty() {
         out.push_str("VIOLATIONS:\n");
         for v in &report.violations {
-            out.push_str(&format!("  - {v}\n"));
+            assert!(writeln!(&mut out, "  - {v}").is_ok());
         }
     }
     out
@@ -1114,7 +1193,7 @@ mod tests {
         let jmp_not_exit = b.emit(Opcode::JumpIfFalse(0)).unwrap();
         b.emit(Opcode::LoadProbeField(1)).unwrap(); // pid
         b.emit(Opcode::ScratchGet { map_id: 0, take: true }).unwrap(); // pushes (val, ok)
-        let jmp_no_entry = b.emit(Opcode::JumpIfFalse(0)).unwrap();
+        let jmp_missing_entry = b.emit(Opcode::JumpIfFalse(0)).unwrap();
         // TOS = t0; compute delta = tsc - t0
         b.emit(Opcode::StoreLocal(0)).unwrap();
         b.emit(Opcode::LoadProbeField(0)).unwrap();
@@ -1140,8 +1219,9 @@ mod tests {
         b.emit(Opcode::PushConst(c1)).unwrap();
         b.emit(Opcode::Halt).unwrap();
 
-        let pc_no_entry = b.current_pc();
-        b.patch(jmp_no_entry, Opcode::JumpIfFalse(pc_no_entry)).unwrap();
+        let pc_missing_entry = b.current_pc();
+        b.patch(jmp_missing_entry, Opcode::JumpIfFalse(pc_missing_entry))
+            .unwrap();
         b.emit(Opcode::Pop).unwrap();
         b.emit(Opcode::PushConst(c0)).unwrap();
         b.emit(Opcode::Halt).unwrap();
@@ -1186,18 +1266,173 @@ mod tests {
         (bytes, hdr.unit_blake3)
     }
 
+    fn provider_u16(p: ProbeProvider) -> u16 {
+        u16::try_from(p.bits()).unwrap()
+    }
+
+    struct StreamFixture {
+        epoch: Epoch,
+        seq: u64,
+        eng: TraceProbeEngine<MAX_UNIT_BYTES>,
+        scratch: Vec<ScratchMap<DEFAULT_SCRATCH_MAP_CAP>>,
+        agg: AggregationTableV2,
+        frame: Vec<u8>,
+        out: Vec<u8>,
+    }
+
+    impl StreamFixture {
+        fn new(u1_bytes: &[u8]) -> Self {
+            let mut eng = TraceProbeEngine::<MAX_UNIT_BYTES>::new();
+            eng.load_unit(u1_bytes).unwrap();
+            Self {
+                epoch: Epoch::new(1).unwrap(),
+                seq: 0,
+                eng,
+                scratch: (0..NUM_SCRATCH_MAPS).map(|_| ScratchMap::new()).collect(),
+                agg: AggregationTableV2::new(),
+                frame: vec![0u8; HTRACE02_MAX_FRAME_LEN],
+                out: Vec::new(),
+            }
+        }
+
+        fn push_frame(&mut self, n: usize) {
+            self.out.extend_from_slice(&self.frame[..n]);
+            self.seq += 1;
+        }
+
+        fn append_epoch2_trap(
+            &mut self,
+            u1_hash: [u8; 32],
+            u2_bytes: &[u8],
+            u2_hash: [u8; 32],
+        ) {
+            let mut sink = NoopTraceSink;
+            let swap = Htrace02UnitHotSwap {
+                old_unit_blake3: u1_hash,
+                new_unit_blake3: u2_hash,
+                swap_tsc: 1_600,
+            };
+            let n = encode_unit_hot_swap_frame(self.epoch, self.seq, &swap, &mut self.frame).unwrap();
+            self.push_frame(n);
+
+            self.eng.load_unit(u2_bytes).unwrap();
+            for m in &mut self.scratch {
+                m.reset();
+            }
+            self.agg.reset();
+
+            let evs_e2 = [ProbeEvent {
+                timestamp_tsc: 1_700,
+                pid: 15,
+                domain: 15,
+                probe_id: probe_id::USDT_USER,
+                provider: provider_u16(ProbeProvider::USDT),
+                cpu_id: 0,
+                flags: 0,
+                arg0: 0x81EE,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+            }];
+            let scratch_arr: &mut [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS] =
+                self.scratch.as_mut_slice().try_into().unwrap();
+            let mut trap_drops = 0u64;
+            for ev in &evs_e2 {
+                if self
+                    .eng
+                    .eval_probe(ev, scratch_arr, &mut self.agg, PROBE_EVAL_FUEL, &mut sink)
+                    .is_err()
+                {
+                    trap_drops += 1;
+                }
+            }
+            assert_eq!(trap_drops, 1);
+            assert_eq!(self.agg.len(), 0, "trapped probe MUST roll back all StepEffects");
+
+            let n = encode_probe_event_batch_frame(self.epoch, self.seq, &evs_e2, &mut self.frame).unwrap();
+            self.push_frame(n);
+            let hdr2 = Htrace02AggBatchHeader {
+                window_start_tsc: 1_600,
+                window_end_tsc: 1_700,
+                dropped_keys: self.agg.dropped_keys(),
+                scratch_drops: sum_scratch_drops(&self.scratch),
+            };
+            let n = encode_agg_table_frame(self.epoch, self.seq, &hdr2, &self.agg, &mut self.frame).unwrap();
+            self.push_frame(n);
+            let audit2 = Htrace02DropAudit {
+                ring_overwritten_missed: 0,
+                agg_dropped_keys: self.agg.dropped_keys(),
+                vm_trap_drops: trap_drops,
+            };
+            let n = encode_drop_audit_frame(self.epoch, self.seq, &audit2, &mut self.frame).unwrap();
+            self.push_frame(n);
+        }
+    }
+
+    fn build_epoch1_events() -> [ProbeEvent; 4] {
+        [
+            ProbeEvent {
+                timestamp_tsc: 1_000,
+                pid: 15,
+                domain: 15,
+                probe_id: 0x0100,
+                provider: provider_u16(ProbeProvider::SYSCALL),
+                cpu_id: 0,
+                flags: 0,
+                arg0: 1,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+            },
+            ProbeEvent {
+                timestamp_tsc: 1_350,
+                pid: 15,
+                domain: 15,
+                probe_id: 0x0101,
+                provider: provider_u16(ProbeProvider::SYSCALL),
+                cpu_id: 0,
+                flags: 0,
+                arg0: 1,
+                arg1: 0,
+                arg2: 0,
+                arg3: 0,
+            },
+            ProbeEvent {
+                timestamp_tsc: 1_500,
+                pid: 15,
+                domain: 15,
+                probe_id: probe_id::USDT_USER,
+                provider: provider_u16(ProbeProvider::USDT),
+                cpu_id: 0,
+                flags: 0,
+                arg0: 0x6010,
+                arg1: 0,
+                arg2: 0x0102_0304_0506_0708,
+                arg3: 0x1112_1314_1516_1718,
+            },
+            ProbeEvent {
+                timestamp_tsc: 1_550,
+                pid: 15,
+                domain: 15,
+                probe_id: probe_id::USDT_USER,
+                provider: provider_u16(ProbeProvider::USDT),
+                cpu_id: 0,
+                flags: 0,
+                arg0: 0x6010,
+                arg1: 1,
+                arg2: 0x2122_2324_2526_2728,
+                arg3: 0x3132_3334_3536_3738,
+            },
+        ]
+    }
+
     fn build_valid_two_epoch_stream(
         u1_bytes: &[u8],
         u1_hash: [u8; 32],
         u2_bytes: &[u8],
         u2_hash: [u8; 32],
     ) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut frame = vec![0u8; HTRACE02_MAX_FRAME_LEN];
-        let epoch = Epoch::new(1).unwrap();
-        let mut seq = 0u64;
-
-        // Frame 0: SessionStart
+        let mut fx = StreamFixture::new(u1_bytes);
         let start = Htrace02SessionStart::from_scope(
             TraceScope::System,
             ProbeProvider::ALL.bits(),
@@ -1205,11 +1440,9 @@ mod tests {
             1024,
             u1_hash,
         );
-        let n = encode_session_start_frame(epoch, seq, &start, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
+        let n = encode_session_start_frame(fx.epoch, fx.seq, &start, &mut fx.frame).unwrap();
+        fx.push_frame(n);
 
-        // Frame 1: TopologySymbolBatch (2 symbols)
         let syms = [
             HtraceSymbolRecord::new(
                 ProcessId::new(1).unwrap(),
@@ -1228,167 +1461,40 @@ mod tests {
             )
             .unwrap(),
         ];
-        let n = encode_topology_symbol_batch_frame(epoch, seq, &syms, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
+        let n = encode_topology_symbol_batch_frame(fx.epoch, fx.seq, &syms, &mut fx.frame).unwrap();
+        fx.push_frame(n);
 
-        // Evaluate Epoch 1 events live via TraceProbeEngine
-        let mut eng = TraceProbeEngine::<MAX_UNIT_BYTES>::new();
-        eng.load_unit(u1_bytes).unwrap();
-        let mut scratch = [
-            ScratchMap::new(),
-            ScratchMap::new(),
-            ScratchMap::new(),
-            ScratchMap::new(),
-        ];
-        let mut agg = AggregationTableV2::new();
+        let evs_e1 = build_epoch1_events();
         let mut sink = NoopTraceSink;
-
-        let evs_e1 = [
-            ProbeEvent {
-                timestamp_tsc: 1_000,
-                pid: 15,
-                domain: 15,
-                probe_id: 0x0100,
-                provider: ProbeProvider::SYSCALL.bits() as u16,
-                cpu_id: 0,
-                flags: 0,
-                arg0: 1,
-                arg1: 0,
-                arg2: 0,
-                arg3: 0,
-            },
-            ProbeEvent {
-                timestamp_tsc: 1_350,
-                pid: 15,
-                domain: 15,
-                probe_id: 0x0101,
-                provider: ProbeProvider::SYSCALL.bits() as u16,
-                cpu_id: 0,
-                flags: 0,
-                arg0: 1,
-                arg1: 0,
-                arg2: 0,
-                arg3: 0,
-            },
-            ProbeEvent {
-                timestamp_tsc: 1_500,
-                pid: 15,
-                domain: 15,
-                probe_id: probe_id::USDT_USER,
-                provider: ProbeProvider::USDT.bits() as u16,
-                cpu_id: 0,
-                flags: 0,
-                arg0: 0x6010,
-                arg1: 0,
-                arg2: 0x0102_0304_0506_0708,
-                arg3: 0x1112_1314_1516_1718,
-            },
-            ProbeEvent {
-                timestamp_tsc: 1_550,
-                pid: 15,
-                domain: 15,
-                probe_id: probe_id::USDT_USER,
-                provider: ProbeProvider::USDT.bits() as u16,
-                cpu_id: 0,
-                flags: 0,
-                arg0: 0x6010,
-                arg1: 1,
-                arg2: 0x2122_2324_2526_2728,
-                arg3: 0x3132_3334_3536_3738,
-            },
-        ];
+        let scratch_arr: &mut [ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS] =
+            fx.scratch.as_mut_slice().try_into().unwrap();
         for ev in &evs_e1 {
-            eng.eval_probe(ev, &mut scratch, &mut agg, PROBE_EVAL_FUEL, &mut sink)
+            fx.eng
+                .eval_probe(ev, scratch_arr, &mut fx.agg, PROBE_EVAL_FUEL, &mut sink)
                 .unwrap();
         }
-        let n = encode_probe_event_batch_frame(epoch, seq, &evs_e1, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
+        let n = encode_probe_event_batch_frame(fx.epoch, fx.seq, &evs_e1, &mut fx.frame).unwrap();
+        fx.push_frame(n);
 
         let hdr = Htrace02AggBatchHeader {
             window_start_tsc: 0,
             window_end_tsc: 1_550,
-            dropped_keys: agg.dropped_keys(),
-            scratch_drops: sum_scratch_drops(&scratch),
+            dropped_keys: fx.agg.dropped_keys(),
+            scratch_drops: sum_scratch_drops(&fx.scratch),
         };
-        let n = encode_agg_table_frame(epoch, seq, &hdr, &agg, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
+        let n = encode_agg_table_frame(fx.epoch, fx.seq, &hdr, &fx.agg, &mut fx.frame).unwrap();
+        fx.push_frame(n);
 
         let audit1 = Htrace02DropAudit {
             ring_overwritten_missed: 0,
-            agg_dropped_keys: agg.dropped_keys(),
+            agg_dropped_keys: fx.agg.dropped_keys(),
             vm_trap_drops: 0,
         };
-        let n = encode_drop_audit_frame(epoch, seq, &audit1, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
+        let n = encode_drop_audit_frame(fx.epoch, fx.seq, &audit1, &mut fx.frame).unwrap();
+        fx.push_frame(n);
 
-        // UnitHotSwap to trap unit
-        let swap = Htrace02UnitHotSwap {
-            old_unit_blake3: u1_hash,
-            new_unit_blake3: u2_hash,
-            swap_tsc: 1_600,
-        };
-        let n = encode_unit_hot_swap_frame(epoch, seq, &swap, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
-
-        eng.load_unit(u2_bytes).unwrap();
-        for m in &mut scratch {
-            m.reset();
-        }
-        agg.reset();
-
-        let evs_e2 = [ProbeEvent {
-            timestamp_tsc: 1_700,
-            pid: 15,
-            domain: 15,
-            probe_id: probe_id::USDT_USER,
-            provider: ProbeProvider::USDT.bits() as u16,
-            cpu_id: 0,
-            flags: 0,
-            arg0: 0x81EE,
-            arg1: 0,
-            arg2: 0,
-            arg3: 0,
-        }];
-        let mut trap_drops = 0u64;
-        for ev in &evs_e2 {
-            if eng
-                .eval_probe(ev, &mut scratch, &mut agg, PROBE_EVAL_FUEL, &mut sink)
-                .is_err()
-            {
-                trap_drops += 1;
-            }
-        }
-        assert_eq!(trap_drops, 1);
-        assert_eq!(agg.len(), 0, "trapped probe MUST roll back all StepEffects");
-
-        let n = encode_probe_event_batch_frame(epoch, seq, &evs_e2, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
-
-        let hdr2 = Htrace02AggBatchHeader {
-            window_start_tsc: 1_600,
-            window_end_tsc: 1_700,
-            dropped_keys: agg.dropped_keys(),
-            scratch_drops: sum_scratch_drops(&scratch),
-        };
-        let n = encode_agg_table_frame(epoch, seq, &hdr2, &agg, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-        seq += 1;
-
-        let audit2 = Htrace02DropAudit {
-            ring_overwritten_missed: 0,
-            agg_dropped_keys: agg.dropped_keys(),
-            vm_trap_drops: trap_drops,
-        };
-        let n = encode_drop_audit_frame(epoch, seq, &audit2, &mut frame).unwrap();
-        out.extend_from_slice(&frame[..n]);
-
-        out
+        fx.append_epoch2_trap(u1_hash, u2_bytes, u2_hash);
+        fx.out
     }
 
     #[test]

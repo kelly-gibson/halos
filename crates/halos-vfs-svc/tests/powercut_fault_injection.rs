@@ -1,12 +1,12 @@
 //! Exhaustive Power-Cut & Block-Driver Fault-Injection Verification Suite
 //! (`VFS-SPEC-v0_6_0.md §3.2, §4.2, §6(2)`).
 //!
-//! Models a realistic VirtIO block device with a volatile write-back cache and
+//! Models a realistic `VirtIO` block device with a volatile write-back cache and
 //! durable platter committed ONLY on `flush()` (`VIRTIO_BLK_T_FLUSH`), plus
 //! torn partial-sector writes. Injects crashes at EVERY SINGLE block write and
 //! flush boundary across:
 //! - Phases A, B, C, D of direct, depth-1, and depth-2 multi-block writes & deletes
-//! - Mid-checkpoint CoW metadata & alternating `SuperblockV2` transitions
+//! - Mid-checkpoint `CoW` metadata & alternating `SuperblockV2` transitions
 //! - Mid-transaction `virtio-blk` I/O errors (proving O(1) zero-mutation rollback)
 //!
 //! Proves 100% prefix linearizability, all-or-nothing atomicity, and ZERO leaked
@@ -73,7 +73,8 @@ impl VolatilePlatterDisk {
     }
 
     fn count_platter_blocks_containing(&self, needle: &[u8]) -> usize {
-        self.platter[(EXTENT_START_BLOCK as usize)..]
+        let start = usize::try_from(EXTENT_START_BLOCK).unwrap_or(66);
+        self.platter[start..]
             .iter()
             .filter(|blk| blk.windows(needle.len()).any(|w| w == needle))
             .count()
@@ -169,8 +170,8 @@ fn new_engine<const N: usize, const F: usize>() -> Box<VfsEngine<N, F>> {
 fn verify_recovered_matches_either(
     crashed_disk: &mut VolatilePlatterDisk,
     vol: VolumeId,
-    pre: (u64, Digest, Vec<u8>),
-    post: (u64, Digest, Vec<u8>),
+    pre: &(u64, Digest, Vec<u8>),
+    post: &(u64, Digest, Vec<u8>),
     file_id: FileId,
     baseline_empty_alloc: u64,
     label: &str,
@@ -181,20 +182,28 @@ fn verify_recovered_matches_either(
         .unwrap_or_else(|e| panic!("[{label}] recovery failed: {e:?}"));
     assert_eq!(rep.boot_mode, VfsBootMode::Recovered);
 
-    let (r_tx, r_root) = rec.merkle_root(vol).expect("merkle_root");
-    let scrub = rec.scrub_volume(crashed_disk, vol).expect("scrub");
+    let Ok((r_tx, r_root)) = rec.merkle_root(vol) else {
+        panic!("[{label}] merkle_root failed");
+    };
+    let Ok(scrub) = rec.scrub_volume(crashed_disk, vol) else {
+        panic!("[{label}] scrub failed");
+    };
     assert!(scrub.is_clean(), "[{label}] scrub dirty: {scrub:?}");
 
     let mut got_data = Vec::new();
     if let Ok(st) = rec.stat_file(vol, file_id) {
         let mut buf = vec![0u8; 61_440];
-        let total = st.byte_len as usize;
+        let Ok(total) = usize::try_from(st.byte_len) else {
+            panic!("[{label}] byte_len fits usize");
+        };
         let mut off = 0usize;
         while off < total {
             let want = (total - off).min(buf.len());
-            let (_, _, n) = rec
-                .read_file_range(crashed_disk, vol, file_id, off as u64, &mut buf[..want])
-                .expect("read recovered file");
+            let Ok((_, _, n)) =
+                rec.read_file_range(crashed_disk, vol, file_id, off as u64, &mut buf[..want])
+            else {
+                panic!("[{label}] read recovered file failed");
+            };
             got_data.extend_from_slice(&buf[..n]);
             off += n;
         }
@@ -213,16 +222,62 @@ fn verify_recovered_matches_either(
     );
 
     // Prove ZERO leaked shadow blocks: delete file & snapshot (if any) + checkpoint -> returns to baseline!
-    let _ = rec.delete_snapshot(crashed_disk, vol, SnapshotId(1));
-    let _ = rec.delete_file(crashed_disk, vol, file_id);
-    rec.checkpoint(crashed_disk).expect("post-recovery checkpoint");
-    assert!(rec.scrub_volume(crashed_disk, vol).unwrap().is_clean());
+    let _snap_del = rec.delete_snapshot(crashed_disk, vol, SnapshotId(1));
+    let _file_del = rec.delete_file(crashed_disk, vol, file_id);
+    assert!(
+        rec.checkpoint(crashed_disk).is_ok(),
+        "[{label}] post-recovery checkpoint failed"
+    );
+    let Ok(final_scrub) = rec.scrub_volume(crashed_disk, vol) else {
+        panic!("[{label}] post-checkpoint scrub failed");
+    };
+    assert!(final_scrub.is_clean());
     assert_eq!(
         rec.status().allocated_blocks,
         baseline_empty_alloc,
         "[{label}] shadow block leak detected! got={}, baseline={baseline_empty_alloc}",
         rec.status().allocated_blocks
     );
+}
+
+fn verify_checkpoint_powercut_matrix(
+    probe_disk: &VolatilePlatterDisk,
+    vol: VolumeId,
+    post_write_state: &(u64, Digest, Vec<u8>),
+    baseline_empty_alloc: u64,
+) {
+    let mut ckpt_probe_disk = probe_disk.clone();
+    let mut ckpt_probe_eng = new_engine::<1024, 16>();
+    assert!(ckpt_probe_eng
+        .mount_or_format(&mut ckpt_probe_disk, false, [0; 16])
+        .is_ok());
+    ckpt_probe_disk.op_count = 0;
+    assert!(ckpt_probe_eng.checkpoint(&mut ckpt_probe_disk).is_ok());
+    let total_ckpt_ops = ckpt_probe_disk.op_count;
+    assert!(
+        total_ckpt_ops >= 8,
+        "expected >=8 ckpt ops, got {total_ckpt_ops}"
+    );
+
+    for torn in [false, true] {
+        for cut_op in 0..=total_ckpt_ops {
+            let mut d = probe_disk.clone();
+            let mut eng = new_engine::<1024, 16>();
+            assert!(eng.mount_or_format(&mut d, false, [0; 16]).is_ok());
+            d.arm_crash(cut_op, torn);
+            let _ckpt_res = eng.checkpoint(&mut d);
+            let mut crashed_platter = d.power_cut_platter();
+            verify_recovered_matches_either(
+                &mut crashed_platter,
+                vol,
+                post_write_state,
+                post_write_state,
+                FileId(1),
+                baseline_empty_alloc,
+                &format!("checkpoint cut_op={cut_op}/{total_ckpt_ops} torn={torn}"),
+            );
+        }
+    }
 }
 
 #[test]
@@ -243,7 +298,9 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
     let baseline_empty_alloc = base_engine.status().allocated_blocks;
 
     // Seed initial 32 KiB (depth-1) file + snapshot!
-    let v1_data: Vec<u8> = (0..32_768).map(|i| ((i * 7 + 1) & 0xFF) as u8).collect();
+    let v1_data: Vec<u8> = (0usize..32_768)
+        .map(|i| u8::try_from((i * 7 + 1) & 0xFF).unwrap())
+        .collect();
     base_engine
         .write_file_range(&mut base_disk, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &v1_data)
         .unwrap();
@@ -254,12 +311,13 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
     let pre_state = (
         base_engine.tx_seq(),
         base_engine.merkle_root(vol).unwrap().1,
-        v1_data.clone(),
+        v1_data,
     );
 
     // Scenario 1: Overwrite with a 60 KiB file (`15` CoW data blocks + depth-1 index + WAL + 2 Flushes)
-    // Measure exact total ops without crash first.
-    let v2_data: Vec<u8> = (0..61_440).map(|i| ((i * 13 + 9) & 0xFF) as u8).collect();
+    let v2_data: Vec<u8> = (0usize..61_440)
+        .map(|i| u8::try_from((i * 13 + 9) & 0xFF).unwrap())
+        .collect();
     let mut probe_disk = base_disk.clone();
     let mut probe_engine = new_engine::<N, 16>();
     probe_engine
@@ -277,7 +335,6 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
         v2_data.clone(),
     );
 
-    // Crash at EVERY single op boundary `0..=total_write_ops` in both clean-drop AND torn-sector modes!
     for torn in [false, true] {
         for cut_op in 0..=total_write_ops {
             let mut d = base_disk.clone();
@@ -288,10 +345,8 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
 
             if cut_op < total_write_ops {
                 assert_eq!(res, Err(StorageError::BlockIoError));
-                // In-memory committed state MUST be 100% unchanged after Phase A-D failure!
                 assert_eq!(eng.tx_seq(), pre_state.0);
                 assert_eq!(eng.merkle_root(vol).unwrap().1, pre_state.1);
-                // Retrying after block-driver recovers MUST succeed cleanly!
                 d.disarm();
                 eng.write_file_range(&mut d, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &v2_data)
                     .expect("retry after virtio-blk restart must succeed");
@@ -300,18 +355,18 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
                 assert!(res.is_ok());
             }
 
-            // Now test cold-boot crash recovery from the platter at exact crash instant!
             let mut d2 = base_disk.clone();
             let mut eng2 = new_engine::<N, 16>();
             eng2.mount_or_format(&mut d2, false, [0; 16]).unwrap();
             d2.arm_crash(cut_op, torn);
-            let _ = eng2.write_file_range(&mut d2, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &v2_data);
+            let _write_res =
+                eng2.write_file_range(&mut d2, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &v2_data);
             let mut crashed_platter = d2.power_cut_platter();
             verify_recovered_matches_either(
                 &mut crashed_platter,
                 vol,
-                pre_state.clone(),
-                post_write_state.clone(),
+                &pre_state,
+                &post_write_state,
                 FileId(1),
                 baseline_empty_alloc,
                 &format!("write cut_op={cut_op}/{total_write_ops} torn={torn}"),
@@ -319,36 +374,59 @@ fn exhaustive_powercut_at_every_write_and_flush_boundary_including_torn_writes()
         }
     }
 
-    // Scenario 2: Exhaustive crash at EVERY single op boundary during CoW Checkpoint
-    // (CatalogRootBlock, InodeLeafBlock, SnapTableBlock, AllocTree*, Flush 1, alternating SuperblockV2, Flush 2)!
-    let mut ckpt_probe_disk = probe_disk.clone();
-    let mut ckpt_probe_eng = new_engine::<N, 16>();
-    ckpt_probe_eng
-        .mount_or_format(&mut ckpt_probe_disk, false, [0; 16])
-        .unwrap();
-    ckpt_probe_disk.op_count = 0;
-    ckpt_probe_eng.checkpoint(&mut ckpt_probe_disk).unwrap();
-    let total_ckpt_ops = ckpt_probe_disk.op_count;
-    assert!(total_ckpt_ops >= 8, "expected >=8 ckpt ops, got {total_ckpt_ops}");
+    // Scenario 2: Exhaustive crash at EVERY single op boundary during CoW Checkpoint.
+    verify_checkpoint_powercut_matrix(&probe_disk, vol, &post_write_state, baseline_empty_alloc);
+}
 
-    for torn in [false, true] {
-        for cut_op in 0..=total_ckpt_ops {
-            let mut d = probe_disk.clone();
-            let mut eng = new_engine::<N, 16>();
-            eng.mount_or_format(&mut d, false, [0; 16]).unwrap();
-            d.arm_crash(cut_op, torn);
-            let _ = eng.checkpoint(&mut d);
-            let mut crashed_platter = d.power_cut_platter();
-            verify_recovered_matches_either(
-                &mut crashed_platter,
-                vol,
-                post_write_state.clone(),
-                post_write_state.clone(),
-                FileId(1),
-                baseline_empty_alloc,
-                &format!("checkpoint cut_op={cut_op}/{total_ckpt_ops} torn={torn}"),
-            );
-        }
+fn verify_mf1_overwrite_cut_points(
+    disk: &VolatilePlatterDisk,
+    vol: VolumeId,
+    iter: u8,
+    pre: (u64, Digest, &[u8]),
+    post: (u64, Digest, &[u8]),
+    total_ops: usize,
+) {
+    for cut_op in 0..=total_ops {
+        let mut d = disk.clone();
+        let mut eng = new_engine::<256, 8>();
+        assert!(eng.mount_or_format(&mut d, false, [0; 16]).is_ok());
+        d.arm_crash(cut_op, cut_op % 2 == 1);
+        let _write_res =
+            eng.write_file_range(&mut d, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, post.2);
+
+        let mut crashed = d.power_cut_platter();
+        let mut rec = new_engine::<256, 8>();
+        let rep = rec
+            .mount_or_format(&mut crashed, false, [0; 16])
+            .unwrap_or_else(|e| {
+                panic!("MF-1 recovery failed at iter={iter} cut_op={cut_op}/{total_ops}: {e:?}")
+            });
+        assert_eq!(rep.boot_mode, VfsBootMode::Recovered);
+        let Ok(scrub) = rec.scrub_volume(&mut crashed, vol) else {
+            panic!("MF-1 scrub failed");
+        };
+        assert!(
+            scrub.is_clean(),
+            "MF-1 scrub dirty at iter={iter} cut_op={cut_op}/{total_ops}: {scrub:?}"
+        );
+
+        let Ok((r_tx, r_root)) = rec.merkle_root(vol) else {
+            panic!("MF-1 merkle_root failed");
+        };
+        let mut got = vec![0u8; 61_440];
+        let Ok((_, blen, n)) = rec.read_file_range(&mut crashed, vol, FileId(1), 0, &mut got)
+        else {
+            panic!("MF-1 read_file_range failed");
+        };
+        assert_eq!(blen, 61_440);
+        assert_eq!(n, 61_440);
+
+        let is_pre = r_tx == pre.0 && r_root == pre.1 && got.as_slice() == pre.2;
+        let is_post = r_tx == post.0 && r_root == post.1 && got.as_slice() == post.2;
+        assert!(
+            is_pre || is_post,
+            "MF-1 atomicity violation at iter={iter} cut_op={cut_op}/{total_ops}"
+        );
     }
 }
 
@@ -373,8 +451,8 @@ fn mf1_tight_disk_15_overwrites_powercut_every_boundary_preserves_wal_immutabili
         .unwrap();
 
     let make_payload = |iter: u8| -> Vec<u8> {
-        (0..61_440)
-            .map(|i| (((i * 17 + usize::from(iter) * 31) % 251) + 1) as u8)
+        (0usize..61_440)
+            .map(|i| u8::try_from(((i * 17 + usize::from(iter) * 31) % 251) + 1).unwrap())
             .collect()
     };
 
@@ -389,7 +467,6 @@ fn mf1_tight_disk_15_overwrites_powercut_every_boundary_preserves_wal_immutabili
         let pre_tx = engine.tx_seq();
         let pre_root = engine.merkle_root(vol).unwrap().1;
 
-        // Probe exact op count & post state on a clone.
         let mut probe_disk = disk.clone();
         let mut probe_eng = new_engine::<N, F>();
         probe_eng
@@ -410,71 +487,30 @@ fn mf1_tight_disk_15_overwrites_powercut_every_boundary_preserves_wal_immutabili
         let post_tx = probe_eng.tx_seq();
         let post_root = probe_eng.merkle_root(vol).unwrap().1;
 
-        // Power-cut at EVERY write/flush boundary `0..=total_ops`!
-        for cut_op in 0..=total_ops {
-            let mut d = disk.clone();
-            let mut eng = new_engine::<N, F>();
-            eng.mount_or_format(&mut d, false, [0; 16]).unwrap();
-            d.arm_crash(cut_op, cut_op % 2 == 1);
-            let _ = eng.write_file_range(
-                &mut d,
-                vol,
-                FileId(1),
-                0,
-                VFS_WRITE_TRUNCATE,
-                &next_data,
-            );
+        verify_mf1_overwrite_cut_points(
+            &disk,
+            vol,
+            iter,
+            (pre_tx, pre_root, &cur_data),
+            (post_tx, post_root, &next_data),
+            total_ops,
+        );
 
-            let mut crashed = d.power_cut_platter();
-            let mut rec = new_engine::<N, F>();
-            let rep = rec
-                .mount_or_format(&mut crashed, false, [0; 16])
-                .unwrap_or_else(|e| {
-                    panic!("MF-1 recovery failed at iter={iter} cut_op={cut_op}/{total_ops}: {e:?}")
-                });
-            assert_eq!(rep.boot_mode, VfsBootMode::Recovered);
-            let scrub = rec.scrub_volume(&mut crashed, vol).expect("scrub");
-            assert!(
-                scrub.is_clean(),
-                "MF-1 scrub dirty at iter={iter} cut_op={cut_op}/{total_ops}: {scrub:?}"
-            );
-
-            let (r_tx, r_root) = rec.merkle_root(vol).unwrap();
-            let mut got = vec![0u8; 61_440];
-            let (_, blen, n) = rec
-                .read_file_range(&mut crashed, vol, FileId(1), 0, &mut got)
-                .unwrap();
-            assert_eq!(blen, 61_440);
-            assert_eq!(n, 61_440);
-
-            let is_pre = r_tx == pre_tx && r_root == pre_root && got == cur_data;
-            let is_post = r_tx == post_tx && r_root == post_root && got == next_data;
-            assert!(
-                is_pre || is_post,
-                "MF-1 atomicity violation at iter={iter} cut_op={cut_op}/{total_ops}"
-            );
-        }
-
-        // Advance authoritative disk & engine to `iter`.
         engine
             .write_file_range(&mut disk, vol, FileId(1), 0, VFS_WRITE_TRUNCATE, &next_data)
             .unwrap();
         cur_data = next_data;
     }
 
-    // Total WAL transactions were `< 48`, yet space pressure MUST have forced at least
-    // one safe CoW checkpoint rather than prematurely zeroing WAL-epoch blocks!
     assert!(engine.tx_seq() < 48);
     assert!(
         engine.sb_gen() > initial_sb_gen,
         "expected space-driven auto-checkpoint on 256-block disk"
     );
 
-    // Upfront checkpoint metadata reserve check: fill disk until OutOfSpace, then verify
-    // `checkpoint()` STILL succeeds cleanly (never starves for metadata blocks!).
     let mut hit_oom = false;
     for chunk_idx in 0..16u64 {
-        let chunk = vec![(chunk_idx as u8).wrapping_add(1); 61_440];
+        let chunk = vec![u8::try_from(chunk_idx).unwrap().wrapping_add(1); 61_440];
         let off = chunk_idx * 61_440;
         if let Err(StorageError::OutOfSpace) =
             engine.write_file_range(&mut disk, vol, FileId(2), off, 0, &chunk)
@@ -490,6 +526,93 @@ fn mf1_tight_disk_15_overwrites_powercut_every_boundary_preserves_wal_immutabili
     assert!(engine.scrub_volume(&mut disk, vol).unwrap().is_clean());
 }
 
+fn verify_mf2_zero_fill_failure_point(
+    base_disk: &VolatilePlatterDisk,
+    vol: VolumeId,
+    secret: &[u8],
+    label: &str,
+    fail_op: usize,
+) {
+    const N: usize = 256;
+    const F: usize = 8;
+    const SB0_IDX: usize = 0;
+    const SB1_IDX: usize = 1;
+    let mut disk = base_disk.clone();
+    let mut eng = new_engine::<N, F>();
+    assert!(eng.mount_or_format(&mut disk, false, [0; 16]).is_ok());
+    assert_eq!(eng.sb_gen(), 1);
+    let head_before = eng.head_lsn();
+
+    disk.arm_crash(fail_op, false);
+    assert_eq!(
+        eng.checkpoint(&mut disk),
+        Err(StorageError::BlockIoError),
+        "[{label}] checkpoint must surface zero-fill BlockIoError"
+    );
+
+    assert_eq!(eng.sb_gen(), 2, "[{label}] sb_gen diverged from disk");
+    assert_eq!(
+        eng.checkpoint_lsn(),
+        head_before,
+        "[{label}] checkpoint_lsn diverged from disk"
+    );
+    let Ok(disk_sb) = SuperblockV2::select(&disk.platter[SB0_IDX], &disk.platter[SB1_IDX], N as u64)
+    else {
+        panic!("[{label}] valid on-disk superblock");
+    };
+    assert_eq!(disk_sb.sb_gen, 2);
+    assert_eq!(disk_sb.checkpoint_lsn, head_before);
+
+    let quarantined = eng.pending_zero_blocks();
+    assert!(
+        quarantined >= 9,
+        "[{label}] expected >=9 quarantined blocks, got {quarantined}"
+    );
+
+    disk.disarm();
+    let clean_before = eng.clean_free_blocks();
+    assert!(eng
+        .write_file_range(&mut disk, vol, FileId(2), 0, VFS_WRITE_TRUNCATE, &[0x99u8; 4096])
+        .is_ok());
+    assert_eq!(
+        eng.pending_zero_blocks(),
+        quarantined,
+        "[{label}] quarantined blocks must stay untouched until flushed zero"
+    );
+    assert!(eng.clean_free_blocks() < clean_before);
+
+    assert!(eng.checkpoint(&mut disk).is_ok());
+    assert_eq!(eng.sb_gen(), 3, "[{label}] next checkpoint must advance sb_gen to 3");
+    assert_eq!(
+        eng.pending_zero_blocks(),
+        0,
+        "[{label}] all quarantined blocks must be zeroed and unlocked after flush"
+    );
+    let Ok(sb_slot0) = SuperblockV2::decode(&disk.platter[SB0_IDX], N as u64) else {
+        panic!("[{label}] decode sb_slot0");
+    };
+    let Ok(sb_slot1) = SuperblockV2::decode(&disk.platter[SB1_IDX], N as u64) else {
+        panic!("[{label}] decode sb_slot1");
+    };
+    assert_eq!(sb_slot0.sb_gen, 2);
+    assert_eq!(sb_slot1.sb_gen, 3);
+    assert_eq!(
+        disk.count_platter_blocks_containing(secret),
+        0,
+        "[{label}] all secret blocks must be zeroed on disk after flush"
+    );
+
+    let mut rec = new_engine::<N, F>();
+    let Ok(rep) = rec.mount_or_format(&mut disk, false, [0; 16]) else {
+        panic!("[{label}] recovery failed");
+    };
+    assert_eq!(rep.sb_gen, 3);
+    let Ok(scrub) = rec.scrub_volume(&mut disk, vol) else {
+        panic!("[{label}] scrub failed");
+    };
+    assert!(scrub.is_clean());
+}
+
 /// Regression test for `MF-2`:
 /// Inject a `BlockIoError` during zero-fill I/O right after `SuperblockV2` Flush 2
 /// (both on the first zero-fill write AND on the zero-fill flush), proving:
@@ -502,14 +625,12 @@ fn mf2_checkpoint_zero_fill_io_error_preserves_sb_gen_and_quarantine() {
     const N: usize = 256;
     const F: usize = 8;
     let secret = b"MF2_QUARANTINED_SECRET_DATA_0123";
-    let mut secret_payload = vec![0u8; 32_768]; // 8 blocks
+    let mut secret_payload = vec![0u8; 32_768];
     for chunk in secret_payload.chunks_exact_mut(secret.len()) {
         chunk.copy_from_slice(secret);
     }
     let replacement = vec![0x44u8; 32_768];
 
-    // Prepare base disk: formatted (`sb_gen = 1` at block 1), volume created,
-    // secret written, then overwritten so 8 secret blocks + 1 indirect are awaiting zero-fill.
     let mut base_disk = VolatilePlatterDisk::new(N);
     let mut base_eng = new_engine::<N, F>();
     base_eng
@@ -542,8 +663,6 @@ fn mf2_checkpoint_zero_fill_io_error_preserves_sb_gen_and_quarantine() {
         .unwrap();
     assert_eq!(base_disk.count_platter_blocks_containing(secret), 8);
 
-    // Probe checkpoint op boundaries to locate exact SuperblockV2 Flush 2 op index
-    // and the final zero-fill flush op index.
     let mut probe_disk = base_disk.clone();
     let mut probe_eng = new_engine::<N, F>();
     probe_eng
@@ -560,91 +679,10 @@ fn mf2_checkpoint_zero_fill_io_error_preserves_sb_gen_and_quarantine() {
         "expected zero-fill writes + flush after SuperblockV2 Flush 2 (sb_flush={sb_flush_op}, total={total_ckpt_ops})"
     );
 
-    // Test BOTH failure points after SuperblockV2 Flush 2:
-    // 1. `sb_flush_op + 1`: first zero-fill `write_block` fails
-    // 2. `total_ckpt_ops - 1`: zero-fill `flush()` fails after all zero writes buffered
     for (label, fail_op) in [
         ("zero_fill_write", sb_flush_op + 1),
         ("zero_fill_flush", total_ckpt_ops - 1),
     ] {
-        let mut disk = base_disk.clone();
-        let mut eng = new_engine::<N, F>();
-        eng.mount_or_format(&mut disk, false, [0; 16]).unwrap();
-        assert_eq!(eng.sb_gen(), 1);
-        let head_before = eng.head_lsn();
-
-        disk.arm_crash(fail_op, false);
-        assert_eq!(
-            eng.checkpoint(&mut disk),
-            Err(StorageError::BlockIoError),
-            "[{label}] checkpoint must surface zero-fill BlockIoError"
-        );
-
-        // 1. `sb_gen` and `checkpoint_lsn` MUST already reflect durable SuperblockV2 (`sb_gen = 2`)!
-        assert_eq!(eng.sb_gen(), 2, "[{label}] sb_gen diverged from disk");
-        assert_eq!(
-            eng.checkpoint_lsn(),
-            head_before,
-            "[{label}] checkpoint_lsn diverged from disk"
-        );
-        let disk_sb = SuperblockV2::select(
-            &disk.platter[SB_BLOCK_0 as usize],
-            &disk.platter[SB_BLOCK_1 as usize],
-            N as u64,
-        )
-        .expect("valid on-disk superblock");
-        assert_eq!(disk_sb.sb_gen, 2);
-        assert_eq!(disk_sb.checkpoint_lsn, head_before);
-
-        // 2. Unzeroed blocks MUST remain safely quarantined (`pending_zero_blocks > 0`)!
-        let quarantined = eng.pending_zero_blocks();
-        assert!(
-            quarantined >= 9,
-            "[{label}] expected >=9 quarantined blocks, got {quarantined}"
-        );
-
-        // Verify a new write while quarantined does NOT reuse any quarantined secret block!
-        disk.disarm();
-        let clean_before = eng.clean_free_blocks();
-        eng.write_file_range(
-            &mut disk,
-            vol,
-            FileId(2),
-            0,
-            VFS_WRITE_TRUNCATE,
-            &[0x99u8; 4096],
-        )
-        .unwrap();
-        assert_eq!(
-            eng.pending_zero_blocks(),
-            quarantined,
-            "[{label}] quarantined blocks must stay untouched until flushed zero"
-        );
-        assert!(eng.clean_free_blocks() < clean_before);
-
-        // 3. Next checkpoint drains zero-fills + writes to alternating slot `(2 + 1) & 1 == 1`!
-        eng.checkpoint(&mut disk).unwrap();
-        assert_eq!(eng.sb_gen(), 3, "[{label}] next checkpoint must advance sb_gen to 3");
-        assert_eq!(
-            eng.pending_zero_blocks(),
-            0,
-            "[{label}] all quarantined blocks must be zeroed and unlocked after flush"
-        );
-        // Verify slot 1 holds sb_gen=3 AND slot 0 STILL holds valid prior sb_gen=2!
-        let sb_slot0 = SuperblockV2::decode(&disk.platter[SB_BLOCK_0 as usize], N as u64).unwrap();
-        let sb_slot1 = SuperblockV2::decode(&disk.platter[SB_BLOCK_1 as usize], N as u64).unwrap();
-        assert_eq!(sb_slot0.sb_gen, 2);
-        assert_eq!(sb_slot1.sb_gen, 3);
-        assert_eq!(
-            disk.count_platter_blocks_containing(secret),
-            0,
-            "[{label}] all secret blocks must be zeroed on disk after flush"
-        );
-
-        // Cold-boot recovery + scrub parity!
-        let mut rec = new_engine::<N, F>();
-        let rep = rec.mount_or_format(&mut disk, false, [0; 16]).unwrap();
-        assert_eq!(rep.sb_gen, 3);
-        assert!(rec.scrub_volume(&mut disk, vol).unwrap().is_clean());
+        verify_mf2_zero_fill_failure_point(&base_disk, vol, secret, label, fail_op);
     }
 }

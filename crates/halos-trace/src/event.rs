@@ -51,7 +51,7 @@ pub const PROBE_EVENT_WIRE_SIZE: usize = 64;
 
 pub use halos_abi::{TRACE_SESSION_STATUS_WIRE_SIZE, TraceSessionStatus};
 
-/// Cache-line-aligned 64-byte HTrace probe record emitted by Ring-0 SDT/USDT
+/// Cache-line-aligned 64-byte `HTrace` probe record emitted by Ring-0 SDT/USDT
 /// probe points into per-CPU lock-free seqlock rings.
 ///
 /// Zero padding bytes; maps bijectively onto `[u64; 8]` for wait-free atomic
@@ -99,12 +99,13 @@ impl ProbeEvent {
         domain: DomainId,
         args: [u64; 4],
     ) -> Self {
+        let p_bytes = provider.bits().to_le_bytes();
         Self {
             timestamp_tsc: 0,
             pid: pid.get(),
             domain: domain.get(),
             probe_id,
-            provider: provider.bits() as u16,
+            provider: u16::from_le_bytes([p_bytes[0], p_bytes[1]]),
             cpu_id: 0,
             flags: 0,
             arg0: args[0],
@@ -124,6 +125,7 @@ impl ProbeEvent {
         domain: Option<DomainId>,
         args: [u64; 4],
     ) -> Self {
+        let p_bytes = provider.bits().to_le_bytes();
         Self {
             timestamp_tsc: 0,
             pid: match pid {
@@ -135,7 +137,7 @@ impl ProbeEvent {
                 None => 0,
             },
             probe_id,
-            provider: provider.bits() as u16,
+            provider: u16::from_le_bytes([p_bytes[0], p_bytes[1]]),
             cpu_id: 0,
             flags: 0,
             arg0: args[0],
@@ -181,15 +183,15 @@ impl ProbeEvent {
     /// Unpack from 8 `u64` words read consistently from a seqlock slot.
     #[inline]
     pub const fn from_words(words: [u64; 8]) -> Self {
-        let meta = words[3];
+        let mb = words[3].to_le_bytes();
         Self {
             timestamp_tsc: words[0],
             pid: words[1],
             domain: words[2],
-            probe_id: meta as u16,
-            provider: (meta >> 16) as u16,
-            cpu_id: (meta >> 32) as u16,
-            flags: (meta >> 48) as u16,
+            probe_id: u16::from_le_bytes([mb[0], mb[1]]),
+            provider: u16::from_le_bytes([mb[2], mb[3]]),
+            cpu_id: u16::from_le_bytes([mb[4], mb[5]]),
+            flags: u16::from_le_bytes([mb[6], mb[7]]),
             arg0: words[4],
             arg1: words[5],
             arg2: words[6],
@@ -242,7 +244,7 @@ impl ProbeEvent {
             ]);
         }
         let evt = Self::from_words(words);
-        ProbeProvider::from_bits(evt.provider as u32)?;
+        ProbeProvider::from_bits(u32::from(evt.provider))?;
         Some(evt)
     }
 }

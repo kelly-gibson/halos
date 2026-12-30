@@ -31,7 +31,7 @@ struct Parser<'a> {
     depth: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn enter_depth(&mut self, span: Span) -> Result<(), ParseError> {
         self.depth += 1;
         if self.depth > MAX_AST_DEPTH {
@@ -107,7 +107,7 @@ impl<'a> Parser<'a> {
                 TokenKind::State => states.push(self.parse_state_decl()?),
                 TokenKind::Cspace => self.parse_cspace_block(&mut cspace)?,
                 TokenKind::Hash | TokenKind::Pub | TokenKind::Async | TokenKind::Fn => {
-                    functions.push(self.parse_fn_decl()?)
+                    functions.push(self.parse_fn_decl()?);
                 }
                 _ => {
                     let tok = self.peek();
@@ -401,144 +401,158 @@ impl<'a> Parser<'a> {
         Ok(Stmt::While { cond, body, span })
     }
 
+    fn parse_match_invoke_arms(
+        &mut self,
+        invoke: InvokeExpr,
+        span: Span,
+    ) -> Result<Stmt, ParseError> {
+        let mut ok_arm: Option<(String, Vec<Stmt>)> = None;
+        let mut err_arm: Option<(String, Vec<Stmt>)> = None;
+
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let (pat, pspan) = self.expect_ident()?;
+            self.expect(&TokenKind::LParen)?;
+            let (var, _) = self.expect_ident()?;
+            self.expect(&TokenKind::RParen)?;
+            self.expect(&TokenKind::FatArrow)?;
+            let body = self.parse_match_arm_body()?;
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.advance();
+            }
+            match pat.as_str() {
+                "Ok" => {
+                    if ok_arm.is_some() {
+                        return Err(ParseError {
+                            span: pspan,
+                            message: "duplicate `Ok` arm in match invoke!".into(),
+                        });
+                    }
+                    ok_arm = Some((var, body));
+                }
+                "Err" => {
+                    if err_arm.is_some() {
+                        return Err(ParseError {
+                            span: pspan,
+                            message: "duplicate `Err` arm in match invoke!".into(),
+                        });
+                    }
+                    err_arm = Some((var, body));
+                }
+                _ => {
+                    return Err(ParseError {
+                        span: pspan,
+                        message: format!(
+                            "match invoke! expects `Ok(v)` and `Err(status)` arms, found `{pat}`"
+                        ),
+                    });
+                }
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let (Some((ok_var, ok_body)), Some((err_var, err_body))) = (ok_arm, err_arm) else {
+            return Err(ParseError {
+                span,
+                message: "match invoke! requires both `Ok(...)` and `Err(...)` arms".into(),
+            });
+        };
+        Ok(Stmt::MatchInvoke {
+            invoke,
+            ok_var,
+            ok_body,
+            err_var,
+            err_body,
+            span,
+        })
+    }
+
+    fn parse_match_scratch_arms(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Stmt, ParseError> {
+        if args.len() != 2 {
+            return Err(ParseError {
+                span,
+                message: format!("`{name}` expects 2 arguments (map_id, key)"),
+            });
+        }
+        let take = name == "scratch_take_opt";
+        let map_id = args[0].clone();
+        let key = args[1].clone();
+        let mut some_arm: Option<(String, Vec<Stmt>)> = None;
+        let mut none_arm: Option<Vec<Stmt>> = None;
+
+        while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
+            let (pat, pspan) = self.expect_ident()?;
+            match pat.as_str() {
+                "Some" => {
+                    if some_arm.is_some() {
+                        return Err(ParseError {
+                            span: pspan,
+                            message: format!("duplicate `Some` arm in match `{name}`"),
+                        });
+                    }
+                    self.expect(&TokenKind::LParen)?;
+                    let (var, _) = self.expect_ident()?;
+                    self.expect(&TokenKind::RParen)?;
+                    self.expect(&TokenKind::FatArrow)?;
+                    let body = self.parse_match_arm_body()?;
+                    some_arm = Some((var, body));
+                }
+                "None" => {
+                    if none_arm.is_some() {
+                        return Err(ParseError {
+                            span: pspan,
+                            message: format!("duplicate `None` arm in match `{name}`"),
+                        });
+                    }
+                    self.expect(&TokenKind::FatArrow)?;
+                    let body = self.parse_match_arm_body()?;
+                    none_arm = Some(body);
+                }
+                _ => {
+                    return Err(ParseError {
+                        span: pspan,
+                        message: format!(
+                            "match `{name}` expects `Some(v)` and `None` arms, found `{pat}`"
+                        ),
+                    });
+                }
+            }
+            if matches!(self.peek_kind(), TokenKind::Comma) {
+                self.advance();
+            }
+        }
+        self.expect(&TokenKind::RBrace)?;
+        let (Some((some_var, some_body)), Some(none_body)) = (some_arm, none_arm) else {
+            return Err(ParseError {
+                span,
+                message: "match scratch_*_opt requires both `Some(...)` and `None` arms".into(),
+            });
+        };
+        Ok(Stmt::MatchScratch {
+            map_id,
+            key,
+            take,
+            some_var,
+            some_body,
+            none_body,
+            span,
+        })
+    }
+
     fn parse_match_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::Match)?;
         let scrutinee = self.parse_expr()?;
         self.expect(&TokenKind::LBrace)?;
 
         match scrutinee {
-            Expr::InvokeMacro(invoke) => {
-                let mut ok_arm: Option<(String, Vec<Stmt>)> = None;
-                let mut err_arm: Option<(String, Vec<Stmt>)> = None;
-
-                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
-                    let (pat, pspan) = self.expect_ident()?;
-                    self.expect(&TokenKind::LParen)?;
-                    let (var, _) = self.expect_ident()?;
-                    self.expect(&TokenKind::RParen)?;
-                    self.expect(&TokenKind::FatArrow)?;
-                    let body = self.parse_match_arm_body()?;
-                    if matches!(self.peek_kind(), TokenKind::Comma) {
-                        self.advance();
-                    }
-                    match pat.as_str() {
-                        "Ok" => {
-                            if ok_arm.is_some() {
-                                return Err(ParseError {
-                                    span: pspan,
-                                    message: "duplicate `Ok` arm in match invoke!".into(),
-                                });
-                            }
-                            ok_arm = Some((var, body));
-                        }
-                        "Err" => {
-                            if err_arm.is_some() {
-                                return Err(ParseError {
-                                    span: pspan,
-                                    message: "duplicate `Err` arm in match invoke!".into(),
-                                });
-                            }
-                            err_arm = Some((var, body));
-                        }
-                        _ => {
-                            return Err(ParseError {
-                                span: pspan,
-                                message: format!(
-                                    "match invoke! expects `Ok(v)` and `Err(status)` arms, found `{pat}`"
-                                ),
-                            });
-                        }
-                    }
-                }
-                self.expect(&TokenKind::RBrace)?;
-                let (Some((ok_var, ok_body)), Some((err_var, err_body))) = (ok_arm, err_arm) else {
-                    return Err(ParseError {
-                        span,
-                        message: "match invoke! requires both `Ok(...)` and `Err(...)` arms".into(),
-                    });
-                };
-                Ok(Stmt::MatchInvoke {
-                    invoke,
-                    ok_var,
-                    ok_body,
-                    err_var,
-                    err_body,
-                    span,
-                })
-            }
+            Expr::InvokeMacro(invoke) => self.parse_match_invoke_arms(invoke, span),
             Expr::Call {
                 ref name, ref args, ..
             } if matches!(name.as_str(), "scratch_take_opt" | "scratch_get_opt") => {
-                if args.len() != 2 {
-                    return Err(ParseError {
-                        span,
-                        message: format!("`{name}` expects 2 arguments (map_id, key)"),
-                    });
-                }
-                let take = name == "scratch_take_opt";
-                let map_id = args[0].clone();
-                let key = args[1].clone();
-                let mut some_arm: Option<(String, Vec<Stmt>)> = None;
-                let mut none_arm: Option<Vec<Stmt>> = None;
-
-                while !matches!(self.peek_kind(), TokenKind::RBrace | TokenKind::Eof) {
-                    let (pat, pspan) = self.expect_ident()?;
-                    match pat.as_str() {
-                        "Some" => {
-                            if some_arm.is_some() {
-                                return Err(ParseError {
-                                    span: pspan,
-                                    message: format!("duplicate `Some` arm in match `{name}`"),
-                                });
-                            }
-                            self.expect(&TokenKind::LParen)?;
-                            let (var, _) = self.expect_ident()?;
-                            self.expect(&TokenKind::RParen)?;
-                            self.expect(&TokenKind::FatArrow)?;
-                            let body = self.parse_match_arm_body()?;
-                            some_arm = Some((var, body));
-                        }
-                        "None" => {
-                            if none_arm.is_some() {
-                                return Err(ParseError {
-                                    span: pspan,
-                                    message: format!("duplicate `None` arm in match `{name}`"),
-                                });
-                            }
-                            self.expect(&TokenKind::FatArrow)?;
-                            let body = self.parse_match_arm_body()?;
-                            none_arm = Some(body);
-                        }
-                        _ => {
-                            return Err(ParseError {
-                                span: pspan,
-                                message: format!(
-                                    "match `{name}` expects `Some(v)` and `None` arms, found `{pat}`"
-                                ),
-                            });
-                        }
-                    }
-                    if matches!(self.peek_kind(), TokenKind::Comma) {
-                        self.advance();
-                    }
-                }
-                self.expect(&TokenKind::RBrace)?;
-                let (Some((some_var, some_body)), Some(none_body)) = (some_arm, none_arm) else {
-                    return Err(ParseError {
-                        span,
-                        message: "match scratch_*_opt requires both `Some(...)` and `None` arms"
-                            .into(),
-                    });
-                };
-                Ok(Stmt::MatchScratch {
-                    map_id,
-                    key,
-                    take,
-                    some_var,
-                    some_body,
-                    none_body,
-                    span,
-                })
+                self.parse_match_scratch_arms(name, args, span)
             }
             _ => Err(ParseError {
                 span,
@@ -825,8 +839,8 @@ impl<'a> Parser<'a> {
         match tok.kind {
             TokenKind::Int { value, is_hex } => {
                 self.advance();
-                if is_hex || value <= i64::MAX as u64 {
-                    Ok(Expr::Int(value as i64, tok.span))
+                if is_hex || i64::try_from(value).is_ok() {
+                    Ok(Expr::Int(value.cast_signed(), tok.span))
                 } else {
                     Err(ParseError {
                         span: tok.span,

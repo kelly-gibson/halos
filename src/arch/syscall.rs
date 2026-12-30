@@ -18,12 +18,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use halos_abi::{SyscallStatus, TraceRecord, WireCodec};
 use halos_ipc::AuditRing;
 use halos_mem::ValidatedUserSlice;
-use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
-use x86_64::registers::rflags::RFlags;
-
 use crate::arch::gdt::Selectors;
 use crate::arch::idt;
 use crate::arch::uaccess;
+use crate::arch::x86::{Efer, EferFlags, LStar, RFlags, SFMask, Star, VirtAddr};
 use crate::serial::IrqSpinLock;
 
 /// Decoded register view over a [`crate::arch::context::TrapFrame`] for `SYSCALL` dispatch.
@@ -69,23 +67,32 @@ static KERNEL_TRACE_RING: IrqSpinLock<AuditRing<TraceRecord, 32>> =
 
 /// Program `IA32_EFER.SCE`, `IA32_STAR`, `IA32_LSTAR`, and `IA32_FMASK` for x86_64 `SYSCALL`.
 pub fn init(selectors: Selectors) {
+    // SAFETY: Enabling `SCE` and `NXE` preserves long-mode invariants in Ring 0.
     unsafe {
         Efer::update(|flags| {
             flags.insert(EferFlags::SYSTEM_CALL_EXTENSIONS);
             flags.insert(EferFlags::NO_EXECUTE_ENABLE);
         });
+    }
+    // SAFETY: `selectors` matches the active HALOS GDT layout verified by `Star::write`.
+    unsafe {
         Star::write(
             selectors.user_code,
             selectors.user_data,
             selectors.kernel_code,
             selectors.kernel_data,
-        )
-        .expect("GDT selector order must satisfy IA32_STAR layout");
-        LStar::write(x86_64::VirtAddr::new(
+        );
+    }
+    // SAFETY: `_halos_syscall_entry` is the canonical Ring-0 `SYSCALL` trampoline entry point.
+    unsafe {
+        LStar::write(VirtAddr::new(
             _halos_syscall_entry as *const () as usize as u64,
         ));
-        // Clear IF, DF, TF, and AC on syscall entry so Ring-3 can never smuggle AC=1
-        // across SYSCALL when hardware SMAP is active.
+    }
+    // Clear IF, DF, TF, and AC on syscall entry so Ring-3 can never smuggle AC=1
+    // across SYSCALL when hardware SMAP is active.
+    // SAFETY: Masking `IF | DF | TF | AC` matches the `_halos_syscall_entry` ABI contract.
+    unsafe {
         SFMask::write(
             RFlags::INTERRUPT_FLAG
                 | RFlags::DIRECTION_FLAG
@@ -160,6 +167,7 @@ global_asm!(
     r#"
 .section .text
 .global _halos_syscall_entry
+.type _halos_syscall_entry, @function
 .balign 16
 _halos_syscall_entry:
     /* Ring 3 -> Ring 0: swap user GS_BASE (0) with IA32_KERNEL_GS_BASE (&PER_CPU[core_id]) */
@@ -199,5 +207,6 @@ _halos_syscall_entry:
 
     /* Synchronous syscall return passes through unified CPL-aware SWAPGS + VERW + IRETQ */
     jmp _halos_trap_exit
+.size _halos_syscall_entry, . - _halos_syscall_entry
 "#
 );

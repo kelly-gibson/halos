@@ -20,7 +20,7 @@
 //!   [`EndpointRecvFuture`] over [`EndpointPoller`].
 
 #![cfg_attr(not(test), no_std)]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_op_in_unsafe_fn)]
 
 #[cfg(test)]
 extern crate self as halos_rt;

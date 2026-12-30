@@ -1,0 +1,61 @@
+# Standalone Out-of-TCB `cargo-fuzz` Workspace (`v0.6-M7` Wave 3, `QA-034 §2b`).
+#
+# Completely decoupled from root `/Cargo.toml` and `/crates/Cargo.toml` via
+# `[workspace]`; zero shipped HALOS manifests may ever reference `fuzz/`.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "halos-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+halos-abi = { path = "../crates/halos-abi", features = ["privileged"] }
+halos-berth = { path = "../crates/halos-berth" }
+halos-hash = { path = "../crates/halos-hash" }
+halos-rune-vm = { path = "../crates/halos-rune-vm" }
+halos-sign = { path = "../crates/halos-sign" }
+halos-trace = { path = "../crates/halos-trace" }
+halos-vfs-svc = { path = "../crates/halos-vfs-svc" }
+
+[[bin]]
+name = "fuzz_elf_note_halos"
+path = "fuzz_targets/fuzz_elf_note_halos.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rune_unit"
+path = "fuzz_targets/fuzz_rune_unit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wire_codec"
+path = "fuzz_targets/fuzz_wire_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vfs_ondisk"
+path = "fuzz_targets/fuzz_vfs_ondisk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_hlossig2"
+path = "fuzz_targets/fuzz_hlossig2.rs"
+test = false
+doc = false
+bench = false

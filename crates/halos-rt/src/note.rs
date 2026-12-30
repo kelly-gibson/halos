@@ -40,6 +40,13 @@ const _: () = {
     assert!(align_of::<HalosAbiNoteV2>() == 4);
 };
 
+#[inline]
+const fn usize_to_u32_checked(v: usize) -> u32 {
+    assert!(v <= u32::MAX as usize, "value exceeds u32::MAX");
+    let le = v.to_le_bytes();
+    u32::from_le_bytes([le[0], le[1], le[2], le[3]])
+}
+
 impl HalosAbiNoteV2 {
     /// Construct a validated `.note.halos` v2 record from an orthogonal [`ProgramAbi`].
     ///
@@ -50,8 +57,8 @@ impl HalosAbiNoteV2 {
     pub const fn from_program_abi(abi: ProgramAbi) -> Self {
         assert!(abi.is_well_formed(), "invalid .note.halos v2 ProgramAbi");
         Self {
-            namesz: HALOS_NOTE_NAME.len() as u32,
-            descsz: HALOS_ABI_DESC_V2_SIZE as u32,
+            namesz: usize_to_u32_checked(HALOS_NOTE_NAME.len()),
+            descsz: usize_to_u32_checked(HALOS_ABI_DESC_V2_SIZE),
             note_type: HALOS_NOTE_TYPE_ABI_V2,
             name: *b"HALOS\0\0\0",
             desc: HalosAbiDescV2::from_program_abi(abi),
@@ -61,7 +68,7 @@ impl HalosAbiNoteV2 {
     /// Construct a `HalosNative + Stackless` note directly from a [`PodContinuation`] type.
     #[inline]
     pub const fn stackless_pod<S: PodContinuation>() -> Self {
-        Self::stackless_native(size_of::<S>() as u32, S::INITIAL_STATE, S::SCHEMA_HASH)
+        Self::stackless_native(usize_to_u32_checked(size_of::<S>()), S::INITIAL_STATE, S::SCHEMA_HASH)
     }
 
     /// Construct a `HalosNative + Stackless` note with explicit frame metadata.
@@ -138,7 +145,7 @@ pub const fn validate_cspace_specs<const N: usize>(specs: &[CSpaceSlotSpec; N]) 
         layout.slots[i] = specs[i];
         i += 1;
     }
-    layout.count = N as u32;
+    layout.count = usize_to_u32_checked(N);
     layout.is_valid()
 }
 
@@ -167,8 +174,8 @@ impl<const N: usize> CSpaceSchemaNote<N> {
             "invalid .note.halos CSpaceLayout schema (must start with CapSlot(0) HeapGrant, sorted unique slots, valid rights/flags)"
         );
         Self {
-            namesz: HALOS_NOTE_NAME.len() as u32,
-            descsz: (N * size_of::<CSpaceSlotSpec>()) as u32,
+            namesz: usize_to_u32_checked(HALOS_NOTE_NAME.len()),
+            descsz: usize_to_u32_checked(N * size_of::<CSpaceSlotSpec>()),
             note_type: HALOS_NOTE_TYPE_CSPACE_SCHEMA,
             name: *b"HALOS\0\0\0",
             specs,
@@ -184,7 +191,7 @@ impl<const N: usize> CSpaceSchemaNote<N> {
             layout.slots[i] = self.specs[i];
             i += 1;
         }
-        layout.count = N as u32;
+        layout.count = usize_to_u32_checked(N);
         layout
     }
 }
@@ -273,25 +280,25 @@ mod tests {
         assert_eq!(align_of::<HalosAbiNoteV2>(), 4);
 
         let schema_hash = [0xABu8; 32];
-        let native_sl = HalosAbiNoteV2::stackless_native(256, 0, schema_hash);
-        assert_eq!(native_sl.namesz, 6);
-        assert_eq!(native_sl.descsz, 44);
-        assert_eq!(native_sl.note_type, HALOS_NOTE_TYPE_ABI_V2);
-        assert_eq!(&native_sl.name[..6], HALOS_NOTE_NAME);
-        assert_eq!(&native_sl.name[6..], &[0, 0]);
-        assert_eq!(native_sl.desc.substrate, RuntimeSubstrate::HalosNative as u8);
-        assert_eq!(native_sl.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKLESS);
-        assert_eq!(native_sl.desc.flags, 0);
-        assert_eq!(native_sl.desc.size_param, 256);
-        assert_eq!(native_sl.desc.initial_state, 0);
-        assert_eq!(native_sl.desc.schema_hash, schema_hash);
+        let native_stackless = HalosAbiNoteV2::stackless_native(256, 0, schema_hash);
+        assert_eq!(native_stackless.namesz, 6);
+        assert_eq!(native_stackless.descsz, 44);
+        assert_eq!(native_stackless.note_type, HALOS_NOTE_TYPE_ABI_V2);
+        assert_eq!(&native_stackless.name[..6], HALOS_NOTE_NAME);
+        assert_eq!(&native_stackless.name[6..], &[0, 0]);
+        assert_eq!(native_stackless.desc.substrate, RuntimeSubstrate::HalosNative as u8);
+        assert_eq!(native_stackless.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKLESS);
+        assert_eq!(native_stackless.desc.flags, 0);
+        assert_eq!(native_stackless.desc.size_param, 256);
+        assert_eq!(native_stackless.desc.initial_state, 0);
+        assert_eq!(native_stackless.desc.schema_hash, schema_hash);
 
-        let native_sf = HalosAbiNoteV2::stackful_native(16);
-        assert_eq!(native_sf.desc.substrate, RuntimeSubstrate::HalosNative as u8);
-        assert_eq!(native_sf.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKFUL);
-        assert_eq!(native_sf.desc.size_param, 16);
-        assert_eq!(native_sf.desc.initial_state, 0);
-        assert_eq!(native_sf.desc.schema_hash, [0u8; 32]);
+        let native_stackful = HalosAbiNoteV2::stackful_native(16);
+        assert_eq!(native_stackful.desc.substrate, RuntimeSubstrate::HalosNative as u8);
+        assert_eq!(native_stackful.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKFUL);
+        assert_eq!(native_stackful.desc.size_param, 16);
+        assert_eq!(native_stackful.desc.initial_state, 0);
+        assert_eq!(native_stackful.desc.schema_hash, [0u8; 32]);
 
         let rune_sf = HalosAbiNoteV2::stackful_rune(8);
         assert_eq!(rune_sf.desc.substrate, RuntimeSubstrate::HalosRune as u8);

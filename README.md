@@ -1,78 +1,64 @@
-# HALOS - Hardware Abstraction Layer OS
+# HALOS — Hardware Abstraction Layer OS (v0.6.0)
 
-*A self-healing, zero-downtime operating system where failure is a first-class concept.*
+*A self-healing, zero-dependency, formally verified microkernel operating system where failure is a first-class concept.*
 
-> This project began by following Philipp Oppermann's blog-os project, then spun off into a structural rewrite leading what halos today. Many thanks to Mr. Oppermann and his wonderful resource "Writing an OS in Rust". Check it out here! https://os.phil-opp.com/
+> This project began by following Philipp Oppermann's blog-os project, then spun off into a structural rewrite leading to HALOS today. Many thanks to Mr. Oppermann and his wonderful resource "Writing an OS in Rust" (https://os.phil-opp.com/).
 
-HALOS is an effort to build self-healing, zero-downtime systems. Instead of treating crashes as fatal, it treats failure as something to be detected, contained, and recovered from at runtime without rebooting. The system is built on isolated processes, typed message passing, capability-scoped authority, and supervision trees, so that one failing component never takes down the machine.
+HALOS is a self-healing, zero-downtime `x86_64` microkernel operating system built from scratch with **zero external crates across all 20 shipped lockfiles** (`HALOS-P10`). Instead of treating crashes as fatal, HALOS detects, isolates, and recovers from faults at runtime without rebooting. The system is built on hardware-isolated processes, typed capability-scoped IPC, hardware IOMMU DMA isolation, 64-bit monotonic epochs, and restartable Ring-3 supervision trees.
 
-At the base sits a **minimal-policy microkernel**. The kernel's job is to implement mechanism instead of policy. An exercise in stripping down a kernel to the bare necessities, halos-kernel owns only isolation, memory management, scheduling, IPC delivery, capability validation, and epoch enforcement. Two deliberate, bounded, and explicitly acknowledged policy fragments exist within the kernel: an atomic *constructor primitive* that builds a process address space from a validated manifest, and a *Core-recovery primitive* that rebuilds the supervisor's trusted core from a known-good image. Everything else (drivers, services, supervision strategy) lives in user space.
+At the base sits a **minimal-policy Ring-0 microkernel** (`src/`): scheduling, MMU and region memory management, SMP TLB shootdown, IPC delivery, process-local `CSpace` capability validation, 64-bit epoch enforcement, hardware IOMMU (`Intel VT-d`, `AMD-Vi`, `virtio-iommu`) & Firecracker paravirtual `IoQueue` mediation, and binary `HTRACE02` ring collection. Two deliberate, bounded structural primitives exist in Ring 0: an atomic *constructor primitive* that builds a process address space from a validated manifest, and a *Core-recovery primitive* (`TopologyStateRegion`) that reconstructs the supervisor's trusted core from a sealed image with zero state loss. All ELF parsing, device drivers, storage, tracing, and supervision policy live in unprivileged Ring 3.
 
-The design and architectural decisions derive from several core principles. The primary guiding principle behind every decision is that structure should define the security model. All core principles detailed below stem from this one guiding principle.
-
-Supervision and process orchestration are handled by **Sentinel**, a user-space supervisor that owns the authoritative process topology and is itself restartable. Sentinel splits into two layers, Core and Logic. The mechanical **Core** layer validates manifests, holds the topology, and is the only component allowed to invoke kernel primitives. The policy-bearing **Logic** layer implements supervision trees, restart strategies, and escalation. Binary parsing is confined to **Berth**, a parser that turns an ELF64 image into a fixed-shape *manifest* and holds no kernel authority of any kind, so that a parser exploit yields a rejectable manifest rather than a constructed address space.
-
-The model draws on Erlang/OTP's "let it crash" philosophy and the minimalism of microkernels, but the isolation guarantees come from the kernel and the MMU rather than a language runtime. Processes are organized into hierarchical supervision trees, where failures are isolated and handled according to explicit, deterministic strategies.
-
-HALOS prioritizes bounded latency, predictable failure behavior, and no global stalls. IPC overhead is a deliberate trade-off for predictability and recoverable state. The axes of evaluation are correctness, minimality, and auditability.
+---
 
 ## Core Principles
 
-- **Separation of mechanism and policy.** The kernel is mechanism, Sentinel-Logic is policy, and Sentinel-Core mediates and enforces invariants. Policy may evolve, fail, and be replaced; mechanism must remain correct under all circumstances. Mechanism, when privileged, must be bounded and validated at the next point in dataflow.
-- **Capability-derived authority.** Every action that crosses an address-space boundary is authorized by an opaque, unforgeable capability token. There is no ambient authority anywhere, and only the kernel mints capabilities.
-- **Epoch-based temporal integrity.** Every process, capability, and topology edge carries a monotonically increasing epoch. Stale or replayed authority is rejected in constant time, closing resurrection, replay, and time-of-check/time-of-use races by construction.
-- **No binary parsing outside Berth, and no construction inside it.** A program binary holds no privileged status; any parser that emits a valid manifest can stand in for Berth.
-- **Memory is owned, not allocated (it expires, it is not freed).** Every byte lives in a region bound to one lifecycle domain. Reclamation is bulk, at lifecycle boundaries: no fine-grained `free` used in halos-native programs, no global heap.
-- **Structural safety over runtime checks.** Isolation is region ownership the hardware enforces, W^X is an enum with no representable writable-and-executable state, and temporal validity is an epoch comparison, each a property of the type surface rather than a check bolted onto a permissive substrate. Structure should serve to enforce the security model via mechanism instead of policy.
-- **Explicit, typed interactions across every boundary.** There is no ambient syscall surface. Every interaction is typed, fixed-shape, capability-authorized, epoch-validated, and auditable.
+- **Separation of mechanism and policy.** Ring 0 is mechanism, `sentinel-logic` (running AOT `HRNEUNIT` v2 bytecode) is policy, and `sentinel-core` validates manifests and enforces invariants. Policy evolves, fails, and hot-swaps live without rebooting.
+- **Capability-derived authority (`CSpace`).** Every cross-boundary operation is authorized by a process-local kernel capability slot (`CapSlot`) with monotonic rights attenuation and `O(1)` domain revocation. There is zero ambient authority anywhere.
+- **64-bit epoch-based temporal integrity.** Every process, capability, and topology edge carries a monotonically increasing 64-bit `Epoch`, closing resurrection, replay, and TOCTOU races by construction.
+- **Zero ELF parsing in Ring 0.** Binary parsing is isolated strictly in Ring-3 `berth`, which holds zero kernel-construction capabilities and produces a fixed-shape manifest independently verified by `sentinel-core` and Ring 0.
+- **Hardware-enforced DMA & I/O isolation.** Production deployments require active hardware IOMMU (`Intel VT-d`, `AMD-Vi`, or `virtio-iommu`) with strictly directional per-device IOVA mappings (`DeviceIo` + MSI-X `CAP_IRQ`). vIOMMU-less microVMs (Firecracker `--enable-pci`) require an explicitly signed `ParavirtIoQueue` bundle (`arch_flags = 0x05`) confined to Ring-0 bounce frames (`IoQueuePool`); `HardwareIommu` bundles never silently downgrade.
+- **Zero external supply-chain dependencies (`HALOS-P10`).** Literal `0` external crates across root `Cargo.lock`, `crates/Cargo.lock`, `boot/halos-uefi-loader/Cargo.lock`, `tools/*`, `services/*`, and `apps/*`; `#![forbid(unsafe_code)]` across all pure crates, Ring-3 services, and host tools; `0` `#[allow]`/`#[expect]`; static Ring-0 stack bound proof (`S1..S4 <= 16,384` B).
 
-## Components
+---
 
-- **Kernel** — minimal microkernel: scheduling, MMU and memory management, IPC delivery, capability validation, epoch enforcement, plus the two bounded structural primitives (manifest-driven construction and Core recovery). Holds no supervision policy and parses no binary format.
-- **Sentinel-Core** — the mechanism of supervision. Owns the process topology, validates manifests, enforces invariants, and is the sole user-space holder of the capability to invoke kernel primitives.
-- **Sentinel-Logic** — the policy of supervision. Supervision trees, restart strategies (one-for-one, one-for-all, rest-for-one), escalation, and actor semantics. Replaceable and hot-swappable, and holds no direct authority. Every change it proposes is validated by Sentinel-Core.
-- **Berth** — the program parser. Transforms a program binary (of supported container format) into a validated manifest, and holds no kernel-touching capability.
+## Architecture & Components
 
-A program start is three guarded steps: parse, construct, activate. Each step is followed by an independent check: Sentinel-Core's manifest validation, the kernel's cheap structural re-check, and Sentinel-Core's pre-activation invariant check. Execution begins only when the kernel activates an already-constructed address space.
+- **Ring-0 Kernel (`src/`)** — SMP `x86_64` microkernel booting via Xen PVH Direct Boot ABI (consolidated single `PT_NOTE`) or bare-metal 64-bit UEFI handoff (`boot/halos-uefi-loader`). Enforces `HLOSSIG2` Ed25519 signed boot (`--features require-signed-boot`), `SMEP`/`SMAP`/`UMIP`/`PCIDE`/`MD_CLEAR`, 4 KiB W^X + guard pages, `Intel VT-d`/`AMD-Vi`/`virtio-iommu`, and `KernelCap::IoQueue`.
+- **Zero-Crate UEFI Loader (`boot/halos-uefi-loader`)** — PE32+ ESP bootloader verifying dual `HLOSSIG2` signatures (`KERNEL.ELF` + `KERNEL.SIG` and `BUNDLE.IMG`), enforcing monotonic UEFI NVRAM anti-rollback (`HalosRollbackSvn`), and extending TPM 2.0 TCG2 PCR `4` and `8`.
+- **Supervision & Parsing (`services/sentinel-core`, `services/sentinel-logic`, `services/berth`)** — Restartable OTP supervision tree with `TopologyStateRegion` `CoreRecovery`, AOT `HRNEUNIT` v2 hot-swappable policy (`tools/halos-runec`), and isolated ELF64 manifest parsing.
+- **Ring-3 VirtIO 1.2 Drivers (`services/virtio-{blk,console,rng,net}`)** — `#![forbid(unsafe_code)]`, event-driven (`EndpointWait` + MSI-X `CAP_IRQ`, zero spin loops), transport-agnostic across `DeviceIo` (`HardwareIommu`) and `IoQueue` (`ParavirtIoQueue`).
+- **4 KiB CoW Merkle Storage (`services/vfs-svc`, `crates/halos-vfs-svc`)** — Dual ping-pong CRC-32C + BLAKE3-authenticated `SuperblockV2` (`HALOSFS2`), 64-block circular WAL, CoW Merkle B-tree, `scrub()`, and `ProveFile`, verified against 100x real external `SIGKILL` power cuts.
+- **Binary Telemetry (`services/trace-svc`, `tools/halos-trace-replay`)** — Lock-free per-CPU `HTRACE02` binary probe rings streamed over `virtio-console` (`halos.htrace.v2`) with zero COM1 UART trace output and bit-for-bit offline `TraceProbeEngine` histogram replay.
+- **Formal & Fuzzing Verification (`specs/`, `fuzz/`)** — 7 TLA+ models (TLC), 3 Alloy 6 models, 5 out-of-TCB ASan `cargo-fuzz` targets, Miri strict-provenance proofs, and Loom exhaustive concurrency proofs.
 
-## What Makes HALOS Different?
+---
 
-- **Failure is contained by construction instead of runtime checks.** A fault stops in hardware, the kernel reports a fact rather than an interpretation, and the blast radius is bounded by the failing process's domain. The supervisor itself is supervisable: if Sentinel-Core faults, the kernel rebuilds it from a known-good image with no loss of kernel state.
-- **Stackless execution model.** Halos-native processes are not stackful. Each compiles to a state machine whose live-across-suspension state is a single bounded, position-independent *frame*. Running stacks belong to scheduler threads and are reused across processes, so a system of many mostly-idle processes costs one small frame each, and a continuation is one serializable object rather than a walked stack.
-- **Region-oriented memory lifecycle.** Memory is a structured ownership graph, not a flat heap. Reference validation is constant-time and consults no global allocator state, and teardown frees an entire address space in a single bounded pass.
-- **Temporal integrity via epochs.** Spatial isolation answers *who can talk to whom*; epochs add *when, and in what generation*. A delayed message from a defunct generation can never reach its successor, even under a shared PID.
-- **Auditable by design.** Every state transition is an explicit, typed, capability-bearing interaction that can be logged, replayed, and model-checked.
+## Supported Deployment Targets
 
-## Where It Fits
+| Target | Mode | Launcher / Config | IOMMU / DMA Model |
+|---|---|---|---|
+| **QEMU Q35 (KVM / TCG)** | Xen PVH Direct Boot | `scripts/qemu_pvh_runner.sh` | Intel VT-d (`DeviceIo`, `arch_flags = 0x03`) |
+| **Bare-Metal / QEMU OVMF UEFI** | 64-bit UEFI + NVRAM SVN + TCG2 | `boot/halos-uefi-loader`, `scripts/verify_uefi_boot.sh` | Intel VT-d / AMD-Vi (`DeviceIo`, `0x03`) |
+| **Cloud Hypervisor `>= v55.0`** | Xen PVH Direct Boot | `deploy/cloud-hypervisor/run_cloud_hypervisor.sh` | PCI `virtio-iommu` (`DeviceIo`, `0x03`) + `HTRACE02` |
+| **Firecracker `>= v1.19.0`** | Xen PVH + `--enable-pci` | `deploy/firecracker/run_firecracker.sh`, `vm_config.json` | Explicit `ParavirtIoQueue` (`IoQueue`, `0x05`) |
+| **Xen PVH DomU** | Native Xen `type = "pvh"` | `deploy/xen/halos-domu.cfg` | VT-d/AMD-Vi PCIe passthrough (`0x03`) or `IoQueue` (`0x05`) |
 
-HALOS targets environments where uptime is critical and iteration speed matters:
+---
 
-- Embedded and robotics systems
-- Industrial control and long-lived devices
-- Network infrastructure and edge compute
-- Research platforms and OS experimentation
+## Quick Start & Full 12-Gate Verification
 
-HALOS is not a general-purpose OS. It is a runtime for resilient systems where components can fail, restart, and evolve without stopping the machine.
+Requires Rust `nightly-2026-12-05` (pinned in `rust-toolchain.toml`), QEMU `x86_64`, OVMF, OpenJDK, `cargo-fuzz`, and `/dev/kvm`:
 
-## Non-Goals
+```bash
+# 1. Provision SHA-256-pinned formal tools (TLC, Alloy 6) and VMM binaries (Firecracker, Cloud Hypervisor)
+./scripts/ensure_formal_tools.sh
+./scripts/ensure_vmm_tools.sh
 
-POSIX compatibility, a rich syscall surface, and performance optimization as a primary axis are explicitly out of scope. If a request cannot be expressed as a typed, capability-bearing message, it does not belong in the system.
+# 2. Run all 12 unified fail-closed HALOS v0.6.0 verification gates
+./scripts/verify_halos_env.sh
 
-## Status and Forward Targets
+# 3. Run the hardened release TCB, zero-crate & static Ring-0 stack bound audit
+./scripts/audit_tcb.sh --release
+```
 
-HALOS is a **research-grade draft in pre-development.** The architecture and component documentation is at v0.5.0. Full ABI documentation, component specifications, and design principles live in the project wiki.
-
-Planned forward targets include:
-
-- **Full System V AMD64 ABI compatibility.** The per-scheduler-thread running stack is already System V-conformant with an intact red zone, so ABI-conformant precompiled code runs natively today; full ABI compatibility is the target.
-- **A stable kernel ABI.** Versioning currently exists to detect incompatibility rather than span it. A frozen, stable ABI is a forward goal.
-- **Toolchain.** A build target for rustc that compiles to a halos-native execution format, utilizing the capability of the memory management subsystem, which aligns memory ownership with execution semantics. 
-- **An Illumos ELF64 syscall-surface compatibility strategy**, far-forward target, layered above the manifest model without restoring ELF to privileged status.
-- Frame capture, serialization, and process migration across scheduler threads, building on the position-independent frame.
-- Formal verification: constructor-atomicity, manifest-soundness, capability-flow, and crash-containment proofs.
-
-*Author's note:* Thanks for checking out this project! It is a solo endeavour and very much a work in progress. Development takes place in a private git repository, and changes are published here when they are ready to see the light of day. Up next is the project wiki and documentation (including a process-lifecyle dataflow chart), which is in a semi-stable form pending a v0.5 revision currently in progress.
-
-If you have any questions or comments drop by the discussions page!
-
-
+For air-gapped key generation, dual-root bit-for-bit reproducible builds, UEFI/VMM deployment, `HTRACE02` offline replay, VFS power-cut recovery, and `HRNEUNIT` v2 hot-swap procedures, see [DEPLOYMENT-AND-RUNBOOKS.md](docs/ops/DEPLOYMENT-AND-RUNBOOKS.md) and the normative v0.6.0 specifications under `docs/v0.6.0/`.

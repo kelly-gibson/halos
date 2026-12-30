@@ -11,3 +11,6 @@ halos-trace = { path = "../halos-trace" }
 
 [dev-dependencies]
 halos-rt = { path = "../halos-rt" }
+
+[lints]
+workspace = true

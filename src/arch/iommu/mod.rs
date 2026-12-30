@@ -5,7 +5,7 @@
 //!    Interrupt Remapping `EIME = 0` + `IOMMU_FAULT_VECTOR = 0x42`)
 //! 2. **AMD-Vi** (`ACPI IVRS` — IVHD + default-deny DTE + 4-level AMD v1 SLPT +
 //!    Command Buffer `COMPLETION_WAIT` + Event Log)
-//! 3. **Paravirtual `virtio-iommu`** (`PCI 0x1AF4:0x1057` — VirtIO 1.2 `requestq`
+//! 3. **Paravirtual `virtio-iommu`** (`PCI 0x1AF4:0x1057` — `VirtIO` 1.2 `requestq`
 //!    `ATTACH`/`DETACH`/`MAP`/`UNMAP` with `bypass = 0`)
 //! 4. **None (Mediated-Only Mode):** Under `cfg(feature = "require-iommu")` (default),
 //!    `CapGrantSpec::MintDeviceIo(IoClass::DMA)` fails closed with `PermissionDenied`
@@ -144,31 +144,29 @@ struct GlobalIommuState {
     reserved_bdf: Option<PciBdf>,
 }
 
-impl GlobalIommuState {
-    const fn new() -> Self {
-        Self {
-            kind: IommuBackendKind::None,
-            vtd: VtdPlatform::empty(),
-            amdvi: AmdViPlatform::empty(),
-            virtio: None,
-            domains: [const { None }; MAX_IOMMU_DOMAINS],
-            last_fault: None,
-            reserved_bdf: None,
-        }
-    }
-}
-
 static IOMMU_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IOMMU_KIND: AtomicU8 = AtomicU8::new(IommuBackendKind::None as u8);
 static IOMMU_IR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static IOMMU_FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
-static IOMMU_STATE: IrqSpinLock<GlobalIommuState> = IrqSpinLock::new(GlobalIommuState::new());
+static IOMMU_STATE: IrqSpinLock<GlobalIommuState> = IrqSpinLock::new(GlobalIommuState {
+    kind: IommuBackendKind::None,
+    vtd: VtdPlatform {
+        units: [const { None }; crate::arch::acpi::MAX_DMAR_DRHDS],
+        count: 0,
+    },
+    amdvi: AmdViPlatform::empty(),
+    virtio: None,
+    domains: [const { None }; MAX_IOMMU_DOMAINS],
+    last_fault: None,
+    reserved_bdf: None,
+});
 
 /// Probe and initialize platform hardware IOMMU translation (`DMAR` -> `IVRS` ->
 /// `virtio-iommu` -> `None`) BEFORE loading boot modules or launching Ring 3.
 ///
 /// Panics boot if firmware advertises a `DMAR` or `IVRS` table whose hardware fails
 /// to enable translation (`IOMMU-IO-SPEC §3.1.1`: fail-closed on broken silicon).
+#[inline(never)]
 pub fn init(acpi: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> IommuInitSummary {
     // 1. Intel VT-d via ACPI `DMAR` (initialized strictly in-place inside `.bss`).
     if let Some(a) = acpi
@@ -176,9 +174,9 @@ pub fn init(acpi: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> Iom
     {
         let summary = {
             let mut st = IOMMU_STATE.lock();
-            st.vtd
-                .init_in_place(dmar, phys_alloc)
-                .expect("ACPI DMAR present but Intel VT-d hardware initialization failed");
+            if let Err(err) = st.vtd.init_in_place(dmar, phys_alloc) {
+                panic!("ACPI DMAR present but Intel VT-d hardware initialization failed: {err}");
+            }
             st.kind = IommuBackendKind::IntelVtd;
             IommuInitSummary {
                 kind: IommuBackendKind::IntelVtd,
@@ -200,9 +198,9 @@ pub fn init(acpi: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> Iom
     {
         let summary = {
             let mut st = IOMMU_STATE.lock();
-            st.amdvi
-                .init_in_place(ivrs, phys_alloc)
-                .expect("ACPI IVRS present but AMD-Vi hardware initialization failed");
+            if let Err(err) = st.amdvi.init_in_place(ivrs, phys_alloc) {
+                panic!("ACPI IVRS present but AMD-Vi hardware initialization failed: {err}");
+            }
             st.kind = IommuBackendKind::AmdVi;
             IommuInitSummary {
                 kind: IommuBackendKind::AmdVi,
@@ -220,8 +218,12 @@ pub fn init(acpi: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> Iom
 
     // 3. Paravirtual `virtio-iommu` (`PCI 0x1AF4:0x1057`).
     if let Some(desc) = pci::find_virtio_iommu() {
-        let drv = VirtioIommuDriver::init(desc, phys_alloc)
-            .expect("PCI virtio-iommu (0x1AF4:0x1057) discovered but initialization failed");
+        let drv = match VirtioIommuDriver::init(desc, phys_alloc) {
+            Ok(d) => d,
+            Err(err) => panic!(
+                "PCI virtio-iommu (0x1AF4:0x1057) discovered but initialization failed: {err}"
+            ),
+        };
         let bdf = drv.bdf();
         {
             let mut st = IOMMU_STATE.lock();
@@ -254,7 +256,7 @@ pub fn init(acpi: Option<&AcpiInfo>, phys_alloc: &'static FrameAllocator) -> Iom
     }
 }
 
-/// Returns `true` iff an active hardware IOMMU is currently translating upstream PCIe DMA.
+/// Returns `true` iff an active hardware IOMMU is currently translating upstream `PCIe` DMA.
 #[inline]
 pub fn is_active() -> bool {
     IOMMU_ACTIVE.load(Ordering::Acquire)
@@ -332,22 +334,20 @@ fn attach_vtd_slot(
     owner_tag: u32,
     phys_alloc: &'static FrameAllocator,
 ) -> Result<(u16, u32), SyscallStatus> {
+    #[cfg(test)]
     let unit_idx = match vtd.unit_index_for_bdf(bdf) {
         Some(i) => i,
         None => {
-            #[cfg(test)]
-            {
-                if pci::find_by_bdf(bdf).is_some_and(|d| d.is_mock) && vtd.unit_count() > 0 {
-                    0
-                } else {
-                    return Err(SyscallStatus::NotFound);
-                }
-            }
-            #[cfg(not(test))]
-            {
+            if pci::find_by_bdf(bdf).is_some_and(|d| d.is_mock) && vtd.unit_count() > 0 {
+                0
+            } else {
                 return Err(SyscallStatus::NotFound);
             }
         }
+    };
+    #[cfg(not(test))]
+    let Some(unit_idx) = vtd.unit_index_for_bdf(bdf) else {
+        return Err(SyscallStatus::NotFound);
     };
     let coherent = vtd.unit(unit_idx).is_some_and(vtd::VtdUnit::coherent);
     let tree = SlptTree::new(SlptFormat::Vtd, coherent, phys_alloc, owner_tag)?;
@@ -444,9 +444,9 @@ pub fn attach_device_domain(
     let slot_idx = st
         .domains
         .iter()
-        .position(|s| s.is_none())
+        .position(Option::is_none)
         .ok_or(SyscallStatus::CapacityExceeded)?;
-    let domain_id = (slot_idx as u16) + 1;
+    let domain_id = u16::try_from(slot_idx).map_err(|_| SyscallStatus::CapacityExceeded)? + 1;
 
     let GlobalIommuState {
         kind,
@@ -593,7 +593,7 @@ pub fn unmap_dma_grant_phase1(
         }
         IommuBackendKind::VirtioIommu => {
             if let Some(viommu) = virtio.as_mut() {
-                let _ = viommu.unmap_range(domain_id, iova, page_count);
+                let _res = viommu.unmap_range(domain_id, iova, page_count);
             }
             Some((domain_id, unit_idx))
         }
@@ -651,7 +651,7 @@ pub fn detach_device_domain_phase1(bdf: PciBdf) -> Option<DetachedIommuDomain> {
         }
         IommuBackendKind::VirtioIommu => {
             if let Some(viommu) = virtio.as_mut() {
-                let _ = viommu.detach(dom.domain_id, dom.bdf);
+                let _res = viommu.detach(dom.domain_id, dom.bdf);
             }
         }
         IommuBackendKind::None => {}
@@ -676,25 +676,19 @@ pub fn alloc_interrupt_remap(
 ) -> Option<(usize, u16, u64, u32)> {
     let mut st = IOMMU_STATE.lock();
     if st.kind == IommuBackendKind::IntelVtd {
+        #[cfg(test)]
         let unit_idx = match st.vtd.unit_index_for_bdf(bdf) {
             Some(i) => i,
             None => {
-                #[cfg(test)]
-                {
-                    if pci::find_by_bdf(bdf).is_some_and(|d| d.is_mock)
-                        && st.vtd.unit_count() > 0
-                    {
-                        0
-                    } else {
-                        return None;
-                    }
-                }
-                #[cfg(not(test))]
-                {
+                if pci::find_by_bdf(bdf).is_some_and(|d| d.is_mock) && st.vtd.unit_count() > 0 {
+                    0
+                } else {
                     return None;
                 }
             }
         };
+        #[cfg(not(test))]
+        let unit_idx = st.vtd.unit_index_for_bdf(bdf)?;
         let (irte_idx, addr, data) = st
             .vtd
             .unit_mut(unit_idx)?
@@ -724,7 +718,7 @@ pub fn lookup_bdf_iova(bdf: PciBdf, iova: IoVa) -> Option<(PhysFrameId, DmaPerm)
 }
 
 /// Drain all pending hardware IOMMU DMA faults (`IOMMU_FAULT_VECTOR = 0x42`),
-/// immediately quiesce every offending PCIe function (`BUS_MASTER = 0`, mask MSI-X,
+/// immediately quiesce every offending `PCIe` function (`BUS_MASTER = 0`, mask MSI-X,
 /// clear Context Entry / DTE + synchronous QI flush), update fault telemetry, and
 /// return the drained [`DmaFaultEvent`]s for 3-way SMP process isolation (`QA-028 §3`).
 pub fn drain_and_quiesce_faults(out: &mut [Option<DmaFaultEvent>; 16]) -> usize {
@@ -768,7 +762,7 @@ pub fn drain_and_quiesce_faults(out: &mut [Option<DmaFaultEvent>; 16]) -> usize 
                     }
                     IommuBackendKind::VirtioIommu => {
                         if let Some(viommu) = virtio.as_mut() {
-                            let _ = viommu.detach(did, ev.bdf);
+                            let _res = viommu.detach(did, ev.bdf);
                         }
                     }
                     IommuBackendKind::None => {}

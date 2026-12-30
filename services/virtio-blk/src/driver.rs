@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! `#![forbid(unsafe_code)]` Ring-3 VirtIO 1.2 Pipelined Block Driver
+//! `#![forbid(unsafe_code)]` Ring-3 `VirtIO` 1.2 Pipelined Block Driver
 //! (`IOMMU-IO-SPEC-v0_6_0.md §7.1`, `QA-027 §1a`, `QA-029 §1–§2`).
 //!
 //! - Runs unmodified over both hardware-IOMMU `DeviceIo` (`CapSlot(3)`) and
@@ -71,13 +71,6 @@ struct ReplyBackpressureQueue {
 }
 
 impl ReplyBackpressureQueue {
-    const fn new() -> Self {
-        Self {
-            slots: [const { BufferedReply::EMPTY }; MAX_BLK_INFLIGHT],
-            count: 0,
-        }
-    }
-
     fn len(&self) -> usize {
         self.count
     }
@@ -89,16 +82,15 @@ impl ReplyBackpressureQueue {
     fn send_or_enqueue(&mut self, reply_ep: TypedSlot<EndpointSendRole>, payload: &[u8]) {
         if self.count == 0 {
             match syscall_send(reply_ep.slot(), BLK_RESP_TAG, payload, None, 0) {
-                Ok(_) => return,
                 Err(SyscallStatus::WouldBlock) => {}
-                Err(_) => return,
+                Ok(_) | Err(_) => return,
             }
         }
         if let Some(slot) = self.slots.iter_mut().find(|s| !s.occupied) {
             let n = payload.len().min(IPC_MSG_MAX);
             slot.occupied = true;
             slot.reply_slot = reply_ep.raw();
-            slot.len = n as u16;
+            slot.len = u16::try_from(n).unwrap_or(u16::MAX);
             slot.bytes[..n].copy_from_slice(&payload[..n]);
             self.count += 1;
         }
@@ -112,7 +104,7 @@ impl ReplyBackpressureQueue {
             if !slot.occupied {
                 continue;
             }
-            let n = (slot.len as usize).min(IPC_MSG_MAX);
+            let n = usize::from(slot.len).min(IPC_MSG_MAX);
             match syscall_send(
                 CapSlot(slot.reply_slot),
                 BLK_RESP_TAG,
@@ -135,8 +127,12 @@ impl ReplyBackpressureQueue {
     }
 }
 
+// QA-035: Direct `.bss` static initialization (no intermediate `const fn new()`).
 static REPLY_QUEUE: ClaimOnceStatic<ReplyBackpressureQueue> =
-    ClaimOnceStatic::new(ReplyBackpressureQueue::new());
+    ClaimOnceStatic::new(ReplyBackpressureQueue {
+        slots: [const { BufferedReply::EMPTY }; MAX_BLK_INFLIGHT],
+        count: 0,
+    });
 
 type BlkDeviceIo = DeviceIoTransport<RtMmio, RtDma, RtDma, RtDma, RtIrqWaiter>;
 type BlkIoQueue = IoQueueTransport<RtIoQueue, RtIrqWaiter>;
@@ -212,7 +208,7 @@ fn init_transport(start: &StackfulStartInfo) -> (BlkTransport, u64) {
             };
             let cfg = IoQueueConfig {
                 setup_req,
-                dev_read_bytes: (32 * FRAME_SIZE) as u32,
+                dev_read_bytes: u32::try_from(32 * FRAME_SIZE).unwrap_or(u32::MAX),
             };
             let transport =
                 IoQueueTransport::init(ops, waiter, cfg).unwrap_or_else(|_| trap_invalid_poll());
@@ -297,14 +293,14 @@ fn drain_hw_completions(
 ) {
     reply_q.flush();
     let cap_blocks = blk.capacity_blocks_4k();
-    loop {
+    for _ in 0..(MAX_BLK_INFLIGHT * 2) {
         let comp = match blk.poll_next_completion(
             &mut resp_buf[BLK_RESP_HEADER_WIRE_SIZE..BLK_RESP_HEADER_WIRE_SIZE + BLK_BLOCK_SIZE],
         ) {
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(_) => {
-                let _ = syscall_trace(&TraceRecord::new(
+                let _traced = syscall_trace(&TraceRecord::new(
                     TRACE_VBLK_IO_ERR,
                     TraceLevel::Error,
                     0,
@@ -317,7 +313,7 @@ fn drain_hw_completions(
             continue;
         };
         if comp.status != VIRTIO_BLK_S_OK {
-            let _ = syscall_trace(&TraceRecord::new(
+            let _traced = syscall_trace(&TraceRecord::new(
                 TRACE_VBLK_IO_ERR,
                 TraceLevel::Error,
                 0,
@@ -386,8 +382,8 @@ fn try_admit_client_request(
                 return Ok(true);
             };
             if blk.submit_read(drv_id, req.block_idx).is_err() {
-                let _ = pending.remove(drv_id);
-                let _ = syscall_trace(&TraceRecord::new(
+                let _removed = pending.remove(drv_id);
+                let _traced = syscall_trace(&TraceRecord::new(
                     TRACE_VBLK_IO_ERR,
                     TraceLevel::Error,
                     0,
@@ -413,8 +409,8 @@ fn try_admit_client_request(
                 return Ok(true);
             };
             if blk.submit_write(drv_id, req.block_idx, block).is_err() {
-                let _ = pending.remove(drv_id);
-                let _ = syscall_trace(&TraceRecord::new(
+                let _removed = pending.remove(drv_id);
+                let _traced = syscall_trace(&TraceRecord::new(
                     TRACE_VBLK_IO_ERR,
                     TraceLevel::Error,
                     0,
@@ -433,14 +429,14 @@ fn try_admit_client_request(
                 return Ok(true);
             };
             if blk.submit_flush(drv_id).is_err() {
-                let _ = pending.remove(drv_id);
+                let _removed = pending.remove(drv_id);
                 send_header_only(reply_q, reply_ep, req.req_id, 6, cap_blocks);
             }
         }
         #[cfg(feature = "fault-injection")]
         BlkOp::FaultTrigger => {
             halos_abi::mark_fault_injection_active();
-            let _ = syscall_trace(&TraceRecord::new(
+            let _traced = syscall_trace(&TraceRecord::new(
                 TRACE_VBLK_FAULT_TRIGGER,
                 TraceLevel::Warn,
                 0,
@@ -453,7 +449,73 @@ fn try_admit_client_request(
     Ok(true)
 }
 
-pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
+fn admit_pending_requests(
+    blk: &mut VirtioBlk<BlkTransport>,
+    pending: &mut PendingTable,
+    reply_q: &mut ReplyBackpressureQueue,
+    req_buf: &mut [u8; IPC_MSG_MAX],
+    resp_buf: &mut [u8; IPC_MSG_MAX],
+    alt_active: &mut bool,
+) -> bool {
+    let mut admitted_any = false;
+    for _ in 0..MAX_BLK_INFLIGHT {
+        if blk.inflight_count() + reply_q.len() >= blk.max_inflight() {
+            break;
+        }
+        let mut progress = false;
+        match try_admit_client_request(
+            SLOT_BLK_REQ,
+            SLOT_BLK_REPLY,
+            blk,
+            pending,
+            reply_q,
+            req_buf,
+        ) {
+            Ok(true) => {
+                progress = true;
+                admitted_any = true;
+            }
+            Err(
+                SyscallStatus::NotFound
+                | SyscallStatus::StaleEpoch
+                | SyscallStatus::InvalidCapability,
+            ) => syscall_exit(0),
+            Ok(false) | Err(_) => {}
+        }
+
+        if *alt_active && blk.inflight_count() + reply_q.len() < blk.max_inflight() {
+            match try_admit_client_request(
+                SLOT_ALT_REQ,
+                SLOT_ALT_REPLY,
+                blk,
+                pending,
+                reply_q,
+                req_buf,
+            ) {
+                Ok(true) => {
+                    progress = true;
+                    admitted_any = true;
+                }
+                Err(
+                    SyscallStatus::NotFound
+                    | SyscallStatus::StaleEpoch
+                    | SyscallStatus::InvalidCapability,
+                ) => {
+                    *alt_active = false;
+                }
+                Ok(false) | Err(_) => {}
+            }
+        }
+
+        if !progress {
+            break;
+        }
+        drain_hw_completions(blk, pending, reply_q, resp_buf);
+    }
+    admitted_any
+}
+
+pub(crate) fn run(start_info: &StackfulStartInfo) -> ! {
     let has_alt_req = start_info
         .handles()
         .iter()
@@ -464,10 +526,10 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         .any(|h| h.kind == HandleKind::Endpoint && CapSlot(h.slot) == SLOT_ALT_REPLY.slot());
     let mut alt_active = has_alt_req && has_alt_reply;
 
-    let (transport, irq_meta) = init_transport(&start_info);
+    let (transport, irq_meta) = init_transport(start_info);
     let mut blk = VirtioBlk::new(transport).unwrap_or_else(|_| trap_invalid_poll());
 
-    let _ = syscall_trace(&TraceRecord::new(
+    let _traced = syscall_trace(&TraceRecord::new(
         TRACE_VBLK_READY,
         TraceLevel::Info,
         0,
@@ -486,73 +548,19 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
     let irq_bit = SLOT_IRQ_NOTIFY.slot_bit();
 
     loop {
-        // 1. Flush any backpressured replies and drain completed hardware VirtIO descriptors.
         drain_hw_completions(&mut blk, &mut pending, reply_q, resp_buf);
 
-        // 2. Admit as many pipelined requests from primary & optional secondary clients
-        //    as the VirtIO pipeline + lossless reply queue allow (`QA-030 §2`).
-        let mut admitted_any = false;
-        while blk.inflight_count() + reply_q.len() < blk.max_inflight() {
-            let mut progress = false;
-            match try_admit_client_request(
-                SLOT_BLK_REQ,
-                SLOT_BLK_REPLY,
-                &mut blk,
-                &mut pending,
-                reply_q,
-                req_buf,
-            ) {
-                Ok(true) => {
-                    progress = true;
-                    admitted_any = true;
-                }
-                Ok(false) => {}
-                Err(
-                    SyscallStatus::NotFound
-                    | SyscallStatus::StaleEpoch
-                    | SyscallStatus::InvalidCapability,
-                ) => syscall_exit(0),
-                Err(_) => {}
-            }
-
-            if alt_active && blk.inflight_count() + reply_q.len() < blk.max_inflight() {
-                match try_admit_client_request(
-                    SLOT_ALT_REQ,
-                    SLOT_ALT_REPLY,
-                    &mut blk,
-                    &mut pending,
-                    reply_q,
-                    req_buf,
-                ) {
-                    Ok(true) => {
-                        progress = true;
-                        admitted_any = true;
-                    }
-                    Ok(false) => {}
-                    Err(
-                        SyscallStatus::NotFound
-                        | SyscallStatus::StaleEpoch
-                        | SyscallStatus::InvalidCapability,
-                    ) => {
-                        alt_active = false;
-                    }
-                    Err(_) => {}
-                }
-            }
-
-            if !progress {
-                break;
-            }
-            // Re-drain completions opportunistically if hardware already completed a slot.
+        if admit_pending_requests(
+            &mut blk,
+            &mut pending,
+            reply_q,
+            req_buf,
+            resp_buf,
+            &mut alt_active,
+        ) {
             drain_hw_completions(&mut blk, &mut pending, reply_q, resp_buf);
         }
 
-        if admitted_any {
-            // Re-check for immediate completions before parking.
-            drain_hw_completions(&mut blk, &mut pending, reply_q, resp_buf);
-        }
-
-        // 3. Block strictly in `OpSelector::EndpointWait` (ZERO busy-spins, ZERO `syscall_yield`).
         let mut wait_mask = irq_bit;
         if blk.inflight_count() + reply_q.len() < blk.max_inflight() {
             wait_mask |= SLOT_BLK_REQ.slot_bit();
@@ -568,7 +576,7 @@ pub(crate) fn run(start_info: StackfulStartInfo) -> ! {
         match syscall_endpoint_wait(wait_mask, timeout) {
             Ok(ready) => {
                 if (ready & irq_bit) != 0 {
-                    let _ = blk.transport_mut().ack_irq(0);
+                    let _acked = blk.transport_mut().ack_irq(0);
                 }
             }
             Err(

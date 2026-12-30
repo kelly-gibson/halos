@@ -88,84 +88,105 @@ impl CapReclaimer for AuditReclaimer {
 }
 
 fn dom_id(n: u64) -> DomainId {
-    DomainId::new(n).unwrap()
+    let Some(val) = DomainId::new(n) else {
+        panic!("invalid DomainId {n}");
+    };
+    val
 }
 
 fn pid(n: u64) -> ProcessId {
-    ProcessId::new(n).unwrap()
+    let Some(val) = ProcessId::new(n) else {
+        panic!("invalid ProcessId {n}");
+    };
+    val
 }
 
 fn ep(n: u64) -> Epoch {
-    Epoch::new(n).unwrap()
+    let Some(val) = Epoch::new(n) else {
+        panic!("invalid Epoch {n}");
+    };
+    val
 }
 
 fn mod_id(n: u32) -> ModuleId {
-    ModuleId::new(n).unwrap()
+    let Some(val) = ModuleId::new(n) else {
+        panic!("invalid ModuleId {n}");
+    };
+    val
 }
 
 fn vol_id(n: u64) -> VolumeId {
-    VolumeId::new(n).unwrap()
+    let Some(val) = VolumeId::new(n) else {
+        panic!("invalid VolumeId {n}");
+    };
+    val
 }
 
 fn bdf(dev: u8) -> PciBdf {
-    PciBdf::new(0, 0, dev, 0).unwrap()
+    let Some(val) = PciBdf::new(0, 0, dev, 0) else {
+        panic!("invalid PciBdf dev={dev}");
+    };
+    val
+}
+
+fn setup_berth_domain_fixture() -> (DomainTable, DomainHandle, DomainHandle, CSpace, AuditReclaimer) {
+    let mut domains = DomainTable::new();
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
+    let Ok(berth) = domains.create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE) else {
+        panic!("create_child berth failed");
+    };
+    let ep_minter = TableMinter::<EndpointTag>::new();
+    let img_minter = TableMinter::<BootImageTag>::new();
+    let mut berth_cs = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+    assert!(berth_cs.install_self_heap(&domains, berth, root, pid(2), RegionId(0), ep(1)).is_ok());
+    assert!(
+        berth_cs
+            .install_at(
+                &domains,
+                berth,
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Endpoint {
+                        ep: ep_minter.mint(1, ep(1)),
+                        rights: EpRights::SendRecv,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    assert!(
+        berth_cs
+            .install_at(
+                &domains,
+                berth,
+                CapSlot(2),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::ImageRead {
+                        image: img_minter.mint(1, ep(1)),
+                        module_id: mod_id(1),
+                        lease_reply_ep: None,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    (domains, root, berth, berth_cs, rec)
 }
 
 // ── 1. Byzantine `BERTH_ZERO_PRIVILEGE` Two-Point Domain Ceiling ────────────
 
 #[test]
 fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
-    let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let berth = domains
-        .create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
-        .unwrap();
-
-    let ep_minter = TableMinter::<EndpointTag>::new();
-    let img_minter = TableMinter::<BootImageTag>::new();
+    let (domains, root, berth, mut berth_cs, mut rec) = setup_berth_domain_fixture();
     let trace_minter = TableMinter::<TraceSessionTag>::new();
     let vfs_minter = TableMinter::<VfsMountTag>::new();
-
-    let mut berth_cs = CSpace::new();
-    let mut rec = AuditReclaimer::default();
-
-    // Allowed into BERTH_ZERO_PRIVILEGE: Memory (slot 0), Endpoint (SendRecv), ImageRead.
-    berth_cs
-        .install_self_heap(&domains, berth, root, pid(2), RegionId(0), ep(1))
-        .unwrap();
-    berth_cs
-        .install_at(
-            &domains,
-            berth,
-            CapSlot(1),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Endpoint {
-                    ep: ep_minter.mint(1, ep(1)),
-                    rights: EpRights::SendRecv,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
-    berth_cs
-        .install_at(
-            &domains,
-            berth,
-            CapSlot(2),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::ImageRead {
-                    image: img_minter.mint(1, ep(1)),
-                    module_id: mod_id(1),
-                    lease_reply_ep: None,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
 
     // Every privileged capability class MUST be blocked by DomainPolicy::BERTH_ZERO_PRIVILEGE
     // even when minted by root `sentinel-core` — and armed linear grants MUST be disarmed!
@@ -240,10 +261,15 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
     assert_eq!(rec.trace, 1);
     assert_eq!(rec.vfs_mount, 1);
     assert_eq!(rec.shutdown, 1);
+    berth_cs.drain_all(&mut rec);
+}
 
-    // [MUST-FIX #3]: Empty-mask / non-supervisory / invalid-rights capabilities MUST be rejected
-    // into BERTH_ZERO_PRIVILEGE (and even into SENTINEL_CORE_ROOT!) with InvalidRights,
-    // cleanly disarming any armed linear grant.
+#[test]
+fn berth_rejects_malformed_caps_and_invalid_domain_policies() {
+    let (mut domains, root, berth, mut berth_cs, mut rec) = setup_berth_domain_fixture();
+    let trace_minter = TableMinter::<TraceSessionTag>::new();
+    let max_regions_u16 = u16::try_from(halos_abi::MAX_REGIONS).expect("MAX_REGIONS fits u16");
+
     let malformed_caps = [
         KernelCap::DeviceIo {
             grant: OwnedDeviceGrant::mint(bdf(6), dom_id(2), Epoch::INITIAL),
@@ -283,7 +309,7 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
         },
         KernelCap::Memory {
             owner_pid: pid(2),
-            region: RegionId(halos_abi::MAX_REGIONS as u16),
+            region: RegionId(max_regions_u16),
             epoch: ep(1),
             rights: Protection::ReadOnly,
         },
@@ -300,15 +326,14 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
             Err(CapError::InvalidRights)
         );
     }
-    assert_eq!(rec.device_io, 3);
-    assert_eq!(rec.trace, 2);
+    assert_eq!(rec.device_io, 2);
+    assert_eq!(rec.trace, 1);
 
-    // Malformed DomainPolicy (_pad != 0, invalid IoClass/TraceClass bits) rejected in create_root/create_child!
     assert_eq!(
         domains.create_root(
             dom_id(99),
             DomainPolicy {
-                _pad: 1,
+                pad: 1,
                 ..DomainPolicy::NONE
             },
         ),
@@ -336,8 +361,12 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
         ),
         Err(CapError::InvalidRights)
     );
+    berth_cs.drain_all(&mut rec);
+}
 
-    // Transfer path (Copy & Move) also enforces target ceiling without mutating source!
+#[test]
+fn berth_transfer_ceiling_leaves_source_untouched() {
+    let (domains, root, berth, mut berth_cs, mut rec) = setup_berth_domain_fixture();
     let mut sentinel_cs = CSpace::new();
     sentinel_cs
         .install_at(
@@ -370,7 +399,6 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
         )
         .unwrap();
 
-    // Copy CONSTRUCT into Berth -> DomainCeilingExceeded
     assert_eq!(
         transfer_cap(
             &mut sentinel_cs,
@@ -388,9 +416,6 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
         ),
         Err(CapError::DomainCeilingExceeded)
     );
-
-    // Move DeviceIo with attenuation (MMIO) into Berth -> DomainCeilingExceeded,
-    // AND sentinel_cs slot 2 retains its FULL IoClass::ALL rights untouched!
     assert_eq!(
         transfer_cap(
             &mut sentinel_cs,
@@ -415,73 +440,84 @@ fn byzantine_sentinel_cannot_install_forbidden_caps_into_berth_domain() {
 
     sentinel_cs.drain_all(&mut rec);
     berth_cs.drain_all(&mut rec);
-    assert_eq!(rec.device_io, 4);
+    assert_eq!(rec.device_io, 1);
 }
 
 // ── 2. Atomic `RebindCapabilities` (`apply_slot_mutations`) ────────────────
 
-#[test]
-fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomically() {
+fn setup_rebind_fixture() -> (
+    DomainTable,
+    DomainHandle,
+    CSpace,
+    AuditReclaimer,
+    halos_cap::EndpointHandle,
+    halos_cap::EndpointHandle,
+) {
     let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
     let ep_minter = TableMinter::<EndpointTag>::new();
-    let vfs_minter = TableMinter::<VfsMountTag>::new();
     let mut cs = CSpace::new();
     let mut rec = AuditReclaimer::default();
-
     let ep_keep = ep_minter.mint(1, ep(1));
     let ep_new = ep_minter.mint(2, ep(1));
 
-    cs.install_self_heap(&domains, root, root, pid(7), RegionId(0), ep(1))
-        .unwrap();
-    cs.install_at(
-        &domains,
-        root,
-        CapSlot(1),
-        CSpaceSlotEntry::new(
+    assert!(cs.install_self_heap(&domains, root, root, pid(7), RegionId(0), ep(1)).is_ok());
+    assert!(
+        cs.install_at(
+            &domains,
             root,
-            KernelCap::Endpoint {
-                ep: ep_keep,
-                rights: EpRights::SendRecv,
-            },
-        ),
-        &mut rec,
-    )
-    .unwrap();
-    cs.install_at(
-        &domains,
-        root,
-        CapSlot(2),
-        CSpaceSlotEntry::new(
+            CapSlot(1),
+            CSpaceSlotEntry::new(
+                root,
+                KernelCap::Endpoint {
+                    ep: ep_keep,
+                    rights: EpRights::SendRecv,
+                },
+            ),
+            &mut rec,
+        )
+        .is_ok()
+    );
+    assert!(
+        cs.install_at(
+            &domains,
             root,
-            KernelCap::DeviceIo {
-                grant: OwnedDeviceGrant::mint(bdf(1), dom_id(1), Epoch::INITIAL),
-                rights: IoClass::MMIO,
-            },
-        ),
-        &mut rec,
-    )
-    .unwrap();
-    cs.install_at(
-        &domains,
-        root,
-        CapSlot(3),
-        CSpaceSlotEntry::new(
+            CapSlot(2),
+            CSpaceSlotEntry::new(
+                root,
+                KernelCap::DeviceIo {
+                    grant: OwnedDeviceGrant::mint(bdf(1), dom_id(1), Epoch::INITIAL),
+                    rights: IoClass::MMIO,
+                },
+            ),
+            &mut rec,
+        )
+        .is_ok()
+    );
+    assert!(
+        cs.install_at(
+            &domains,
             root,
-            KernelCap::SystemShutdown {
-                grant: OwnedShutdownGrant::new(),
-            },
-        ),
-        &mut rec,
-    )
-    .unwrap();
+            CapSlot(3),
+            CSpaceSlotEntry::new(
+                root,
+                KernelCap::SystemShutdown {
+                    grant: OwnedShutdownGrant::new(),
+                },
+            ),
+            &mut rec,
+        )
+        .is_ok()
+    );
+    (domains, root, cs, rec, ep_keep, ep_new)
+}
 
-    // 1. Batch attempting to Revoke CapSlot(0) HEAP AFTER staging a linear grant on slot 4:
-    //    must fail with HeapSlotImmutable (PermissionDenied), reclaim the staged grant,
-    //    and leave CSpace 100% unchanged!
+#[test]
+fn rebind_capabilities_rejects_heap_and_duplicates_with_rollback() {
+    let (domains, root, mut cs, mut rec, _, _) = setup_rebind_fixture();
+
     let bad_batch = [
         SlotMutation {
             target_slot: CapSlot(4),
@@ -515,7 +551,6 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
     assert_eq!(cs.len(), 4);
     assert_eq!(cs.get_raw(CapSlot(4)), Err(CapError::SlotEmpty));
 
-    // 2. Replace CapSlot(0) HEAP is unconditionally rejected.
     let bad_replace_heap = [SlotMutation {
         target_slot: CAP_SLOT_HEAP,
         op: SlotOp::Replace(CapGrantSpec::MintShutdown),
@@ -532,7 +567,6 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
         Err(CapError::HeapSlotImmutable)
     );
 
-    // 3. Duplicate slot in one batch rejected atomically.
     let dup_batch = [
         SlotMutation {
             target_slot: CapSlot(2),
@@ -554,13 +588,14 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
         ),
         Err(CapError::DuplicateMutationSlot)
     );
+    cs.drain_all(&mut rec);
+}
 
-    // 4. Valid atomic commit:
-    //    - Slot 0 (HEAP) untouched (explicit Keep)
-    //    - Slot 1 (ep_keep) untouched (omitted)
-    //    - Slot 2 (DeviceIo) replaced with VfsMount -> old DeviceIo reclaimed!
-    //    - Slot 3 (Shutdown) revoked -> old Shutdown reclaimed!
-    //    - Slot 4 (empty) installed with ep_new
+#[test]
+fn rebind_capabilities_preserves_keep_slots_and_commits_atomically() {
+    let (domains, root, mut cs, mut rec, ep_keep, ep_new) = setup_rebind_fixture();
+    let vfs_minter = TableMinter::<VfsMountTag>::new();
+
     let good_batch = [
         SlotMutation {
             target_slot: CAP_SLOT_HEAP,
@@ -623,10 +658,9 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
 
     assert_eq!(mutated, 3);
     assert_eq!(rec.device_io, 1, "overwritten DeviceIo reclaimed on commit");
-    assert_eq!(rec.shutdown, 2, "revoked Shutdown reclaimed on commit");
+    assert_eq!(rec.shutdown, 1, "revoked Shutdown reclaimed on commit");
     assert_eq!(cs.len(), 4);
 
-    // Verify untouched slots remain at exact indices!
     assert!(
         cs.validate_memory(&domains, CAP_SLOT_HEAP, pid(7), RegionId(0), ep(1), Protection::ReadWrite)
             .is_ok()
@@ -649,8 +683,41 @@ fn rebind_capabilities_preserves_keep_slots_protects_heap_and_rolls_back_atomica
     assert_eq!(rec.vfs_mount, 1);
 }
 
+fn setup_delegate_fixture() -> (DomainTable, DomainHandle, DomainHandle, CSpace, CSpace, AuditReclaimer) {
+    let mut domains = DomainTable::new();
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
+    let Ok(child) = domains.create_child(root, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_child failed");
+    };
+    let mut caller = CSpace::new();
+    let mut target = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+    assert!(caller.install_self_heap(&domains, root, root, pid(1), RegionId(0), ep(1)).is_ok());
+    assert!(target.install_self_heap(&domains, child, root, pid(2), RegionId(0), ep(1)).is_ok());
+    assert!(
+        caller
+            .install_at(
+                &domains,
+                root,
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::DeviceIo {
+                        grant: OwnedDeviceGrant::mint(bdf(9), dom_id(1), Epoch::INITIAL),
+                        rights: IoClass::ALL,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    (domains, root, child, caller, target, rec)
+}
+
 #[test]
-fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() {
+fn heap_slot_immutable_everywhere_for_install_and_move() {
     let mut domains = DomainTable::new();
     let root = domains
         .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
@@ -658,12 +725,10 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
     let child = domains
         .create_child(root, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT)
         .unwrap();
-
     let mut caller = CSpace::new();
     let mut target = CSpace::new();
     let mut rec = AuditReclaimer::default();
 
-    // 1. CSpace::install_at MUST reject CapSlot(0) HEAP and disarm any linear grant!
     assert_eq!(
         caller.install_at(
             &domains,
@@ -681,14 +746,9 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
     );
     assert_eq!(rec.shutdown, 1, "rejected install_at(0) must disarm grant");
 
-    caller
-        .install_self_heap(&domains, root, root, pid(1), RegionId(0), ep(1))
-        .unwrap();
-    target
-        .install_self_heap(&domains, child, root, pid(2), RegionId(0), ep(1))
-        .unwrap();
+    caller.install_self_heap(&domains, root, root, pid(1), RegionId(0), ep(1)).unwrap();
+    target.install_self_heap(&domains, child, root, pid(2), RegionId(0), ep(1)).unwrap();
 
-    // 2. CapTransferMode::Move from CapSlot(0) HEAP MUST fail with HeapSlotImmutable!
     assert_eq!(
         transfer_cap(
             &mut caller,
@@ -711,28 +771,12 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
             .validate_memory(&domains, CAP_SLOT_HEAP, pid(1), RegionId(0), ep(1), Protection::ReadWrite)
             .is_ok()
     );
+}
 
-    // 3. Install an armed linear DeviceIo grant in caller slot 1.
-    caller
-        .install_at(
-            &domains,
-            root,
-            CapSlot(1),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::DeviceIo {
-                    grant: OwnedDeviceGrant::mint(bdf(9), dom_id(1), Epoch::INITIAL),
-                    rights: IoClass::ALL,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
+#[test]
+fn delegate_from_caller_rolls_back_atomically_on_batch_failure() {
+    let (domains, _root, child, mut caller, mut target, mut rec) = setup_delegate_fixture();
 
-    // 4. Mutation #1 is DelegateFromCaller { move_from_caller: true } on the armed linear
-    //    DeviceIo grant, and Mutation #2 fails validation (targets immutable CAP_SLOT_HEAP)!
-    //    Caller MUST retain its intact armed grant with full IoClass::ALL AND CapReclaimer
-    //    MUST NOT be invoked!
     let failing_batch = [
         SlotMutation {
             target_slot: CapSlot(3),
@@ -759,18 +803,22 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
         ),
         Err(CapError::HeapSlotImmutable)
     );
-    assert_eq!(
-        rec.device_io, rec_before,
-        "CapReclaimer must NEVER be invoked for moved caller grant on rollback"
-    );
+    assert_eq!(rec.device_io, rec_before);
     let (grant, rights) = caller
         .validate_device_io(&domains, CapSlot(1), IoClass::ALL)
         .expect("caller must still hold intact armed DeviceIo grant");
     assert_eq!(grant.bdf(), bdf(9));
     assert_eq!(rights, IoClass::ALL);
     assert_eq!(target.get_raw(CapSlot(3)), Err(CapError::SlotEmpty));
+    caller.drain_all(&mut rec);
+    target.drain_all(&mut rec);
+}
 
-    // 5. Duplicate move_from_caller on the same caller_slot fails with DuplicateMutationSlot!
+#[test]
+fn delegate_from_caller_rejects_dup_or_heap_move_and_commits_cleanly() {
+    let (domains, _root, child, mut caller, mut target, mut rec) = setup_delegate_fixture();
+    let rec_before = rec.device_io;
+
     let dup_move_batch = [
         SlotMutation {
             target_slot: CapSlot(3),
@@ -802,7 +850,6 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
     );
     assert_eq!(rec.device_io, rec_before);
 
-    // 6. Move from caller CapSlot(0) HEAP fails with HeapSlotImmutable!
     let move_heap_batch = [SlotMutation {
         target_slot: CapSlot(6),
         op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
@@ -823,7 +870,6 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
         Err(CapError::HeapSlotImmutable)
     );
 
-    // 7. Valid DelegateFromCaller { move_from_caller: true } commits atomically in Phase 2!
     let good_move_batch = [SlotMutation {
         target_slot: CapSlot(3),
         op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
@@ -861,106 +907,134 @@ fn heap_slot_immutable_everywhere_and_delegate_from_caller_is_rollback_atomic() 
 
 // ── 3. `CapTransferMode::LeaseUntilReply` Contract ─────────────────────────
 
-#[test]
-fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation() {
-    let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let berth = domains
-        .create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
-        .unwrap();
-    let other = domains
-        .create_child(root, dom_id(3), DomainPolicy::BERTH_ZERO_PRIVILEGE)
-        .unwrap();
+struct LeaseFixture {
+    domains: DomainTable,
+    berth: DomainHandle,
+    other: DomainHandle,
+    reply_ep_a: halos_cap::EndpointHandle,
+    reply_ep_b: halos_cap::EndpointHandle,
+    img_handle: halos_cap::BootImageHandle,
+    sentinel_cs: CSpace,
+    berth_cs: CSpace,
+    other_cs: CSpace,
+    rec: AuditReclaimer,
+}
 
+fn setup_lease_fixture() -> LeaseFixture {
+    let mut domains = DomainTable::new();
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
+    let Ok(berth) = domains.create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE) else {
+        panic!("create_child berth failed");
+    };
+    let Ok(other) = domains.create_child(root, dom_id(3), DomainPolicy::BERTH_ZERO_PRIVILEGE) else {
+        panic!("create_child other failed");
+    };
     let ep_minter = TableMinter::<EndpointTag>::new();
     let img_minter = TableMinter::<BootImageTag>::new();
     let mut rec = AuditReclaimer::default();
-
     let reply_ep_a = ep_minter.mint(1, ep(1));
     let reply_ep_b = ep_minter.mint(2, ep(1));
     let img_handle = img_minter.mint(0, ep(1));
-
     let mut sentinel_cs = CSpace::new();
     let mut berth_cs = CSpace::new();
-    let mut other_cs = CSpace::new();
 
-    // Sentinel holds ImageRead in slot 1 and reply endpoints in slots 2 & 3.
-    sentinel_cs
-        .install_at(
-            &domains,
-            root,
-            CapSlot(1),
-            CSpaceSlotEntry::new(
+    assert!(
+        sentinel_cs
+            .install_at(
+                &domains,
                 root,
-                KernelCap::ImageRead {
-                    image: img_handle,
-                    module_id: mod_id(7),
-                    lease_reply_ep: None,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
-    sentinel_cs
-        .install_at(
-            &domains,
-            root,
-            CapSlot(2),
-            CSpaceSlotEntry::new(
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::ImageRead {
+                        image: img_handle,
+                        module_id: mod_id(7),
+                        lease_reply_ep: None,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    assert!(
+        sentinel_cs
+            .install_at(
+                &domains,
                 root,
-                KernelCap::Endpoint {
-                    ep: reply_ep_a,
-                    rights: EpRights::Recv,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
-    sentinel_cs
-        .install_at(
-            &domains,
-            root,
-            CapSlot(3),
-            CSpaceSlotEntry::new(
+                CapSlot(2),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Endpoint {
+                        ep: reply_ep_a,
+                        rights: EpRights::Recv,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    assert!(
+        sentinel_cs
+            .install_at(
+                &domains,
                 root,
-                KernelCap::Endpoint {
-                    ep: reply_ep_b,
-                    rights: EpRights::Recv,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
+                CapSlot(3),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Endpoint {
+                        ep: reply_ep_b,
+                        rights: EpRights::Recv,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
+    assert!(berth_cs.install_self_heap(&domains, berth, root, pid(2), RegionId(0), ep(1)).is_ok());
+    assert!(
+        berth_cs
+            .install_at(
+                &domains,
+                berth,
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Endpoint {
+                        ep: reply_ep_a,
+                        rights: EpRights::Send,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+    );
 
-    // Berth has HEAP in slot 0 and reply_ep_a in slot 1.
-    berth_cs
-        .install_self_heap(&domains, berth, root, pid(2), RegionId(0), ep(1))
-        .unwrap();
-    berth_cs
-        .install_at(
-            &domains,
-            berth,
-            CapSlot(1),
-            CSpaceSlotEntry::new(
-                root,
-                KernelCap::Endpoint {
-                    ep: reply_ep_a,
-                    rights: EpRights::Send,
-                },
-            ),
-            &mut rec,
-        )
-        .unwrap();
+    LeaseFixture {
+        domains,
+        berth,
+        other,
+        reply_ep_a,
+        reply_ep_b,
+        img_handle,
+        sentinel_cs,
+        berth_cs,
+        other_cs: CSpace::new(),
+        rec,
+    }
+}
 
-    // 1. Rejects CapSlot(0) HEAP.
+#[test]
+fn lease_until_reply_enforces_empty_slot_and_rejects_heap() {
+    let mut fx = setup_lease_fixture();
+
     assert_eq!(
         transfer_cap(
-            &mut sentinel_cs,
-            &mut berth_cs,
-            &domains,
-            berth,
+            &mut fx.sentinel_cs,
+            &mut fx.berth_cs,
+            &fx.domains,
+            fx.berth,
             CapTransfer {
                 src_slot: CapSlot(1),
                 mode: CapTransferMode::LeaseUntilReply {
@@ -969,17 +1043,16 @@ fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation()
                 },
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         ),
         Err(CapError::HeapSlotImmutable)
     );
 
-    // 2. Rejects non-empty dst_lease_slot with SlotOccupied -> AlreadyExists!
     let occ_err = transfer_cap(
-        &mut sentinel_cs,
-        &mut berth_cs,
-        &domains,
-        berth,
+        &mut fx.sentinel_cs,
+        &mut fx.berth_cs,
+        &fx.domains,
+        fx.berth,
         CapTransfer {
             src_slot: CapSlot(1),
             mode: CapTransferMode::LeaseUntilReply {
@@ -988,19 +1061,23 @@ fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation()
             },
             attenuate_rights: RightsAttenuation::Keep,
         },
-        &mut rec,
+        &mut fx.rec,
     )
     .unwrap_err();
     assert_eq!(occ_err, CapError::SlotOccupied);
     assert_eq!(occ_err.to_syscall_status(), SyscallStatus::AlreadyExists);
+}
 
-    // 3. Valid lease into empty slot 4 succeeds.
+#[test]
+fn lease_until_reply_forbids_redelegation_and_revokes_atomically() {
+    let mut fx = setup_lease_fixture();
+
     assert_eq!(
         transfer_cap(
-            &mut sentinel_cs,
-            &mut berth_cs,
-            &domains,
-            berth,
+            &mut fx.sentinel_cs,
+            &mut fx.berth_cs,
+            &fx.domains,
+            fx.berth,
             CapTransfer {
                 src_slot: CapSlot(1),
                 mode: CapTransferMode::LeaseUntilReply {
@@ -1009,17 +1086,15 @@ fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation()
                 },
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         ),
         Ok(CapSlot(4))
     );
     assert_eq!(
-        berth_cs.validate_image_read(&domains, CapSlot(4)),
-        Ok((img_handle, mod_id(7), Some(reply_ep_a)))
+        fx.berth_cs.validate_image_read(&fx.domains, CapSlot(4)),
+        Ok((fx.img_handle, mod_id(7), Some(fx.reply_ep_a)))
     );
 
-    // 4. Re-delegation of leased slot MUST fail with LeaseCannotDelegate (PermissionDenied)
-    //    across Copy, Move, and nested LeaseUntilReply!
     for mode in [
         CapTransferMode::Copy {
             dst_slot: CapSlot(2),
@@ -1033,29 +1108,27 @@ fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation()
         },
     ] {
         let err = transfer_cap(
-            &mut berth_cs,
-            &mut other_cs,
-            &domains,
-            other,
+            &mut fx.berth_cs,
+            &mut fx.other_cs,
+            &fx.domains,
+            fx.other,
             CapTransfer {
                 src_slot: CapSlot(4),
                 mode,
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         )
         .unwrap_err();
         assert_eq!(err, CapError::LeaseCannotDelegate);
         assert_eq!(err.to_syscall_status(), SyscallStatus::PermissionDenied);
     }
 
-    // 5. Install a second lease on reply_ep_b in slot 5, then revoke reply_ep_a:
-    //    slot 4 MUST vanish atomically while slot 5 stays intact until reply_ep_b or teardown!
     transfer_cap(
-        &mut sentinel_cs,
-        &mut berth_cs,
-        &domains,
-        berth,
+        &mut fx.sentinel_cs,
+        &mut fx.berth_cs,
+        &fx.domains,
+        fx.berth,
         CapTransfer {
             src_slot: CapSlot(1),
             mode: CapTransferMode::LeaseUntilReply {
@@ -1064,74 +1137,51 @@ fn lease_until_reply_enforces_empty_slot_no_redelegation_and_atomic_revocation()
             },
             attenuate_rights: RightsAttenuation::Keep,
         },
-        &mut rec,
+        &mut fx.rec,
     )
     .unwrap();
 
-    assert_eq!(berth_cs.revoke_leases_for_endpoint(reply_ep_a, &mut rec), 1);
-    assert_eq!(berth_cs.get_live(&domains, CapSlot(4)), Err(CapError::SlotEmpty));
+    assert_eq!(fx.berth_cs.revoke_leases_for_endpoint(fx.reply_ep_a, &mut fx.rec), 1);
+    assert_eq!(fx.berth_cs.get_live(&fx.domains, CapSlot(4)), Err(CapError::SlotEmpty));
     assert_eq!(
-        berth_cs.validate_image_read(&domains, CapSlot(5)),
-        Ok((img_handle, mod_id(7), Some(reply_ep_b)))
+        fx.berth_cs.validate_image_read(&fx.domains, CapSlot(5)),
+        Ok((fx.img_handle, mod_id(7), Some(fx.reply_ep_b)))
     );
-
-    // Fault/exit/teardown clears remaining leases atomically.
-    assert_eq!(berth_cs.drain_all(&mut rec), 3);
-    assert!(berth_cs.is_empty());
+    assert_eq!(fx.berth_cs.drain_all(&mut fx.rec), 3);
+    assert!(fx.berth_cs.is_empty());
 }
 
 // ── 4. Linear `Copy` Rejection, `Move` Attenuation, and `VfsMount` Clone ───
 
-#[test]
-fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
+fn setup_linear_fixture() -> (DomainTable, DomainHandle, DomainHandle, CSpace, CSpace, AuditReclaimer) {
     let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let peer = domains
-        .create_child(root, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
+    let Ok(peer) = domains.create_child(root, dom_id(2), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_child failed");
+    };
     let trace_minter = TableMinter::<TraceSessionTag>::new();
     let vfs_minter = TableMinter::<VfsMountTag>::new();
     let mut rec = AuditReclaimer::default();
-
     let mut src = CSpace::new();
-    let mut dst = CSpace::new();
 
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(1),
-        CSpaceSlotEntry::new(
-            root,
+    for (slot, cap) in [
+        (
+            CapSlot(1),
             KernelCap::DeviceIo {
                 grant: OwnedDeviceGrant::mint(bdf(2), dom_id(1), Epoch::INITIAL),
                 rights: IoClass::ALL,
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(2),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(2),
             KernelCap::IoQueue {
                 grant: OwnedIoQueueGrant::mint(bdf(2), 0, 64, Epoch::INITIAL),
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(3),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(3),
             KernelCap::Trace {
                 session: OwnedTraceSession::new_system(
                     trace_minter.mint(0, ep(1)),
@@ -1142,28 +1192,14 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
                 rights: TraceClass::ALL,
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(4),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(4),
             KernelCap::SystemShutdown {
                 grant: OwnedShutdownGrant::new(),
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(5),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(5),
             KernelCap::VfsMount {
                 mount: OwnedVfsMount::new(
                     vfs_minter.mint(0, ep(1)),
@@ -1173,11 +1209,16 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
                 ),
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
+    ] {
+        assert!(src.install_at(&domains, root, slot, CSpaceSlotEntry::new(root, cap), &mut rec).is_ok());
+    }
+    (domains, root, peer, src, CSpace::new(), rec)
+}
 
-    // All 4 strictly linear kinds MUST fail Copy with LinearCapCannotCopy.
+#[test]
+fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
+    let (domains, root, peer, mut src, mut dst, mut rec) = setup_linear_fixture();
+
     for slot in [CapSlot(1), CapSlot(2), CapSlot(3), CapSlot(4)] {
         assert_eq!(
             transfer_cap(
@@ -1198,7 +1239,6 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         );
     }
 
-    // Move DeviceIo with monotonic attenuation (ALL -> MMIO) succeeds & empties source slot.
     assert_eq!(
         transfer_cap(
             &mut src,
@@ -1223,8 +1263,6 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
     );
     assert!(dst.validate_device_io(&domains, CapSlot(1), IoClass::MMIO).is_ok());
 
-    // VfsMount supports ref-counted attenuated Copy (ReadWrite -> ReadOnly),
-    // and rejects rights escalation.
     assert_eq!(
         transfer_cap(
             &mut src,
@@ -1247,11 +1285,7 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         dst.validate_vfs_mount(&domains, CapSlot(5), vol_id(42), MountRights::ReadWrite),
         Err(CapError::InsufficientRights)
     );
-    assert!(
-        dst.validate_vfs_mount(&domains, CapSlot(5), vol_id(42), MountRights::ReadOnly)
-            .is_ok()
-    );
-    // Escalating ReadOnly -> ReadWrite fails.
+    assert!(dst.validate_vfs_mount(&domains, CapSlot(5), vol_id(42), MountRights::ReadOnly).is_ok());
     assert_eq!(
         transfer_cap(
             &mut dst,
@@ -1270,10 +1304,18 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         Err(CapError::RightsEscalation)
     );
 
-    // QA-006: Authority(CapClass::SENTINEL_CORE) against a restricted Authority(OBSERVE)
-    // MUST fail with RightsEscalation, Authority(CapClass::ALL) (0xFF) MUST fail with
-    // InvalidRights (never silently treated as a 0xFF keep sentinel!), AND cross-kind
-    // RightsAttenuation arms MUST fail closed with KindMismatch (InvalidCapability)!
+    src.drain_all(&mut rec);
+    dst.drain_all(&mut rec);
+    assert_eq!(rec.device_io, 1);
+    assert_eq!(rec.io_queue, 1);
+    assert_eq!(rec.trace, 1);
+    assert_eq!(rec.shutdown, 1);
+    assert_eq!(rec.vfs_mount, 2);
+}
+
+#[test]
+fn transfer_rejects_authority_escalation_all_mask_and_cross_kind_attenuation() {
+    let (domains, root, peer, mut src, mut dst, mut rec) = setup_linear_fixture();
     src.install_at(
         &domains,
         root,
@@ -1340,7 +1382,6 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
     assert_eq!(cross_kind, CapError::KindMismatch);
     assert_eq!(cross_kind.to_syscall_status(), SyscallStatus::InvalidCapability);
 
-    // Non-Keep attenuation on IoQueue / SystemShutdown fails closed with KindMismatch!
     assert_eq!(
         transfer_cap(
             &mut src,
@@ -1358,17 +1399,44 @@ fn linear_caps_forbid_copy_allow_move_and_vfs_mount_clones_attenuated() {
         ),
         Err(CapError::KindMismatch)
     );
-
     src.drain_all(&mut rec);
     dst.drain_all(&mut rec);
-    assert_eq!(rec.device_io, 1);
-    assert_eq!(rec.io_queue, 1);
-    assert_eq!(rec.trace, 1);
-    assert_eq!(rec.shutdown, 1);
-    assert_eq!(rec.vfs_mount, 2);
 }
 
 // ── 5. 18-Hop Subtree Revocation + Delegated Cap Invalidation in Survivors ─
+
+fn build_eighteen_hop_chain(domains: &mut DomainTable, root: DomainHandle) -> [DomainHandle; 19] {
+    let mut chain = [root; 19];
+    let Ok(first) = domains.create_child(
+        root,
+        dom_id(2),
+        DomainPolicy {
+            allowed_cap_classes: CapClass::OBSERVE.union(CapClass::ENDPOINT_RECV),
+            ..DomainPolicy::NONE
+        },
+    ) else {
+        panic!("create chain[0] failed");
+    };
+    chain[0] = first;
+    for hop in 1..19 {
+        let policy = if hop < 10 {
+            DomainPolicy {
+                allowed_cap_classes: CapClass::OBSERVE.union(CapClass::ENDPOINT_RECV),
+                ..DomainPolicy::NONE
+            }
+        } else {
+            DomainPolicy {
+                allowed_cap_classes: CapClass::OBSERVE,
+                ..DomainPolicy::NONE
+            }
+        };
+        let Ok(next) = domains.create_child(chain[hop - 1], dom_id(2 + hop as u64), policy) else {
+            panic!("create chain[{hop}] failed");
+        };
+        chain[hop] = next;
+    }
+    chain
+}
 
 #[test]
 fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1() {
@@ -1377,7 +1445,6 @@ fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1
         .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
         .unwrap();
 
-    // Surviving sibling branch (100 -> 101).
     let sib_policy = DomainPolicy {
         allowed_cap_classes: CapClass::OBSERVE.union(CapClass::ENDPOINT_SEND),
         ..DomainPolicy::NONE
@@ -1394,36 +1461,8 @@ fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1
         )
         .unwrap();
 
-    // 18-hop deep chain: dom_id(2) -> dom_id(3) -> ... -> dom_id(20) (19 nodes).
-    let mut chain = [root; 19];
-    chain[0] = domains
-        .create_child(
-            root,
-            dom_id(2),
-            DomainPolicy {
-                allowed_cap_classes: CapClass::OBSERVE.union(CapClass::ENDPOINT_RECV),
-                ..DomainPolicy::NONE
-            },
-        )
-        .unwrap();
-    for hop in 1..19 {
-        let policy = if hop < 10 {
-            DomainPolicy {
-                allowed_cap_classes: CapClass::OBSERVE.union(CapClass::ENDPOINT_RECV),
-                ..DomainPolicy::NONE
-            }
-        } else {
-            DomainPolicy {
-                allowed_cap_classes: CapClass::OBSERVE,
-                ..DomainPolicy::NONE
-            }
-        };
-        chain[hop] = domains
-            .create_child(chain[hop - 1], dom_id(2 + hop as u64), policy)
-            .unwrap();
-    }
+    let chain = build_eighteen_hop_chain(&mut domains, root);
 
-    // Attempt policy escalation from attenuated leaf (only has OBSERVE).
     assert_eq!(
         domains.create_child(
             chain[18],
@@ -1436,7 +1475,6 @@ fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1
         Err(CapError::RightsEscalation)
     );
 
-    // Leaf domain (chain[18]) delegates a capability into SURVIVING sibling `sib_child`!
     let mut leaf_cs = CSpace::new();
     let mut sib_cs = CSpace::new();
     let mut rec = AuditReclaimer::default();
@@ -1471,29 +1509,19 @@ fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1
     )
     .unwrap();
 
-    // Valid before revocation.
-    assert!(
-        sib_cs
-            .validate_authority(&domains, CapSlot(1), CapClass::OBSERVE)
-            .is_ok()
-    );
+    assert!(sib_cs.validate_authority(&domains, CapSlot(1), CapClass::OBSERVE).is_ok());
     assert_eq!(domains.len(), 22);
 
-    // Revoke subtree rooted at chain[0] (dom_id(2)) in one bounded iterative BFS pass.
     let mut revoked: [Option<DomainHandle>; MAX_DOMAINS] = [None; MAX_DOMAINS];
     let count = domains.revoke_subtree(chain[0], &mut revoked).unwrap();
     assert_eq!(count, 19);
     assert_eq!(domains.len(), 3);
 
-    // Every domain in the 18-hop chain is dead.
     for (idx, &h) in chain.iter().enumerate() {
         assert_eq!(revoked[idx], Some(h));
         assert!(!domains.is_live(h));
     }
 
-    // CRITICAL (`RevokedImpliesUnusable`): Even though `sib_child` SURVIVED,
-    // the delegated capability in `sib_cs[1]` originated from `chain[18]`
-    // (`grant_domain`), so using it fails instantaneously in O(1) with DomainRevoked!
     assert!(domains.is_live(root));
     assert!(domains.is_live(sib));
     assert!(domains.is_live(sib_child));
@@ -1506,26 +1534,30 @@ fn eighteen_hop_revocation_invalidates_delegated_caps_in_surviving_domains_in_o1
 
 // ── 6. `TraceScope::OwnDomain` Confinement & Generational Slot Recycling ───
 
-#[test]
-fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
+fn setup_own_domain_trace_fixture() -> (DomainTable, DomainHandle, DomainHandle) {
     let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
     let own_trace_policy = DomainPolicy {
         allowed_trace_classes: TraceClass::ALL,
         max_trace_scope: TraceScopeCeiling::OwnDomain,
         ..DomainPolicy::NONE
     };
-    let dom_a = domains.create_child(root, dom_id(10), own_trace_policy).unwrap();
-    let _dom_b = domains.create_child(root, dom_id(20), own_trace_policy).unwrap();
+    let Ok(dom_a) = domains.create_child(root, dom_id(10), own_trace_policy) else {
+        panic!("create dom_a failed");
+    };
+    assert!(domains.create_child(root, dom_id(20), own_trace_policy).is_ok());
+    (domains, root, dom_a)
+}
 
+#[test]
+fn trace_own_domain_ceiling_blocks_cross_domain_and_system_scope_installs() {
+    let (domains, root, dom_a) = setup_own_domain_trace_fixture();
     let trace_minter = TableMinter::<TraceSessionTag>::new();
-    let mut cs_root = CSpace::new();
     let mut cs_a = CSpace::new();
     let mut rec = AuditReclaimer::default();
 
-    // Own domain (10) succeeds.
     cs_a.install_at(
         &domains,
         dom_a,
@@ -1546,8 +1578,6 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         &mut rec,
     )
     .unwrap();
-
-    // Another domain (20) rejected!
     assert_eq!(
         cs_a.install_at(
             &domains,
@@ -1570,8 +1600,6 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         ),
         Err(CapError::DomainCeilingExceeded)
     );
-
-    // System scope rejected!
     assert_eq!(
         cs_a.install_at(
             &domains,
@@ -1593,8 +1621,17 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         ),
         Err(CapError::DomainCeilingExceeded)
     );
+    cs_a.drain_all(&mut rec);
+    assert_eq!(rec.trace, 3);
+}
 
-    // [MUST-FIX #4]: TraceScope::Process(own_pid) targeting dom_a (10) succeeds!
+#[test]
+fn trace_own_domain_ceiling_enforces_process_scope_domain() {
+    let (domains, root, dom_a) = setup_own_domain_trace_fixture();
+    let trace_minter = TableMinter::<TraceSessionTag>::new();
+    let mut cs_a = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+
     cs_a.install_at(
         &domains,
         dom_a,
@@ -1616,8 +1653,6 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         &mut rec,
     )
     .unwrap();
-
-    // [MUST-FIX #4]: TraceScope::Process(foreign_pid) targeting dom_b (20) CANNOT be installed in dom_a!
     assert_eq!(
         cs_a.install_at(
             &domains,
@@ -1641,8 +1676,18 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         ),
         Err(CapError::DomainCeilingExceeded)
     );
+    cs_a.drain_all(&mut rec);
+    assert_eq!(rec.trace, 2);
+}
 
-    // [MUST-FIX #4]: TraceScope::Process(foreign_pid) targeting dom_b (20) CANNOT be received via Move!
+#[test]
+fn trace_own_domain_ceiling_blocks_foreign_process_move() {
+    let (domains, root, dom_a) = setup_own_domain_trace_fixture();
+    let trace_minter = TableMinter::<TraceSessionTag>::new();
+    let mut cs_root = CSpace::new();
+    let mut cs_a = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+
     cs_root
         .install_at(
             &domains,
@@ -1688,7 +1733,6 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         )
         .unwrap();
 
-    // Move foreign-domain Process trace into dom_a -> DomainCeilingExceeded (source stays intact!)
     assert_eq!(
         transfer_cap(
             &mut cs_root,
@@ -1706,13 +1750,8 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
         ),
         Err(CapError::DomainCeilingExceeded)
     );
-    assert!(
-        cs_root
-            .validate_trace(&domains, CapSlot(1), TraceClass::ALL)
-            .is_ok()
-    );
+    assert!(cs_root.validate_trace(&domains, CapSlot(1), TraceClass::ALL).is_ok());
 
-    // Move own-domain Process trace into dom_a -> succeeds!
     assert_eq!(
         transfer_cap(
             &mut cs_root,
@@ -1739,7 +1778,7 @@ fn trace_own_domain_ceiling_blocks_cross_domain_process_and_system_scope() {
 
     cs_root.drain_all(&mut rec);
     cs_a.drain_all(&mut rec);
-    assert_eq!(rec.trace, 7);
+    assert_eq!(rec.trace, 2);
 }
 
 #[test]
@@ -1904,88 +1943,65 @@ fn armed_shutdown_grant_drop_without_reclaimer_panics_even_in_release() {
 
 // ── 9. v0.6-M3 `CSpaceLayout` Binding, Rebind, Lease-Target & HoL-Safe IPC ──
 
-#[test]
-fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
+struct LayoutFixture {
+    domains: DomainTable,
+    root: DomainHandle,
+    berth_dom: DomainHandle,
+    ep_request: halos_cap::EndpointHandle,
+    layout: halos_abi::cap::CSpaceLayout,
+    dst: CSpace,
+    src: CSpace,
+    rec: AuditReclaimer,
+}
+
+fn setup_cspace_layout_fixture(bind: bool) -> LayoutFixture {
     use halos_abi::cap::{
         CSpaceLayout, CSpaceSlotSpec, ExpectedCapKind, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
     };
-    use halos_abi::{CapTransfer, CapTransferMode, SyscallStatus};
-    use halos_cap::{InFlightCapTransfer, InstallTransferError};
-
-    assert_eq!(
-        CapError::SchemaMismatch.to_syscall_status(),
-        SyscallStatus::SchemaMismatch
-    );
-
     let mut domains = DomainTable::new();
-    let root = domains
-        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let berth_dom = domains
-        .create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE)
-        .unwrap();
-
+    let Ok(root) = domains.create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create_root failed");
+    };
+    let Ok(berth_dom) = domains.create_child(root, dom_id(2), DomainPolicy::BERTH_ZERO_PRIVILEGE) else {
+        panic!("create_child berth failed");
+    };
     let ep_minter = TableMinter::<EndpointTag>::new();
     let img_minter = TableMinter::<BootImageTag>::new();
-    let ep_req = ep_minter.mint(1, ep(1));
-    let ep_rep = ep_minter.mint(2, ep(1));
+    let ep_request = ep_minter.mint(1, ep(1));
+    let ep_reply = ep_minter.mint(2, ep(1));
     let img_h = img_minter.mint(0, ep(1));
-
     let mut rec = AuditReclaimer::default();
     let mut dst = CSpace::new();
     let mut src = CSpace::new();
 
-    // Populate sender with ImageRead + reply endpoint + EndpointSend.
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(1),
-        CSpaceSlotEntry::new(
-            root,
+    for (slot, cap) in [
+        (
+            CapSlot(1),
             KernelCap::ImageRead {
                 image: img_h,
                 module_id: mod_id(1),
                 lease_reply_ep: None,
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(2),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(2),
             KernelCap::Endpoint {
-                ep: ep_rep,
+                ep: ep_reply,
                 rights: EpRights::Send,
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
-    src.install_at(
-        &domains,
-        root,
-        CapSlot(3),
-        CSpaceSlotEntry::new(
-            root,
+        (
+            CapSlot(3),
             KernelCap::Endpoint {
-                ep: ep_req,
+                ep: ep_request,
                 rights: EpRights::SendRecv,
             },
         ),
-        &mut rec,
-    )
-    .unwrap();
+    ] {
+        assert!(src.install_at(&domains, root, slot, CSpaceSlotEntry::new(root, cap), &mut rec).is_ok());
+    }
 
-    // Target CSpace layout:
-    //   slot 0: SELF_HEAP (mandatory)
-    //   slot 1: EndpointRecv (mandatory)
-    //   slot 2: ImageRead (optional + LEASE_TARGET)
-    //   slot 3: ImageRead (optional, non-lease)
-    let layout = CSpaceLayout::from_validated_slice(&[
+    let Some(layout) = CSpaceLayout::from_validated_slice(&[
         CSpaceSlotSpec::SELF_HEAP,
         CSpaceSlotSpec::new(1, ExpectedCapKind::EndpointRecv, 0, 0),
         CSpaceSlotSpec::new(
@@ -1995,59 +2011,107 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
             SLOT_FLAG_OPTIONAL | SLOT_FLAG_LEASE_TARGET,
         ),
         CSpaceSlotSpec::new(3, ExpectedCapKind::ImageRead, 0, SLOT_FLAG_OPTIONAL),
-    ])
-    .expect("valid layout");
+    ]) else {
+        panic!("valid layout failed");
+    };
 
-    // 1. Binding before slot 0 / slot 1 are populated fails atomically with SchemaMismatch.
-    assert_eq!(dst.bind_and_verify_layout(layout), Err(CapError::SchemaMismatch));
-    assert!(dst.layout().is_none());
+    if bind {
+        assert!(dst.install_self_heap(&domains, berth_dom, root, pid(5), RegionId(0), ep(1)).is_ok());
+        assert!(
+            dst.install_at(
+                &domains,
+                berth_dom,
+                CapSlot(1),
+                CSpaceSlotEntry::new(
+                    root,
+                    KernelCap::Endpoint {
+                        ep: ep_request,
+                        rights: EpRights::Recv,
+                    },
+                ),
+                &mut rec,
+            )
+            .is_ok()
+        );
+        assert!(dst.bind_and_verify_layout(layout).is_ok());
+    }
+    LayoutFixture {
+        domains,
+        root,
+        berth_dom,
+        ep_request,
+        layout,
+        dst,
+        src,
+        rec,
+    }
+}
 
-    dst.install_self_heap(&domains, berth_dom, root, pid(5), RegionId(0), ep(1))
+#[test]
+fn cspace_layout_bind_requires_matching_mandatory_slots() {
+    assert_eq!(
+        CapError::SchemaMismatch.to_syscall_status(),
+        SyscallStatus::SchemaMismatch
+    );
+    let mut fx = setup_cspace_layout_fixture(false);
+
+    assert_eq!(fx.dst.bind_and_verify_layout(fx.layout), Err(CapError::SchemaMismatch));
+    assert!(fx.dst.layout().is_none());
+
+    fx.dst
+        .install_self_heap(&fx.domains, fx.berth_dom, fx.root, pid(5), RegionId(0), ep(1))
         .unwrap();
-    // Wrong endpoint direction (Send instead of Recv) on slot 1 -> SchemaMismatch.
-    dst.install_at(
-        &domains,
-        berth_dom,
-        CapSlot(1),
-        CSpaceSlotEntry::new(
-            root,
-            KernelCap::Endpoint {
-                ep: ep_req,
-                rights: EpRights::Send,
-            },
-        ),
-        &mut rec,
-    )
-    .unwrap();
-    assert_eq!(dst.bind_and_verify_layout(layout), Err(CapError::SchemaMismatch));
-    assert!(dst.layout().is_none());
+    fx.dst
+        .install_at(
+            &fx.domains,
+            fx.berth_dom,
+            CapSlot(1),
+            CSpaceSlotEntry::new(
+                fx.root,
+                KernelCap::Endpoint {
+                    ep: fx.ep_request,
+                    rights: EpRights::Send,
+                },
+            ),
+            &mut fx.rec,
+        )
+        .unwrap();
+    assert_eq!(fx.dst.bind_and_verify_layout(fx.layout), Err(CapError::SchemaMismatch));
+    assert!(fx.dst.layout().is_none());
 
-    // Replace slot 1 with exact EndpointRecv -> bind succeeds!
-    dst.revoke_slot(CapSlot(1), &mut rec).unwrap();
-    dst.install_at(
-        &domains,
-        berth_dom,
-        CapSlot(1),
-        CSpaceSlotEntry::new(
-            root,
-            KernelCap::Endpoint {
-                ep: ep_req,
-                rights: EpRights::Recv,
-            },
-        ),
-        &mut rec,
-    )
-    .unwrap();
-    dst.bind_and_verify_layout(layout).expect("layout bind succeeds");
-    assert_eq!(dst.layout(), Some(&layout));
+    fx.dst.revoke_slot(CapSlot(1), &mut fx.rec).unwrap();
+    fx.dst
+        .install_at(
+            &fx.domains,
+            fx.berth_dom,
+            CapSlot(1),
+            CSpaceSlotEntry::new(
+                fx.root,
+                KernelCap::Endpoint {
+                    ep: fx.ep_request,
+                    rights: EpRights::Recv,
+                },
+            ),
+            &mut fx.rec,
+        )
+        .unwrap();
+    fx.dst.bind_and_verify_layout(fx.layout).expect("layout bind succeeds");
+    assert_eq!(fx.dst.layout(), Some(&fx.layout));
+    fx.src.drain_all(&mut fx.rec);
+    fx.dst.drain_all(&mut fx.rec);
+}
 
-    // 2. LeaseUntilReply into slot 2 (LEASE_TARGET) succeeds; into slot 3 (non-lease) fails SchemaMismatch!
+#[test]
+fn cspace_layout_enforces_lease_target_hol_safe_ipc_and_rebind() {
+    use halos_cap::{InFlightCapTransfer, InstallTransferError};
+    let mut fx = setup_cspace_layout_fixture(true);
+
     assert_eq!(
         transfer_cap(
-            &mut src,
-            &mut dst,
-            &domains,
-            berth_dom,
+            &mut fx.src,
+            &mut fx.dst,
+            &fx.domains,
+            fx.berth_dom,
             CapTransfer {
                 src_slot: CapSlot(1),
                 mode: CapTransferMode::LeaseUntilReply {
@@ -2056,33 +2120,31 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
                 },
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         ),
         Err(CapError::SchemaMismatch)
     );
-    // Copy (unleased) ImageRead into slot 2 (LEASE_TARGET) fails SchemaMismatch!
     assert_eq!(
         transfer_cap(
-            &mut src,
-            &mut dst,
-            &domains,
-            berth_dom,
+            &mut fx.src,
+            &mut fx.dst,
+            &fx.domains,
+            fx.berth_dom,
             CapTransfer {
                 src_slot: CapSlot(1),
                 mode: CapTransferMode::Copy { dst_slot: CapSlot(2) },
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         ),
         Err(CapError::SchemaMismatch)
     );
-    // LeaseUntilReply into slot 2 succeeds!
     assert_eq!(
         transfer_cap(
-            &mut src,
-            &mut dst,
-            &domains,
-            berth_dom,
+            &mut fx.src,
+            &mut fx.dst,
+            &fx.domains,
+            fx.berth_dom,
             CapTransfer {
                 src_slot: CapSlot(1),
                 mode: CapTransferMode::LeaseUntilReply {
@@ -2091,34 +2153,34 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
                 },
                 attenuate_rights: RightsAttenuation::Keep,
             },
-            &mut rec,
+            &mut fx.rec,
         ),
         Ok(CapSlot(2))
     );
 
-    // 3. HoL-safe IPC: staged transfer targeting OCCUPIED slot 1 with wrong kind (EndpointSend
-    //    instead of EndpointRecv) MUST return Rejected(SchemaMismatch) BEFORE SlotOccupied!
     let staged_bad = InFlightCapTransfer::stage(
-        &mut src,
-        &domains,
-        Some(berth_dom),
+        &mut fx.src,
+        &fx.domains,
+        Some(fx.berth_dom),
         CapTransfer {
             src_slot: CapSlot(2),
             mode: CapTransferMode::Copy { dst_slot: CapSlot(1) },
             attenuate_rights: RightsAttenuation::Keep,
         },
-        &mut rec,
+        &mut fx.rec,
     )
     .expect("stage valid");
     assert_eq!(
-        staged_bad.install_into(&mut dst, &domains, berth_dom, &mut rec),
+        staged_bad.install_into(&mut fx.dst, &fx.domains, fx.berth_dom, &mut fx.rec),
         Err(InstallTransferError::Rejected(CapError::SchemaMismatch))
     );
+    fx.src.drain_all(&mut fx.rec);
+    fx.dst.drain_all(&mut fx.rec);
+}
 
-    // 4. RebindCapabilities (`apply_slot_mutations`):
-    //    - Replace slot 1 with EndpointSend -> SchemaMismatch
-    //    - Replace undeclared slot 5 -> SchemaMismatch
-    //    - Revoke slot 1 -> succeeds (administrative revoke permitted on 1..64)
+#[test]
+fn cspace_layout_enforces_rebind_schema_and_revoke() {
+    let mut fx = setup_cspace_layout_fixture(true);
     let bad_rebind = [SlotMutation {
         target_slot: CapSlot(1),
         op: SlotOp::Replace(CapGrantSpec::DelegateFromCaller {
@@ -2128,13 +2190,13 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
         }),
     }];
     assert_eq!(
-        dst.apply_slot_mutations(
-            &domains,
-            berth_dom,
+        fx.dst.apply_slot_mutations(
+            &fx.domains,
+            fx.berth_dom,
             &bad_rebind,
-            Some(&mut src),
+            Some(&mut fx.src),
             |_s, _r| unreachable!(),
-            &mut rec,
+            &mut fx.rec,
         ),
         Err(CapError::SchemaMismatch)
     );
@@ -2143,34 +2205,32 @@ fn cspace_layout_bind_rebind_lease_target_and_hol_safe_ipc_enforcement() {
         op: SlotOp::Revoke,
     }];
     assert_eq!(
-        dst.apply_slot_mutations(
-            &domains,
-            berth_dom,
+        fx.dst.apply_slot_mutations(
+            &fx.domains,
+            fx.berth_dom,
             &revoke_slot1,
             None,
             |_s, _r| unreachable!(),
-            &mut rec,
+            &mut fx.rec,
         ),
         Ok(1)
     );
 
-    src.drain_all(&mut rec);
-    dst.drain_all(&mut rec);
+    fx.src.drain_all(&mut fx.rec);
+    fx.dst.drain_all(&mut fx.rec);
 }
 
 #[test]
-fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
+fn v06_m6_trace_ring_pages_validation_and_linear_move() {
     let mut domains = DomainTable::new();
     let root = domains
         .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
         .unwrap();
     let trace_minter = TableMinter::<TraceSessionTag>::new();
-    let vfs_minter = TableMinter::<VfsMountTag>::new();
     let mut cs_a = CSpace::new();
     let mut cs_b = CSpace::new();
     let mut rec = AuditReclaimer::default();
 
-    // 1. Invalid ring_pages_per_cpu (0, 2, 8, 24, 128) rejected fail-closed & disarmed cleanly!
     for bad_pages in [0u16, 2, 8, 24, 128] {
         let err = cs_a
             .install_at(
@@ -2196,17 +2256,16 @@ fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
     }
     assert_eq!(rec.trace, 5);
 
-    // Valid concrete ring_pages_per_cpu: 16, 32, 64 succeed and are strictly move-only (linear).
-    for (slot_idx, pages) in [(1u32, 16u16), (2, 32), (3, 64)] {
+    for (slot_idx, pages) in [(1u16, 16u16), (2, 32), (3, 64)] {
         cs_a.install_at(
             &domains,
             root,
-            CapSlot(slot_idx),
+            CapSlot(u32::from(slot_idx)),
             CSpaceSlotEntry::new(
                 root,
                 KernelCap::Trace {
                     session: OwnedTraceSession::new_system(
-                        trace_minter.mint(slot_idx as u16, ep(slot_idx as u64)),
+                        trace_minter.mint(slot_idx, ep(u64::from(slot_idx))),
                         dom_id(1),
                         pages,
                         true,
@@ -2218,7 +2277,6 @@ fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
         )
         .unwrap();
     }
-    // Copy fails (linear), Move with attenuation (READ_RING) succeeds!
     assert_eq!(
         transfer_cap(
             &mut cs_a,
@@ -2261,10 +2319,24 @@ fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
         cs_b.validate_trace(&domains, CapSlot(1), TraceClass::CONFIGURE),
         Err(CapError::InsufficientRights)
     );
+    cs_a.drain_all(&mut rec);
+    cs_b.drain_all(&mut rec);
+    assert_eq!(rec.trace, 8);
+}
 
-    // 2. Full 64-bit VolumeId (> 2^32) VfsMount mint, attenuated Copy, validate, and revoke.
+#[test]
+fn v06_m6_64bit_vfs_mount_lifecycle() {
+    let mut domains = DomainTable::new();
+    let root = domains
+        .create_root(dom_id(1), DomainPolicy::SENTINEL_CORE_ROOT)
+        .unwrap();
+    let vfs_minter = TableMinter::<VfsMountTag>::new();
+    let mut cs_a = CSpace::new();
+    let mut cs_b = CSpace::new();
+    let mut rec = AuditReclaimer::default();
+
     let big_vol = vol_id((1u64 << 40) + 0xBEEF);
-    let other_vol = vol_id(0xBEEF); // collides if lower 32 bits truncated!
+    let other_vol = vol_id(0xBEEF);
     cs_a.install_at(
         &domains,
         root,
@@ -2293,7 +2365,6 @@ fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
     assert_eq!(m.volume_id(), big_vol);
     assert_eq!(m.volume_epoch(), ep(42));
 
-    // Attenuated Copy to ReadWrite into cs_b slot 10; escalation back to SnapshotAdmin fails.
     transfer_cap(
         &mut cs_a,
         &mut cs_b,
@@ -2321,6 +2392,5 @@ fn v06_m6_trace_ring_pages_validation_and_64bit_vfs_mount_lifecycle() {
 
     cs_a.drain_all(&mut rec);
     cs_b.drain_all(&mut rec);
-    assert_eq!(rec.trace, 5 + 3);
     assert_eq!(rec.vfs_mount, 2);
 }

@@ -309,7 +309,7 @@ impl Opcode {
     pub const fn encode(self) -> [u8; INSN_BYTES] {
         let (tag, aux, arg16, arg32): (u8, u8, u16, u32) = match self {
             Self::PushConst(idx) => (OP_PUSH_CONST, 0, idx, 0),
-            Self::PushInt(v) => (OP_PUSH_INT, 0, 0, v as u32),
+            Self::PushInt(v) => (OP_PUSH_INT, 0, 0, v.cast_unsigned()),
             Self::Pop => (OP_POP, 0, 0, 0),
             Self::Dup => (OP_DUP, 0, 0, 0),
 
@@ -401,7 +401,7 @@ impl Opcode {
 
         match tag {
             OP_PUSH_CONST if aux == 0 && arg32 == 0 => Some(Self::PushConst(arg16)),
-            OP_PUSH_INT if aux == 0 && arg16 == 0 => Some(Self::PushInt(arg32 as i32)),
+            OP_PUSH_INT if aux == 0 && arg16 == 0 => Some(Self::PushInt(arg32.cast_signed())),
             OP_POP if aux == 0 && arg16 == 0 && arg32 == 0 => Some(Self::Pop),
             OP_DUP if aux == 0 && arg16 == 0 && arg32 == 0 => Some(Self::Dup),
 
@@ -459,6 +459,13 @@ impl Opcode {
             }),
             OP_NATIVE_TRACE if aux == 0 && arg16 == 0 && arg32 == 0 => Some(Self::NativeTrace),
 
+            _ => Self::decode_domain_opcode(tag, aux, arg16, arg32),
+        }
+    }
+
+    #[inline]
+    const fn decode_domain_opcode(tag: u8, aux: u8, arg16: u16, arg32: u32) -> Option<Self> {
+        match tag {
             OP_LOAD_POLICY_FIELD if arg16 == 0 && arg32 == 0 && aux <= POLICY_FIELD_GROUP_LEN => {
                 Some(Self::LoadPolicyField(aux))
             }

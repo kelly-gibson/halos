@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # HALOS v0.6.0 Mechanical TCB, Architecture & Supply-Chain Audit Gate:
-#   1. Every standalone Cargo.toml under tools/*, services/*, apps/* has a Cargo.lock
-#      with 0 external crates (plus crates/Cargo.lock), AND root ./Cargo.lock strictly
-#      matches the exact 8-crate Ring-0 allowlist
+#   1. Every shipped Cargo.toml under root, crates/, tools/*, services/*, apps/*,
+#      and boot/* (when present) has a Cargo.lock with LITERAL 0 external crates
+#      (0 `source = "..."` entries), plus full-tree rglob("Cargo.lock") blind-spot
+#      closure (`QA-034 §2b`: 0 external crates in candidates/*; strict exemption
+#      only for host-only dev harnesses tests/loom-kmem & fuzz; 0 shipped Cargo.toml
+#      references to tests/, fuzz/, or candidates/)
 #   2. Zero `halos_berth` references in non-test Ring-0 kernel `src/` (only `src/kernel_tests.rs`)
 #   3. Zero `halos-rt` dependency in Ring-0 kernel (`cargo tree -p halos`) or Ring-0 crates
 #      (`halos-mem`, `halos-cap`, `halos-ipc`)
 #   4. `#![forbid(unsafe_code)]` dynamically enforced across ALL pure crates/* (exempting ONLY
-#      `halos-kmem` and `halos-rt`) and ALL tools/*, PLUS `#![deny(unsafe_op_in_unsafe_fn)]`
+#      `halos-kmem` and `halos-rt`) and ALL tools/*, PLUS `#![forbid(unsafe_op_in_unsafe_fn)]`
 #      enforced in BOTH `halos-kmem` and `halos-rt`
 #   5. Live non-test `DomainTable` usage verified in Ring-0 `src/kernel/`
-#   6. Zero forbidden lint suppressions (`too_many_arguments`, `mut_from_ref`), zero
-#      `SingleThreadStatic`, zero `debug_assert!` in `halos-kmem` (incl. `once.rs`),
-#      `halos-cap/src`, and `halos-rt/src/recycler.rs`, and zero legacy v0.5.0 symbols
-#      in non-comment Rust code across all Rust roots (`crates`, `src`, `services`, `apps`, `tools`)
+#   6. HALOS-P10 mechanical compliance across all Rust roots (`src`, `crates`, `services`,
+#      `apps`, `tools`, `boot`): single repo-root `clippy.toml` + canonical `[lints]` across
+#      all shipped Cargo.toml manifests, 0 `#[allow(...)]`/`#[expect(...)]`, 0 non-test
+#      `debug_assert*!`/`cfg(debug_assertions)`, 0 `extern crate alloc` in Ring 0/crates/Ring 3,
+#      P10-R2 bounded loop hygiene, 0 `SingleThreadStatic`, 0 `transmute` in `src/`+`crates/*/src/`,
+#      and 0 legacy retired symbols; plus in `--release` mode: release ELF symbol/raw-byte
+#      hygiene AND `-Z emit-stack-sizes` static acyclic call-graph + `<= 16,384` B Ring-0
+#      stack-bound proof (`S1..S4` via `scripts/check_ring0_stack.py`)
 #   7. Crisp TCB LOC summary table (src/, crates/*, services/*, apps/*, tools/*)
 set -euo pipefail
 
@@ -23,6 +30,7 @@ cd "$REPO_ROOT"
 RELEASE_MODE=0
 KERNEL_ELF="${HALOS_RELEASE_KERNEL_ELF:-$REPO_ROOT/target/x86_64-halos/release/halos}"
 PROD_ELFS_DIR="${HALOS_PROD_ELFS_DIR:-$REPO_ROOT/target/system-bundle-production}"
+UEFI_EFI="${HALOS_RELEASE_UEFI_EFI:-}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -38,18 +46,25 @@ while [ $# -gt 0 ]; do
       PROD_ELFS_DIR="${2:?missing dir after --prod-dir}"
       shift 2
       ;;
+    --uefi-efi)
+      UEFI_EFI="${2:?missing path after --uefi-efi}"
+      shift 2
+      ;;
     *)
-      echo "FAIL: unknown argument '$1' (expected --release, --kernel-elf <path>, --prod-dir <dir>)" >&2
+      echo "FAIL: unknown argument '$1' (expected --release, --kernel-elf <path>, --prod-dir <dir>, --uefi-efi <path>)" >&2
       exit 1
       ;;
   esac
 done
+if [ -z "$UEFI_EFI" ]; then
+  UEFI_EFI="${PROD_ELFS_DIR}/halos-uefi-loader.efi"
+fi
 
 echo "=== HALOS v0.6.0 TCB, Architecture & Zero-Dependency Supply-Chain Audit (release_mode=${RELEASE_MODE}) ==="
 
-# 1. Verify ZERO external crates across crates/, tools/, services/, apps/ AND exact
-#    8-crate Ring-0 allowlist in root ./Cargo.lock
-python3 - "$REPO_ROOT" <<'PY'
+# 1. Verify LITERAL ZERO external crates across root ./Cargo.lock, crates/Cargo.lock,
+#    tools/*, services/*, apps/*, boot/* (when present), and full-tree Cargo.lock hygiene (`QA-034 §2b`)
+python3 -B - "$REPO_ROOT" <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -67,29 +82,39 @@ def parse_external_packages(lock_path: pathlib.Path):
     return len(blocks), externals
 
 missing_locks = []
-standalone_locks = []
-for base in ("tools", "services", "apps"):
-    for toml in sorted((root / base).glob("*/Cargo.toml")):
-        lock = toml.parent / "Cargo.lock"
-        if not lock.is_file():
-            missing_locks.append(str(lock.relative_to(root)))
-        else:
-            standalone_locks.append(lock)
+shipped_locks = []
+
+root_lock = root / "Cargo.lock"
+if not root_lock.is_file():
+    missing_locks.append("Cargo.lock")
+else:
+    shipped_locks.append(root_lock)
 
 crates_lock = root / "crates" / "Cargo.lock"
 if not crates_lock.is_file():
     missing_locks.append("crates/Cargo.lock")
+else:
+    shipped_locks.append(crates_lock)
+
+for base in ("tools", "services", "apps", "boot"):
+    base_dir = root / base
+    if not base_dir.is_dir():
+        continue
+    for toml in sorted(base_dir.glob("*/Cargo.toml")):
+        lock = toml.parent / "Cargo.lock"
+        if not lock.is_file():
+            missing_locks.append(str(lock.relative_to(root)))
+        else:
+            shipped_locks.append(lock)
 
 if missing_locks:
     for m in missing_locks:
         print(f"FAIL: missing required Cargo.lock: {m}", file=sys.stderr)
     sys.exit(1)
 
-lockfiles = [crates_lock] + standalone_locks
 external_hits = []
 total_packages = 0
-
-for lf in lockfiles:
+for lf in shipped_locks:
     pkg_count, externals = parse_external_packages(lf)
     total_packages += pkg_count
     for pkg, src in externals:
@@ -100,30 +125,71 @@ if external_hits:
         print(f"FAIL: external crate '{pkg}' ({src}) in {path}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  [OK] 0 external crates across {len(lockfiles)} Cargo.lock files ({total_packages} local package entries audited)")
-
-root_lock = root / "Cargo.lock"
-if not root_lock.is_file():
-    sys.exit("FAIL: missing root Cargo.lock")
-
-RING0_ALLOWLIST = {
-    "bit_field",
-    "bitflags",
-    "const_fn",
-    "lazy_static",
-    "rustversion",
-    "spin",
-    "volatile",
-    "x86_64",
+# Full-tree Cargo.lock blind-spot closure (`QA-034 §2b`):
+# - candidates/*/Cargo.lock (if present) MUST also have 0 external crates
+# - ONLY isolated host-only dev verification harnesses (`tests/loom-kmem/Cargo.lock`,
+#   `fuzz/Cargo.lock`) are exempt from 0 external crates
+EXEMPT_DEV_LOCKS = {
+    "tests/loom-kmem/Cargo.lock",
+    "fuzz/Cargo.lock",
 }
-_, root_externals = parse_external_packages(root_lock)
-root_ext_names = {pkg for pkg, _ in root_externals}
-disallowed = sorted(root_ext_names - RING0_ALLOWLIST)
-if disallowed:
-    print(f"FAIL: disallowed external crate(s) in root Cargo.lock: {disallowed}", file=sys.stderr)
+shipped_set = {str(lf.relative_to(root)) for lf in shipped_locks}
+extra_audited = 0
+for lf in sorted(root.rglob("Cargo.lock")):
+    if "target" in lf.parts:
+        continue
+    rel = str(lf.relative_to(root))
+    if rel in shipped_set or rel in EXEMPT_DEV_LOCKS:
+        continue
+    _, externals = parse_external_packages(lf)
+    extra_audited += 1
+    for pkg, src in externals:
+        external_hits.append((rel, pkg, src))
+
+if external_hits:
+    for path, pkg, src in external_hits:
+        print(f"FAIL: external crate '{pkg}' ({src}) in non-exempt {path}", file=sys.stderr)
     sys.exit(1)
 
-print(f"  [OK] Root Cargo.lock external crates strictly within 8-crate Ring-0 allowlist ({len(root_ext_names)}/8)")
+# Mechanically assert ZERO shipped Cargo.toml manifests reference `tests/`, `fuzz/`, or `candidates/`.
+shipped_tomls = [root / "Cargo.toml", root / "crates" / "Cargo.toml"]
+for base in ("crates", "tools", "services", "apps", "boot"):
+    base_dir = root / base
+    if base_dir.is_dir():
+        shipped_tomls.extend(sorted(base_dir.glob("*/Cargo.toml")))
+
+forbidden_ref_pat = re.compile(r'path\s*=\s*"[^"]*(?:^|/)(?:tests|fuzz|candidates)/')
+for toml in shipped_tomls:
+    if not toml.is_file():
+        continue
+    for lineno, line in enumerate(toml.read_text(encoding="utf-8").splitlines(), 1):
+        code = line.split("#", 1)[0]
+        if forbidden_ref_pat.search(code):
+            print(
+                f"FAIL: shipped manifest {toml.relative_to(root)}:{lineno} references forbidden non-shipped tree: {line.strip()}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+# Verify out-of-TCB `fuzz/` harness workspace isolation when present (`QA-034 §2b`).
+fuzz_toml = root / "fuzz" / "Cargo.toml"
+fuzz_lock = root / "fuzz" / "Cargo.lock"
+if fuzz_toml.is_file():
+    if not fuzz_lock.is_file():
+        print("FAIL: fuzz/Cargo.toml exists without fuzz/Cargo.lock", file=sys.stderr)
+        sys.exit(1)
+    if not re.search(r"^\s*\[workspace\]\s*$", fuzz_toml.read_text(encoding="utf-8"), re.M):
+        print(
+            "FAIL: fuzz/Cargo.toml must declare standalone [workspace] for out-of-TCB isolation",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+print(
+    f"  [OK] Literal 0 external crates across all {len(shipped_locks)} shipped Cargo.lock files "
+    f"({total_packages} local package entries, incl. root Cargo.lock) + {extra_audited} archive lockfiles; "
+    f"0 shipped manifest refs to tests/fuzz/candidates (fuzz/ isolated out-of-TCB)"
+)
 PY
 
 # 2. Verify ZERO `halos_berth` references in non-test Ring-0 kernel `src/`
@@ -136,7 +202,7 @@ fi
 echo "  [OK] 0 halos_berth references in non-test Ring-0 kernel src/ (ELF parsing strictly out of Ring 0)"
 
 # 3. Verify Ring-0 -> halos-rt dependency is completely severed
-RING0_RT_TREE="$(cargo +nightly tree -p halos --edges normal 2>/dev/null | grep -E '\bhalos-rt\b' || true)"
+RING0_RT_TREE="$(cargo tree -p halos --edges normal 2>/dev/null | grep -E '\bhalos-rt\b' || true)"
 if [ -n "$RING0_RT_TREE" ]; then
   echo "FAIL: Ring-0 kernel still depends on halos-rt:" >&2
   echo "$RING0_RT_TREE" >&2
@@ -158,8 +224,8 @@ for crate_toml in "$REPO_ROOT"/crates/*/Cargo.toml; do
   crate_name="$(basename "$crate_dir")"
   LIB_RS="${crate_dir}/src/lib.rs"
   if [ "$crate_name" = "halos-kmem" ] || [ "$crate_name" = "halos-rt" ]; then
-    if ! grep -q '^#!\[deny(unsafe_op_in_unsafe_fn)\]' "$LIB_RS"; then
-      echo "FAIL: missing #![deny(unsafe_op_in_unsafe_fn)] in crates/${crate_name}/src/lib.rs" >&2
+    if ! grep -Eq '^#!\[forbid\(unsafe_op_in_unsafe_fn\)\]' "$LIB_RS"; then
+      echo "FAIL: missing #![forbid(unsafe_op_in_unsafe_fn)] in crates/${crate_name}/src/lib.rs" >&2
       exit 1
     fi
     continue
@@ -191,7 +257,32 @@ for tool_toml in "$REPO_ROOT"/tools/*/Cargo.toml; do
     exit 1
   fi
 done
-echo "  [OK] #![forbid(unsafe_code)] verified in ${PURE_COUNT} pure crates + ${TOOL_ROOTS} tool roots; #![deny(unsafe_op_in_unsafe_fn)] verified in halos-kmem & halos-rt"
+echo "  [OK] #![forbid(unsafe_code)] verified in ${PURE_COUNT} pure crates + ${TOOL_ROOTS} tool roots; #![forbid(unsafe_op_in_unsafe_fn)] verified in halos-kmem & halos-rt"
+
+# 4a-bis. Verify boot/halos-uefi-loader `HALOS-P10` unsafe-seam attributes (`QA-036 §1`)
+if [ -d "$REPO_ROOT/boot/halos-uefi-loader" ]; then
+  if ! grep -Eq '^#!\[forbid\(unsafe_op_in_unsafe_fn\)\]' "$REPO_ROOT/boot/halos-uefi-loader/src/main.rs"; then
+    echo "FAIL: missing #![forbid(unsafe_op_in_unsafe_fn)] in boot/halos-uefi-loader/src/main.rs" >&2
+    exit 1
+  fi
+  if ! grep -q '^#!\[forbid(unsafe_code)\]' "$REPO_ROOT/boot/halos-uefi-loader/build.rs"; then
+    echo "FAIL: missing #![forbid(unsafe_code)] in boot/halos-uefi-loader/build.rs" >&2
+    exit 1
+  fi
+  for pure_mod in elf verify; do
+    if ! python3 -B - "$REPO_ROOT/boot/halos-uefi-loader/src/main.rs" "$pure_mod" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+mod = sys.argv[2]
+sys.exit(0 if re.search(rf'#\[forbid\(unsafe_code\)\]\s+mod\s+{mod}\s*;', text) else 1)
+PY
+    then
+      echo "FAIL: missing #[forbid(unsafe_code)] on boot/halos-uefi-loader module '${pure_mod}'" >&2
+      exit 1
+    fi
+  done
+  echo "  [OK] boot/halos-uefi-loader: #![forbid(unsafe_op_in_unsafe_fn)] in main.rs, #![forbid(unsafe_code)] in build.rs, #[forbid(unsafe_code)] on elf & verify modules"
+fi
 
 # 4b. Verify `#![forbid(unsafe_code)]` in every `services/virtio-*/src/driver.rs` and
 #     zero `unsafe` / `asm!` / `ptr::` in minimal `<=30`-line `services/virtio-*/src/main.rs` (`QA-029 §1`)
@@ -234,14 +325,392 @@ if [ -z "$DOMAIN_HITS" ]; then
 fi
 echo "  [OK] Live non-test DomainTable wired in Ring-0 src/kernel/"
 
-# 6. Verify ZERO forbidden clippy suppressions, SingleThreadStatic, debug_assert! in
-#    halos-kmem / halos-rt/src/recycler.rs, and legacy v0.5.0 symbols in non-comment Rust code
-python3 - "$REPO_ROOT" <<'PY'
-import pathlib, re, sys
+# 6. HALOS-P10 mechanical compliance + architecture & legacy-symbol hygiene gates
+python3 -B - "$REPO_ROOT" <<'PY'
+import pathlib, re, sys, tomllib
 
 root = pathlib.Path(sys.argv[1])
 
-def strip_line_comments(text: str) -> list[tuple[int, str]]:
+def tokenize_rust_code(text: str) -> list[tuple[int, str, str]]:
+    """Lex Rust source into `(lineno, kind, text)` tokens while stripping comments
+    and normalizing string/raw-string/byte/char literals (preserving exact line numbers).
+
+    Kinds:
+      - 'ident': identifier / keyword
+      - 'str': normalized string or char literal (never contains unescaped delimiters)
+      - 'punct': single punctuation char (braces, brackets, parens, '#', ';', ',', '<', '>', etc.)
+    """
+    tokens: list[tuple[int, str, str]] = []
+    n = len(text)
+    i = 0
+    lineno = 1
+
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            continue
+        if ch in " \t\r":
+            i += 1
+            continue
+
+        # Line comment //
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl
+            continue
+
+        # Nested block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "\n":
+                    lineno += 1
+                    i += 1
+                elif text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+
+        # Raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix_len = 0
+        if ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"):
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and i + 2 < n and text[i + 1] == "r" and text[i + 2] in ('"', "#"):
+            raw_prefix_len = 2
+        if raw_prefix_len:
+            j = i + raw_prefix_len
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                start_line = lineno
+                j += 1
+                end_delim = '"' + ("#" * hashes)
+                end_idx = text.find(end_delim, j)
+                if end_idx == -1:
+                    lineno += text.count("\n", j)
+                    tokens.append((start_line, "str", '""'))
+                    break
+                lineno += text.count("\n", j, end_idx + len(end_delim))
+                tokens.append((start_line, "str", '""'))
+                i = end_idx + len(end_delim)
+                continue
+
+        # Byte / C / normal string literals: "...", b"...", c"..."
+        str_start = -1
+        if ch == '"':
+            str_start = i + 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == '"':
+            str_start = i + 2
+        if str_start != -1:
+            start_line = lineno
+            i = str_start
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 < n and text[i + 1] == "\n":
+                        lineno += 1
+                    i += 2
+                    continue
+                if c == "\n":
+                    lineno += 1
+                    i += 1
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                i += 1
+            tokens.append((start_line, "str", '""'))
+            continue
+
+        # Byte char literal b'x' / b'\''
+        if ch == "b" and i + 1 < n and text[i + 1] == "'":
+            start_line = lineno
+            j = i + 2
+            if j < n and text[j] == "\\":
+                j += 2
+                while j < n and text[j] != "'" and text[j] != "\n":
+                    j += 1
+            elif j < n and text[j] != "\n":
+                j += 1
+            if j < n and text[j] == "'":
+                tokens.append((start_line, "str", "''"))
+                i = j + 1
+                continue
+
+        # Char literal ('a', '\'', '\x7f', '\u{...}') vs lifetime ('a, 'static)
+        if ch == "'":
+            start_line = lineno
+            if i + 1 < n and text[i + 1] == "\\":
+                j = i + 2
+                if j < n:
+                    j += 1
+                while j < n and text[j] != "'" and text[j] != "\n":
+                    j += 1
+                if j < n and text[j] == "'":
+                    tokens.append((start_line, "str", "''"))
+                    i = j + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                tokens.append((start_line, "str", "''"))
+                i += 3
+                continue
+            # Lifetime token `'ident` (consume so `'static` is not confused with char literal)
+            j = i + 1
+            if j < n and (text[j].isalpha() or text[j] == "_"):
+                while j < n and (text[j].isalnum() or text[j] == "_"):
+                    j += 1
+                tokens.append((start_line, "ident", text[i:j]))
+                i = j
+                continue
+            tokens.append((start_line, "punct", ch))
+            i += 1
+            continue
+
+        # Identifiers / keywords
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append((lineno, "ident", text[i:j]))
+            i = j
+            continue
+
+        # Numbers
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append((lineno, "num", text[i:j]))
+            i = j
+            continue
+
+        tokens.append((lineno, "punct", ch))
+        i += 1
+
+    return tokens
+
+
+def is_cfg_test_only_attr(attr_tokens: list[tuple[int, str, str]]) -> bool:
+    """Return True iff outer attribute tokens inside `#[...]` are `cfg(test)` or
+    `cfg(all(..., test, ...))` (strictly positive `test`, never `not(test)` or `any(...)`)."""
+    if len(attr_tokens) < 4:
+        return False
+    if attr_tokens[0][2] != "cfg" or attr_tokens[1][2] != "(" or attr_tokens[-1][2] != ")":
+        return False
+    inner = attr_tokens[2:-1]
+    if len(inner) == 1 and inner[0][1] == "ident" and inner[0][2] == "test":
+        return True
+    if (
+        len(inner) >= 4
+        and inner[0][1] == "ident"
+        and inner[0][2] == "all"
+        and inner[1][2] == "("
+        and inner[-1][2] == ")"
+    ):
+        # Split top-level comma-separated arguments inside `all(...)`
+        args: list[list[tuple[int, str, str]]] = []
+        cur: list[tuple[int, str, str]] = []
+        depth = 0
+        for tok in inner[2:-1]:
+            t = tok[2]
+            if t in ("(", "[", "{"):
+                depth += 1
+                cur.append(tok)
+            elif t in (")", "]", "}"):
+                depth -= 1
+                cur.append(tok)
+            elif t == "," and depth == 0:
+                args.append(cur)
+                cur = []
+            else:
+                cur.append(tok)
+        if cur:
+            args.append(cur)
+        return any(len(a) == 1 and a[0][1] == "ident" and a[0][2] == "test" for a in args)
+    return False
+
+
+def strip_cfg_test_items(text: str) -> list[tuple[int, str]]:
+    """Return non-empty `(lineno, code)` lines with comments stripped, string/char
+    literals normalized, and ONLY the exact brace/statement-delimited scope of every
+    `#[cfg(test)]` / `#[cfg(all(test, ...))]` item/block/field/statement omitted."""
+    tokens = tokenize_rust_code(text)
+    n = len(tokens)
+    kept_by_line: dict[int, list[str]] = {}
+
+    def skip_balanced(idx: int, open_ch: str, close_ch: str) -> int:
+        depth = 1
+        idx += 1
+        while idx < n and depth > 0:
+            t = tokens[idx][2]
+            if t == open_ch:
+                depth += 1
+            elif t == close_ch:
+                depth -= 1
+            idx += 1
+        return idx
+
+    def skip_outer_attrs(idx: int) -> int:
+        while idx + 1 < n and tokens[idx][2] == "#" and tokens[idx + 1][2] == "[":
+            idx = skip_balanced(idx + 1, "[", "]")
+        return idx
+
+    def skip_attached_item(idx: int) -> int:
+        idx = skip_outer_attrs(idx)
+        if idx >= n:
+            return idx
+
+        # Peel leading visibility / qualifiers to classify item kind without losing struct-field detection.
+        probe = idx
+        saw_pub = False
+        if probe < n and tokens[probe][2] == "pub":
+            saw_pub = True
+            probe += 1
+            if probe < n and tokens[probe][2] == "(":
+                probe = skip_balanced(probe, "(", ")")
+        while probe < n and tokens[probe][2] in ("unsafe", "async", "default"):
+            probe += 1
+
+        head = tokens[probe][2] if probe < n else ""
+        # Check for `const fn` / `const unsafe fn` vs `const ITEM: T = ...;`
+        if head == "const":
+            next_kw = tokens[probe + 1][2] if probe + 1 < n else ""
+            if next_kw in ("fn", "unsafe"):
+                head = "fn"
+
+        # 1. Statements / items ALWAYS terminated by `;` at depth 0: `let`, `use`, `type`, `const` (non-fn), `static`
+        if head in ("let", "use", "type", "const", "static"):
+            depth = 0
+            while idx < n:
+                t = tokens[idx][2]
+                if t in ("(", "[", "{"):
+                    depth += 1
+                elif t in (")", "]", "}"):
+                    if depth == 0:
+                        return idx
+                    depth -= 1
+                elif t == ";" and depth == 0:
+                    return idx + 1
+                idx += 1
+            return idx
+
+        # 2. Block expressions / control flow (`{ ... }`, `if ... { ... } [else ...]`, `match`, `loop`, `while`, `for`)
+        if head in ("{", "if", "match", "loop", "while", "for"):
+            depth = 0
+            saw_brace = False
+            while idx < n:
+                t = tokens[idx][2]
+                if t in ("(", "[", "{"):
+                    if t == "{" and depth == 0:
+                        saw_brace = True
+                    depth += 1
+                    idx += 1
+                elif t in (")", "]", "}"):
+                    if depth == 0:
+                        return idx
+                    depth -= 1
+                    idx += 1
+                    if t == "}" and depth == 0 and saw_brace:
+                        # Handle `if ... { ... } else if ... { ... } else { ... }`
+                        if head == "if" and idx < n and tokens[idx][2] == "else":
+                            idx += 1
+                            saw_brace = False
+                            continue
+                        return idx
+                elif t == ";" and depth == 0:
+                    return idx + 1
+                else:
+                    idx += 1
+            return idx
+
+        # 3. Named items (`mod`, `fn`, `struct`, `enum`, `trait`, `impl`, `extern`, `macro_rules`)
+        if head in ("mod", "fn", "struct", "enum", "trait", "impl", "extern", "macro_rules"):
+            depth = 0
+            saw_brace = False
+            while idx < n:
+                t = tokens[idx][2]
+                if t in ("(", "[", "{"):
+                    if t == "{" and depth == 0:
+                        saw_brace = True
+                    depth += 1
+                    idx += 1
+                elif t in (")", "]", "}"):
+                    if depth == 0:
+                        return idx
+                    depth -= 1
+                    idx += 1
+                    if t == "}" and depth == 0 and saw_brace:
+                        return idx
+                elif t == ";" and depth == 0:
+                    return idx + 1
+                else:
+                    idx += 1
+            return idx
+
+        # 4. Struct fields (`pub is_mock: bool,`), struct-init fields (`is_mock: false,`),
+        #    enum variants, match arms, or expression statements (`test_main();`)
+        depth = 0
+        angle = 0
+        saw_brace = False
+        while idx < n:
+            t = tokens[idx][2]
+            if t in ("(", "[", "{"):
+                if t == "{" and depth == 0:
+                    saw_brace = True
+                depth += 1
+                idx += 1
+            elif t in (")", "]", "}"):
+                if depth == 0:
+                    return idx
+                depth -= 1
+                idx += 1
+                if t == "}" and depth == 0 and saw_brace:
+                    if idx < n and tokens[idx][2] == ",":
+                        return idx + 1
+                    return idx
+            elif t == "<" and depth == 0:
+                angle += 1
+                idx += 1
+            elif t == ">" and depth == 0 and angle > 0:
+                angle -= 1
+                idx += 1
+            elif t == ";" and depth == 0:
+                return idx + 1
+            elif t == "," and depth == 0 and angle == 0:
+                return idx + 1
+            else:
+                idx += 1
+        return idx
+
+    i = 0
+    while i < n:
+        # Detect outer attribute `#[...]` (never inner `#![...]`)
+        if tokens[i][2] == "#" and i + 1 < n and tokens[i + 1][2] == "[":
+            attr_end = skip_balanced(i + 1, "[", "]")
+            attr_inner = tokens[i + 2 : attr_end - 1]
+            if is_cfg_test_only_attr(attr_inner):
+                i = skip_attached_item(attr_end)
+                continue
+        lineno, _kind, tok_text = tokens[i]
+        kept_by_line.setdefault(lineno, []).append(tok_text)
+        i += 1
+
+    return [(ln, " ".join(parts)) for ln, parts in sorted(kept_by_line.items())]
+
+
+def strip_comments_and_strings(text: str, strip_strings: bool = False) -> list[tuple[int, str]]:
     out = []
     in_block = False
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -263,9 +732,14 @@ def strip_line_comments(text: str) -> list[tuple[int, str]]:
         idx = line.find("//")
         if idx != -1:
             line = line[:idx]
+        if strip_strings:
+            line = re.sub(r'"(?:\\.|[^"\\])*"', '""', line)
         if line.strip():
             out.append((lineno, line))
     return out
+
+def strip_line_comments(text: str) -> list[tuple[int, str]]:
+    return strip_comments_and_strings(text, strip_strings=False)
 
 def iter_rs(dirs):
     for d in dirs:
@@ -279,34 +753,166 @@ def iter_rs(dirs):
 
 failures = []
 
-all_rust_roots = ("src", "crates", "services", "apps", "tools")
+all_rust_roots = ("src", "crates", "services", "apps", "tools", "boot")
 
-# 6a. Forbidden attributes & SingleThreadStatic across entire repo
+# 6-p10a. Single authoritative repo-root clippy.toml + canonical [lints] in all shipped Cargo.toml manifests
+root_clippy_toml = root / "clippy.toml"
+if not root_clippy_toml.is_file():
+    failures.append("clippy.toml: missing authoritative repository-root clippy.toml (CODING-STANDARDS-P10 §2.1)")
+else:
+    cfg = tomllib.loads(root_clippy_toml.read_text(encoding="utf-8"))
+    expected_clippy_cfg = {
+        "too-many-lines-threshold": 100,
+        "allow-unwrap-in-tests": True,
+        "allow-expect-in-tests": True,
+        "enum-variant-size-threshold": 16384,
+        "large-error-threshold": 1024,
+    }
+    for k, want in expected_clippy_cfg.items():
+        if cfg.get(k) != want:
+            failures.append(f"clippy.toml: '{k}' = {cfg.get(k)!r}, expected {want!r}")
+
+for sub in ("crates", "services", "apps", "tools", "boot"):
+    sub_dir = root / sub
+    if not sub_dir.is_dir():
+        continue
+    for dup in sorted(sub_dir.rglob("clippy.toml")):
+        if "target" not in dup.parts:
+            failures.append(f"{dup.relative_to(root)}: duplicate clippy.toml forbidden (use single repo-root /clippy.toml)")
+
+CANONICAL_LINTS = {
+    "rust": {
+        "unsafe_op_in_unsafe_fn": "forbid",
+        "unconditional_recursion": "forbid",
+        "unused_must_use": "forbid",
+        "static_mut_refs": "forbid",
+        "non_ascii_idents": "forbid",
+        "unexpected_cfgs": {"level": "deny", "check-cfg": ["cfg(loom)"]},
+    },
+    "clippy": {
+        "all": {"level": "deny", "priority": -1},
+        "pedantic": {"level": "deny", "priority": -1},
+        "must_use_candidate": "allow",
+        "missing_errors_doc": "allow",
+        "missing_panics_doc": "allow",
+        "undocumented_unsafe_blocks": "deny",
+        "multiple_unsafe_ops_per_block": "deny",
+        "let_underscore_must_use": "deny",
+        "mem_forget": "deny",
+        "dbg_macro": "deny",
+        "todo": "deny",
+        "unimplemented": "deny",
+        "unwrap_used": "deny",
+        "expect_used": "deny",
+        "ptr_as_ptr": "deny",
+        "ptr_cast_constness": "deny",
+        "ref_as_ptr": "deny",
+        "borrow_as_ptr": "deny",
+        "transmute_ptr_to_ptr": "deny",
+    },
+}
+
+def check_lints_table(rel: str, lints: dict):
+    if lints == CANONICAL_LINTS:
+        return
+    if not isinstance(lints, dict):
+        failures.append(f"{rel}: [lints] must be an exact HALOS-P10 TOML table, got {lints!r}")
+        return
+    extra_top = sorted(set(lints.keys()) - set(CANONICAL_LINTS.keys()))
+    missing_top = sorted(set(CANONICAL_LINTS.keys()) - set(lints.keys()))
+    if extra_top:
+        failures.append(f"{rel}: unauthorized top-level [lints] table(s): {extra_top}")
+    if missing_top:
+        failures.append(f"{rel}: missing required [lints] table(s): {missing_top}")
+    for section, want_tbl in CANONICAL_LINTS.items():
+        got_tbl = lints.get(section)
+        if not isinstance(got_tbl, dict):
+            failures.append(f"{rel}: [lints.{section}] must be a table, got {got_tbl!r}")
+            continue
+        for key in sorted(set(want_tbl.keys()) | set(got_tbl.keys())):
+            if key not in got_tbl:
+                failures.append(f"{rel}: missing [lints.{section}].{key} (expected {want_tbl[key]!r})")
+            elif key not in want_tbl:
+                failures.append(f"{rel}: unauthorized extra entry [lints.{section}].{key} = {got_tbl[key]!r}")
+            elif got_tbl[key] != want_tbl[key]:
+                failures.append(
+                    f"{rel}: [lints.{section}].{key} = {got_tbl[key]!r}, expected exact {want_tbl[key]!r}"
+                )
+
+manifest_count = 0
+root_data = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+check_lints_table("Cargo.toml", root_data.get("lints", {}))
+manifest_count += 1
+
+ws_data = tomllib.loads((root / "crates/Cargo.toml").read_text(encoding="utf-8"))
+check_lints_table("crates/Cargo.toml", ws_data.get("workspace", {}).get("lints", {}))
+manifest_count += 1
+
+for crate_toml in sorted((root / "crates").glob("*/Cargo.toml")):
+    rel = str(crate_toml.relative_to(root))
+    cdata = tomllib.loads(crate_toml.read_text(encoding="utf-8"))
+    if cdata.get("lints") != {"workspace": True}:
+        failures.append(f"{rel}: workspace member must inherit lints via '[lints] workspace = true'")
+
+for base in ("services", "apps", "tools", "boot"):
+    base_dir = root / base
+    if not base_dir.is_dir():
+        continue
+    for toml_path in sorted(base_dir.glob("*/Cargo.toml")):
+        rel = str(toml_path.relative_to(root))
+        mdata = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        check_lints_table(rel, mdata.get("lints", {}))
+        manifest_count += 1
+
+# 6a. HALOS-P10 R10: Zero ad-hoc #[allow(...)], #![allow(...)], #[expect(...)], #![expect(...)],
+#     #[cfg_attr(..., allow/expect(...))], and SingleThreadStatic across ALL Rust roots
 repo_patterns = [
-    ("too_many_arguments", re.compile(r"too_many" + r"_arguments")),
-    ("allow(mut_from_ref)", re.compile(r"#!?\s*\[\s*allow\([^]]*mut_from_ref")),
+    ("ad-hoc allow/expect attribute (P10-R10)", re.compile(r"#!?\s*\[\s*(?:cfg_attr\s*\([^]]*,\s*)?(?:allow|expect)\s*\(")),
     ("SingleThreadStatic", re.compile(r"\bSingleThreadStatic\b")),
+    ("unbounded while true (P10-R2)", re.compile(r"\bwhile\s+true\b")),
 ]
 for f in iter_rs(all_rust_roots):
-    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
+    for lineno, code in strip_comments_and_strings(f.read_text(encoding="utf-8", errors="ignore"), strip_strings=True):
         for label, pat in repo_patterns:
             if pat.search(code):
                 failures.append(f"{f.relative_to(root)}:{lineno}: forbidden {label}: {code.strip()}")
 
-# 6b. Zero debug_assert! in crates/halos-kmem/src/ (incl. once.rs), crates/halos-cap/src/,
-#     and crates/halos-rt/src/recycler.rs
-da_pat = re.compile(r"\bdebug_assert(?:_eq|_ne)?!")
-da_files = sorted(
-    set(iter_rs(("crates/halos-kmem/src", "crates/halos-cap/src")))
-    | {
-        root / "crates/halos-kmem/src/once.rs",
-        root / "crates/halos-rt/src/recycler.rs",
-    }
-)
-for f in da_files:
-    for lineno, code in strip_line_comments(f.read_text(encoding="utf-8", errors="ignore")):
-        if da_pat.search(code):
-            failures.append(f"{f.relative_to(root)}:{lineno}: forbidden debug_assert! (must be unconditional assert!): {code.strip()}")
+# 6b. HALOS-P10 R5: Zero debug_assert*! and #[cfg(debug_assertions)] across ALL non-test Rust code
+#     (brace/statement-aware #[cfg(test)] / #[cfg(all(test, ...))] skipper; zero to-EOF latch blind spot!)
+da_pat = re.compile(r"\bdebug_assert(?:_eq|_ne)?\s*!|\bdebug_assertions\b")
+nontest_src_roots = [root / "src"]
+for base in ("crates", "services", "apps", "tools", "boot"):
+    base_dir = root / base
+    if base_dir.is_dir():
+        nontest_src_roots.extend(sorted(base_dir.glob("*/src")))
+for src_dir in nontest_src_roots:
+    if not src_dir.is_dir():
+        continue
+    for f in sorted(src_dir.rglob("*.rs")):
+        if "target" in f.parts or f.name in ("kernel_tests.rs", "tests.rs"):
+            continue
+        for lineno, code in strip_cfg_test_items(f.read_text(encoding="utf-8", errors="ignore")):
+            if da_pat.search(code):
+                failures.append(f"{f.relative_to(root)}:{lineno}: forbidden debug_assert!/debug_assertions in non-test code (P10-R5): {code.strip()}")
+
+# 6b-bis. HALOS-P10 R3: Zero `extern crate alloc` across Ring 0, crates/*, Ring 3 services/*, apps/*, boot/*
+alloc_pat = re.compile(r"\bextern\s+crate\s+alloc\b")
+for f in iter_rs(("src", "crates", "services", "apps", "boot")):
+    for lineno, code in strip_comments_and_strings(f.read_text(encoding="utf-8", errors="ignore"), strip_strings=True):
+        if alloc_pat.search(code):
+            failures.append(f"{f.relative_to(root)}:{lineno}: forbidden 'extern crate alloc' (P10-R3): {code.strip()}")
+
+# 6b-ter. HALOS-P10 R2: Zero unbounded hardware MMIO/PIO readiness `while` loops in non-test Ring 0 / crates / Ring 3
+hw_while_pat = re.compile(r"\bwhile\b[^;{]*\b(?:read_volatile|inb|inw|inl|rdmsr|read_reg)\s*\(")
+for src_dir in [root / "src"] + [p for b in ("crates", "services", "apps", "boot") if (root / b).is_dir() for p in sorted((root / b).glob("*/src"))]:
+    if not src_dir.is_dir():
+        continue
+    for f in sorted(src_dir.rglob("*.rs")):
+        if "target" in f.parts or f.name in ("kernel_tests.rs", "tests.rs"):
+            continue
+        for lineno, code in strip_cfg_test_items(f.read_text(encoding="utf-8", errors="ignore")):
+            if hw_while_pat.search(code) and "& &" not in code and "&&" not in code:
+                failures.append(f"{f.relative_to(root)}:{lineno}: unbounded hardware MMIO/PIO readiness while loop (P10-R2): {code.strip()}")
 
 # 6c. Zero legacy v0.5.0 / pre-M2 single-core & global-scratch symbols across ALL Rust roots
 legacy_symbols = [
@@ -576,7 +1182,13 @@ if failures:
         print(f"  {item}", file=sys.stderr)
     sys.exit(1)
 
-print("  [OK] 0 forbidden lints, 0 SingleThreadStatic, 0 debug_assert! in allocators, 0 legacy/M2/M3/M4-retired symbols, 0 build_m*_bundle.sh, 0 filename sniffing, 0 transmute in src/+crates/*/src/, 0 syscall_yield in reactive services, halos-rune-host choke point enforced, and all M2/M3/M4 symbols live in non-test code")
+print(
+    f"  [OK] HALOS-P10 verified: single root clippy.toml + canonical [lints] in {manifest_count} shipped manifests, "
+    "0 #[allow]/#[expect], 0 non-test debug_assert*!/cfg(debug_assertions), 0 extern crate alloc, "
+    "bounded loops (0 while true / unbounded MMIO while / syscall_yield / VirtIO spin_loop), "
+    "0 SingleThreadStatic, 0 legacy-retired symbols, 0 transmute in src/+crates/*/src/, "
+    "halos-rune-host choke point enforced, and all M2-M6 symbols live in non-test code"
+)
 PY
 
 # 6h. Release ELF symbol & raw-byte hygiene audit (`--release` mode; `BOOT-SUPPLY-CHAIN-SPEC §3.3`, `QA-024 §1`)
@@ -595,7 +1207,7 @@ if [ "$RELEASE_MODE" -eq 1 ]; then
   fi
 
   elf_contains_bytes() {
-    python3 - "$1" "$2" <<'PY'
+    python3 -B - "$1" "$2" <<'PY'
 import pathlib, sys
 data = pathlib.Path(sys.argv[1]).read_bytes()
 needle = sys.argv[2].encode("ascii")
@@ -646,6 +1258,59 @@ PY
   done
   echo "  [OK] Release production ELFs (${#PROD_ELFS[@]} binaries in ${PROD_ELFS_DIR}): 0 fault-injection (.symtab + raw bytes) & 0 test-key markers"
 
+  # QA-037 §5: Also audit Firecracker & Cloud Hypervisor release profile ELFs when built.
+  for vmm_profile in firecracker cloud-hypervisor; do
+    vmm_dir="$REPO_ROOT/target/system-bundle-${vmm_profile}"
+    if [ -d "$vmm_dir" ]; then
+      vmm_count=0
+      for elf_path in "$vmm_dir"/*.elf; do
+        [ -f "$elf_path" ] || continue
+        if "${SYM_CMD[@]}" "$elf_path" | grep -Eiq "$FORBIDDEN_PROD_SYM_RE"; then
+          echo "FAIL (--release): forbidden fault-injection or test-key symbol in $elf_path!" >&2
+          exit 1
+        fi
+        if elf_contains_bytes "$elf_path" "__HALOS_FAULT_INJECTION_ACTIVE__"; then
+          echo "FAIL (--release): forbidden raw byte marker __HALOS_FAULT_INJECTION_ACTIVE__ in $elf_path!" >&2
+          exit 1
+        fi
+        vmm_count=$((vmm_count + 1))
+      done
+      if [ "$vmm_count" -gt 0 ]; then
+        echo "  [OK] Release ${vmm_profile} ELFs (${vmm_count} binaries in ${vmm_dir}): 0 fault-injection (.symtab + raw bytes) & 0 test-key markers"
+      fi
+    fi
+  done
+
+  # QA-036 §1: Audit PE32+ `halos-uefi-loader.efi` via raw-byte marker scan + bundled `llvm-readobj --coff-exports` (never `readelf`).
+  if [ ! -f "$UEFI_EFI" ]; then
+    echo "FAIL (--release): missing release production UEFI loader PE32+ image: $UEFI_EFI" >&2
+    exit 1
+  fi
+  python3 -B - "$UEFI_EFI" <<'PY'
+import pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if len(data) < 256 or data[:2] != b"MZ":
+    sys.exit(f"FAIL (--release): {sys.argv[1]} is not a valid PE32+ (MZ) image")
+for marker in (
+    b"__HALOS_INSECURE_CI_TEST_KEY_ACTIVE__",
+    b"__HALOS_INSECURE_CI_TEST_KEY_ACTIVE",
+    b"__HALOS_FAULT_INJECTION_ACTIVE__",
+):
+    if marker in data:
+        sys.exit(f"FAIL (--release): forbidden raw byte marker {marker!r} in {sys.argv[1]}!")
+PY
+  HOST_TRIPLE_AUDIT="$(rustc -vV | awk '/host:/ {print $2}')"
+  LLVM_READOBJ_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE_AUDIT}/bin/llvm-readobj"
+  if [ ! -x "$LLVM_READOBJ_BIN" ]; then
+    echo "FAIL (--release): missing bundled llvm-readobj at $LLVM_READOBJ_BIN" >&2
+    exit 1
+  fi
+  if "$LLVM_READOBJ_BIN" --coff-exports "$UEFI_EFI" | grep -Eiq "$FORBIDDEN_PROD_SYM_RE"; then
+    echo "FAIL (--release): forbidden test-key or fault-injection COFF export in $UEFI_EFI!" >&2
+    exit 1
+  fi
+  echo "  [OK] Release UEFI loader PE32+ ($(basename "$UEFI_EFI")): valid MZ header, 0 __HALOS_INSECURE_CI_TEST_KEY_ACTIVE & 0 __HALOS_FAULT_INJECTION_ACTIVE__ markers (raw bytes + COFF exports)"
+
   # Positive falsifiability self-check: confirm scanner DOES catch `__HALOS_FAULT_INJECTION_ACTIVE__`
   # in a `--features fault-injection` qualification ELF when present.
   QUAL_SENTINEL_ELF="${HALOS_QUAL_SENTINEL_ELF:-$REPO_ROOT/target/system-bundle-qual/sentinel-core.elf}"
@@ -660,12 +1325,38 @@ PY
     fi
     echo "  [OK] Positive falsifiability self-check: scanner detected __HALOS_FAULT_INJECTION_ACTIVE__ (.symtab + raw bytes) in ${QUAL_SENTINEL_ELF}"
   fi
+
+  # 6i. HALOS-P10 Static Acyclic Call-Graph & <= 16,384 B Ring-0 Stack-Bound Proof (`CODING-STANDARDS-P10.md §3`, `QA-034 §1`)
+  #     Built into isolated `target/audit-stack-sizes` (unstripped + `-Z emit-stack-sizes`) so
+  #     reproducible release builds in `target/x86_64-halos/release/halos` & `target/repro-*` are untouched.
+  echo ""
+  echo "=== HALOS-P10 Static Ring-0 Acyclic Call-Graph & <= 16 KiB Stack-Bound Proof (--release) ==="
+  STACK_TARGET_DIR="${HALOS_STACK_AUDIT_TARGET_DIR:-$REPO_ROOT/target/audit-stack-sizes}"
+  if [ -n "${HALOS_BOOT_PUBKEY_HEX:-}" ]; then
+    STACK_PUBKEY_HEX="$HALOS_BOOT_PUBKEY_HEX"
+  elif [ -f "$REPO_ROOT/target/halos-system-bundle-production.pub" ]; then
+    STACK_PUBKEY_HEX="$(tr -d '[:space:]' < "$REPO_ROOT/target/halos-system-bundle-production.pub")"
+  else
+    STACK_PUBKEY_HEX="1111111111111111111111111111111111111111111111111111111111111111"
+  fi
+  HALOS_BOOT_PUBKEY_HEX="$STACK_PUBKEY_HEX" \
+  RUSTFLAGS="-Znext-solver=globally -Z emit-stack-sizes -C codegen-units=1" \
+    cargo build \
+      --target x86_64-halos.json \
+      --target-dir "$STACK_TARGET_DIR" \
+      --release \
+      --features require-signed-boot \
+      -Z build-std=core,compiler_builtins \
+      -Z build-std-features=compiler-builtins-mem \
+      --bin halos >/dev/null
+  STACK_ELF="${STACK_TARGET_DIR}/x86_64-halos/release/halos"
+  python3 -B "$REPO_ROOT/scripts/check_ring0_stack.py" --top 5 "$STACK_ELF"
 fi
 
 # 7. Print TCB LOC summary table
 echo ""
 echo "=== HALOS v0.6.0 TCB Lines-of-Code Summary ==="
-python3 - "$REPO_ROOT" <<'PY'
+python3 -B - "$REPO_ROOT" <<'PY'
 import pathlib, sys
 
 root = pathlib.Path(sys.argv[1])
@@ -702,7 +1393,9 @@ for d in sorted((root / "crates").iterdir()):
         grand_crates += l
         print(f"{'crates/' + d.name:<32} {f:>6} {l:>8}")
 
-for group in ("services", "apps", "tools"):
+for group in ("services", "apps", "tools", "boot"):
+    if not (root / group).is_dir():
+        continue
     g_files, g_loc = 0, 0
     for d in sorted((root / group).iterdir()):
         if d.is_dir() and (d / "Cargo.toml").exists():

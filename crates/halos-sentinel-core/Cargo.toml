@@ -7,3 +7,6 @@ description = "HALOS v0.6.0 Sentinel-Core: authoritative process topology, manif
 [dependencies]
 halos-abi = { path = "../halos-abi", features = ["kernel-cmd"] }
 halos-hash = { path = "../halos-hash" }
+
+[lints]
+workspace = true

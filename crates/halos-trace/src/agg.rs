@@ -9,7 +9,7 @@
 /// Number of log2 `quantize` / linear `lquantize` histogram buckets per entry.
 pub const QUANTIZE_BUCKETS: usize = 64;
 
-/// Map a `u64` sample value into its 64-bucket DTrace `quantize` log2 bucket index:
+/// Map a `u64` sample value into its 64-bucket `DTrace` `quantize` log2 bucket index:
 /// - Bucket `0`: `value == 0`
 /// - Bucket `k` (`1..=62`): `2^(k-1) <= value < 2^k`
 /// - Bucket `63`: `value >= 2^62` (saturates up through `u64::MAX`)
@@ -110,7 +110,7 @@ impl AggKind {
     }
 }
 
-/// Map a `u64` sample value into its 64-bucket DTrace `lquantize` linear bucket
+/// Map a `u64` sample value into its 64-bucket `DTrace` `lquantize` linear bucket
 /// index (`HTRACE-SPEC §5.3`):
 /// - Bucket `0` (underflow): `value < base`
 /// - Bucket `1 + b` (`0 <= b < levels`): `base + b * step <= value < base + (b + 1) * step`
@@ -128,7 +128,7 @@ pub const fn lquantize_bucket(value: u64, base: u64, step: NonZeroU64, levels: u
         if b >= lv {
             (1 + levels) as usize
         } else {
-            (1 + b) as usize
+            usize::from_le_bytes((1 + b).to_le_bytes())
         }
     }
 }
@@ -210,7 +210,7 @@ impl AggEntryV2 {
     pub fn record_count(&mut self, delta: u64) {
         self.count = self.count.saturating_add(delta);
         self.sum = self.count;
-        self.min = if self.count == 0 { 0 } else { 1 };
+        self.min = u64::from(self.count != 0);
         self.max = self.count;
     }
 
@@ -493,12 +493,79 @@ impl AggEntryV2 {
     }
 }
 
-/// Fixed-capacity (`MAX_AGG_ENTRIES = 128`) multi-dimensional DTrace aggregation
+/// Fixed-capacity (`MAX_AGG_ENTRIES = 128`) backing storage partitioned into 8
+/// 16-entry banks (`~9.3 KiB` each) so compile-time initialization never
+/// constructs a single `> 16 KiB` array expression on the stack.
+#[derive(Clone, Eq, PartialEq, Debug)]
+struct AggEntryStorage {
+    b0: [Option<AggEntryV2>; 16],
+    b1: [Option<AggEntryV2>; 16],
+    b2: [Option<AggEntryV2>; 16],
+    b3: [Option<AggEntryV2>; 16],
+    b4: [Option<AggEntryV2>; 16],
+    b5: [Option<AggEntryV2>; 16],
+    b6: [Option<AggEntryV2>; 16],
+    b7: [Option<AggEntryV2>; 16],
+}
+
+impl AggEntryStorage {
+    const EMPTY: Self = Self {
+        b0: [None; 16],
+        b1: [None; 16],
+        b2: [None; 16],
+        b3: [None; 16],
+        b4: [None; 16],
+        b5: [None; 16],
+        b6: [None; 16],
+        b7: [None; 16],
+    };
+
+    #[inline]
+    fn banks(&self) -> [&[Option<AggEntryV2>; 16]; 8] {
+        [
+            &self.b0, &self.b1, &self.b2, &self.b3, &self.b4, &self.b5, &self.b6, &self.b7,
+        ]
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &Option<AggEntryV2>> {
+        self.banks().into_iter().flat_map(|bank| bank.iter())
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, idx: usize) -> &mut Option<AggEntryV2> {
+        let off = idx & 15;
+        match idx >> 4 {
+            0 => &mut self.b0[off],
+            1 => &mut self.b1[off],
+            2 => &mut self.b2[off],
+            3 => &mut self.b3[off],
+            4 => &mut self.b4[off],
+            5 => &mut self.b5[off],
+            6 => &mut self.b6[off],
+            _ => &mut self.b7[off],
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.b0.fill(None);
+        self.b1.fill(None);
+        self.b2.fill(None);
+        self.b3.fill(None);
+        self.b4.fill(None);
+        self.b5.fill(None);
+        self.b6.fill(None);
+        self.b7.fill(None);
+    }
+}
+
+/// Fixed-capacity (`MAX_AGG_ENTRIES = 128`) multi-dimensional `DTrace` aggregation
 /// table supporting `Count`, `ScalarStats`, log2 `QuantizeLog2`, and linear
 /// `LquantizeLinear` keyed by `(agg_id, AggKey)` (`HTRACE-SPEC §5.3`, `QA-019`).
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub struct AggregationTableV2 {
-    entries: [Option<AggEntryV2>; MAX_AGG_ENTRIES],
+    entries: AggEntryStorage,
     len: usize,
     dropped_keys: u64,
 }
@@ -511,14 +578,17 @@ impl Default for AggregationTableV2 {
 }
 
 impl AggregationTableV2 {
+    /// Constant empty [`AggregationTableV2`] suitable for zero-stack `.bss` static initialization.
+    pub const EMPTY: Self = Self {
+        entries: AggEntryStorage::EMPTY,
+        len: 0,
+        dropped_keys: 0,
+    };
+
     /// Construct an empty [`AggregationTableV2`].
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            entries: [None; MAX_AGG_ENTRIES],
-            len: 0,
-            dropped_keys: 0,
-        }
+        Self::EMPTY
     }
 
     /// Maximum distinct `(agg_id, AggKey)` entries held by this table.
@@ -571,7 +641,9 @@ impl AggregationTableV2 {
             return false;
         };
         if exists {
-            let entry = self.entries[idx].as_mut().unwrap();
+            let Some(entry) = self.entries.slot_mut(idx).as_mut() else {
+                unreachable!("existing slot must be occupied");
+            };
             if entry.agg_kind != AggKind::Count {
                 self.dropped_keys = self.dropped_keys.saturating_add(1);
                 return false;
@@ -581,7 +653,7 @@ impl AggregationTableV2 {
         } else {
             let mut entry = AggEntryV2::new(agg_id, AggKind::Count, key);
             entry.record_count(delta);
-            self.entries[idx] = Some(entry);
+            *self.entries.slot_mut(idx) = Some(entry);
             self.len += 1;
             true
         }
@@ -594,7 +666,9 @@ impl AggregationTableV2 {
             return false;
         };
         if exists {
-            let entry = self.entries[idx].as_mut().unwrap();
+            let Some(entry) = self.entries.slot_mut(idx).as_mut() else {
+                unreachable!("existing slot must be occupied");
+            };
             if entry.agg_kind != AggKind::ScalarStats {
                 self.dropped_keys = self.dropped_keys.saturating_add(1);
                 return false;
@@ -604,7 +678,7 @@ impl AggregationTableV2 {
         } else {
             let mut entry = AggEntryV2::new(agg_id, AggKind::ScalarStats, key);
             entry.record_scalar(value);
-            self.entries[idx] = Some(entry);
+            *self.entries.slot_mut(idx) = Some(entry);
             self.len += 1;
             true
         }
@@ -617,7 +691,9 @@ impl AggregationTableV2 {
             return false;
         };
         if exists {
-            let entry = self.entries[idx].as_mut().unwrap();
+            let Some(entry) = self.entries.slot_mut(idx).as_mut() else {
+                unreachable!("existing slot must be occupied");
+            };
             if entry.agg_kind != AggKind::QuantizeLog2 {
                 self.dropped_keys = self.dropped_keys.saturating_add(1);
                 return false;
@@ -627,7 +703,7 @@ impl AggregationTableV2 {
         } else {
             let mut entry = AggEntryV2::new(agg_id, AggKind::QuantizeLog2, key);
             entry.record_quantize(value);
-            self.entries[idx] = Some(entry);
+            *self.entries.slot_mut(idx) = Some(entry);
             self.len += 1;
             true
         }
@@ -652,7 +728,9 @@ impl AggregationTableV2 {
             return false;
         };
         if exists {
-            let entry = self.entries[idx].as_mut().unwrap();
+            let Some(entry) = self.entries.slot_mut(idx).as_mut() else {
+                unreachable!("existing slot must be occupied");
+            };
             if entry.agg_kind != AggKind::LquantizeLinear
                 || entry.lq_base != base
                 || entry.lq_step != step.get()
@@ -669,7 +747,7 @@ impl AggregationTableV2 {
                 return false;
             };
             entry.record_lquantize(value);
-            self.entries[idx] = Some(entry);
+            *self.entries.slot_mut(idx) = Some(entry);
             self.len += 1;
             true
         }
@@ -689,13 +767,15 @@ impl AggregationTableV2 {
         for other_entry in other.entries.iter().flatten() {
             match self.find_or_insert_slot(other_entry.agg_id, other_entry.key) {
                 Ok((idx, true)) => {
-                    let entry = self.entries[idx].as_mut().unwrap();
+                    let Some(entry) = self.entries.slot_mut(idx).as_mut() else {
+                        unreachable!("existing slot must be occupied");
+                    };
                     if !entry.merge(other_entry) {
                         self.dropped_keys = self.dropped_keys.saturating_add(1);
                     }
                 }
                 Ok((idx, false)) => {
-                    self.entries[idx] = Some(*other_entry);
+                    *self.entries.slot_mut(idx) = Some(*other_entry);
                     self.len += 1;
                 }
                 Err(()) => {
@@ -705,10 +785,10 @@ impl AggregationTableV2 {
         }
     }
 
-    /// Clear all entries and reset the drop counter.
+    /// Clear all entries and reset the drop counter in place (zero large stack copy).
     #[inline]
     pub fn reset(&mut self) {
-        self.entries = [None; MAX_AGG_ENTRIES];
+        self.entries.clear();
         self.len = 0;
         self.dropped_keys = 0;
     }

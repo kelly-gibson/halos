@@ -24,10 +24,16 @@ fn assert_round_trip_and_truncation<T>(val: &T, scratch: &mut [u8])
 where
     T: WireCodec + PartialEq + Debug,
 {
-    let len = val.encode_to_slice(scratch).expect("encode must succeed");
+    let len = match val.encode_to_slice(scratch) {
+        Ok(n) => n,
+        Err(err) => panic!("encode must succeed: {err:?}"),
+    };
     assert!(len > 0, "encoded record should be non-empty");
 
-    let decoded = T::decode_exact(&scratch[..len]).expect("decode_exact must succeed");
+    let decoded = match T::decode_exact(&scratch[..len]) {
+        Ok(v) => v,
+        Err(err) => panic!("decode_exact must succeed: {err:?}"),
+    };
     assert_eq!(&decoded, val);
 
     if len < scratch.len() {
@@ -80,18 +86,20 @@ fn zero_sentinel_rejected_fail_closed_across_all_nonzero_ids() {
     assert_eq!(RegionId::decode_exact(&0u16.to_le_bytes()), Ok(RegionId(0)));
     assert_eq!(CapSlot::decode_exact(&zero4), Ok(CapSlot(0)));
     assert_eq!(RegionId::from_raw_u64(0), Some(RegionId(0)));
+    let max_reg_u16 = u16::try_from(MAX_REGIONS).unwrap();
+    let max_reg_u32 = u32::try_from(MAX_REGIONS).unwrap();
     assert_eq!(
         RegionId::from_raw_u64((MAX_REGIONS - 1) as u64),
-        Some(RegionId((MAX_REGIONS - 1) as u16))
+        Some(RegionId(max_reg_u16 - 1))
     );
     assert_eq!(RegionId::from_raw_u64(MAX_REGIONS as u64), None);
     assert_eq!(RegionId::from_raw_u64(u64::MAX), None);
     assert_eq!(RegionId::from_raw_u32(0), Some(RegionId(0)));
     assert_eq!(
-        RegionId::from_raw_u32((MAX_REGIONS - 1) as u32),
-        Some(RegionId((MAX_REGIONS - 1) as u16))
+        RegionId::from_raw_u32(max_reg_u32 - 1),
+        Some(RegionId(max_reg_u16 - 1))
     );
-    assert_eq!(RegionId::from_raw_u32(MAX_REGIONS as u32), None);
+    assert_eq!(RegionId::from_raw_u32(max_reg_u32), None);
     assert_eq!(RegionId::from_raw_u32(u32::MAX), None);
 }
 
@@ -205,7 +213,7 @@ fn round_trip_recv_meta_and_process_snapshot_and_io_records() {
 }
 
 #[test]
-fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
+fn round_trip_slot_mutations_cap_grant_specs_and_policies() {
     let mut buf = [0u8; 512];
 
     for policy in [
@@ -217,13 +225,7 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
         assert!(policy.is_well_formed());
         assert_round_trip_and_truncation(&policy, &mut buf);
     }
-    assert!(
-        !(DomainPolicy {
-            _pad: 1,
-            ..DomainPolicy::NONE
-        })
-        .is_well_formed()
-    );
+    assert!(!(DomainPolicy { pad: 1, ..DomainPolicy::NONE }).is_well_formed());
     assert!(
         !(DomainPolicy {
             allowed_io_classes: IoClass(0x08),
@@ -280,7 +282,6 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
         },
         CapGrantSpec::MintShutdown,
     ];
-
     for spec in specs {
         let m = SlotMutation {
             target_slot: CapSlot(5),
@@ -302,6 +303,12 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
         },
         &mut buf,
     );
+}
+
+#[test]
+fn round_trip_rights_attenuation_and_bad_cap_grant_specs() {
+    let mut buf = [0u8; 512];
+    let bdf = PciBdf::new(0, 2, 5, 1).unwrap();
 
     for att in [
         RightsAttenuation::Keep,
@@ -325,43 +332,32 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
         assert_round_trip_and_truncation(&att, &mut buf);
     }
 
-    // Fail-closed wire rejections (`QA-006`): non-zero payload on Keep/ImageRead,
-    // Protection::None, empty bitmasks, non-supervisory Authority bits, undefined upper bits, unknown tag.
     for bad in [
-        [0u8, 1],    // Keep with non-zero payload
-        [1u8, 0],    // Memory(Protection::None)
-        [1u8, 4],    // Invalid Protection
-        [2u8, 0],    // Invalid EpRights
-        [2u8, 4],    // Invalid EpRights
-        [3u8, 0],    // Authority(CapClass::NONE)
-        [3u8, 0x20], // Authority(ENDPOINT_SEND) - outside SENTINEL_CORE
-        [3u8, 0x80], // Authority(IMAGE_READ) - outside SENTINEL_CORE
-        [3u8, 0xFF], // Authority(CapClass::ALL) - outside SENTINEL_CORE
-        [4u8, 0],    // DeviceIo(IoClass::NONE)
-        [4u8, 0x08], // Undefined IoClass bit
-        [5u8, 0],    // Trace(TraceClass::NONE)
-        [5u8, 0x04], // Undefined TraceClass bit
-        [6u8, 3],    // Invalid MountRights
-        [7u8, 1],    // ImageRead with non-zero payload
-        [8u8, 0],    // Unknown tag
+        [0u8, 1],
+        [1u8, 0],
+        [1u8, 4],
+        [2u8, 0],
+        [2u8, 4],
+        [3u8, 0],
+        [3u8, 0x20],
+        [3u8, 0x80],
+        [3u8, 0xFF],
+        [4u8, 0],
+        [4u8, 0x08],
+        [5u8, 0],
+        [5u8, 0x04],
+        [6u8, 3],
+        [7u8, 1],
+        [8u8, 0],
     ] {
         assert!(
             RightsAttenuation::decode_exact(&bad).is_err(),
             "bad RightsAttenuation bytes {bad:?} must fail closed"
         );
     }
-    assert!(
-        RightsAttenuation::Authority(CapClass::IMAGE_READ)
-            .encode_to_slice(&mut buf)
-            .is_err()
-    );
-    assert!(
-        RightsAttenuation::Authority(CapClass::ALL)
-            .encode_to_slice(&mut buf)
-            .is_err()
-    );
+    assert!(RightsAttenuation::Authority(CapClass::IMAGE_READ).encode_to_slice(&mut buf).is_err());
+    assert!(RightsAttenuation::Authority(CapClass::ALL).encode_to_slice(&mut buf).is_err());
 
-    // Reject empty bitmasks & non-supervisory rights in CapGrantSpec encode & decode!
     for bad_spec in [
         CapGrantSpec::MintDeviceIo {
             bdf,
@@ -393,39 +389,32 @@ fn round_trip_slot_mutations_cap_grant_specs_cap_transfers_and_policies() {
             rights: CapClass::ALL,
         },
     ] {
-        assert!(
-            bad_spec.encode_to_slice(&mut buf).is_err(),
-            "malformed CapGrantSpec {bad_spec:?} must fail encode"
-        );
+        assert!(bad_spec.encode_to_slice(&mut buf).is_err());
     }
-    // Wire-level decode rejection for empty MintDeviceIo / MintTraceSession / non-supervisory MintSupervisor:
-    {
-        // MintDeviceIo (disc 3): 4B disc + 4B bdf + 8B dom + 1B rights=0
-        let mut raw_dev = [0u8; 17];
-        raw_dev[0..4].copy_from_slice(&3u32.to_le_bytes());
-        raw_dev[8..16].copy_from_slice(&1u64.to_le_bytes());
-        raw_dev[16] = 0;
-        assert_eq!(CapGrantSpec::decode_exact(&raw_dev), Err(WireError::InvalidFlags(0)));
+}
 
-        // MintTraceSession (disc 5): 4B disc + 4B scope(System=0) + 1B rights=0 + 2B pages + 1B bool
-        let mut raw_tr = [0u8; 12];
-        raw_tr[0..4].copy_from_slice(&5u32.to_le_bytes());
-        raw_tr[4..8].copy_from_slice(&0u32.to_le_bytes());
-        raw_tr[8] = 0;
-        assert_eq!(CapGrantSpec::decode_exact(&raw_tr), Err(WireError::InvalidFlags(0)));
+#[test]
+fn round_trip_cap_transfers_and_raw_cap_grant_rejections() {
+    let mut buf = [0u8; 512];
 
-        // MintSupervisor (disc 7): 4B disc + 8B dom + 1B rights=IMAGE_READ (0x80)
-        let mut raw_sup = [0u8; 13];
-        raw_sup[0..4].copy_from_slice(&7u32.to_le_bytes());
-        raw_sup[4..12].copy_from_slice(&1u64.to_le_bytes());
-        raw_sup[12] = CapClass::IMAGE_READ.bits();
-        assert_eq!(
-            CapGrantSpec::decode_exact(&raw_sup),
-            Err(WireError::InvalidFlags(u32::from(CapClass::IMAGE_READ.bits())))
-        );
-    }
+    let mut raw_dev = [0u8; 17];
+    raw_dev[0..4].copy_from_slice(&3u32.to_le_bytes());
+    raw_dev[8..16].copy_from_slice(&1u64.to_le_bytes());
+    assert_eq!(CapGrantSpec::decode_exact(&raw_dev), Err(WireError::InvalidFlags(0)));
 
-    // All 3 CapTransferMode arms MUST encode to the exact fixed CAP_TRANSFER_WIRE_SIZE (18 bytes)!
+    let mut raw_tr = [0u8; 12];
+    raw_tr[0..4].copy_from_slice(&5u32.to_le_bytes());
+    assert_eq!(CapGrantSpec::decode_exact(&raw_tr), Err(WireError::InvalidFlags(0)));
+
+    let mut raw_sup = [0u8; 13];
+    raw_sup[0..4].copy_from_slice(&7u32.to_le_bytes());
+    raw_sup[4..12].copy_from_slice(&1u64.to_le_bytes());
+    raw_sup[12] = CapClass::IMAGE_READ.bits();
+    assert_eq!(
+        CapGrantSpec::decode_exact(&raw_sup),
+        Err(WireError::InvalidFlags(u32::from(CapClass::IMAGE_READ.bits())))
+    );
+
     for mode in [
         CapTransferMode::Copy { dst_slot: CapSlot(3) },
         CapTransferMode::Move { dst_slot: CapSlot(4) },
@@ -499,13 +488,18 @@ fn round_trip_events_start_record_v2_and_topology_requests() {
         exit_code: -1,
     });
     assert_round_trip_and_truncation(&exit, &mut buf);
+}
 
+#[test]
+fn round_trip_start_record_v2_and_topology_requests() {
+    let mut buf = [0u8; 512];
     let mut rec = StartRecord::new(0x2000_0000, 0x0020_0000);
     rec.rehydrated_from_epoch = 7;
     for i in 0..MAX_START_HANDLES {
+        let i_u32 = u32::try_from(i).unwrap();
         rec.push_handle(StartHandle {
-            slot: i as u32,
-            kind: HandleKind::from_u32((i % 9) as u32).unwrap(),
+            slot: i_u32,
+            kind: HandleKind::from_u32(i_u32 % 9).unwrap(),
         })
         .unwrap();
     }
@@ -577,12 +571,76 @@ fn round_trip_events_start_record_v2_and_topology_requests() {
 }
 
 #[cfg(feature = "kernel-cmd")]
+fn build_sample_stackless_manifest(pid: ProcessId, epoch: Epoch) -> halos_abi::privileged::ManifestBuf {
+    use halos_abi::privileged::{ManifestBuf, ProgramAbi, Segment, SegmentPerms};
+    let mut manifest = ManifestBuf::new(
+        pid,
+        epoch,
+        ProgramAbi::halos_native_stackless(128, 0, [0xAB; 32]),
+        0x40_1000,
+    );
+    manifest.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
+    manifest.load_bias = 0x10_0000;
+    assert!(manifest
+        .push_segment(Segment {
+            virt_addr: 0x40_1000,
+            file_size: 0x100,
+            mem_size: 0x100,
+            source_offset: 0x100,
+            perms: SegmentPerms::ReadExecute,
+        })
+        .is_ok());
+    assert!(manifest
+        .push_segment(Segment {
+            virt_addr: 0x40_2000,
+            file_size: 0x80,
+            mem_size: 0x80,
+            source_offset: 0x200,
+            perms: SegmentPerms::RelRo,
+        })
+        .is_ok());
+    manifest
+}
+
+#[cfg(feature = "kernel-cmd")]
+fn assert_manifest_reuse_zeroes_tail(
+    manifest: &halos_abi::privileged::ManifestBuf,
+    pid: ProcessId,
+    epoch: Epoch,
+    buf: &mut [u8],
+) {
+    use halos_abi::privileged::{ManifestBuf, ProgramAbi, Relocation, RelocationKind, Segment};
+
+    let mut reused = *manifest;
+    assert!(reused
+        .push_relocation(Relocation {
+            at_virt_addr: 0x40_2000,
+            kind: RelocationKind::Relative64,
+            addend: 16,
+        })
+        .is_ok());
+    assert_eq!(reused.segment_count, 2);
+    assert_eq!(reused.relocation_count, 1);
+
+    let smaller = ManifestBuf::new(pid, epoch, ProgramAbi::systemv_amd64(16), 0x50_0000);
+    let Ok(n) = smaller.encode_to_slice(buf) else { panic!("encode smaller"); };
+    assert!(reused.decode_exact_into(&buf[..n]).is_ok());
+    assert_eq!(reused.segment_count, 0);
+    assert_eq!(reused.relocation_count, 0);
+    assert_eq!(reused.cspace_slot_count, 0);
+    assert_eq!(reused.segments[0], Segment::EMPTY);
+    assert_eq!(reused.segments[1], Segment::EMPTY);
+    assert_eq!(reused.relocations[0], Relocation::EMPTY);
+    assert_eq!(reused.cspace_layout[0], halos_abi::CSpaceSlotSpec::EMPTY);
+}
+
+#[cfg(feature = "kernel-cmd")]
 #[test]
 fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
     use halos_abi::privileged::{
         ActivateProcess, ConstructAddressSpaceCmd, CreateProcessCmd, DestroyProcess, KernelCommand,
-        ManageDomainCmd, ManageDomainOp, ManifestBuf, ProgramAbi, RebindCapabilitiesCmd,
-        RehydrationSliceRef, Segment, SegmentPerms, SuspendProcess,
+        ManageDomainCmd, ManageDomainOp, RebindCapabilitiesCmd, RehydrationSliceRef,
+        SuspendProcess,
     };
 
     let mut buf = [0u8; 8192];
@@ -601,33 +659,7 @@ fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
         })
         .unwrap();
 
-    let mut manifest = ManifestBuf::new(
-        pid,
-        epoch,
-        ProgramAbi::halos_native_stackless(128, 0, [0xAB; 32]),
-        0x40_1000,
-    );
-    manifest.set_cspace_layout(&halos_abi::CSpaceLayout::heap_only());
-    manifest.load_bias = 0x10_0000;
-    manifest
-        .push_segment(Segment {
-            virt_addr: 0x40_1000,
-            file_size: 0x100,
-            mem_size: 0x100,
-            source_offset: 0x100,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
-    manifest
-        .push_segment(Segment {
-            virt_addr: 0x40_2000,
-            file_size: 0x80,
-            mem_size: 0x80,
-            source_offset: 0x200,
-            perms: SegmentPerms::RelRo,
-        })
-        .unwrap();
-
+    let manifest = build_sample_stackless_manifest(pid, epoch);
     let mut construct = ConstructAddressSpaceCmd::new(
         pid,
         epoch,
@@ -655,31 +687,35 @@ fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
         .unwrap();
 
     let mut rebind = RebindCapabilitiesCmd::new(pid, epoch);
-    rebind
-        .push_mutation(SlotMutation {
-            target_slot: CapSlot(1),
-            op: SlotOp::Revoke,
-        })
-        .unwrap();
+    rebind.push_mutation(SlotMutation { target_slot: CapSlot(1), op: SlotOp::Revoke }).unwrap();
 
-    for cmd in [
-        KernelCommand::CreateProcess(create),
-        KernelCommand::ConstructAddressSpace(construct),
-        KernelCommand::ActivateProcess(ActivateProcess {
+    assert_round_trip_and_truncation(&KernelCommand::CreateProcess(create), &mut buf);
+    assert_round_trip_and_truncation(&KernelCommand::ConstructAddressSpace(construct), &mut buf);
+    assert_round_trip_and_truncation(
+        &KernelCommand::ActivateProcess(ActivateProcess {
             pid,
             epoch,
             entry_endpoint: Some(EndpointId::new(10).unwrap()),
         }),
-        KernelCommand::SuspendProcess(SuspendProcess { pid, epoch }),
-        KernelCommand::DestroyProcess(DestroyProcess { pid, epoch }),
-        KernelCommand::RebindCapabilities(rebind),
-        KernelCommand::ManageDomain(ManageDomainCmd {
-            op: ManageDomainOp::Register {
-                domain: dom,
-                policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
-            },
+        &mut buf,
+    );
+    assert_round_trip_and_truncation(
+        &KernelCommand::SuspendProcess(SuspendProcess { pid, epoch }),
+        &mut buf,
+    );
+    assert_round_trip_and_truncation(
+        &KernelCommand::DestroyProcess(DestroyProcess { pid, epoch }),
+        &mut buf,
+    );
+    assert_round_trip_and_truncation(&KernelCommand::RebindCapabilities(rebind), &mut buf);
+    assert_round_trip_and_truncation(
+        &KernelCommand::ManageDomain(ManageDomainCmd {
+            op: ManageDomainOp::Register { domain: dom, policy: DomainPolicy::BERTH_ZERO_PRIVILEGE },
         }),
-        KernelCommand::ManageDomain(ManageDomainCmd {
+        &mut buf,
+    );
+    assert_round_trip_and_truncation(
+        &KernelCommand::ManageDomain(ManageDomainCmd {
             op: ManageDomainOp::Derive {
                 domain: DomainId::new(3).unwrap(),
                 parent: dom,
@@ -687,52 +723,24 @@ fn round_trip_slot_pure_kernel_commands_and_manage_domain() {
                 policy: DomainPolicy::BERTH_ZERO_PRIVILEGE,
             },
         }),
-        KernelCommand::ManageDomain(ManageDomainCmd {
-            op: ManageDomainOp::Revoke {
-                domain: dom,
-                expected_epoch: epoch,
-            },
-        }),
-    ] {
-        assert_round_trip_and_truncation(&cmd, &mut buf);
-    }
-
-    // [N-2]: ManifestBuf::decode_into zeroes unused tail entries on buffer reuse!
-    let mut reused = manifest;
-    reused
-        .push_relocation(halos_abi::privileged::Relocation {
-            at_virt_addr: 0x40_2000,
-            kind: halos_abi::privileged::RelocationKind::Relative64,
-            addend: 16,
-        })
-        .unwrap();
-    assert_eq!(reused.segment_count, 2);
-    assert_eq!(reused.relocation_count, 1);
-
-    let smaller = ManifestBuf::new(pid, epoch, ProgramAbi::systemv_amd64(16), 0x50_0000);
-    let n = smaller.encode_to_slice(&mut buf).unwrap();
-    reused.decode_exact_into(&buf[..n]).unwrap();
-    assert_eq!(reused.segment_count, 0);
-    assert_eq!(reused.relocation_count, 0);
-    assert_eq!(reused.cspace_slot_count, 0);
-    assert_eq!(reused.segments[0], Segment::EMPTY);
-    assert_eq!(reused.segments[1], Segment::EMPTY);
-    assert_eq!(
-        reused.relocations[0],
-        halos_abi::privileged::Relocation::EMPTY
+        &mut buf,
     );
-    assert_eq!(reused.cspace_layout[0], halos_abi::CSpaceSlotSpec::EMPTY);
+    assert_round_trip_and_truncation(
+        &KernelCommand::ManageDomain(ManageDomainCmd {
+            op: ManageDomainOp::Revoke { domain: dom, expected_epoch: epoch },
+        }),
+        &mut buf,
+    );
+    // [N-2]: ManifestBuf::decode_into zeroes unused tail entries on buffer reuse!
+    assert_manifest_reuse_zeroes_tail(&manifest, pid, epoch, &mut buf);
 }
 
 #[test]
 fn round_trip_v06_m3_abi_v2_cspace_layout_captured_frame_and_logic_v2() {
     use halos_abi::{
         CAPTURED_FRAME_HEADER_SIZE, CSpaceLayout, CSpaceSlotSpec, CapturedFrameHeader, ExecFlavour,
-        ExpectedCapKind, HALOS_ABI_DESC_V2_SIZE, HalosAbiDescV2, LOGIC_ACTION_REPLY_TAG,
-        LogicActionReply, LogicPolicyReq, LogicVmStatus, MAX_REBIND_MUTATIONS,
-        POLL_PARK_SELF_WAKE_MASK, PolicyEvent, PolicyEventKind, PollKind, ProgramAbi, RestartMode,
-        RuntimeSubstrate, SELF_WAKE_IMMEDIATE, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL,
-        TopologyAction, TopologyActionBatch, ct_eq_32,
+        ExpectedCapKind, HALOS_ABI_DESC_V2_SIZE, HalosAbiDescV2, PollKind, ProgramAbi,
+        RuntimeSubstrate, SLOT_FLAG_LEASE_TARGET, SLOT_FLAG_OPTIONAL, ct_eq_32,
     };
 
     let mut buf = [0u8; 2048];
@@ -807,8 +815,17 @@ fn round_trip_v06_m3_abi_v2_cspace_layout_captured_frame_and_logic_v2() {
         assert_round_trip_and_truncation(&kind, &mut buf);
     }
     assert_eq!(PollKind::unpack_rdx(3u64 << 32), None);
+}
 
-    // PolicyEvent + LogicPolicyReq + TopologyActionBatch + LogicActionReply (`QA-018 §5`, `QA-019`).
+#[test]
+fn round_trip_v06_m3_logic_v2_policy_and_actions() {
+    use halos_abi::{
+        LOGIC_ACTION_REPLY_TAG, LogicActionReply, LogicPolicyReq, LogicVmStatus,
+        MAX_REBIND_MUTATIONS, POLL_PARK_SELF_WAKE_MASK, PolicyEvent, PolicyEventKind, RestartMode,
+        SELF_WAKE_IMMEDIATE, TopologyAction, TopologyActionBatch,
+    };
+
+    let mut buf = [0u8; 2048];
     assert_eq!(LOGIC_ACTION_REPLY_TAG, 0xD004);
     assert_eq!(POLL_PARK_SELF_WAKE_MASK, 1);
     assert_eq!(SELF_WAKE_IMMEDIATE, 1);
@@ -872,11 +889,8 @@ fn round_trip_v06_m3_abi_v2_cspace_layout_captured_frame_and_logic_v2() {
 #[test]
 fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
     use halos_abi::{
-        BLK_REQ_HEADER_WIRE_SIZE, BLK_RESP_HEADER_WIRE_SIZE, BlkOp, BlkReqHeader, BlkRespHeader,
-        IO_BUF_FLAG_DEV_READ, IO_BUF_FLAG_DEV_WRITE, IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN,
-        IO_QUEUE_CHAIN_HEADER_WIRE_SIZE, IO_QUEUE_CHAIN_WIRE_MAX_SIZE, IRQ_BIND_INFO_WIRE_SIZE,
-        IoIrqTriggerMode, IoQueueBufSeg, IoQueueChainHeader, IoQueueChainWire, IoQueueSegWire,
-        IrqBindInfo, MAX_CSPACE_SLOTS, MAX_IO_QUEUE_CHAIN_SEGS, TriggerMode, WireError,
+        IO_BUF_FLAG_DEV_READ, IO_BUF_FLAG_DEV_WRITE, IO_QUEUE_CHAIN_WIRE_MAX_SIZE, IoQueueBufSeg,
+        IoQueueChainWire, IoQueueSegWire, MAX_IO_QUEUE_CHAIN_SEGS,
     };
 
     let mut buf = [0u8; 256];
@@ -953,7 +967,32 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         )
         .is_none()
     );
+}
 
+#[test]
+fn adversarial_v06_m5_io_queue_chain_wire_raw_malformed() {
+    use halos_abi::{
+        IO_BUF_FLAG_DEV_READ, IO_BUF_FLAG_DEV_WRITE, IO_QUEUE_CHAIN_HEADER_WIRE_SIZE,
+        IoQueueBufSeg, IoQueueChainHeader, IoQueueChainWire, WireError,
+    };
+
+    let mut buf = [0u8; 256];
+    let chain = IoQueueChainWire::new(
+        0xDEAD_BEEF_CAFE_0001,
+        &[
+            IoQueueBufSeg {
+                pool_offset: 0,
+                byte_len: 16,
+                buf_flags: IO_BUF_FLAG_DEV_READ,
+            },
+            IoQueueBufSeg {
+                pool_offset: 4096,
+                byte_len: 4096,
+                buf_flags: IO_BUF_FLAG_DEV_WRITE,
+            },
+        ],
+    )
+    .unwrap();
     // Raw malformed wire bytes: seg_count == 0, seg_count == 9, reserved != 0, zero byte_len, bad flags.
     let valid_len = chain.encode_to_slice(&mut buf).unwrap();
     let mut bad = [0u8; 64];
@@ -1035,6 +1074,16 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         IoQueueChainWire::decode_exact(&bad[..valid_len]),
         Err(WireError::InvalidFlags(0))
     ));
+}
+
+#[test]
+fn round_trip_and_adversarial_v06_m5_irq_dma_and_blk_headers() {
+    use halos_abi::{
+        IO_IRQ_VECTOR_MAX, IO_IRQ_VECTOR_MIN, IRQ_BIND_INFO_WIRE_SIZE, IoIrqTriggerMode,
+        IrqBindInfo, MAX_CSPACE_SLOTS, TriggerMode,
+    };
+
+    let mut buf = [0u8; 256];
 
     // 2. IrqBindInfo (16 B) & IoIrqTriggerMode / TriggerMode.
     for trigger in [IoIrqTriggerMode::Edge, TriggerMode::Level] {
@@ -1044,41 +1093,40 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
             vector: 0x52,
             signal_bit: 63,
             trigger,
-            _pad: [0; 3],
+            pad: [0; 3],
             notify_ep_slot: CapSlot(4),
         };
         assert_eq!(info.encode_to_slice(&mut buf).unwrap(), IRQ_BIND_INFO_WIRE_SIZE);
         assert_round_trip_and_truncation(&info, &mut buf);
     }
 
-    // Adversarial IrqBindInfo: signal_bit >= 64, non-zero _pad, invalid trigger discriminant.
+    // Adversarial IrqBindInfo: signal_bit >= 64, non-zero pad, invalid trigger discriminant.
     let mut bad_irq = IrqBindInfo {
         bdf: PciBdf::new(0, 0, 4, 0).unwrap(),
         irq_src_idx: 0,
         vector: 0x50,
         signal_bit: 64,
         trigger: IoIrqTriggerMode::Edge,
-        _pad: [0; 3],
+        pad: [0; 3],
         notify_ep_slot: CapSlot(2),
     };
     assert!(bad_irq.encode_to_slice(&mut buf).is_err());
     bad_irq.signal_bit = 5;
-    bad_irq._pad = [0, 1, 0];
+    bad_irq.pad = [0, 1, 0];
     assert!(bad_irq.encode_to_slice(&mut buf).is_err());
-    bad_irq._pad = [0; 3];
+    bad_irq.pad = [0; 3];
     let n = bad_irq.encode_to_slice(&mut buf).unwrap();
     let mut raw_irq = [0u8; 16];
     raw_irq.copy_from_slice(&buf[..n]);
-    raw_irq[7] = 64; // signal_bit = 64
+    raw_irq[7] = 64;
     assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
     raw_irq[7] = 5;
-    raw_irq[8] = 2; // invalid trigger mode
+    raw_irq[8] = 2;
     assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
     raw_irq[8] = 1;
-    raw_irq[10] = 0xFF; // non-zero pad
+    raw_irq[10] = 0xFF;
     assert!(IrqBindInfo::decode_exact(&raw_irq).is_err());
 
-    // Out-of-range vector (< IO_IRQ_VECTOR_MIN or > IO_IRQ_VECTOR_MAX) and invalid notify_ep_slot.
     for bad_vec in [0u8, IO_IRQ_VECTOR_MIN - 1, IO_IRQ_VECTOR_MAX + 1, 0xFF] {
         let bad_v = IrqBindInfo {
             vector: bad_vec,
@@ -1090,17 +1138,17 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         raw_v[6] = bad_vec;
         assert!(IrqBindInfo::decode_exact(&raw_v).is_err());
     }
+    let max_slots_u32 = u32::try_from(MAX_CSPACE_SLOTS).unwrap();
     let bad_slot = IrqBindInfo {
-        notify_ep_slot: CapSlot(MAX_CSPACE_SLOTS as u32),
+        notify_ep_slot: CapSlot(max_slots_u32),
         ..bad_irq
     };
     assert!(bad_slot.encode_to_slice(&mut buf).is_err());
     let mut raw_s = [0u8; 16];
     raw_s.copy_from_slice(&buf[..n]);
-    raw_s[12..16].copy_from_slice(&(MAX_CSPACE_SLOTS as u32).to_le_bytes());
+    raw_s[12..16].copy_from_slice(&max_slots_u32.to_le_bytes());
     assert!(IrqBindInfo::decode_exact(&raw_s).is_err());
 
-    // 3. Adversarial DmaGrantInfo (non-zero reserved, bad DmaPerm) & IoQueueSetupReq (non-zero flags/reserved).
     let dma = DmaGrantInfo {
         region_id: 1,
         user_va: 0x1000_0000,
@@ -1112,13 +1160,20 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
     let n = dma.encode_to_slice(&mut buf).unwrap();
     let mut raw_dma = [0u8; 32];
     raw_dma.copy_from_slice(&buf[..n]);
-    raw_dma[28] = 4; // invalid DmaPerm
+    raw_dma[28] = 4;
     assert!(DmaGrantInfo::decode_exact(&raw_dma).is_err());
     raw_dma[28] = 2;
-    raw_dma[31] = 1; // non-zero reserved
+    raw_dma[31] = 1;
     assert!(DmaGrantInfo::decode_exact(&raw_dma).is_err());
+}
 
-    // 4. Pipelined 20-byte BlkReqHeader & BlkRespHeader (`QA-027 §1a`).
+#[test]
+fn round_trip_and_adversarial_v06_m5_blk_headers() {
+    use halos_abi::{
+        BLK_REQ_HEADER_WIRE_SIZE, BLK_RESP_HEADER_WIRE_SIZE, BlkOp, BlkReqHeader, BlkRespHeader,
+    };
+
+    let mut buf = [0u8; 256];
     for op in [BlkOp::Read, BlkOp::Write, BlkOp::Flush, BlkOp::Capacity] {
         let req = BlkReqHeader {
             req_id: 0x1122_3344_5566_7788,
@@ -1136,7 +1191,6 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
     assert_eq!(resp.encode_to_slice(&mut buf).unwrap(), BLK_RESP_HEADER_WIRE_SIZE);
     assert_round_trip_and_truncation(&resp, &mut buf);
 
-    // Without `fault-injection`, discriminant 0xFF MUST fail closed.
     #[cfg(not(feature = "fault-injection"))]
     {
         let mut raw_blk = [0u8; 20];
@@ -1145,15 +1199,22 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
             BlkReqHeader::decode_exact(&raw_blk),
             Err(WireError::InvalidDiscriminant(0xFF))
         ));
+        assert!(matches!(
+            halos_abi::ConsoleReqHeader::decode_exact(&raw_blk),
+            Err(WireError::InvalidDiscriminant(0xFF))
+        ));
     }
+}
 
-    // 5. VirtIO Console, RNG, & Net canonical IPC wire headers (`QA-029 §3`).
+#[test]
+fn round_trip_and_adversarial_v06_m5_virtio_console_rng_net_headers() {
     use halos_abi::{
         CONSOLE_REQ_HEADER_WIRE_SIZE, CONSOLE_RESP_HEADER_WIRE_SIZE, ConsoleOp, ConsoleReqHeader,
-        ConsoleRespHeader, NET_REQ_HEADER_WIRE_SIZE, NET_RESP_HEADER_WIRE_SIZE, NetOp,
-        NetReqHeader, NetRespHeader, RNG_REQ_HEADER_WIRE_SIZE, RNG_RESP_HEADER_WIRE_SIZE, RngOp,
+        ConsoleRespHeader, RNG_REQ_HEADER_WIRE_SIZE, RNG_RESP_HEADER_WIRE_SIZE, RngOp,
         RngReqHeader, RngRespHeader,
     };
+
+    let mut buf = [0u8; 256];
 
     for op in [
         ConsoleOp::QueryPorts,
@@ -1175,17 +1236,17 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
     }
     let aux = ConsoleRespHeader::pack_query_aux(true, Some(1));
     assert_eq!(ConsoleRespHeader::unpack_query_aux(aux), (true, Some(1)));
-    let cresp = ConsoleRespHeader {
+    let con_resp = ConsoleRespHeader {
         req_id: 0xABCD_EF01_2345_6789,
         status: 0,
         port_id: 1,
         aux,
     };
     assert_eq!(
-        cresp.encode_to_slice(&mut buf).unwrap(),
+        con_resp.encode_to_slice(&mut buf).unwrap(),
         CONSOLE_RESP_HEADER_WIRE_SIZE
     );
-    assert_round_trip_and_truncation(&cresp, &mut buf);
+    assert_round_trip_and_truncation(&con_resp, &mut buf);
     let mut bad_con = [0u8; CONSOLE_REQ_HEADER_WIRE_SIZE];
     bad_con[8..12].copy_from_slice(&99u32.to_le_bytes());
     assert!(matches!(
@@ -1193,46 +1254,54 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         Err(WireError::InvalidDiscriminant(99))
     ));
 
-    let rreq = RngReqHeader {
+    let rng_req = RngReqHeader {
         req_id: 0x42,
         op: RngOp::GetEntropy,
         byte_len: 64,
     };
     assert_eq!(
-        rreq.encode_to_slice(&mut buf).unwrap(),
+        rng_req.encode_to_slice(&mut buf).unwrap(),
         RNG_REQ_HEADER_WIRE_SIZE
     );
-    assert_round_trip_and_truncation(&rreq, &mut buf);
-    let rresp = RngRespHeader {
+    assert_round_trip_and_truncation(&rng_req, &mut buf);
+    let rng_resp = RngRespHeader {
         req_id: 0x42,
         status: 0,
         byte_len: 64,
     };
     assert_eq!(
-        rresp.encode_to_slice(&mut buf).unwrap(),
+        rng_resp.encode_to_slice(&mut buf).unwrap(),
         RNG_RESP_HEADER_WIRE_SIZE
     );
-    assert_round_trip_and_truncation(&rresp, &mut buf);
+    assert_round_trip_and_truncation(&rng_resp, &mut buf);
     let mut bad_rng = [0u8; RNG_REQ_HEADER_WIRE_SIZE];
     bad_rng[8..10].copy_from_slice(&7u16.to_le_bytes());
     assert!(matches!(
         RngReqHeader::decode_exact(&bad_rng),
         Err(WireError::InvalidDiscriminant(7))
     ));
+}
 
+#[test]
+fn round_trip_and_adversarial_v06_m5_virtio_net_headers() {
+    use halos_abi::{
+        NET_REQ_HEADER_WIRE_SIZE, NET_RESP_HEADER_WIRE_SIZE, NetOp, NetReqHeader, NetRespHeader,
+    };
+
+    let mut buf = [0u8; 256];
     for op in [NetOp::QueryInfo, NetOp::TxFrame, NetOp::PollRx] {
-        let nreq = NetReqHeader {
+        let net_req = NetReqHeader {
             req_id: 0x999,
             op,
             flags: 0,
         };
         assert_eq!(
-            nreq.encode_to_slice(&mut buf).unwrap(),
+            net_req.encode_to_slice(&mut buf).unwrap(),
             NET_REQ_HEADER_WIRE_SIZE
         );
-        assert_round_trip_and_truncation(&nreq, &mut buf);
+        assert_round_trip_and_truncation(&net_req, &mut buf);
     }
-    let nresp = NetRespHeader {
+    let net_resp = NetRespHeader {
         req_id: 0x999,
         status: 0,
         link_up: 1,
@@ -1241,10 +1310,10 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
         frame_len: 64,
     };
     assert_eq!(
-        nresp.encode_to_slice(&mut buf).unwrap(),
+        net_resp.encode_to_slice(&mut buf).unwrap(),
         NET_RESP_HEADER_WIRE_SIZE
     );
-    assert_round_trip_and_truncation(&nresp, &mut buf);
+    assert_round_trip_and_truncation(&net_resp, &mut buf);
     let mut bad_net = [0u8; NET_REQ_HEADER_WIRE_SIZE];
     bad_net[8..12].copy_from_slice(&42u32.to_le_bytes());
     assert!(matches!(
@@ -1256,15 +1325,9 @@ fn round_trip_and_adversarial_v06_m5_io_and_storage_wire_layouts() {
 #[test]
 fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
     use halos_abi::{
-        FileId, HTRACE_SYMBOL_RECORD_WIRE_SIZE, HtraceSymbolRecord, MAX_VFS_VOLUMES, SnapshotId,
-        StorageError, TRACE_CTRL_REPLY_WIRE_SIZE, TRACE_RING_DEFAULT_PAGES_PER_CPU,
-        TRACE_RING_MAX_PAGES_PER_CPU, TRACE_RING_MIN_PAGES_PER_CPU,
-        TRACE_SESSION_STATUS_WIRE_SIZE, TraceCtrlCmd, TraceCtrlReply, TraceNotifyBindOp,
-        TraceSessionStatus, VFS_MAX_INLINE_DATA, VFS_WRITE_TRUNCATE, VfsAdminCmd, VfsAdminReply,
-        VfsBootMode, VfsFileStat, VfsProofStep, VfsRequest, VfsRequestHeader, VfsResponse,
-        VfsResponseHeader, VfsScrubReport, cap_invoke, decode_vfs_request, decode_vfs_response,
-        encode_vfs_request, encode_vfs_response, pack_trace_notify_bind, unpack_trace_notify_bind,
-        validate_trace_ring_pages,
+        MAX_VFS_VOLUMES, TRACE_RING_DEFAULT_PAGES_PER_CPU, TRACE_RING_MAX_PAGES_PER_CPU,
+        TRACE_RING_MIN_PAGES_PER_CPU, TraceNotifyBindOp, VFS_MAX_INLINE_DATA, cap_invoke,
+        pack_trace_notify_bind, unpack_trace_notify_bind, validate_trace_ring_pages,
     };
 
     assert_eq!(MAX_VFS_VOLUMES, 28);
@@ -1355,6 +1418,14 @@ fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
         None
     );
     assert_eq!(unpack_trace_notify_bind(bind_raw | (1u64 << 24)), None); // reserved byte non-zero
+}
+
+#[test]
+fn v06_m6_trace_status_symbol_and_ctrl_codecs() {
+    use halos_abi::{
+        HTRACE_SYMBOL_RECORD_WIRE_SIZE, HtraceSymbolRecord, TRACE_CTRL_REPLY_WIRE_SIZE,
+        TRACE_SESSION_STATUS_WIRE_SIZE, TraceCtrlCmd, TraceCtrlReply, TraceSessionStatus,
+    };
 
     // 4. TraceSessionStatus (40 B), HtraceSymbolRecord (96 B), TraceCtrlCmd & TraceCtrlReply (48 B)
     let mut buf = [0u8; 1024];
@@ -1435,72 +1506,35 @@ fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
     };
     assert_eq!(reply.encode_to_slice(&mut buf).unwrap(), TRACE_CTRL_REPLY_WIRE_SIZE);
     assert_round_trip_and_truncation(&reply, &mut buf);
+}
 
-    // 5. All 13 de-spoofed VfsRequest variants + VfsResponse + VfsAdminCmd + VfsAdminReply
+#[test]
+fn v06_m6_vfs_request_and_response_wire_codecs() {
+    use halos_abi::{
+        FileId, SnapshotId, VFS_WRITE_TRUNCATE, VfsRequest, VfsRequestHeader, decode_vfs_request,
+        encode_vfs_request,
+    };
+
+    let mut buf = [0u8; 1024];
+    // 5. All 13 de-spoofed VfsRequest variants
+    let s = CapSlot(3);
+    let f = FileId(101);
+    let snap = SnapshotId(7);
     let req_headers = [
-        VfsRequestHeader::ReadFileRange {
-            cap_slot: CapSlot(3),
-            file_id: FileId(101),
-            offset: 4096,
-            max_len: 8192,
-        },
-        VfsRequestHeader::WriteFileRange {
-            cap_slot: CapSlot(3),
-            file_id: FileId(101),
-            offset: 0,
-            flags: VFS_WRITE_TRUNCATE,
-            data_len: 16,
-        },
-        VfsRequestHeader::WriteFileRange {
-            cap_slot: CapSlot(3),
-            file_id: FileId(102),
-            offset: 0,
-            flags: 0,
-            data_len: 0,
-        },
-        VfsRequestHeader::StatFile {
-            cap_slot: CapSlot(3),
-            file_id: FileId(101),
-        },
-        VfsRequestHeader::DeleteFile {
-            cap_slot: CapSlot(3),
-            file_id: FileId(101),
-        },
-        VfsRequestHeader::CreateSnapshot {
-            cap_slot: CapSlot(3),
-            snap_id: SnapshotId(7),
-        },
-        VfsRequestHeader::ReadSnapshotRange {
-            cap_slot: CapSlot(3),
-            snap_id: SnapshotId(7),
-            file_id: FileId(101),
-            offset: 128,
-            max_len: 512,
-        },
-        VfsRequestHeader::RestoreSnapshot {
-            cap_slot: CapSlot(3),
-            snap_id: SnapshotId(7),
-        },
-        VfsRequestHeader::DeleteSnapshot {
-            cap_slot: CapSlot(3),
-            snap_id: SnapshotId(7),
-        },
-        VfsRequestHeader::MerkleRoot {
-            cap_slot: CapSlot(3),
-        },
-        VfsRequestHeader::ProveFile {
-            cap_slot: CapSlot(3),
-            file_id: FileId(101),
-        },
-        VfsRequestHeader::Scrub {
-            cap_slot: CapSlot(3),
-        },
-        VfsRequestHeader::Checkpoint {
-            cap_slot: CapSlot(3),
-        },
-        VfsRequestHeader::ExpireDomain {
-            cap_slot: CapSlot(3),
-        },
+        VfsRequestHeader::ReadFileRange { cap_slot: s, file_id: f, offset: 4096, max_len: 8192 },
+        VfsRequestHeader::WriteFileRange { cap_slot: s, file_id: f, offset: 0, flags: VFS_WRITE_TRUNCATE, data_len: 16 },
+        VfsRequestHeader::WriteFileRange { cap_slot: s, file_id: FileId(102), offset: 0, flags: 0, data_len: 0 },
+        VfsRequestHeader::StatFile { cap_slot: s, file_id: f },
+        VfsRequestHeader::DeleteFile { cap_slot: s, file_id: f },
+        VfsRequestHeader::CreateSnapshot { cap_slot: s, snap_id: snap },
+        VfsRequestHeader::ReadSnapshotRange { cap_slot: s, snap_id: snap, file_id: f, offset: 128, max_len: 512 },
+        VfsRequestHeader::RestoreSnapshot { cap_slot: s, snap_id: snap },
+        VfsRequestHeader::DeleteSnapshot { cap_slot: s, snap_id: snap },
+        VfsRequestHeader::MerkleRoot { cap_slot: s },
+        VfsRequestHeader::ProveFile { cap_slot: s, file_id: f },
+        VfsRequestHeader::Scrub { cap_slot: s },
+        VfsRequestHeader::Checkpoint { cap_slot: s },
+        VfsRequestHeader::ExpireDomain { cap_slot: s },
     ];
     for hdr in req_headers {
         assert_round_trip_and_truncation(&hdr, &mut buf);
@@ -1541,7 +1575,16 @@ fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
         .encode_to_slice(&mut buf)
         .is_err()
     );
+}
 
+#[test]
+fn v06_m6_vfs_response_wire_codecs() {
+    use halos_abi::{
+        FileId, StorageError, VfsFileStat, VfsProofStep, VfsResponse, VfsResponseHeader,
+        VfsScrubReport, decode_vfs_response, encode_vfs_response,
+    };
+
+    let mut buf = [0u8; 1024];
     let step = VfsProofStep {
         sibling: [0x5A; 32],
         is_right: true,
@@ -1612,7 +1655,13 @@ fn v06_m6_vfs_and_trace_wire_codecs_and_register_packers() {
         let dec = decode_vfs_response(&buf[..n]).unwrap();
         assert_eq!(dec, resp);
     }
+}
 
+#[test]
+fn v06_m6_vfs_admin_wire_codecs() {
+    use halos_abi::{StorageError, VfsAdminCmd, VfsAdminReply, VfsBootMode};
+
+    let mut buf = [0u8; 1024];
     let admin_cmds = [
         VfsAdminCmd::CreateVolume {
             volume_id: VolumeId::new((1u64 << 33) + 7).unwrap(),

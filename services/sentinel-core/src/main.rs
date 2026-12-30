@@ -81,15 +81,17 @@ const fn build_core_cspace_specs() -> [CSpaceSlotSpec; 64] {
     specs[2] = SLOT_CORE_ENTRY.default_spec();
     specs[3] = SLOT_CORE_IMG_SCRATCH.spec(0, SLOT_FLAG_OPTIONAL);
     specs[4] = SLOT_CORE_TRACE_SCRATCH.spec(TraceClass::CONFIGURE.0, SLOT_FLAG_OPTIONAL);
-    let mut i = CORE_SEND_POOL_START as usize;
-    while i < CORE_SEND_POOL_END as usize {
-        specs[i] =
-            CSpaceSlotSpec::new(i as u8, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL);
+    let mut i = CORE_SEND_POOL_START;
+    while i < CORE_SEND_POOL_END {
+        let slot_u8 = i.to_le_bytes()[0];
+        specs[i as usize] =
+            CSpaceSlotSpec::new(slot_u8, ExpectedCapKind::EndpointSend, 0, SLOT_FLAG_OPTIONAL);
         i += 1;
     }
-    while i < CORE_RECV_POOL_END as usize {
-        specs[i] =
-            CSpaceSlotSpec::new(i as u8, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL);
+    while i < CORE_RECV_POOL_END {
+        let slot_u8 = i.to_le_bytes()[0];
+        specs[i as usize] =
+            CSpaceSlotSpec::new(slot_u8, ExpectedCapKind::EndpointRecv, 0, SLOT_FLAG_OPTIONAL);
         i += 1;
     }
     specs
@@ -179,17 +181,19 @@ static ELF_DIGEST_CACHE: ClaimOnceStatic<[Option<[u8; 32]>; MAX_BOOT_SERVICES]> 
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // SAFETY: Ring-3 SupervisorCore panic triggers `#UD` so Ring-0 `CoreRecovery` can recover.
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
 #[inline(never)]
 fn abort_step(step: u64, detail: u64) -> ! {
-    let _ = syscall_trace(&TraceRecord::new(
+    let _traced = syscall_trace(&TraceRecord::new(
         TRACE_CORE_ABORT,
         TraceLevel::Error,
         0,
         &[step, detail, 0, 0],
     ));
+    // SAFETY: Fatal invariant abort intentionally traps via `#UD` to invoke Ring-0 recovery.
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
@@ -197,9 +201,11 @@ fn read_recovery_header() -> KernelRecoveryHeader {
     let mut raw = [0u8; TOPOLOGY_RECOVERY_HEADER_SIZE];
     let src = core::ptr::with_exposed_provenance::<u8>(TOPOLOGY_REGION_VA);
     for (i, byte) in raw.iter_mut().enumerate() {
+        // SAFETY: `i < TOPOLOGY_RECOVERY_HEADER_SIZE <= 4096` stays strictly within mapped Page 0.
+        let p = unsafe { src.add(i) };
         // SAFETY: Ring 0 maps Page 0 of `TopologyStateRegion` (`Protection::ReadOnly`)
         // at `TOPOLOGY_REGION_VA` for the entire lifetime of `SupervisorCore`.
-        *byte = unsafe { core::ptr::read_volatile(src.add(i)) };
+        *byte = unsafe { core::ptr::read_volatile(p) };
     }
     KernelRecoveryHeader::from_le_bytes(&raw).unwrap_or_else(|| abort_step(1, 0))
 }
@@ -274,53 +280,23 @@ struct StructuralRoles {
     ctrl_pair: Option<(EndpointId, EndpointId)>,
 }
 
-/// Purely structural role discovery from `SystemBootManifest` (`QA-025 §1`, `QA-033 §1c, §2a`):
-/// ZERO filename sniffing and ZERO `ServiceBootSpec.name` string comparisons!
-fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
+#[derive(Copy, Clone)]
+struct OptionalRoles {
+    trace: Option<(usize, EndpointId, EndpointId)>,
+    vfs: Option<(usize, EndpointId, EndpointId)>,
+    ctrl: Option<(EndpointId, EndpointId)>,
+}
+
+fn discover_optional_roles(
+    manifest: &SystemBootManifest,
+    berth_idx: usize,
+    logic_idx: usize,
+    berth_dom: DomainId,
+    logic_dom: DomainId,
+) -> OptionalRoles {
     let services = manifest.services();
     let endpoints = manifest.endpoints();
 
-    let berth_idx = services
-        .iter()
-        .position(|s| s.boot_wave == 0)
-        .unwrap_or_else(|| abort_step(10, 1));
-    let berth_dom = services[berth_idx].domain;
-    let berth_cmd_ep = endpoints
-        .iter()
-        .find(|e| e.owner_domain == berth_dom && e.peer_domain == Some(CORE_DOMAIN))
-        .map(|e| e.id)
-        .unwrap_or_else(|| abort_step(10, 2));
-    let berth_reply_ep = endpoints
-        .iter()
-        .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(berth_dom))
-        .map(|e| e.id)
-        .unwrap_or_else(|| abort_step(10, 3));
-
-    let policy_grant = manifest
-        .slot_grants()
-        .iter()
-        .find(|g| {
-            matches!(
-                g.grant,
-                BootGrantKind::ImageRead { module_id } if module_id == manifest.supervision_policy_unit
-            )
-        })
-        .unwrap_or_else(|| abort_step(10, 4));
-    let logic_idx = policy_grant.service_idx as usize;
-    let logic_dom = services[logic_idx].domain;
-    let logic_cmd_ep = endpoints
-        .iter()
-        .find(|e| e.owner_domain == logic_dom && e.peer_domain == Some(CORE_DOMAIN))
-        .map(|e| e.id)
-        .unwrap_or_else(|| abort_step(10, 5));
-    let logic_reply_ep = endpoints
-        .iter()
-        .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(logic_dom))
-        .map(|e| e.id)
-        .unwrap_or_else(|| abort_step(10, 6));
-
-    // Structural discovery of autonomous HTrace daemon: unique service holding a boot
-    // `BootGrantKind::TraceSession` grant with a `CORE_DOMAIN`-bridged control endpoint pair.
     let trace_pair = manifest.slot_grants().iter().find_map(|g| {
         if !matches!(g.grant, BootGrantKind::TraceSession { .. }) {
             return None;
@@ -340,9 +316,6 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
     });
     let trace_dom = trace_pair.map(|(idx, _, _)| services[idx].domain);
 
-    // Structural discovery of persistent VFS daemon: unique service whose domain permits
-    // `allow_vfs_mount`, holds ZERO `BootGrantKind::VfsMount` grants of its own, and
-    // bridges its `entry_endpoint` (`admin_ep`) with `CORE_DOMAIN` (`QA-033 §1c`).
     let vfs_pair = services.iter().enumerate().find_map(|(idx, svc)| {
         if idx == berth_idx || idx == logic_idx || Some(svc.domain) == trace_dom {
             return None;
@@ -370,8 +343,6 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
     });
     let vfs_dom = vfs_pair.map(|(idx, _, _)| services[idx].domain);
 
-    // Optional control endpoint pair (present in `qual.toml`, absent in `production.toml`):
-    // bridged between `CORE_DOMAIN` and a peer domain with `allow_shutdown == true`.
     let ctrl_pair = endpoints.iter().find_map(|recv_ep| {
         let peer_dom = recv_ep.peer_domain?;
         if recv_ep.owner_domain != CORE_DOMAIN
@@ -390,6 +361,55 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
             .find(|e| e.owner_domain == peer_dom && e.peer_domain == Some(CORE_DOMAIN))?;
         Some((recv_ep.id, reply_ep.id))
     });
+    OptionalRoles {
+        trace: trace_pair,
+        vfs: vfs_pair,
+        ctrl: ctrl_pair,
+    }
+}
+
+/// Purely structural role discovery from `SystemBootManifest` (`QA-025 §1`, `QA-033 §1c, §2a`):
+/// ZERO filename sniffing and ZERO `ServiceBootSpec.name` string comparisons!
+fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
+    let services = manifest.services();
+    let endpoints = manifest.endpoints();
+
+    let berth_idx = services
+        .iter()
+        .position(|s| s.boot_wave == 0)
+        .unwrap_or_else(|| abort_step(10, 1));
+    let berth_dom = services[berth_idx].domain;
+    let berth_cmd_ep = endpoints
+        .iter()
+        .find(|e| e.owner_domain == berth_dom && e.peer_domain == Some(CORE_DOMAIN))
+        .map_or_else(|| abort_step(10, 2), |e| e.id);
+    let berth_reply_ep = endpoints
+        .iter()
+        .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(berth_dom))
+        .map_or_else(|| abort_step(10, 3), |e| e.id);
+
+    let policy_grant = manifest
+        .slot_grants()
+        .iter()
+        .find(|g| {
+            matches!(
+                g.grant,
+                BootGrantKind::ImageRead { module_id } if module_id == manifest.supervision_policy_unit
+            )
+        })
+        .unwrap_or_else(|| abort_step(10, 4));
+    let logic_idx = policy_grant.service_idx as usize;
+    let logic_dom = services[logic_idx].domain;
+    let logic_cmd_ep = endpoints
+        .iter()
+        .find(|e| e.owner_domain == logic_dom && e.peer_domain == Some(CORE_DOMAIN))
+        .map_or_else(|| abort_step(10, 5), |e| e.id);
+    let logic_reply_ep = endpoints
+        .iter()
+        .find(|e| e.owner_domain == CORE_DOMAIN && e.peer_domain == Some(logic_dom))
+        .map_or_else(|| abort_step(10, 6), |e| e.id);
+
+    let opt_roles = discover_optional_roles(manifest, berth_idx, logic_idx, berth_dom, logic_dom);
 
     StructuralRoles {
         berth_idx,
@@ -399,9 +419,9 @@ fn discover_structural_roles(manifest: &SystemBootManifest) -> StructuralRoles {
         logic_cmd_ep,
         logic_reply_ep,
         logic_policy_slot: policy_grant.target_slot,
-        trace_pair,
-        vfs_pair,
-        ctrl_pair,
+        trace_pair: opt_roles.trace,
+        vfs_pair: opt_roles.vfs,
+        ctrl_pair: opt_roles.ctrl,
     }
 }
 
@@ -444,7 +464,7 @@ impl CoreDaemon<'_> {
     fn alloc_send_slot(&mut self) -> CapSlot {
         let s = self.next_send_slot;
         if s >= CORE_SEND_POOL_END {
-            abort_step(11, s as u64);
+            abort_step(11, u64::from(s));
         }
         self.next_send_slot = s + 1;
         TypedSlot::<EndpointSendRole>::new(CapSlot(s)).slot()
@@ -453,14 +473,13 @@ impl CoreDaemon<'_> {
     fn alloc_recv_slot(&mut self) -> CapSlot {
         let s = self.next_recv_slot;
         if s >= CORE_RECV_POOL_END {
-            abort_step(11, 0x100 | s as u64);
+            abort_step(11, 0x100 | u64::from(s));
         }
         self.next_recv_slot = s + 1;
         TypedSlot::<EndpointRecvRole>::new(CapSlot(s)).slot()
     }
 
     fn rebind_slots(
-        &self,
         target_pid: ProcessId,
         target_epoch: Epoch,
         mutations: &[SlotMutation],
@@ -483,7 +502,7 @@ impl CoreDaemon<'_> {
     }
 
     fn stage_core_image(&self, module_id: ModuleId) -> CapSlot {
-        self.rebind_slots(
+        Self::rebind_slots(
             CORE_PID,
             self.core_epoch,
             &[SlotMutation {
@@ -501,7 +520,7 @@ impl CoreDaemon<'_> {
             EpRights::Recv => self.alloc_recv_slot(),
             EpRights::SendRecv => abort_step(13, 1),
         };
-        self.rebind_slots(
+        Self::rebind_slots(
             CORE_PID,
             self.core_epoch,
             &[SlotMutation {
@@ -547,7 +566,7 @@ impl CoreDaemon<'_> {
             .unwrap_or_else(|st| abort_step(60, 0x100 | st as u64));
         let (tag, rlen) = self.wait_and_recv(recv_slot);
         if tag != VFS_ADMIN_REPLY_TAG {
-            abort_step(60, 0x200 | tag as u64);
+            abort_step(60, 0x200 | u64::from(tag));
         }
         VfsAdminReply::decode_exact(&self.wire_rx[..rlen]).unwrap_or_else(|_| abort_step(60, 0x300))
     }
@@ -561,13 +580,17 @@ impl CoreDaemon<'_> {
         old_epoch: Option<Epoch>,
         new_epoch: Epoch,
     ) {
+        const DEFAULT_VOL: halos_abi::VolumeId = match halos_abi::VolumeId::new(1) {
+            Some(v) => v,
+            None => unreachable!(),
+        };
         if self.vfs_admin_send_slot.is_none() {
             return;
         }
         let svc_domain = self.manifest.services()[svc_idx].domain;
         let mut grants = [(
             CapSlot(0),
-            halos_abi::VolumeId::new(1).unwrap(),
+            DEFAULT_VOL,
             Epoch::INITIAL,
             halos_abi::MountRights::ReadOnly,
         ); 8];
@@ -628,7 +651,9 @@ impl CoreDaemon<'_> {
         let Ok(total_len_u64) = syscall_cap_invoke(slot, cap_invoke::IMAGE_READ_LEN, 0, 0, 0) else {
             return [0u8; 32];
         };
-        let total_len = total_len_u64 as usize;
+        let Ok(total_len) = usize::try_from(total_len_u64) else {
+            return [0u8; 32];
+        };
         let mut hasher = Hasher::new();
         let mut offset = 0usize;
         while offset < total_len {
@@ -643,7 +668,7 @@ impl CoreDaemon<'_> {
             ) else {
                 break;
             };
-            let n = (n_u64 as usize).min(chunk);
+            let n = usize::try_from(n_u64).unwrap_or(chunk).min(chunk);
             if n == 0 {
                 break;
             }
@@ -674,7 +699,7 @@ impl CoreDaemon<'_> {
             .unwrap_or_else(|st| abort_step(63, 0x100 | st as u64));
         let (tag, rlen) = self.wait_and_recv(recv_slot);
         if tag != TRACE_CTRL_REPLY_TAG || rlen != TRACE_CTRL_REPLY_WIRE_SIZE {
-            abort_step(63, 0x200 | tag as u64);
+            abort_step(63, 0x200 | u64::from(tag));
         }
         TraceCtrlReply::decode_exact(&self.wire_rx[..rlen])
             .unwrap_or_else(|_| abort_step(63, 0x300))
@@ -694,7 +719,7 @@ impl CoreDaemon<'_> {
         if let Some(rec) = HtraceSymbolRecord::new(CORE_PID, self.core_epoch, CORE_DOMAIN, name, [0u8; 32]) {
             let reply = self.send_trace_ctrl(&TraceCtrlCmd::RegisterSymbol(rec));
             if reply.status != 0 {
-                abort_step(64, reply.status as u64);
+                abort_step(64, u64::from(reply.status));
             }
         }
     }
@@ -710,19 +735,18 @@ impl CoreDaemon<'_> {
             return;
         }
         let svc = self.manifest.services()[svc_idx];
-        let digest = match self.elf_digest_cache[svc_idx] {
-            Some(d) => d,
-            None => {
-                let d = self.compute_module_blake3(svc.elf_module);
-                self.elf_digest_cache[svc_idx] = Some(d);
-                d
-            }
+        let digest = if let Some(d) = self.elf_digest_cache[svc_idx] {
+            d
+        } else {
+            let d = self.compute_module_blake3(svc.elf_module);
+            self.elf_digest_cache[svc_idx] = Some(d);
+            d
         };
         let name = svc.name_str().unwrap_or("svc");
         if let Some(rec) = HtraceSymbolRecord::new(pid, epoch, svc.domain, name, digest) {
             let reply = self.send_trace_ctrl(&TraceCtrlCmd::RegisterSymbol(rec));
             if reply.status != 0 {
-                abort_step(65, reply.status as u64);
+                abort_step(65, u64::from(reply.status));
             }
         }
     }
@@ -815,7 +839,7 @@ impl CoreDaemon<'_> {
         count
     }
 
-    fn exec_create_process(&self, cmd: &CreateProcessCmd) {
+    fn exec_create_process(cmd: &CreateProcessCmd) {
         let mut buf = [0u8; 256];
         let len = cmd
             .encode_to_slice(&mut buf)
@@ -830,7 +854,7 @@ impl CoreDaemon<'_> {
         self.construct_cmd.synth_va_base = synth_va_base;
         self.construct_cmd.rehydrate_frame = rehydrate.map(|slice| RehydrationSliceRef {
             ptr: slice.as_ptr().expose_provenance() as u64,
-            len: slice.len() as u32,
+            len: u32::try_from(slice.len()).unwrap_or(u32::MAX),
         });
         let len = self
             .construct_cmd
@@ -851,7 +875,7 @@ impl CoreDaemon<'_> {
             match syscall_recv(recv_slot, RecvMode::NonBlocking, self.wire_rx) {
                 Ok(meta) => return (meta.tag, meta.len as usize),
                 Err(SyscallStatus::WouldBlock) => {
-                    let _ = syscall_endpoint_wait(mask, u64::MAX);
+                    let _waited = syscall_endpoint_wait(mask, u64::MAX);
                 }
                 Err(st) => abort_step(17, st as u64),
             }
@@ -892,7 +916,7 @@ impl CoreDaemon<'_> {
 
         let (tag, len) = self.wait_and_recv(self.berth_recv_slot);
         if tag != BERTH_PARSE_REPLY_TAG {
-            abort_step(18, 0x200 | tag as u64);
+            abort_step(18, 0x200 | u64::from(tag));
         }
         match BerthEvent::decode_exact_into(&self.wire_rx[..len], self.manifest_scratch) {
             Ok(DecodedBerthEvent::ImageParsed { pid, epoch })
@@ -927,7 +951,7 @@ impl CoreDaemon<'_> {
         let halos_abi::privileged::KernelCommand::CreateProcess(cmd) = create_cmd else {
             abort_step(20, 0x99);
         };
-        self.exec_create_process(&cmd);
+        Self::exec_create_process(&cmd);
 
         self.ctrl
             .dispatch_parse_image(pid, epoch, BERTH_LEASE_SLOT)
@@ -997,7 +1021,7 @@ impl CoreDaemon<'_> {
             .unwrap_or_else(|st| abort_step(26, 0x100 | st as u64));
         let (tag, rlen) = self.wait_and_recv(self.logic_recv_slot);
         if tag != LOGIC_LOAD_REPLY_TAG {
-            abort_step(26, 0x200 | tag as u64);
+            abort_step(26, 0x200 | u64::from(tag));
         }
         let reply = LogicLoadReply::decode_exact(&self.wire_rx[..rlen])
             .unwrap_or_else(|_| abort_step(26, 0x300));
@@ -1025,7 +1049,7 @@ impl CoreDaemon<'_> {
         .unwrap_or_else(|st| abort_step(27, 0x100 | st as u64));
         let (tag, rlen) = self.wait_and_recv(self.logic_recv_slot);
         if tag != LOGIC_ACTION_REPLY_TAG {
-            abort_step(27, 0x200 | tag as u64);
+            abort_step(27, 0x200 | u64::from(tag));
         }
         LogicActionReply::decode_exact(&self.wire_rx[..rlen])
             .unwrap_or_else(|_| abort_step(27, 0x300))
@@ -1067,7 +1091,7 @@ impl CoreDaemon<'_> {
                     || (ep.owner_domain == dep_dom && ep.peer_domain == Some(target_dom))
             });
             if touches_dependent {
-                let _ = syscall_cap_invoke(
+                let _closed = syscall_cap_invoke(
                     SLOT_CORE_AUTH.slot(),
                     cap_invoke::CLOSE_ENDPOINT,
                     ep.id.get(),
@@ -1079,7 +1103,7 @@ impl CoreDaemon<'_> {
                     ep.id,
                     ep.owner_domain,
                     ep.peer_domain,
-                    ep.tier_b_bulk_quota as u32,
+                    u32::from(ep.tier_b_bulk_quota),
                 )
                 .unwrap_or_else(|st| abort_step(28, st as u64));
             }
@@ -1128,7 +1152,7 @@ impl CoreDaemon<'_> {
                 }
             }
             if mut_count > 0 {
-                let _ = self.rebind_slots(dep_pid, dep_node.epoch, &muts[..mut_count]);
+                let _rebound = Self::rebind_slots(dep_pid, dep_node.epoch, &muts[..mut_count]);
             }
         }
     }
@@ -1145,7 +1169,7 @@ impl CoreDaemon<'_> {
         rehydrate_bytes: Option<(usize, [u8; 32])>,
     ) {
         let svc = self.manifest.services()[svc_idx];
-        let _ = syscall_destroy_process(SLOT_CORE_AUTH.slot(), pid, old_epoch);
+        let _destroyed = syscall_destroy_process(SLOT_CORE_AUTH.slot(), pid, old_epoch);
 
         let has_deps = self.has_depends_on_dependents(svc_idx);
         if has_deps {
@@ -1153,7 +1177,7 @@ impl CoreDaemon<'_> {
         }
 
         let create_cmd = CreateProcessCmd::new(pid, new_epoch, svc.domain, svc.priority);
-        self.exec_create_process(&create_cmd);
+        Self::exec_create_process(&create_cmd);
 
         if svc_idx == self.roles.berth_idx {
             self.load_bootstrap_manifest(pid, new_epoch);
@@ -1187,7 +1211,7 @@ impl CoreDaemon<'_> {
         self.construct_cmd.synth_va_base = synth_va_base;
         self.construct_cmd.rehydrate_frame = rehydrate_bytes.map(|(len, _)| RehydrationSliceRef {
             ptr: self.capture_buf.as_ptr().expose_provenance() as u64,
-            len: len as u32,
+            len: u32::try_from(len).unwrap_or(u32::MAX),
         });
         let wire_len = self
             .construct_cmd
@@ -1243,7 +1267,7 @@ impl CoreDaemon<'_> {
                     }
                 }
                 AppliedAction::TeardownProcess { pid, epoch, .. } => {
-                    let _ = syscall_destroy_process(SLOT_CORE_AUTH.slot(), pid, epoch);
+                    let _destroyed = syscall_destroy_process(SLOT_CORE_AUTH.slot(), pid, epoch);
                     commit_topology(self.ctrl, self.core_epoch);
                 }
                 AppliedAction::RebindSlots { .. } => {
@@ -1251,7 +1275,7 @@ impl CoreDaemon<'_> {
                         let len = cmd
                             .encode_to_slice(self.wire_tx)
                             .unwrap_or_else(|_| abort_step(33, 1));
-                        let _ = syscall_privileged(
+                        let _rebound = syscall_privileged(
                             OpSelector::RebindCapabilities,
                             SLOT_CORE_AUTH.slot(),
                             &self.wire_tx[..len],
@@ -1267,10 +1291,8 @@ impl CoreDaemon<'_> {
     }
 
     fn handle_worker_kernel_event(&mut self, ev: &KernelEvent) {
-        let fact = match self.ctrl.on_kernel_event(ev) {
-            Ok(f) => f,
-            Err(CoreError::StaleEpoch { .. }) => return,
-            Err(_) => return,
+        let Ok(fact) = self.ctrl.on_kernel_event(ev) else {
+            return;
         };
         commit_topology(self.ctrl, self.core_epoch);
 
@@ -1282,7 +1304,7 @@ impl CoreDaemon<'_> {
                 ..
             } => (PolicyEventKind::Fault, pid, fault as u32, timestamp),
             halos_sentinel_core::CoreFactEvent::ProcessExited { pid, exit_code, .. } => {
-                (PolicyEventKind::Exit, pid, exit_code as u32, 0)
+                (PolicyEventKind::Exit, pid, exit_code.cast_unsigned(), 0)
             }
             halos_sentinel_core::CoreFactEvent::SentinelFaulted { recovery_seq, .. } => {
                 self.last_sentinel_fault_seq = recovery_seq;
@@ -1347,7 +1369,7 @@ impl CoreDaemon<'_> {
 
     fn drain_kernel_events(&mut self) {
         let mut ev_buf = [0u8; 64];
-        loop {
+        for _ in 0..256 {
             match syscall_cap_invoke(
                 SLOT_CORE_AUTH.slot(),
                 cap_invoke::POP_KERNEL_EVENT,
@@ -1356,12 +1378,11 @@ impl CoreDaemon<'_> {
                 0,
             ) {
                 Ok(n) => {
-                    let len = (n as usize).min(ev_buf.len());
+                    let len = usize::try_from(n).unwrap_or(ev_buf.len()).min(ev_buf.len());
                     if let Ok(ev) = KernelEvent::decode_exact(&ev_buf[..len]) {
                         self.handle_worker_kernel_event(&ev);
                     }
                 }
-                Err(SyscallStatus::WouldBlock) => break,
                 Err(_) => break,
             }
         }
@@ -1369,20 +1390,276 @@ impl CoreDaemon<'_> {
 
     fn send_ctrl_reply(&self, payload: &[u8]) {
         if let Some(send_slot) = self.ctrl_send_slot {
-            let _ = syscall_send(send_slot, CORE_CTRL_REPLY_TAG, payload, None, 0);
+            let _sent = syscall_send(send_slot, CORE_CTRL_REPLY_TAG, payload, None, 0);
         }
+    }
+
+    fn resolve_service_node(
+        &self,
+        ep_raw: u64,
+    ) -> Result<(usize, ProcessId, LifecycleState, Epoch, DomainId), u32> {
+        let ep_id = EndpointId::new(ep_raw).ok_or(2u32)?;
+        let svc_idx = self.service_idx_by_entry_ep(ep_id).ok_or(3u32)?;
+        let pid = self.service_pids[svc_idx].ok_or(4u32)?;
+        let node = self.ctrl.topology().get_node(pid).copied().ok_or(5u32)?;
+        Ok((svc_idx, pid, node.state, node.epoch, node.domain))
+    }
+
+    fn handle_ctrl_rehydrate(&mut self, len: usize) {
+        let mut out = [0u8; 36];
+        if len < 8 {
+            out[0..4].copy_from_slice(&1u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+        let (svc_idx, pid, node_state, node_epoch, _) =
+            match self.resolve_service_node(read_u64_le(self.wire_rx, 0)) {
+                Ok(v) => v,
+                Err(code) => {
+                    out[0..4].copy_from_slice(&code.to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                }
+            };
+        if node_state != LifecycleState::Running {
+            out[0..4].copy_from_slice(&6u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+
+        let mut captured_len = 0usize;
+        let mut cap_ok = false;
+        for _ in 0..64 {
+            match syscall_capture_frame(SLOT_CORE_AUTH.slot(), pid, node_epoch, self.capture_buf) {
+                Ok(n) => {
+                    captured_len = n;
+                    cap_ok = true;
+                    break;
+                }
+                Err(SyscallStatus::InvalidState) => {
+                    let _waited = syscall_endpoint_wait(SLOT_CORE_ENTRY.slot_bit(), 500_000);
+                }
+                Err(st) => {
+                    out[0..4].copy_from_slice(&(100 + st as u32).to_le_bytes());
+                    self.send_ctrl_reply(&out);
+                    return;
+                }
+            }
+        }
+        if !cap_ok || captured_len < CAPTURED_FRAME_HEADER_SIZE {
+            out[0..4].copy_from_slice(&7u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+        let Ok(hdr) = CapturedFrameHeader::decode_exact(&self.capture_buf[..CAPTURED_FRAME_HEADER_SIZE]) else {
+            out[0..4].copy_from_slice(&8u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        };
+        if hdr.magic != CAPTURED_FRAME_MAGIC
+            || hdr.version != CAPTURED_FRAME_VERSION
+            || hdr.prior_epoch != node_epoch
+            || CAPTURED_FRAME_HEADER_SIZE + hdr.frame_bytes as usize != captured_len
+        {
+            out[0..4].copy_from_slice(&9u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+
+        if self.ctrl.topology_mut().transition_state(pid, LifecycleState::Crashed).is_err() {
+            out[0..4].copy_from_slice(&10u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+        let Ok(new_epoch) = self.ctrl.topology_mut().transition_state(pid, LifecycleState::Restarting) else {
+            out[0..4].copy_from_slice(&11u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        };
+
+        self.aslr_cursor = (self.aslr_cursor + 1) % ASLR_SYNTH_BASES.len();
+        let new_synth_base = ASLR_SYNTH_BASES[self.aslr_cursor];
+
+        self.finish_service_restart(
+            svc_idx,
+            pid,
+            node_epoch,
+            new_epoch,
+            new_synth_base,
+            Some((captured_len, hdr.schema_hash)),
+        );
+
+        out[0..4].copy_from_slice(&0u32.to_le_bytes());
+        out[4..12].copy_from_slice(&node_epoch.get().to_le_bytes());
+        out[12..20].copy_from_slice(&new_epoch.get().to_le_bytes());
+        out[20..24].copy_from_slice(&u32::try_from(captured_len).unwrap_or(u32::MAX).to_le_bytes());
+        out[24..32].copy_from_slice(&new_synth_base.to_le_bytes());
+        out[32..36].copy_from_slice(&hdr.frame_bytes.to_le_bytes());
+        self.send_ctrl_reply(&out);
+    }
+
+    fn handle_ctrl_rebind_trace_session(&mut self, len: usize) {
+        let mut out = [0u8; 24];
+        if len < 16 {
+            out[0..4].copy_from_slice(&1u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+        let ep_raw = read_u64_le(self.wire_rx, 0);
+        let target_slot = CapSlot(read_u32_le(self.wire_rx, 8));
+        let action = read_u32_le(self.wire_rx, 12);
+        let (_, pid, _, node_epoch, _) = match self.resolve_service_node(ep_raw) {
+            Ok(v) => v,
+            Err(code) => {
+                out[0..4].copy_from_slice(&code.to_le_bytes());
+                self.send_ctrl_reply(&out);
+                return;
+            }
+        };
+        let op = match action {
+            0 => SlotOp::Revoke,
+            1 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                scope: TraceScope::Process(pid),
+                rights: TraceClass::READ_RING.union(TraceClass::CONFIGURE),
+                ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
+                exclude_owner_domain: false,
+            }),
+            2 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                scope: TraceScope::Process(pid),
+                rights: TraceClass::READ_RING,
+                ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
+                exclude_owner_domain: false,
+            }),
+            _ => {
+                out[0..4].copy_from_slice(&6u32.to_le_bytes());
+                self.send_ctrl_reply(&out);
+                return;
+            }
+        };
+        match Self::rebind_slots(pid, node_epoch, &[SlotMutation { target_slot, op }]) {
+            Ok(()) => {
+                let mut final_mask = 0u64;
+                if action == 0
+                    && Self::rebind_slots(
+                        CORE_PID,
+                        self.core_epoch,
+                        &[SlotMutation {
+                            target_slot: SLOT_CORE_TRACE_SCRATCH.slot(),
+                            op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
+                                scope: TraceScope::System,
+                                rights: TraceClass::CONFIGURE,
+                                ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
+                                exclude_owner_domain: true,
+                            }),
+                        }],
+                    )
+                    .is_ok()
+                {
+                    if let Ok(mask) = syscall_trace_configure(
+                        SLOT_CORE_TRACE_SCRATCH.slot(),
+                        cap_invoke::TRACE_CONFIGURE_QUERY,
+                        None,
+                    ) {
+                        final_mask = u64::from(mask);
+                    }
+                    let _revoked = Self::rebind_slots(
+                        CORE_PID,
+                        self.core_epoch,
+                        &[SlotMutation {
+                            target_slot: SLOT_CORE_TRACE_SCRATCH.slot(),
+                            op: SlotOp::Revoke,
+                        }],
+                    );
+                }
+                out[0..4].copy_from_slice(&0u32.to_le_bytes());
+                out[4..8].copy_from_slice(&action.to_le_bytes());
+                out[8..16].copy_from_slice(&pid.get().to_le_bytes());
+                out[16..24].copy_from_slice(&final_mask.to_le_bytes());
+                self.send_ctrl_reply(&out);
+            }
+            Err(st) => {
+                out[0..4].copy_from_slice(&(st as u32).to_le_bytes());
+                self.send_ctrl_reply(&out);
+            }
+        }
+    }
+
+    fn handle_ctrl_revoke_vfs_mount(&mut self, len: usize) {
+        let mut out = [0u8; 8];
+        if len < 12 {
+            out[0..4].copy_from_slice(&1u32.to_le_bytes());
+            self.send_ctrl_reply(&out);
+            return;
+        }
+        let ep_raw = read_u64_le(self.wire_rx, 0);
+        let target_slot = CapSlot(read_u32_le(self.wire_rx, 8));
+        let (_, pid, _, node_epoch, _) = match self.resolve_service_node(ep_raw) {
+            Ok(v) => v,
+            Err(code) => {
+                out[0..4].copy_from_slice(&code.to_le_bytes());
+                self.send_ctrl_reply(&out);
+                return;
+            }
+        };
+        let status = match Self::rebind_slots(
+            pid,
+            node_epoch,
+            &[SlotMutation { target_slot, op: SlotOp::Revoke }],
+        ) {
+            Ok(()) => 0u32,
+            Err(st) => st as u32,
+        };
+        out[0..4].copy_from_slice(&status.to_le_bytes());
+        out[4..8].copy_from_slice(&target_slot.0.to_le_bytes());
+        self.send_ctrl_reply(&out);
+    }
+
+    fn handle_ctrl_vfs_status(&mut self) {
+        let mut out = [0u8; 60];
+        match self.send_vfs_admin(&VfsAdminCmd::QueryStatus) {
+            VfsAdminReply::Status {
+                boot_mode,
+                tx_seq,
+                checkpoint_lsn,
+                head_lsn,
+                sb_gen,
+                total_blocks,
+                allocated_blocks,
+                volume_count,
+            } => {
+                out[0..4].copy_from_slice(&0u32.to_le_bytes());
+                out[4..8].copy_from_slice(&(boot_mode as u32).to_le_bytes());
+                out[8..16].copy_from_slice(&tx_seq.to_le_bytes());
+                out[16..24].copy_from_slice(&checkpoint_lsn.to_le_bytes());
+                out[24..32].copy_from_slice(&head_lsn.to_le_bytes());
+                out[32..40].copy_from_slice(&sb_gen.to_le_bytes());
+                out[40..48].copy_from_slice(&total_blocks.to_le_bytes());
+                out[48..56].copy_from_slice(&allocated_blocks.to_le_bytes());
+                out[56..60].copy_from_slice(&volume_count.to_le_bytes());
+            }
+            VfsAdminReply::Err(e) => {
+                out[0..4].copy_from_slice(&(100 + e as u32).to_le_bytes());
+            }
+            VfsAdminReply::Ok { .. } => {
+                out[0..4].copy_from_slice(&1u32.to_le_bytes());
+            }
+        }
+        self.send_ctrl_reply(&out);
     }
 
     fn handle_control_message(&mut self, tag: u32, len: usize) {
         match tag {
             CORE_CTRL_STATUS_TAG => {
                 let hdr = read_recovery_header();
-                let running_count = self
-                    .ctrl
-                    .topology()
-                    .nodes()
-                    .filter(|n| n.state == LifecycleState::Running)
-                    .count() as u32;
+                let running_count = u32::try_from(
+                    self.ctrl
+                        .topology()
+                        .nodes()
+                        .filter(|n| n.state == LifecycleState::Running)
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+                let svc_count = u32::try_from(self.manifest.services().len()).unwrap_or(u32::MAX);
                 let mut out = [0u8; 48];
                 out[0..4].copy_from_slice(&0u32.to_le_bytes());
                 out[4..8].copy_from_slice(&hdr.recovery_count.to_le_bytes());
@@ -1392,11 +1669,10 @@ impl CoreDaemon<'_> {
                 out[24..32].copy_from_slice(&hdr.current_core_epoch.to_le_bytes());
                 out[32..36].copy_from_slice(&running_count.to_le_bytes());
                 out[36..40].copy_from_slice(&self.last_sentinel_fault_seq.to_le_bytes());
-                out[40..44].copy_from_slice(&(self.manifest.services().len() as u32).to_le_bytes());
+                out[40..44].copy_from_slice(&svc_count.to_le_bytes());
                 out[44..48].copy_from_slice(&0u32.to_le_bytes());
                 self.send_ctrl_reply(&out);
             }
-
             CORE_CTRL_LOOKUP_SVC_TAG => {
                 let mut out = [0u8; 32];
                 if len < 8 {
@@ -1404,35 +1680,18 @@ impl CoreDaemon<'_> {
                     self.send_ctrl_reply(&out);
                     return;
                 }
-                let ep_raw = read_u64_le(self.wire_rx, 0);
-                let Some(ep_id) = EndpointId::new(ep_raw) else {
-                    out[0..4].copy_from_slice(&2u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(svc_idx) = self.service_idx_by_entry_ep(ep_id) else {
-                    out[0..4].copy_from_slice(&3u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(pid) = self.service_pids[svc_idx] else {
-                    out[0..4].copy_from_slice(&4u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(node) = self.ctrl.topology().get_node(pid).copied() else {
-                    out[0..4].copy_from_slice(&5u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                out[0..4].copy_from_slice(&0u32.to_le_bytes());
-                out[4..8].copy_from_slice(&(node.state as u32).to_le_bytes());
-                out[8..16].copy_from_slice(&node.pid.get().to_le_bytes());
-                out[16..24].copy_from_slice(&node.epoch.get().to_le_bytes());
-                out[24..32].copy_from_slice(&node.domain.get().to_le_bytes());
+                match self.resolve_service_node(read_u64_le(self.wire_rx, 0)) {
+                    Ok((_, pid, state, epoch, domain)) => {
+                        out[0..4].copy_from_slice(&0u32.to_le_bytes());
+                        out[4..8].copy_from_slice(&(state as u32).to_le_bytes());
+                        out[8..16].copy_from_slice(&pid.get().to_le_bytes());
+                        out[16..24].copy_from_slice(&epoch.get().to_le_bytes());
+                        out[24..32].copy_from_slice(&domain.get().to_le_bytes());
+                    }
+                    Err(code) => out[0..4].copy_from_slice(&code.to_le_bytes()),
+                }
                 self.send_ctrl_reply(&out);
             }
-
             CORE_CTRL_HOTSWAP_POLICY_TAG => {
                 let mut out = [0u8; 16];
                 if len < 4 {
@@ -1448,285 +1707,9 @@ impl CoreDaemon<'_> {
                 out[12..16].copy_from_slice(&slot_raw.to_le_bytes());
                 self.send_ctrl_reply(&out);
             }
-
-            CORE_CTRL_REHYDRATE_SVC_TAG => {
-                let mut out = [0u8; 36];
-                if len < 8 {
-                    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-                let ep_raw = read_u64_le(self.wire_rx, 0);
-                let Some(ep_id) = EndpointId::new(ep_raw) else {
-                    out[0..4].copy_from_slice(&2u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(svc_idx) = self.service_idx_by_entry_ep(ep_id) else {
-                    out[0..4].copy_from_slice(&3u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(pid) = self.service_pids[svc_idx] else {
-                    out[0..4].copy_from_slice(&4u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(node) = self.ctrl.topology().get_node(pid).copied() else {
-                    out[0..4].copy_from_slice(&5u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                if node.state != LifecycleState::Running {
-                    out[0..4].copy_from_slice(&6u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-
-                // Wait cleanly for `QuiescentAwait` via bounded `EndpointWait` (ZERO `syscall_yield`).
-                let mut captured_len = 0usize;
-                let mut cap_ok = false;
-                for _ in 0..64 {
-                    match syscall_capture_frame(
-                        SLOT_CORE_AUTH.slot(),
-                        pid,
-                        node.epoch,
-                        self.capture_buf,
-                    ) {
-                        Ok(n) => {
-                            captured_len = n;
-                            cap_ok = true;
-                            break;
-                        }
-                        Err(SyscallStatus::InvalidState) => {
-                            let _ = syscall_endpoint_wait(SLOT_CORE_ENTRY.slot_bit(), 500_000);
-                        }
-                        Err(st) => {
-                            out[0..4].copy_from_slice(&(100 + st as u32).to_le_bytes());
-                            self.send_ctrl_reply(&out);
-                            return;
-                        }
-                    }
-                }
-                if !cap_ok || captured_len < CAPTURED_FRAME_HEADER_SIZE {
-                    out[0..4].copy_from_slice(&7u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-                let Ok(hdr) = CapturedFrameHeader::decode_exact(
-                    &self.capture_buf[..CAPTURED_FRAME_HEADER_SIZE],
-                ) else {
-                    out[0..4].copy_from_slice(&8u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                if hdr.magic != CAPTURED_FRAME_MAGIC
-                    || hdr.version != CAPTURED_FRAME_VERSION
-                    || hdr.prior_epoch != node.epoch
-                    || CAPTURED_FRAME_HEADER_SIZE + hdr.frame_bytes as usize != captured_len
-                {
-                    out[0..4].copy_from_slice(&9u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-
-                // Transition Running -> Crashed -> Restarting in CoreController and rotate ASLR base.
-                if self
-                    .ctrl
-                    .topology_mut()
-                    .transition_state(pid, LifecycleState::Crashed)
-                    .is_err()
-                {
-                    out[0..4].copy_from_slice(&10u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-                let Ok(new_epoch) = self
-                    .ctrl
-                    .topology_mut()
-                    .transition_state(pid, LifecycleState::Restarting)
-                else {
-                    out[0..4].copy_from_slice(&11u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-
-                self.aslr_cursor = (self.aslr_cursor + 1) % ASLR_SYNTH_BASES.len();
-                let new_synth_base = ASLR_SYNTH_BASES[self.aslr_cursor];
-
-                self.finish_service_restart(
-                    svc_idx,
-                    pid,
-                    node.epoch,
-                    new_epoch,
-                    new_synth_base,
-                    Some((captured_len, hdr.schema_hash)),
-                );
-
-                out[0..4].copy_from_slice(&0u32.to_le_bytes());
-                out[4..12].copy_from_slice(&node.epoch.get().to_le_bytes());
-                out[12..20].copy_from_slice(&new_epoch.get().to_le_bytes());
-                out[20..24].copy_from_slice(&(captured_len as u32).to_le_bytes());
-                out[24..32].copy_from_slice(&new_synth_base.to_le_bytes());
-                out[32..36].copy_from_slice(&hdr.frame_bytes.to_le_bytes());
-                self.send_ctrl_reply(&out);
-            }
-
-            CORE_CTRL_REBIND_TRACE_SESSION_TAG => {
-                let mut out = [0u8; 24];
-                if len < 16 {
-                    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-                let ep_raw = read_u64_le(self.wire_rx, 0);
-                let target_slot = CapSlot(read_u32_le(self.wire_rx, 8));
-                let action = read_u32_le(self.wire_rx, 12);
-                let Some(ep_id) = EndpointId::new(ep_raw) else {
-                    out[0..4].copy_from_slice(&2u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(svc_idx) = self.service_idx_by_entry_ep(ep_id) else {
-                    out[0..4].copy_from_slice(&3u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(pid) = self.service_pids[svc_idx] else {
-                    out[0..4].copy_from_slice(&4u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(node) = self.ctrl.topology().get_node(pid).copied() else {
-                    out[0..4].copy_from_slice(&5u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let op = match action {
-                    0 => SlotOp::Revoke,
-                    1 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
-                        scope: TraceScope::Process(pid),
-                        rights: TraceClass::READ_RING.union(TraceClass::CONFIGURE),
-                        ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
-                        exclude_owner_domain: false,
-                    }),
-                    2 => SlotOp::Replace(CapGrantSpec::MintTraceSession {
-                        scope: TraceScope::Process(pid),
-                        rights: TraceClass::READ_RING,
-                        ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
-                        exclude_owner_domain: false,
-                    }),
-                    _ => {
-                        out[0..4].copy_from_slice(&6u32.to_le_bytes());
-                        self.send_ctrl_reply(&out);
-                        return;
-                    }
-                };
-                match self.rebind_slots(
-                    pid,
-                    node.epoch,
-                    &[SlotMutation {
-                        target_slot,
-                        op,
-                    }],
-                ) {
-                    Ok(()) => {
-                        let mut final_mask = 0u64;
-                        if action == 0 {
-                            // Query final global HTrace provider mask using temporary scratch cap.
-                            if self
-                                .rebind_slots(
-                                    CORE_PID,
-                                    self.core_epoch,
-                                    &[SlotMutation {
-                                        target_slot: SLOT_CORE_TRACE_SCRATCH.slot(),
-                                        op: SlotOp::Replace(CapGrantSpec::MintTraceSession {
-                                            scope: TraceScope::System,
-                                            rights: TraceClass::CONFIGURE,
-                                            ring_pages_per_cpu: TRACE_RING_DEFAULT_PAGES_PER_CPU,
-                                            exclude_owner_domain: true,
-                                        }),
-                                    }],
-                                )
-                                .is_ok()
-                            {
-                                if let Ok(mask) = syscall_trace_configure(
-                                    SLOT_CORE_TRACE_SCRATCH.slot(),
-                                    cap_invoke::TRACE_CONFIGURE_QUERY,
-                                    None,
-                                ) {
-                                    final_mask = mask as u64;
-                                }
-                                let _ = self.rebind_slots(
-                                    CORE_PID,
-                                    self.core_epoch,
-                                    &[SlotMutation {
-                                        target_slot: SLOT_CORE_TRACE_SCRATCH.slot(),
-                                        op: SlotOp::Revoke,
-                                    }],
-                                );
-                            }
-                        }
-                        out[0..4].copy_from_slice(&0u32.to_le_bytes());
-                        out[4..8].copy_from_slice(&action.to_le_bytes());
-                        out[8..16].copy_from_slice(&pid.get().to_le_bytes());
-                        out[16..24].copy_from_slice(&final_mask.to_le_bytes());
-                        self.send_ctrl_reply(&out);
-                    }
-                    Err(st) => {
-                        out[0..4].copy_from_slice(&(st as u32).to_le_bytes());
-                        self.send_ctrl_reply(&out);
-                    }
-                }
-            }
-
-            CORE_CTRL_REVOKE_VFS_MOUNT_TAG => {
-                let mut out = [0u8; 8];
-                if len < 12 {
-                    out[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                }
-                let ep_raw = read_u64_le(self.wire_rx, 0);
-                let target_slot = CapSlot(read_u32_le(self.wire_rx, 8));
-                let Some(ep_id) = EndpointId::new(ep_raw) else {
-                    out[0..4].copy_from_slice(&2u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(svc_idx) = self.service_idx_by_entry_ep(ep_id) else {
-                    out[0..4].copy_from_slice(&3u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(pid) = self.service_pids[svc_idx] else {
-                    out[0..4].copy_from_slice(&4u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                let Some(node) = self.ctrl.topology().get_node(pid).copied() else {
-                    out[0..4].copy_from_slice(&5u32.to_le_bytes());
-                    self.send_ctrl_reply(&out);
-                    return;
-                };
-                // Revoke ONLY in Ring-0 CSpace (do NOT call `VfsAdminCmd::RevokeProcessGrants`)
-                // so qualification proves real-time `VFS_VERIFY_CLIENT_MOUNT (0x25)` denial!
-                let status = match self.rebind_slots(
-                    pid,
-                    node.epoch,
-                    &[SlotMutation {
-                        target_slot,
-                        op: SlotOp::Revoke,
-                    }],
-                ) {
-                    Ok(()) => 0u32,
-                    Err(st) => st as u32,
-                };
-                out[0..4].copy_from_slice(&status.to_le_bytes());
-                out[4..8].copy_from_slice(&target_slot.0.to_le_bytes());
-                self.send_ctrl_reply(&out);
-            }
-
+            CORE_CTRL_REHYDRATE_SVC_TAG => self.handle_ctrl_rehydrate(len),
+            CORE_CTRL_REBIND_TRACE_SESSION_TAG => self.handle_ctrl_rebind_trace_session(len),
+            CORE_CTRL_REVOKE_VFS_MOUNT_TAG => self.handle_ctrl_revoke_vfs_mount(len),
             CORE_CTRL_TRACE_CMD_TAG => {
                 let reply = match TraceCtrlCmd::decode_exact(&self.wire_rx[..len]) {
                     Ok(cmd) => self.send_trace_ctrl(&cmd),
@@ -1740,69 +1723,31 @@ impl CoreDaemon<'_> {
                     self.send_ctrl_reply(&out[..n]);
                 }
             }
-
-            CORE_CTRL_VFS_STATUS_TAG => {
-                let mut out = [0u8; 60];
-                match self.send_vfs_admin(&VfsAdminCmd::QueryStatus) {
-                    VfsAdminReply::Status {
-                        boot_mode,
-                        tx_seq,
-                        checkpoint_lsn,
-                        head_lsn,
-                        sb_gen,
-                        total_blocks,
-                        allocated_blocks,
-                        volume_count,
-                    } => {
-                        out[0..4].copy_from_slice(&0u32.to_le_bytes());
-                        out[4..8].copy_from_slice(&(boot_mode as u32).to_le_bytes());
-                        out[8..16].copy_from_slice(&tx_seq.to_le_bytes());
-                        out[16..24].copy_from_slice(&checkpoint_lsn.to_le_bytes());
-                        out[24..32].copy_from_slice(&head_lsn.to_le_bytes());
-                        out[32..40].copy_from_slice(&sb_gen.to_le_bytes());
-                        out[40..48].copy_from_slice(&total_blocks.to_le_bytes());
-                        out[48..56].copy_from_slice(&allocated_blocks.to_le_bytes());
-                        out[56..60].copy_from_slice(&volume_count.to_le_bytes());
-                    }
-                    VfsAdminReply::Err(e) => {
-                        out[0..4].copy_from_slice(&(100 + e as u32).to_le_bytes());
-                    }
-                    VfsAdminReply::Ok { .. } => {
-                        out[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    }
-                }
-                self.send_ctrl_reply(&out);
-            }
-
+            CORE_CTRL_VFS_STATUS_TAG => self.handle_ctrl_vfs_status(),
             #[cfg(feature = "fault-injection")]
             CORE_FAULT_TRIGGER_TAG => {
                 halos_abi::mark_fault_injection_active();
-                let _ = syscall_trace(&TraceRecord::new(
+                let _traced = syscall_trace(&TraceRecord::new(
                     TRACE_CORE_FAULT_INJECT,
                     TraceLevel::Warn,
                     0,
                     &[self.core_epoch.get(), 0xC0FF, 0, 0],
                 ));
-                // Intentional `#UD` exercising live Ring-0 `CoreRecovery` (`QA-025 §4`).
+                // SAFETY: Fault-injection Gate intentionally triggers `#UD` to exercise Ring-0 `CoreRecovery`.
                 unsafe { asm!("ud2", options(noreturn)) }
             }
-
             _ => {}
         }
     }
 
-    fn cold_boot(&mut self) {
+    fn cold_boot_domains_and_endpoints(&mut self) {
         let mut dom_epochs = [Epoch::INITIAL; MAX_BOOT_DOMAINS];
-
-        // 1. Register root + derive all declared child domains in Ring 0 and CoreController.
         for (idx, d) in self.manifest.domains().iter().enumerate() {
             self.ctrl
                 .topology_mut()
                 .create_domain(d.id, true)
                 .unwrap_or_else(|_| abort_step(40, d.id.get()));
             if idx == 0 {
-                // `QA-026 §2`: `DomainTable::new().create_root(CORE_DOMAIN, ...)` always
-                // mints `ROOT_CORE_DOMAIN_EPOCH` (`Epoch(2)`).
                 dom_epochs[0] = halos_abi::ROOT_CORE_DOMAIN_EPOCH;
                 continue;
             }
@@ -1834,14 +1779,13 @@ impl CoreDaemon<'_> {
             dom_epochs[idx] = Epoch::new(ep_raw).unwrap_or(Epoch::INITIAL);
         }
 
-        // 2. Create all declared IPC endpoints and supervision groups.
         for ep in self.manifest.endpoints() {
             syscall_create_endpoint(
                 SLOT_CORE_AUTH.slot(),
                 ep.id,
                 ep.owner_domain,
                 ep.peer_domain,
-                ep.tier_b_bulk_quota as u32,
+                u32::from(ep.tier_b_bulk_quota),
             )
             .unwrap_or_else(|st| abort_step(41, st as u64));
         }
@@ -1851,14 +1795,13 @@ impl CoreDaemon<'_> {
                 .create_group(grp.id, grp.domain)
                 .unwrap_or_else(|_| abort_step(42, grp.id.get()));
         }
+    }
 
-        // 3. Install Core's own IPC slots & discover hardware PCIe devices.
+    fn cold_boot(&mut self) {
+        self.cold_boot_domains_and_endpoints();
         self.install_core_ipc_slots();
         self.resolve_device_bindings();
 
-        // 4. Spawn all services in ascending `boot_wave` order via `CoreController`.
-        //    Push `TopologySymbolBatch` synchronously as soon as the HTrace daemon is live
-        //    so `TraceSession` configuration strictly happens-before Wave 3 & `0x1000` (`QA-033 §2a`).
         let mut core_symbols_pushed = false;
         let max_wave = self
             .manifest
@@ -1892,7 +1835,6 @@ impl CoreDaemon<'_> {
             }
         }
 
-        // 5. Wire ordered supervision groups & topology edges in `CoreController` and commit.
         for grp in self.manifest.groups() {
             for &member_svc_idx in grp.members() {
                 if let Some(pid) = self.service_pids[member_svc_idx as usize] {
@@ -1916,10 +1858,9 @@ impl CoreDaemon<'_> {
         }
         let (_, seq) = commit_topology(self.ctrl, self.core_epoch);
 
-        // 6. Load supervision policy unit into `sentinel-logic`.
         let load_reply = self.send_logic_load_unit(self.roles.logic_policy_slot);
         if load_reply.status != 0 {
-            abort_step(45, load_reply.status as u64);
+            abort_step(45, u64::from(load_reply.status));
         }
 
         let running_count = self
@@ -1928,7 +1869,7 @@ impl CoreDaemon<'_> {
             .nodes()
             .filter(|n| n.state == LifecycleState::Running)
             .count() as u64;
-        let _ = syscall_trace(&TraceRecord::new(
+        let _traced = syscall_trace(&TraceRecord::new(
             TRACE_CORE_SYSTEM_READY,
             TraceLevel::Info,
             0,
@@ -1940,45 +1881,11 @@ impl CoreDaemon<'_> {
             ],
         ));
         if self.roles.ctrl_pair.is_none() && self.trace_ctrl_send_slot.is_some() {
-            let _ = self.send_trace_ctrl(&TraceCtrlCmd::FlushNow);
+            let _flushed = self.send_trace_ctrl(&TraceCtrlCmd::FlushNow);
         }
     }
 
-    fn warm_recovery(&mut self, hdr: KernelRecoveryHeader) {
-        // 1. Pop `KernelEvent::SentinelFault` FIRST (`SENTINEL-SPEC §4.3.1`, `QA-022 §3`).
-        let mut ev_buf = [0u8; 64];
-        let n = syscall_cap_invoke(
-            SLOT_CORE_AUTH.slot(),
-            cap_invoke::POP_KERNEL_EVENT,
-            ev_buf.as_mut_ptr().expose_provenance() as u64,
-            ev_buf.len() as u64,
-            0,
-        )
-        .unwrap_or_else(|st| abort_step(50, st as u64)) as usize;
-        let first_ev = KernelEvent::decode_exact(&ev_buf[..n]).unwrap_or_else(|_| abort_step(50, 1));
-        let KernelEvent::SentinelFault(sf) = first_ev else {
-            abort_step(50, 2);
-        };
-        let _ = self.ctrl.on_kernel_event(&first_ev);
-        self.last_sentinel_fault_seq = sf.recovery_seq;
-
-        // 2. Hydrate `CoreController` from Ring-0-committed active `TopologyBank`.
-        let (active_bank, committed_seq) =
-            CoreController::committed_recovery_bank(&hdr).unwrap_or_else(|e| abort_step(51, core_err_code(e)));
-        read_bank_and_hydrate(self.ctrl, active_bank, committed_seq);
-
-        // 3. Reconstruct `service_pids` map structurally by `(domain, entry_endpoint)`.
-        for (svc_idx, svc) in self.manifest.services().iter().enumerate() {
-            for node in self.ctrl.topology().nodes() {
-                if node.domain == svc.domain && node.entry_endpoint == Some(svc.entry_endpoint) {
-                    self.service_pids[svc_idx] = Some(node.pid);
-                    break;
-                }
-            }
-        }
-        self.resolve_device_bindings();
-
-        // 4. Query live Ring-0 `ProcessTable` and reconcile typed `ProcessState` snapshots.
+    fn reconcile_snapshots_during_recovery(&mut self) {
         let rec_count = syscall_query_process_table(SLOT_CORE_AUTH.slot(), self.snap_wire)
             .unwrap_or_else(|st| abort_step(52, st as u64))
             .min(MAX_SNAPSHOTS);
@@ -2005,23 +1912,53 @@ impl CoreDaemon<'_> {
             .reconcile_live_snapshots(&snaps[..decoded_snaps], self.reconcile_report)
             .unwrap_or_else(|e| abort_step(53, core_err_code(e)));
 
-        // Issue any pending activations discovered during reconciliation.
         let act_count = self.reconcile_report.activation_count;
         for i in 0..act_count {
             if let Some(act) = self.reconcile_report.activations[i] {
-                let _ = syscall_activate_process(
+                let _act = syscall_activate_process(
                     SLOT_CORE_AUTH.slot(),
                     act.pid,
                     act.epoch,
                     act.entry_endpoint,
                 );
-                let _ = self.ctrl.on_process_running(act.pid, act.epoch);
+                let _run = self.ctrl.on_process_running(act.pid, act.epoch);
             }
         }
+    }
 
-        // 5. Reinstall Core's own CSpace IPC slots & atomically rebind `sentinel-logic` in-place
-        //    (`QA-025 §2`), UNLESS `sentinel-logic` faulted concurrently with `sentinel-core`
-        //    (in which case `drain_kernel_events()` restarts and reloads it cleanly first).
+    fn warm_recovery(&mut self, hdr: KernelRecoveryHeader) {
+        let mut ev_buf = [0u8; 64];
+        let n_u64 = syscall_cap_invoke(
+            SLOT_CORE_AUTH.slot(),
+            cap_invoke::POP_KERNEL_EVENT,
+            ev_buf.as_mut_ptr().expose_provenance() as u64,
+            ev_buf.len() as u64,
+            0,
+        )
+        .unwrap_or_else(|st| abort_step(50, st as u64));
+        let n = usize::try_from(n_u64).unwrap_or(ev_buf.len()).min(ev_buf.len());
+        let first_ev = KernelEvent::decode_exact(&ev_buf[..n]).unwrap_or_else(|_| abort_step(50, 1));
+        let KernelEvent::SentinelFault(sf) = first_ev else {
+            abort_step(50, 2);
+        };
+        let _applied = self.ctrl.on_kernel_event(&first_ev);
+        self.last_sentinel_fault_seq = sf.recovery_seq;
+
+        let (active_bank, committed_seq) =
+            CoreController::committed_recovery_bank(&hdr).unwrap_or_else(|e| abort_step(51, core_err_code(e)));
+        read_bank_and_hydrate(self.ctrl, active_bank, committed_seq);
+
+        for (svc_idx, svc) in self.manifest.services().iter().enumerate() {
+            for node in self.ctrl.topology().nodes() {
+                if node.domain == svc.domain && node.entry_endpoint == Some(svc.entry_endpoint) {
+                    self.service_pids[svc_idx] = Some(node.pid);
+                    break;
+                }
+            }
+        }
+        self.resolve_device_bindings();
+        self.reconcile_snapshots_during_recovery();
+
         self.install_core_ipc_slots();
         let logic_alive = if let Some(logic_pid) = self.service_pids[self.roles.logic_idx]
             && let Some(logic_node) = self.ctrl.topology().get_node(logic_pid).copied()
@@ -2054,8 +1991,6 @@ impl CoreDaemon<'_> {
             false
         };
 
-        // 6. Commit reconciled bank via `0x109`, publish Core's new epoch symbol to HTrace,
-        //    deliver `CoreRecovered` to `sentinel-logic` when live, and drain preserved worker faults.
         commit_topology(self.ctrl, self.core_epoch);
         self.register_core_symbol();
 
@@ -2077,12 +2012,12 @@ impl CoreDaemon<'_> {
             }
         }
 
-        let _ = syscall_trace(&TraceRecord::new(
+        let _traced = syscall_trace(&TraceRecord::new(
             TRACE_CORE_RECOVERED,
             TraceLevel::Info,
             0,
             &[
-                sf.recovery_seq as u64,
+                u64::from(sf.recovery_seq),
                 sf.faulted_core_epoch.get(),
                 sf.new_core_epoch.get(),
                 self.reconcile_report.running_confirmed as u64,
@@ -2097,26 +2032,21 @@ impl CoreDaemon<'_> {
         }
 
         loop {
-            // 1. Drain all pending Ring-0 worker `KernelEvent`s first (FIFO preserved across CoreRecovery).
             self.drain_kernel_events();
 
-            // 2. Drain any pending control requests on the manifest-declared control endpoint.
             if let Some(ctrl_recv) = self.ctrl_recv_slot {
-                loop {
+                for _ in 0..64 {
                     match syscall_recv(ctrl_recv, RecvMode::NonBlocking, self.wire_rx) {
                         Ok(meta) => {
                             self.handle_control_message(meta.tag, meta.len as usize);
-                            // Drain any worker faults that arrived while servicing the request.
                             self.drain_kernel_events();
                         }
-                        Err(SyscallStatus::WouldBlock) => break,
                         Err(_) => break,
                     }
                 }
             }
 
-            // 3. Park cleanly in Ring 0 (`OpSelector::EndpointWait = 0x06`, ZERO busy-spin!).
-            let _ = syscall_endpoint_wait(wait_mask, u64::MAX);
+            let _waited = syscall_endpoint_wait(wait_mask, u64::MAX);
         }
     }
 }
@@ -2141,6 +2071,7 @@ fn read_u64_le(buf: &[u8], off: usize) -> u64 {
 }
 
 extern "C" fn sentinel_core_main(initial_sp: *const u64) -> ! {
+    // SAFETY: Kernel prepares a valid System V auxv initial stack image at `initial_sp`.
     let Some(_start_info) = (unsafe { parse_stackful_auxv(initial_sp) }) else {
         abort_step(0, 1)
     };

@@ -87,11 +87,31 @@ impl CapReclaimer for NoopReclaimer {
 }
 
 fn pid(v: u64) -> ProcessId {
-    ProcessId::new(v).unwrap()
+    let Some(id) = ProcessId::new(v) else {
+        panic!("invalid ProcessId {v}");
+    };
+    id
 }
 
 fn dom(v: u64) -> DomainId {
-    DomainId::new(v).unwrap()
+    let Some(id) = DomainId::new(v) else {
+        panic!("invalid DomainId {v}");
+    };
+    id
+}
+
+fn u32_of(v: usize) -> u32 {
+    let Ok(n) = u32::try_from(v) else {
+        panic!("usize {v} overflows u32");
+    };
+    n
+}
+
+fn u8_byte(v: usize) -> u8 {
+    let Ok(b) = u8::try_from(v & 0xFF) else {
+        panic!("masked byte overflow");
+    };
+    b
 }
 
 fn make_alloc<const WORDS: usize>(
@@ -123,14 +143,15 @@ fn minimal_stackless_manifest(p: ProcessId, e: Epoch) -> ManifestBuf {
         0x0040_1000,
     );
     m.set_cspace_layout(&CSpaceLayout::heap_only());
-    m.push_segment(Segment {
+    let Ok(()) = m.push_segment(Segment {
         virt_addr: 0x0040_1000,
         file_size: 64,
         mem_size: 64,
         source_offset: 0,
         perms: SegmentPerms::ReadExecute,
-    })
-    .unwrap();
+    }) else {
+        panic!("push_segment failed");
+    };
     m
 }
 
@@ -261,7 +282,7 @@ fn staging_zero_ipis_publish_failure_rollback_and_one_batch_targeted_teardown() 
     let budget = ResourceBudget {
         arena_bytes: (2 * FRAME_SIZE) as u64,
         stack_bytes: 0,
-        max_regions: MAX_REGIONS as u32,
+        max_regions: u32_of(MAX_REGIONS),
         poll_quota_tsc: 0,
     };
     let req = ConstructRequest {
@@ -358,9 +379,275 @@ fn destroy_published_root_panics_when_active_cpus_non_zero() {
     mapper.destroy_published_root(published);
 }
 
+const BULK_LEN: usize = 65_536;
+
+fn attach_non_ram_test_regions(
+    pm: &mut halos_mem::ProcessMemory<<SoftwarePageMapper<64, 32> as PageMapper>::PublishedRoot>,
+    mapper: &mut SoftwarePageMapper<64, 32>,
+    alloc: &FrameAllocator,
+    e: Epoch,
+) -> (VirtAddr, VirtAddr, VirtAddr, VirtAddr) {
+    let Some(bdf) = PciBdf::new(0, 0, 5, 0) else {
+        panic!("valid BDF");
+    };
+    let Some(mmio_r) = pm.reserve_non_overlapping(FRAME_SIZE) else {
+        panic!("reserve mmio");
+    };
+    assert!(
+        mapper
+            .map_published_page(
+                &mut pm.space.root,
+                mmio_r.start,
+                PhysFrameId(60),
+                Protection::ReadWrite,
+                CacheMode::StrongUncacheable,
+            )
+            .is_ok()
+    );
+    assert!(pm.attach_region(Region::new_mmio_bar(RegionId(0), e, mmio_r, bdf, 0)).is_ok());
+
+    let Some(dma_r) = pm.reserve_non_overlapping(FRAME_SIZE) else {
+        panic!("reserve dma");
+    };
+    let Some(dma_f) = alloc.alloc_frame(FrameState::DmaPinned) else {
+        panic!("alloc dma");
+    };
+    let dma_fid = dma_f.id();
+    let mut dma_chain = OwnedFrameChain::empty(FrameState::DmaPinned);
+    alloc.link_frame_chain(&mut dma_chain, dma_f, 10);
+    assert!(
+        mapper
+            .map_published_page(
+                &mut pm.space.root,
+                dma_r.start,
+                dma_fid,
+                Protection::ReadWrite,
+                CacheMode::WriteBack,
+            )
+            .is_ok()
+    );
+    assert!(
+        pm.attach_region(Region::new_dma_pinned(
+            RegionId(0),
+            e,
+            dma_r,
+            bdf,
+            IoVa(0x1_0000_0000),
+            DmaPerm::Bidirectional,
+            dma_chain,
+        ))
+        .is_ok()
+    );
+
+    let Some(ioq_r) = pm.reserve_non_overlapping(FRAME_SIZE) else {
+        panic!("reserve ioq");
+    };
+    let Some(ioq_f) = alloc.alloc_frame(FrameState::IoQueuePool) else {
+        panic!("alloc ioq");
+    };
+    let ioq_fid = ioq_f.id();
+    let mut ioq_chain = OwnedFrameChain::empty(FrameState::IoQueuePool);
+    alloc.link_frame_chain(&mut ioq_chain, ioq_f, 10);
+    assert!(
+        mapper
+            .map_published_page(
+                &mut pm.space.root,
+                ioq_r.start,
+                ioq_fid,
+                Protection::ReadWrite,
+                CacheMode::WriteBack,
+            )
+            .is_ok()
+    );
+    assert!(pm.attach_region(Region::new_io_queue_pool(RegionId(0), e, ioq_r, bdf, ioq_chain)).is_ok());
+
+    let Some(topo_r) = pm.reserve_non_overlapping(FRAME_SIZE) else {
+        panic!("reserve topo");
+    };
+    let Some(topo_f) = alloc.alloc_frame(FrameState::KernelStatic) else {
+        panic!("alloc topo");
+    };
+    let topo_fid = topo_f.leak_static();
+    assert!(
+        mapper
+            .map_published_page(
+                &mut pm.space.root,
+                topo_r.start,
+                topo_fid,
+                Protection::ReadWrite,
+                CacheMode::WriteBack,
+            )
+            .is_ok()
+    );
+    assert!(
+        pm.attach_region(Region::new_topology_state(
+            RegionId(0),
+            e,
+            topo_r,
+            Protection::ReadWrite,
+        ))
+        .is_ok()
+    );
+
+    (mmio_r.start, dma_r.start, ioq_r.start, topo_r.start)
+}
+
+fn assert_slice_security_rejections(
+    pm: &halos_mem::ProcessMemory<<SoftwarePageMapper<64, 32> as PageMapper>::PublishedRoot>,
+    mapper: &SoftwarePageMapper<64, 32>,
+    src_heap: usize,
+    guard_va: VirtAddr,
+    non_ram_vas: [VirtAddr; 4],
+) {
+    let [mmio_va, dma_va, ioq_va, topo_va] = non_ram_vas;
+    for bad_va in [guard_va, mmio_va, dma_va, ioq_va, topo_va] {
+        let Err(err_r) = pm.validate_user_read(mapper, bad_va, 16) else {
+            panic!("expected NonRamSliceAccess read error");
+        };
+        assert_eq!(err_r, MemError::NonRamSliceAccess);
+        assert_eq!(err_r.to_syscall_status(), SyscallStatus::InvalidArgument);
+        assert_eq!(
+            pm.validate_user_write(mapper, bad_va, 16).err(),
+            Some(MemError::NonRamSliceAccess)
+        );
+    }
+
+    assert!(pm.validate_user_read(mapper, VirtAddr(0x0040_1000), 16).is_ok());
+    assert_eq!(
+        pm.validate_user_write(mapper, VirtAddr(0x0040_1000), 16),
+        Err(MemError::WriteToNonWritablePage(VirtAddr(0x0040_1000)))
+    );
+
+    let heap_end = pm.heap_range.end().as_usize();
+    assert!(pm.validate_user_read(mapper, VirtAddr(heap_end - 8), 16).is_err());
+    assert_eq!(
+        pm.validate_user_read(mapper, VirtAddr(usize::MAX - 4), 16),
+        Err(MemError::AddressOverflow)
+    );
+    assert_eq!(
+        pm.validate_user_read(mapper, VirtAddr(USER_SPACE_VA_LIMIT), 16),
+        Err(MemError::InvalidVirtualAddress(USER_SPACE_VA_LIMIT as u64))
+    );
+
+    let Ok(z0) = pm.validate_user_read(mapper, VirtAddr(0), 0) else {
+        panic!("zero-len read at 0 failed");
+    };
+    assert_eq!(z0.chunk_count(), 0);
+    assert!(z0.is_empty());
+    let Ok(z1) = pm.validate_user_write(mapper, VirtAddr(1), 0) else {
+        panic!("zero-len write at 1 failed");
+    };
+    assert_eq!(z1.chunk_count(), 0);
+    assert_eq!(
+        pm.validate_user_read(mapper, mmio_va, 0),
+        Err(MemError::NonRamSliceAccess)
+    );
+    assert_eq!(
+        pm.validate_user_write(mapper, guard_va, 0),
+        Err(MemError::NonRamSliceAccess)
+    );
+
+    assert_eq!(
+        pm.validate_user_write_pair(
+            mapper,
+            (VirtAddr(src_heap), 64),
+            (VirtAddr(src_heap + 32), 64),
+        ),
+        Err(MemError::OverlappingUserSlices)
+    );
+    assert!(
+        pm.validate_user_write_pair(
+            mapper,
+            (VirtAddr(src_heap), 64),
+            (VirtAddr(src_heap + 64), 40),
+        )
+        .is_ok()
+    );
+}
+
+fn exercise_64k_scatter_gather_copy(
+    src_mem: &halos_mem::ProcessMemory<<SoftwarePageMapper<64, 32> as PageMapper>::PublishedRoot>,
+    dst_mem: &halos_mem::ProcessMemory<<SoftwarePageMapper<64, 32> as PageMapper>::PublishedRoot>,
+    mapper: &mut SoftwarePageMapper<64, 32>,
+    p_dst: ProcessId,
+    e: Epoch,
+) {
+    let src_va = VirtAddr(src_mem.heap_range.start.as_usize() + 137);
+    let dst_va = VirtAddr(dst_mem.heap_range.start.as_usize() + 2911);
+
+    let Ok(dst_mut) = src_mem.validate_user_write(mapper, src_va, BULK_LEN) else {
+        panic!("validate 64 KiB write");
+    };
+    assert_eq!(dst_mut.chunk_count(), 17);
+    assert!(dst_mut.chunk_count() <= MAX_VALIDATED_SLICE_PAGES);
+
+    let mut pattern_block = [0u8; 4096];
+    for chunk_idx in 0..16usize {
+        for (j, b) in pattern_block.iter_mut().enumerate() {
+            *b = u8_byte(chunk_idx * 131 + j * 17);
+        }
+        let sub_va = VirtAddr(src_va.as_usize() + chunk_idx * 4096);
+        let Ok(sub_slice) = src_mem.validate_user_write(mapper, sub_va, 4096) else {
+            panic!("validate sub_slice");
+        };
+        let Ok(written) = sub_slice.copy_from_kernel_with(
+            &pattern_block,
+            MemError::FrameBufferTooSmall,
+            |f, off, d| mapper.write_frame(f, off, d),
+        ) else {
+            panic!("copy_from_kernel_with failed");
+        };
+        assert_eq!(written, 4096);
+    }
+
+    let Ok(src_slice) = src_mem.validate_user_read(mapper, src_va, BULK_LEN) else {
+        panic!("validate src_slice");
+    };
+    let Ok(dst_slice) = dst_mem.validate_user_write(mapper, dst_va, BULK_LEN) else {
+        panic!("validate dst_slice");
+    };
+    let Ok(dst_parked) = dst_slice.try_into_parked() else {
+        panic!("persistent HEAP slice can park");
+    };
+    assert_eq!(dst_parked.owner_pid(), p_dst);
+    assert_eq!(dst_parked.owner_epoch(), e);
+    let Ok(copied) = copy_user_to_user(mapper, &src_slice, &dst_parked) else {
+        panic!("copy_user_to_user failed");
+    };
+    assert_eq!(copied, BULK_LEN);
+
+    let mut verify_block = [0u8; 4096];
+    for chunk_idx in 0..16usize {
+        let sub_va = VirtAddr(dst_va.as_usize() + chunk_idx * 4096);
+        let Ok(sub_read) = dst_mem.validate_user_read(mapper, sub_va, 4096) else {
+            panic!("validate sub_read");
+        };
+        assert_eq!(sub_read.copy_to_slice(mapper, &mut verify_block), Ok(4096));
+        for (j, &b) in verify_block.iter().enumerate() {
+            let expected = u8_byte(chunk_idx * 131 + j * 17);
+            assert_eq!(b, expected, "mismatch at block {chunk_idx} offset {j}");
+        }
+    }
+}
+
+fn unpin_dma_and_ioq_chains(
+    pm: &mut halos_mem::ProcessMemory<<SoftwarePageMapper<64, 32> as PageMapper>::PublishedRoot>,
+    alloc: &FrameAllocator,
+) {
+    for reg in pm.regions_iter_mut() {
+        let from_state = match reg.backing {
+            RegionBacking::DmaPinned { .. } => FrameState::DmaPinned,
+            RegionBacking::IoQueuePool { .. } => FrameState::IoQueuePool,
+            _ => continue,
+        };
+        if let Some(chain) = reg.frames_mut() {
+            alloc.transition_frame_chain_state(chain, from_state, FrameState::UserRam);
+        }
+    }
+}
+
 #[test]
 fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
-    // 64 physical frames: plenty for 2 processes with 64 KiB + straddle (17+ pages) each.
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
     static META: [FrameMeta; 64] = [const { FrameMeta::free() }; 64];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
@@ -373,22 +660,18 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
     let mut reclaimer = NoopReclaimer;
     let mut mapper = SoftwarePageMapper::<64, 32>::new();
 
-    // Interleave frame allocation before constructing sender & receiver so their
-    // HEAP physical frames are guaranteed non-contiguous!
     let decoy1 = alloc.alloc_frame(FrameState::UserRam).unwrap();
     let decoy2 = alloc.alloc_frame(FrameState::UserRam).unwrap();
 
     let image = [0x90u8; 64];
-    let p_src = pid(10);
-    let p_dst = pid(11);
+    let src_pid = pid(10);
+    let dst_pid = pid(11);
     let e = Epoch::INITIAL;
 
-    let mut m_src = ManifestBuf::new(p_src, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
-    m_src.stack = StackRequest {
-        size: FRAME_SIZE as u64,
-    };
-    m_src
-        .push_segment(Segment {
+    let make_sysv = |p: ProcessId| {
+        let mut m = ManifestBuf::new(p, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
+        m.stack = StackRequest { size: FRAME_SIZE as u64 };
+        m.push_segment(Segment {
             virt_addr: 0x0040_1000,
             file_size: 64,
             mem_size: 64,
@@ -396,34 +679,23 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
             perms: SegmentPerms::ReadExecute,
         })
         .unwrap();
-    let mut m_dst = ManifestBuf::new(p_dst, e, ProgramAbi::systemv_amd64(1), 0x0040_1000);
-    m_dst.stack = StackRequest {
-        size: FRAME_SIZE as u64,
+        m
     };
-    m_dst
-        .push_segment(Segment {
-            virt_addr: 0x0040_1000,
-            file_size: 64,
-            mem_size: 64,
-            source_offset: 0,
-            perms: SegmentPerms::ReadExecute,
-        })
-        .unwrap();
+    let m_src = make_sysv(src_pid);
+    let m_dst = make_sysv(dst_pid);
 
-    // 18-page (72 KiB) HEAP per process so a misaligned 64 KiB slice straddles 17 pages!
-    let budget = ResourceBudget {
-        arena_bytes: (18 * FRAME_SIZE) as u64,
-        stack_bytes: FRAME_SIZE as u64,
-        max_regions: MAX_REGIONS as u32,
-        poll_quota_tsc: 0,
-    };
     let req_src = ConstructRequest {
-        pid: p_src,
+        pid: src_pid,
         epoch: e,
         target_domain: root_dom,
         grant_domain: root_dom,
         manifest: &m_src,
-        budget,
+        budget: ResourceBudget {
+            arena_bytes: (18 * FRAME_SIZE) as u64,
+            stack_bytes: FRAME_SIZE as u64,
+            max_regions: u32_of(MAX_REGIONS),
+            poll_quota_tsc: 0,
+        },
         image_bytes: &image,
         install_mutations: &[],
         allow_systemv_amd64: true,
@@ -432,11 +704,7 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
         core: 0,
         rehydrated_from_epoch: None,
     };
-    let req_dst = ConstructRequest {
-        pid: p_dst,
-        manifest: &m_dst,
-        ..req_src
-    };
+    let req_dst = ConstructRequest { pid: dst_pid, manifest: &m_dst, ..req_src };
 
     let mut c_src = CSpace::new();
     let mut c_dst = CSpace::new();
@@ -446,296 +714,308 @@ fn validated_user_slice_scatter_gather_64k_straddle_and_security_rejections() {
         domains: &mut domains,
         reclaimer: &mut reclaimer,
     };
-    let mut pm_src =
+    let mut sender_mem =
         construct_address_space(&req_src, &mut services, &mut c_src, None, |_, _| {
             Err(CapError::InvalidGrantSpec)
         })
         .unwrap();
-    // Free decoys between src and dst so dst's frames reuse holes (non-contiguous!).
     alloc.free_frame(decoy1, FrameState::UserRam);
     alloc.free_frame(decoy2, FrameState::UserRam);
-    let pm_dst = construct_address_space(&req_dst, &mut services, &mut c_dst, None, |_, _| {
+    let recv_mem = construct_address_space(&req_dst, &mut services, &mut c_dst, None, |_, _| {
         Err(CapError::InvalidGrantSpec)
     })
     .unwrap();
 
-    let src_heap = pm_src.heap_range.start.as_usize();
-    let dst_heap = pm_dst.heap_range.start.as_usize();
-    let guard_va = pm_src.guard_region().unwrap().pages.start;
+    let src_heap = sender_mem.heap_range.start.as_usize();
+    let guard_va = sender_mem.guard_region().unwrap().pages.start;
+    let (mmio_va, dma_va, ioq_va, topo_va) =
+        attach_non_ram_test_regions(&mut sender_mem, services.mapper, &alloc, e);
 
-    // Attach MmioBar, DmaPinned, IoQueuePool, and TopologyState regions to p_src
-    // and prove ALL are structurally rejected by ValidatedUserSlice!
-    let bdf = PciBdf::new(0, 0, 5, 0).unwrap();
-    let (mmio_va, dma_va, ioq_va, topo_va) = {
-        let pm = &mut pm_src;
-        let mmio_r = pm.reserve_non_overlapping(FRAME_SIZE).unwrap();
-        services
-            .mapper
-            .map_published_page(
-                &mut pm.space.root,
-                mmio_r.start,
-                PhysFrameId(60),
-                Protection::ReadWrite,
-                CacheMode::StrongUncacheable,
-            )
-            .unwrap();
-        pm.attach_region(Region::new_mmio_bar(RegionId(0), e, mmio_r, bdf, 0))
-            .unwrap();
+    assert_slice_security_rejections(
+        &sender_mem,
+        services.mapper,
+        src_heap,
+        guard_va,
+        [mmio_va, dma_va, ioq_va, topo_va],
+    );
+    exercise_64k_scatter_gather_copy(&sender_mem, &recv_mem, services.mapper, dst_pid, e);
+    unpin_dma_and_ioq_chains(&mut sender_mem, &alloc);
 
-        let dma_r = pm.reserve_non_overlapping(FRAME_SIZE).unwrap();
-        let dma_f = alloc.alloc_frame(FrameState::DmaPinned).unwrap();
-        let dma_fid = dma_f.id();
-        let mut dma_chain = OwnedFrameChain::empty(FrameState::DmaPinned);
-        alloc.link_frame_chain(&mut dma_chain, dma_f, 10);
-        services
-            .mapper
-            .map_published_page(
-                &mut pm.space.root,
-                dma_r.start,
-                dma_fid,
-                Protection::ReadWrite,
-                CacheMode::WriteBack,
-            )
-            .unwrap();
-        pm.attach_region(Region::new_dma_pinned(
-            RegionId(0),
-            e,
-            dma_r,
-            bdf,
-            IoVa(0x1_0000_0000),
-            DmaPerm::Bidirectional,
-            dma_chain,
-        ))
-        .unwrap();
-
-        let ioq_r = pm.reserve_non_overlapping(FRAME_SIZE).unwrap();
-        let ioq_f = alloc.alloc_frame(FrameState::IoQueuePool).unwrap();
-        let ioq_fid = ioq_f.id();
-        let mut ioq_chain = OwnedFrameChain::empty(FrameState::IoQueuePool);
-        alloc.link_frame_chain(&mut ioq_chain, ioq_f, 10);
-        services
-            .mapper
-            .map_published_page(
-                &mut pm.space.root,
-                ioq_r.start,
-                ioq_fid,
-                Protection::ReadWrite,
-                CacheMode::WriteBack,
-            )
-            .unwrap();
-        pm.attach_region(Region::new_io_queue_pool(
-            RegionId(0),
-            e,
-            ioq_r,
-            bdf,
-            ioq_chain,
-        ))
-        .unwrap();
-
-        let topo_r = pm.reserve_non_overlapping(FRAME_SIZE).unwrap();
-        let topo_f = alloc.alloc_frame(FrameState::KernelStatic).unwrap();
-        let topo_fid = topo_f.leak_static();
-        services
-            .mapper
-            .map_published_page(
-                &mut pm.space.root,
-                topo_r.start,
-                topo_fid,
-                Protection::ReadWrite,
-                CacheMode::WriteBack,
-            )
-            .unwrap();
-        pm.attach_region(Region::new_topology_state(
-            RegionId(0),
-            e,
-            topo_r,
-            Protection::ReadWrite,
-        ))
-        .unwrap();
-
-        (mmio_r.start, dma_r.start, ioq_r.start, topo_r.start)
-    };
-
-    // 1. Structural rejections on p_src.
-    {
-        let pm = &pm_src;
-        for bad_va in [guard_va, mmio_va, dma_va, ioq_va, topo_va] {
-            let err_r = pm.validate_user_read(services.mapper, bad_va, 16).unwrap_err();
-            assert_eq!(err_r, MemError::NonRamSliceAccess);
-            assert_eq!(err_r.to_syscall_status(), SyscallStatus::InvalidArgument);
-
-            let err_w = pm.validate_user_write(services.mapper, bad_va, 16).unwrap_err();
-            assert_eq!(err_w, MemError::NonRamSliceAccess);
-        }
-
-        // Write to ReadExecute `.text` rejected; read from `.text` allowed.
-        assert!(pm.validate_user_read(services.mapper, VirtAddr(0x0040_1000), 16).is_ok());
-        assert_eq!(
-            pm.validate_user_write(services.mapper, VirtAddr(0x0040_1000), 16),
-            Err(MemError::WriteToNonWritablePage(VirtAddr(0x0040_1000)))
-        );
-
-        // Cross-region gap / straddle past HEAP end rejected!
-        let heap_end = pm.heap_range.end().as_usize();
-        assert!(pm.validate_user_read(services.mapper, VirtAddr(heap_end - 8), 16).is_err());
-
-        // Overflow and >= USER_SPACE_VA_LIMIT rejected.
-        assert_eq!(
-            pm.validate_user_read(services.mapper, VirtAddr(usize::MAX - 4), 16),
-            Err(MemError::AddressOverflow)
-        );
-        assert_eq!(
-            pm.validate_user_read(services.mapper, VirtAddr(USER_SPACE_VA_LIMIT), 16),
-            Err(MemError::InvalidVirtualAddress(USER_SPACE_VA_LIMIT as u64))
-        );
-
-        // `len == 0` succeeds at 0x0, 0x1 (NonNull::dangling()), and valid RAM,
-        // but STILL rejects MmioBar and Guard (`QA-013` rule 3)!
-        let z0 = pm.validate_user_read(services.mapper, VirtAddr(0), 0).unwrap();
-        assert_eq!(z0.chunk_count(), 0);
-        assert!(z0.is_empty());
-        let z1 = pm.validate_user_write(services.mapper, VirtAddr(1), 0).unwrap();
-        assert_eq!(z1.chunk_count(), 0);
-        assert_eq!(
-            pm.validate_user_read(services.mapper, mmio_va, 0),
-            Err(MemError::NonRamSliceAccess)
-        );
-        assert_eq!(
-            pm.validate_user_write(services.mapper, guard_va, 0),
-            Err(MemError::NonRamSliceAccess)
-        );
-
-        // Multi-output slice pair rejects overlap, accepts disjoint & zero-len!
-        assert_eq!(
-            pm.validate_user_write_pair(
-                services.mapper,
-                (VirtAddr(src_heap), 64),
-                (VirtAddr(src_heap + 32), 64),
-            ),
-            Err(MemError::OverlappingUserSlices)
-        );
-        assert!(
-            pm.validate_user_write_pair(
-                services.mapper,
-                (VirtAddr(src_heap), 64),
-                (VirtAddr(src_heap + 64), 40),
-            )
-            .is_ok()
-        );
-    }
-
-    // 2. Full 64 KiB misaligned cross-page scatter-gather copy (17 non-contiguous pages!)
-    //    using `copy_from_slice` -> `copy_user_to_user` -> `copy_to_slice`!
-    const BULK_LEN: usize = 65_536;
-    let src_va = VirtAddr(src_heap + 137); // Misaligned -> spans 17 pages!
-    let dst_va = VirtAddr(dst_heap + 2911); // Different misalignment -> 17 pages!
-
-    // Populate sender's 64 KiB via `copy_from_kernel_with` (callback API!).
-    {
-        let dst_mut = pm_src
-            .validate_user_write(services.mapper, src_va, BULK_LEN)
-            .unwrap();
-        assert_eq!(dst_mut.chunk_count(), 17);
-        assert!(dst_mut.chunk_count() <= MAX_VALIDATED_SLICE_PAGES);
-
-        // Write deterministic pattern page-chunk by page-chunk without 64 KiB stack array.
-        let mut pattern_block = [0u8; 4096];
-        for chunk_idx in 0..16usize {
-            for (j, b) in pattern_block.iter_mut().enumerate() {
-                *b = ((chunk_idx * 131 + j * 17) & 0xFF) as u8;
-            }
-            let sub_va = VirtAddr(src_va.as_usize() + chunk_idx * 4096);
-            let sub_slice = pm_src
-                .validate_user_write(services.mapper, sub_va, 4096)
-                .unwrap();
-            let written = sub_slice
-                .copy_from_kernel_with(&pattern_block, MemError::FrameBufferTooSmall, |f, off, d| {
-                    services.mapper.write_frame(f, off, d)
-                })
-                .unwrap();
-            assert_eq!(written, 4096);
-        }
-    }
-
-    // Perform direct cross-address-space `copy_user_to_user` (0 allocations, 0 CR3 switches)!
-    {
-        let src_slice = pm_src
-            .validate_user_read(services.mapper, src_va, BULK_LEN)
-            .unwrap();
-        let dst_parked = pm_dst
-            .validate_user_write(services.mapper, dst_va, BULK_LEN)
-            .unwrap()
-            .try_into_parked()
-            .expect("persistent HEAP slice can park");
-        assert_eq!(dst_parked.owner_pid(), p_dst);
-        assert_eq!(dst_parked.owner_epoch(), e);
-
-        let copied = copy_user_to_user(services.mapper, &src_slice, &dst_parked).unwrap();
-        assert_eq!(copied, BULK_LEN);
-    }
-
-    // Verify every single byte of all 65,536 bytes in receiver via `copy_to_slice`!
-    {
-        let mut verify_block = [0u8; 4096];
-        for chunk_idx in 0..16usize {
-            let sub_va = VirtAddr(dst_va.as_usize() + chunk_idx * 4096);
-            let sub_read = pm_dst
-                .validate_user_read(services.mapper, sub_va, 4096)
-                .unwrap();
-            assert_eq!(sub_read.copy_to_slice(services.mapper, &mut verify_block).unwrap(), 4096);
-            for (j, &b) in verify_block.iter().enumerate() {
-                let expected = ((chunk_idx * 131 + j * 17) & 0xFF) as u8;
-                assert_eq!(b, expected, "mismatch at block {chunk_idx} offset {j}");
-            }
-        }
-    }
-
-    // Unpin DMA & IoQueuePool chains cleanly before destroying p_src.
-    {
-        for reg in pm_src.regions_iter_mut() {
-            match reg.backing {
-                RegionBacking::DmaPinned { .. } => {
-                    if let Some(chain) = reg.frames_mut() {
-                        alloc.transition_frame_chain_state(
-                            chain,
-                            FrameState::DmaPinned,
-                            FrameState::UserRam,
-                        );
-                    }
-                }
-                RegionBacking::IoQueuePool { .. } => {
-                    if let Some(chain) = reg.frames_mut() {
-                        alloc.transition_frame_chain_state(
-                            chain,
-                            FrameState::IoQueuePool,
-                            FrameState::UserRam,
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    reclaim_published_memory(pm_src, services.mapper, &alloc, services.domains);
-    reclaim_published_memory(pm_dst, services.mapper, &alloc, services.domains);
-    // 63 free frames + 1 permanent KernelStatic TopologyState frame preserved.
+    reclaim_published_memory(sender_mem, services.mapper, &alloc, services.domains);
+    reclaim_published_memory(recv_mem, services.mapper, &alloc, services.domains);
     assert_eq!(alloc.free_frame_count(), 63);
     c_src.drain_all(services.reclaimer);
     c_dst.drain_all(services.reclaimer);
 }
 
+struct SlimRoot;
+
+struct SlimMapper {
+    active: usize,
+}
+
+impl PageMapper for SlimMapper {
+    type StagingRoot = SlimRoot;
+    type PublishedRoot = SlimRoot;
+    fn create_staging_root(&mut self) -> Result<SlimRoot, MemError> {
+        self.active += 1;
+        Ok(SlimRoot)
+    }
+    fn map_staging_page(
+        &mut self,
+        _: &mut SlimRoot,
+        _: VirtAddr,
+        _: PhysFrameId,
+        _: Protection,
+        _: CacheMode,
+    ) -> Result<(), MemError> {
+        Ok(())
+    }
+    fn lookup_staging(&self, _: &SlimRoot, _: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+        Some((PhysFrameId(0), Protection::ReadWrite))
+    }
+    fn destroy_staging_root(&mut self, _: SlimRoot) {
+        self.active -= 1;
+    }
+    fn publish_root(&mut self, s: SlimRoot) -> Result<SlimRoot, (MemError, SlimRoot)> {
+        Ok(s)
+    }
+    fn map_published_page(
+        &mut self,
+        _: &mut SlimRoot,
+        _: VirtAddr,
+        _: PhysFrameId,
+        _: Protection,
+        _: CacheMode,
+    ) -> Result<(), MemError> {
+        Ok(())
+    }
+    fn unmap_published_range(&mut self, _: &mut SlimRoot, _: PageRange) -> Result<u32, MemError> {
+        Ok(0)
+    }
+    fn lookup_published(&self, _: &SlimRoot, _: VirtAddr) -> Option<(PhysFrameId, Protection)> {
+        Some((PhysFrameId(0), Protection::ReadWrite))
+    }
+    fn destroy_published_root(&mut self, _: SlimRoot) {
+        self.active -= 1;
+    }
+    fn write_frame(&mut self, _: PhysFrameId, _: usize, _: &[u8]) -> Result<(), MemError> {
+        Ok(())
+    }
+    fn zero_frame(&mut self, _: PhysFrameId) -> Result<(), MemError> {
+        Ok(())
+    }
+    fn read_frame(&self, _: PhysFrameId, _: usize, out: &mut [u8]) -> Result<(), MemError> {
+        out.fill(0);
+        Ok(())
+    }
+    fn staging_root_frame_count(&self, _: &SlimRoot) -> u32 {
+        0
+    }
+    fn pt_frames_for_staging_page(&self, _: &SlimRoot, _: VirtAddr) -> u32 {
+        0
+    }
+    fn published_root_frame_count(&self, _: &SlimRoot) -> u32 {
+        0
+    }
+    fn pt_frames_for_published_page(&self, _: &SlimRoot, _: VirtAddr) -> u32 {
+        0
+    }
+}
+
+/// 64 concurrent `ProcessMemory<SlimRoot>` slots partitioned into 4-entry banks
+/// so no single local array exceeds `array-size-threshold = 16384`.
+struct LiveMemPool64 {
+    b0: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b1: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b2: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b3: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b4: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b5: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b6: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b7: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b8: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b9: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b10: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b11: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b12: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b13: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b14: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+    b15: [Option<halos_mem::ProcessMemory<SlimRoot>>; 4],
+}
+
+impl LiveMemPool64 {
+    const fn new() -> Self {
+        Self {
+            b0: [const { None }; 4],
+            b1: [const { None }; 4],
+            b2: [const { None }; 4],
+            b3: [const { None }; 4],
+            b4: [const { None }; 4],
+            b5: [const { None }; 4],
+            b6: [const { None }; 4],
+            b7: [const { None }; 4],
+            b8: [const { None }; 4],
+            b9: [const { None }; 4],
+            b10: [const { None }; 4],
+            b11: [const { None }; 4],
+            b12: [const { None }; 4],
+            b13: [const { None }; 4],
+            b14: [const { None }; 4],
+            b15: [const { None }; 4],
+        }
+    }
+
+    fn slot_mut(&mut self, idx: usize) -> &mut Option<halos_mem::ProcessMemory<SlimRoot>> {
+        let off = idx % 4;
+        match idx / 4 {
+            0 => &mut self.b0[off],
+            1 => &mut self.b1[off],
+            2 => &mut self.b2[off],
+            3 => &mut self.b3[off],
+            4 => &mut self.b4[off],
+            5 => &mut self.b5[off],
+            6 => &mut self.b6[off],
+            7 => &mut self.b7[off],
+            8 => &mut self.b8[off],
+            9 => &mut self.b9[off],
+            10 => &mut self.b10[off],
+            11 => &mut self.b11[off],
+            12 => &mut self.b12[off],
+            13 => &mut self.b13[off],
+            14 => &mut self.b14[off],
+            _ => &mut self.b15[off],
+        }
+    }
+}
+
+fn verify_poll_stack_guards_and_unparkable(
+    pm: &halos_mem::ProcessMemory<<SoftwarePageMapper<32, 32> as PageMapper>::PublishedRoot>,
+    mapper: &mut SoftwarePageMapper<32, 32>,
+    active_ps: &ActivePollStackFrames,
+) {
+    let ps_va = VirtAddr(CORE_POLL_STACK_VA + FRAME_SIZE - 16);
+    assert_eq!(
+        pm.validate_user_write(mapper, ps_va, 64),
+        Err(MemError::InvalidVirtualAddress(ps_va.as_usize() as u64))
+    );
+
+    let Ok(ps_slice) = pm.validate_user_write_with_poll_stack(mapper, ps_va, 64, Some(active_ps))
+    else {
+        panic!("active CorePollStack write validates");
+    };
+    assert!(ps_slice.is_from_poll_stack());
+    assert_eq!(ps_slice.chunk_count(), 2);
+    assert_eq!(ps_slice.chunks()[0].frame, active_ps.frames[0]);
+    assert_eq!(ps_slice.chunks()[1].frame, active_ps.frames[1]);
+    assert!(ps_slice.copy_from_slice(mapper, &[0x5Au8; 64]).is_ok());
+
+    let mut back = [0u8; 64];
+    let Ok(ps_read) = pm.validate_user_read_with_poll_stack(mapper, ps_va, 64, Some(active_ps))
+    else {
+        panic!("active CorePollStack read validates");
+    };
+    assert!(ps_read.copy_to_slice(mapper, &mut back).is_ok());
+    assert_eq!(back, [0x5Au8; 64]);
+
+    let Err(err_park) = ps_slice.try_into_parked() else {
+        panic!("CorePollStack slice must not park");
+    };
+    assert_eq!(err_park, MemError::CorePollStackCannotPark);
+    assert_eq!(err_park.to_syscall_status(), SyscallStatus::InvalidArgument);
+
+    let lower_guard = VirtAddr(CORE_POLL_GUARD_LOWER_VA);
+    let upper_guard = VirtAddr(CORE_POLL_STACK_TOP_VA);
+    for (va, len) in [
+        (lower_guard, 8),
+        (lower_guard, 0),
+        (upper_guard, 8),
+        (upper_guard, 0),
+        (VirtAddr(CORE_POLL_STACK_VA - 8), 16),
+        (VirtAddr(CORE_POLL_STACK_TOP_VA - 8), 16),
+    ] {
+        assert!(matches!(
+            pm.validate_user_read_with_poll_stack(mapper, va, len, Some(active_ps)),
+            Err(MemError::InvalidVirtualAddress(_))
+        ));
+    }
+
+    let Ok(zero_ps) = pm.validate_user_write_with_poll_stack(mapper, ps_va, 0, Some(active_ps))
+    else {
+        panic!("zero-len inside mapped poll stack allowed");
+    };
+    assert_eq!(zero_ps.try_into_parked(), Err(MemError::CorePollStackCannotPark));
+}
+
+fn verify_64_concurrent_process_memory_slots(image: &[u8]) {
+    static BIG_BITMAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static BIG_META: [FrameMeta; 256] = [const { FrameMeta::free() }; 256];
+    static BIG_HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
+
+    let big_alloc = make_alloc(&BIG_BITMAP, &BIG_META, &BIG_HINTS, 256);
+    let mut big_domains = DomainTable::new();
+    let Ok(big_dom) = big_domains.create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT) else {
+        panic!("create root domain");
+    };
+    let mut reclaimer = NoopReclaimer;
+    let mut slim_mapper = SlimMapper { active: 0 };
+    let mut live_mems = LiveMemPool64::new();
+
+    let mut big_services = ConstructServices {
+        mapper: &mut slim_mapper,
+        frame_alloc: &big_alloc,
+        domains: &mut big_domains,
+        reclaimer: &mut reclaimer,
+    };
+
+    for idx in 0..64usize {
+        let pi = pid((idx + 1) as u64);
+        let mi = minimal_stackless_manifest(pi, Epoch::INITIAL);
+        let mut ci = CSpace::new();
+        let req_i = ConstructRequest {
+            pid: pi,
+            epoch: Epoch::INITIAL,
+            target_domain: big_dom,
+            grant_domain: big_dom,
+            manifest: &mi,
+            budget: ResourceBudget {
+                arena_bytes: FRAME_SIZE as u64,
+                stack_bytes: 0,
+                max_regions: 8,
+                poll_quota_tsc: 0,
+            },
+            image_bytes: image,
+            install_mutations: &[],
+            allow_systemv_amd64: false,
+            synth_va_base: DEFAULT_SYNTH_VA_BASE,
+            synth_va_limit: USER_SPACE_VA_LIMIT,
+            core: 0,
+            rehydrated_from_epoch: None,
+        };
+        let Ok(pm_i) = construct_address_space(&req_i, &mut big_services, &mut ci, None, |_, _| {
+            Err(CapError::InvalidGrantSpec)
+        }) else {
+            panic!("construct process {idx}");
+        };
+        *live_mems.slot_mut(idx) = Some(pm_i);
+        ci.drain_all(big_services.reclaimer);
+    }
+    assert_eq!(big_services.mapper.active, 64);
+    assert_eq!(big_alloc.free_frame_count(), 256 - 128);
+
+    for idx in 0..64usize {
+        let Some(pm_i) = live_mems.slot_mut(idx).take() else {
+            panic!("missing process {idx}");
+        };
+        reclaim_published_memory(pm_i, big_services.mapper, &big_alloc, big_services.domains);
+    }
+    assert_eq!(big_services.mapper.active, 0);
+    assert_eq!(big_alloc.free_frame_count(), 256);
+    assert_eq!(big_services.domains.used_memory_frames(big_dom), Ok(0));
+}
+
 #[test]
 fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkable_and_64_procs() {
-    // 1. Verify Option B `CorePollStack` (`QA-018` §4):
-    //    - Stackless construction allocates 0 per-process stack/guard regions & 0 stack frames!
-    //    - Active `CorePollStack` `[0x7F80_0000_1000..0x5000)` resolves via
-    //      `validate_user_{read,write,write_pair}_with_poll_stack` ONLY when
-    //      `poll_stack.is_some() && mem.is_stackless()`.
-    //    - Lower guard (`0x7F80_0000_0000..0x1000`), upper guard (`>= 0x5000`),
-    //      straddles, and `len == 0` in either guard page fail closed!
-    //    - `try_into_parked()` rejects any `CorePollStack` slice with
-    //      `MemError::CorePollStackCannotPark` (`SyscallStatus::InvalidArgument`)!
     static BITMAP: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
     static META: [FrameMeta; 32] = [const { FrameMeta::free() }; 32];
     static HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
@@ -754,7 +1034,6 @@ fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkab
     let manifest = minimal_stackless_manifest(p, e);
     let image = [0x90u8; 64];
 
-    // 1 .text + 1 HEAP = 2 regions, 3 frames total (0 stack regions, 0 stack frames!).
     let req = ConstructRequest {
         pid: p,
         epoch: e,
@@ -792,7 +1071,6 @@ fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkab
     assert!(pm.stack_region().is_none());
     assert!(pm.guard_region().is_none());
 
-    // Allocate 4 core-local poll-stack test frames (UserRam so the test can reclaim them cleanly).
     let owned_ps = [
         alloc.alloc_frame(FrameState::UserRam).unwrap(),
         alloc.alloc_frame(FrameState::UserRam).unwrap(),
@@ -809,81 +1087,7 @@ fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkab
     };
     assert_eq!(CORE_POLL_STACK_PAGES, 4);
 
-    // Without active poll stack (`None`), PML4[255] fails closed!
-    let ps_va = VirtAddr(CORE_POLL_STACK_VA + FRAME_SIZE - 16);
-    assert_eq!(
-        pm.validate_user_write(services.mapper, ps_va, 64),
-        Err(MemError::InvalidVirtualAddress(ps_va.as_usize() as u64))
-    );
-
-    // With active poll stack, cross-page write/read inside [CORE_POLL_STACK_VA, TOP) succeeds!
-    let ps_slice = pm
-        .validate_user_write_with_poll_stack(services.mapper, ps_va, 64, Some(&active_ps))
-        .expect("active CorePollStack write validates");
-    assert!(ps_slice.is_from_poll_stack());
-    assert_eq!(ps_slice.chunk_count(), 2);
-    assert_eq!(ps_slice.chunks()[0].frame, active_ps.frames[0]);
-    assert_eq!(ps_slice.chunks()[1].frame, active_ps.frames[1]);
-    ps_slice
-        .copy_from_slice(services.mapper, &[0x5Au8; 64])
-        .unwrap();
-
-    let mut back = [0u8; 64];
-    pm.validate_user_read_with_poll_stack(services.mapper, ps_va, 64, Some(&active_ps))
-        .expect("active CorePollStack read validates")
-        .copy_to_slice(services.mapper, &mut back)
-        .unwrap();
-    assert_eq!(back, [0x5Au8; 64]);
-
-    // Parking a CorePollStack slice MUST fail closed with CorePollStackCannotPark!
-    let err_park = ps_slice.try_into_parked().unwrap_err();
-    assert_eq!(err_park, MemError::CorePollStackCannotPark);
-    assert_eq!(err_park.to_syscall_status(), SyscallStatus::InvalidArgument);
-
-    // Lower guard, upper guard, straddles, and `len == 0` in either guard page fail closed!
-    let lower_guard = VirtAddr(CORE_POLL_GUARD_LOWER_VA);
-    let upper_guard = VirtAddr(CORE_POLL_STACK_TOP_VA);
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(services.mapper, lower_guard, 8, Some(&active_ps)),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(services.mapper, lower_guard, 0, Some(&active_ps)),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(services.mapper, upper_guard, 8, Some(&active_ps)),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(services.mapper, upper_guard, 0, Some(&active_ps)),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    // Straddling lower guard -> stack page 0 rejected!
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(
-            services.mapper,
-            VirtAddr(CORE_POLL_STACK_VA - 8),
-            16,
-            Some(&active_ps)
-        ),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    // Straddling stack page 3 -> upper guard rejected!
-    assert!(matches!(
-        pm.validate_user_read_with_poll_stack(
-            services.mapper,
-            VirtAddr(CORE_POLL_STACK_TOP_VA - 8),
-            16,
-            Some(&active_ps)
-        ),
-        Err(MemError::InvalidVirtualAddress(_))
-    ));
-    // `len == 0` inside mapped CorePollStack is allowed, and still unparkable!
-    let zero_ps = pm
-        .validate_user_write_with_poll_stack(services.mapper, ps_va, 0, Some(&active_ps))
-        .expect("zero-len inside mapped poll stack allowed");
-    assert_eq!(zero_ps.try_into_parked(), Err(MemError::CorePollStackCannotPark));
+    verify_poll_stack_guards_and_unparkable(&pm, services.mapper, &active_ps);
 
     let [f0, f1, f2, f3] = owned_ps;
     alloc.free_frame(f0, FrameState::UserRam);
@@ -896,139 +1100,7 @@ fn option_b_core_poll_stack_zero_per_process_stack_frames_active_slices_unparkab
     assert_eq!(services.domains.used_memory_frames(root_dom).unwrap(), 0);
     cspace.drain_all(services.reclaimer);
 
-    // 2. Uniform 64 concurrent live ProcessMemory slots (`MAX_PROCESS_MEMORY_SLOTS = 64`)!
-    struct SlimRoot;
-    struct SlimMapper {
-        active: usize,
-    }
-    impl PageMapper for SlimMapper {
-        type StagingRoot = SlimRoot;
-        type PublishedRoot = SlimRoot;
-        fn create_staging_root(&mut self) -> Result<SlimRoot, MemError> {
-            self.active += 1;
-            Ok(SlimRoot)
-        }
-        fn map_staging_page(
-            &mut self,
-            _: &mut SlimRoot,
-            _: VirtAddr,
-            _: PhysFrameId,
-            _: Protection,
-            _: CacheMode,
-        ) -> Result<(), MemError> {
-            Ok(())
-        }
-        fn lookup_staging(&self, _: &SlimRoot, _: VirtAddr) -> Option<(PhysFrameId, Protection)> {
-            Some((PhysFrameId(0), Protection::ReadWrite))
-        }
-        fn destroy_staging_root(&mut self, _: SlimRoot) {
-            self.active -= 1;
-        }
-        fn publish_root(&mut self, s: SlimRoot) -> Result<SlimRoot, (MemError, SlimRoot)> {
-            Ok(s)
-        }
-        fn map_published_page(
-            &mut self,
-            _: &mut SlimRoot,
-            _: VirtAddr,
-            _: PhysFrameId,
-            _: Protection,
-            _: CacheMode,
-        ) -> Result<(), MemError> {
-            Ok(())
-        }
-        fn unmap_published_range(&mut self, _: &mut SlimRoot, _: PageRange) -> Result<u32, MemError> {
-            Ok(0)
-        }
-        fn lookup_published(&self, _: &SlimRoot, _: VirtAddr) -> Option<(PhysFrameId, Protection)> {
-            Some((PhysFrameId(0), Protection::ReadWrite))
-        }
-        fn destroy_published_root(&mut self, _: SlimRoot) {
-            self.active -= 1;
-        }
-        fn write_frame(&mut self, _: PhysFrameId, _: usize, _: &[u8]) -> Result<(), MemError> {
-            Ok(())
-        }
-        fn zero_frame(&mut self, _: PhysFrameId) -> Result<(), MemError> {
-            Ok(())
-        }
-        fn read_frame(&self, _: PhysFrameId, _: usize, out: &mut [u8]) -> Result<(), MemError> {
-            out.fill(0);
-            Ok(())
-        }
-        fn staging_root_frame_count(&self, _: &SlimRoot) -> u32 {
-            0
-        }
-        fn pt_frames_for_staging_page(&self, _: &SlimRoot, _: VirtAddr) -> u32 {
-            0
-        }
-        fn published_root_frame_count(&self, _: &SlimRoot) -> u32 {
-            0
-        }
-        fn pt_frames_for_published_page(&self, _: &SlimRoot, _: VirtAddr) -> u32 {
-            0
-        }
-    }
-
-    static BIG_BITMAP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-    static BIG_META: [FrameMeta; 256] = [const { FrameMeta::free() }; 256];
-    static BIG_HINTS: [AtomicUsize; 1] = [const { AtomicUsize::new(0) }; 1];
-    let big_alloc = make_alloc(&BIG_BITMAP, &BIG_META, &BIG_HINTS, 256);
-    let mut big_domains = DomainTable::new();
-    let big_dom = big_domains
-        .create_root(dom(1), DomainPolicy::SENTINEL_CORE_ROOT)
-        .unwrap();
-    let mut slim_mapper = SlimMapper { active: 0 };
-    let mut live_mems: [Option<halos_mem::ProcessMemory<SlimRoot>>; 64] = [const { None }; 64];
-
-    let mut big_services = ConstructServices {
-        mapper: &mut slim_mapper,
-        frame_alloc: &big_alloc,
-        domains: &mut big_domains,
-        reclaimer: &mut reclaimer,
-    };
-
-    for i in 1..=64u64 {
-        let pi = pid(i);
-        let mi = minimal_stackless_manifest(pi, Epoch::INITIAL);
-        let mut ci = CSpace::new();
-        let req_i = ConstructRequest {
-            pid: pi,
-            epoch: Epoch::INITIAL,
-            target_domain: big_dom,
-            grant_domain: big_dom,
-            manifest: &mi,
-            budget: ResourceBudget {
-                arena_bytes: FRAME_SIZE as u64,
-                stack_bytes: 0,
-                max_regions: 8,
-                poll_quota_tsc: 0,
-            },
-            image_bytes: &image,
-            install_mutations: &[],
-            allow_systemv_amd64: false,
-            synth_va_base: DEFAULT_SYNTH_VA_BASE,
-            synth_va_limit: USER_SPACE_VA_LIMIT,
-            core: 0,
-            rehydrated_from_epoch: None,
-        };
-        let pm_i = construct_address_space(&req_i, &mut big_services, &mut ci, None, |_, _| {
-            Err(CapError::InvalidGrantSpec)
-        })
-        .unwrap();
-        live_mems[(i - 1) as usize] = Some(pm_i);
-        ci.drain_all(big_services.reclaimer);
-    }
-    assert_eq!(big_services.mapper.active, 64);
-    assert_eq!(big_alloc.free_frame_count(), 256 - 128);
-
-    for slot in &mut live_mems {
-        let pm_i = slot.take().unwrap();
-        reclaim_published_memory(pm_i, big_services.mapper, &big_alloc, big_services.domains);
-    }
-    assert_eq!(big_services.mapper.active, 0);
-    assert_eq!(big_alloc.free_frame_count(), 256);
-    assert_eq!(big_services.domains.used_memory_frames(big_dom).unwrap(), 0);
+    verify_64_concurrent_process_memory_slots(&image);
 }
 
 #[test]
@@ -1091,7 +1163,7 @@ fn adjacent_ram_region_straddle_returns_non_ram_slice_access() {
         budget: ResourceBudget {
             arena_bytes: FRAME_SIZE as u64,
             stack_bytes: 0,
-            max_regions: MAX_REGIONS as u32,
+            max_regions: u32_of(MAX_REGIONS),
             poll_quota_tsc: 0,
         },
         image_bytes: &image,

@@ -27,7 +27,10 @@ use halos_abi::{
 };
 use halos_cap::DomainHandle;
 use halos_hash::Hasher;
-use halos_ipc::{CreateProcessShellSpec, IpcError, Priority, ProcessState, SlotRole, WokenWaiters};
+use halos_ipc::{
+    CreateProcessShellSpec, EvictedWaiters, IpcError, Priority, ProcessState, SlotRole,
+    WokenWaiters,
+};
 use halos_kmem::FrameAllocator;
 use halos_mem::{ConstructRequest, DEFAULT_SYNTH_VA_BASE, MemError, TopologyStateFrames};
 
@@ -300,10 +303,17 @@ fn close_core_entry_ep_into(
     coord: &mut KernelCoordinator,
     ep: EndpointId,
     ctx: &mut CoreRecoveryContext<'_>,
+    evicted_scratch: &mut EvictedWaiters,
     woken_out: &mut WokenWaiters,
 ) -> Result<(), CoreRecoveryError> {
-    *woken_out = coord
-        .close_endpoint_deferred(ep, (ctx.mapper, ctx.frame_alloc), &mut ctx.deferred.io)
+    let _evicted = coord
+        .close_endpoint_deferred_into(
+            ep,
+            (ctx.mapper, ctx.frame_alloc),
+            &mut ctx.deferred.io,
+            evicted_scratch,
+            woken_out,
+        )
         .map_err(|e| CoreRecoveryError::Kernel(KernelError::Ipc(e)))?;
     Ok(())
 }
@@ -315,6 +325,7 @@ fn construct_and_activate_core(
     next_epoch: Epoch,
     priority: Priority,
     ctx: &mut CoreRecoveryContext<'_>,
+    resolved: &mut ResolvedGrantTable,
 ) -> Result<u64, CoreRecoveryError> {
     let (mutations_buf, mut_count) = build_core_initial_mutations(
         measured.core_domain,
@@ -322,15 +333,15 @@ fn construct_and_activate_core(
         measured.system_topology_mod,
     );
     let install_mutations = &mutations_buf[..mut_count];
-    let resolved = ResolvedGrantTable::prepare(
-        coord.runtime_mut(),
-        measured.modules,
-        measured.core_domain_handle,
-        measured.core_domain_handle,
-        None,
-        install_mutations,
-    )
-    .map_err(|e| CoreRecoveryError::Kernel(KernelError::Ipc(IpcError::Cap(e))))?;
+    resolved
+        .prepare_into(
+            coord.runtime_mut(),
+            measured.modules,
+            (measured.core_domain_handle, measured.core_domain_handle),
+            None,
+            install_mutations,
+        )
+        .map_err(|e| CoreRecoveryError::Kernel(KernelError::Ipc(IpcError::Cap(e))))?;
 
     let req = ConstructRequest {
         pid: measured.core_pid,
@@ -356,7 +367,7 @@ fn construct_and_activate_core(
     );
     resolved.refund_unclaimed_trace_frames(coord.runtime_mut().domains_mut());
     if let Err(err) = construct_res {
-        let _ = coord.destroy_process_deferred(
+        let _destroyed = coord.destroy_process_deferred(
             measured.core_pid,
             next_epoch,
             (ctx.mapper, ctx.frame_alloc),
@@ -370,7 +381,7 @@ fn construct_and_activate_core(
         measured.core_entry_ep,
         priority,
     ) {
-        let _ = coord.destroy_process_deferred(
+        let _destroyed = coord.destroy_process_deferred(
             measured.core_pid,
             next_epoch,
             (ctx.mapper, ctx.frame_alloc),
@@ -379,38 +390,23 @@ fn construct_and_activate_core(
         return Err(err.into());
     }
 
-    Ok(coord
-        .runtime()
-        .proc_mem(measured.core_pid, next_epoch)
-        .expect("recovered Core memory must be committed")
-        .space
-        .root
-        .pml4_phys())
+    let Ok(mem) = coord.runtime().proc_mem(measured.core_pid, next_epoch) else {
+        return Err(CoreRecoveryError::IdentityMismatch);
+    };
+    Ok(mem.space.root.pml4_phys())
 }
 
-/// Stack-lean inner implementation writing `WokenWaiters` into `woken_out` so
-/// returning `Result<RecoveredCore, CoreRecoveryError>` keeps Ring-0 debug stack
-/// frames tiny across all `?` early-return edges (`QA-017`).
-#[inline(never)]
-pub fn recover_sentinel_core_into(
-    coord: &mut KernelCoordinator,
+fn validate_recovery_preconditions(
+    coord: &KernelCoordinator,
     measured: &MeasuredCoreImage<'_>,
     faulted_pid: ProcessId,
     faulted_epoch: Epoch,
-    priority: Priority,
-    ctx: &mut CoreRecoveryContext<'_>,
-    woken_out: &mut WokenWaiters,
-) -> Result<RecoveredCore, CoreRecoveryError> {
-    *woken_out = WokenWaiters::new();
-
-    // 1. Fail closed BEFORE mutating any kernel state if measured image was tampered.
+) -> Result<(Epoch, Option<DomainHandle>), CoreRecoveryError> {
     measured.verify_integrity()?;
-
     if faulted_pid != measured.core_pid || measured.manifest.pid != measured.core_pid {
         return Err(CoreRecoveryError::IdentityMismatch);
     }
 
-    // 2. Validate authoritative live Core record (role, epoch, Faulted state, domain).
     let live = coord
         .runtime()
         .processes()
@@ -429,12 +425,10 @@ pub fn recover_sentinel_core_into(
         )));
     }
 
-    // 3. Full 64-bit monotonic next epoch (zero 32-bit wraparound rejection; Audit A-1.6).
     let next_epoch = faulted_epoch
         .checked_next()
         .ok_or(CoreRecoveryError::EpochExhausted)?;
 
-    // 4. Validate raw manifest segment/relocation counts before teardown.
     if measured.manifest.try_segments().is_none() {
         return Err(CoreRecoveryError::Kernel(KernelError::Mem(
             MemError::SegmentCountOverflow,
@@ -446,7 +440,6 @@ pub fn recover_sentinel_core_into(
         )));
     }
 
-    // 5. Validate core_entry_ep exists, is open, and belongs to core_domain; capture peer_domain_handle.
     let ep = coord
         .runtime()
         .endpoints()
@@ -462,7 +455,28 @@ pub fn recover_sentinel_core_into(
     if ep.domain != measured.core_domain || ep.domain_handle != measured.core_domain_handle {
         return Err(CoreRecoveryError::IdentityMismatch);
     }
-    let peer_domain_handle = ep.peer_domain_handle;
+    Ok((next_epoch, ep.peer_domain_handle))
+}
+
+/// Stack-lean inner implementation borrowing `.bss` `resolved_grants` and
+/// `evicted_scratch` from `PerCpu.scratch` and writing woken waiters directly
+/// into `woken_out` so Ring-0 recovery stays well below 16 KiB (`QA-017`).
+#[inline(never)]
+pub fn recover_sentinel_core_with_scratch(
+    coord: &mut KernelCoordinator,
+    measured: &MeasuredCoreImage<'_>,
+    faulted: (ProcessId, Epoch, Priority),
+    ctx: &mut CoreRecoveryContext<'_>,
+    scratch_tables: (&mut ResolvedGrantTable, &mut EvictedWaiters),
+    woken_out: &mut WokenWaiters,
+) -> Result<RecoveredCore, CoreRecoveryError> {
+    let (faulted_pid, faulted_epoch, priority) = faulted;
+    let (resolved_grants, evicted_scratch) = scratch_tables;
+    woken_out.clear();
+
+    // 1..5. Validate integrity, live Core Faulted record, manifest bounds, and entry endpoint.
+    let (next_epoch, peer_domain_handle) =
+        validate_recovery_preconditions(coord, measured, faulted_pid, faulted_epoch)?;
 
     // 6. Tear down faulted Core instance and rotate its entry endpoint to `next_epoch`.
     let destroyed_next = coord.destroy_process_deferred(
@@ -471,9 +485,15 @@ pub fn recover_sentinel_core_into(
         (ctx.mapper, ctx.frame_alloc),
         ctx.deferred,
     )?;
-    debug_assert_eq!(destroyed_next, next_epoch);
+    assert_eq!(destroyed_next, next_epoch);
 
-    close_core_entry_ep_into(coord, measured.core_entry_ep, ctx, woken_out)?;
+    close_core_entry_ep_into(
+        coord,
+        measured.core_entry_ep,
+        ctx,
+        evicted_scratch,
+        woken_out,
+    )?;
     match peer_domain_handle {
         Some(peer) => {
             let _ = coord.create_bridged_endpoint(
@@ -514,12 +534,41 @@ pub fn recover_sentinel_core_into(
         &mut ctx.deferred.io,
     )?;
 
-    let cr3_phys =
-        construct_and_activate_core(coord, measured, next_epoch, priority, ctx)?;
+    let cr3_phys = construct_and_activate_core(
+        coord,
+        measured,
+        next_epoch,
+        priority,
+        ctx,
+        resolved_grants,
+    )?;
 
     Ok(RecoveredCore {
         pid: measured.core_pid,
         new_epoch: next_epoch,
         cr3_phys,
     })
+}
+
+/// Convenience wrapper for tests without caller-provided scratch tables (`QA-017`).
+#[inline(never)]
+pub fn recover_sentinel_core_into(
+    coord: &mut KernelCoordinator,
+    measured: &MeasuredCoreImage<'_>,
+    faulted_pid: ProcessId,
+    faulted_epoch: Epoch,
+    priority: Priority,
+    ctx: &mut CoreRecoveryContext<'_>,
+    woken_out: &mut WokenWaiters,
+) -> Result<RecoveredCore, CoreRecoveryError> {
+    let mut resolved = ResolvedGrantTable::empty();
+    let mut evicted = EvictedWaiters::new();
+    recover_sentinel_core_with_scratch(
+        coord,
+        measured,
+        (faulted_pid, faulted_epoch, priority),
+        ctx,
+        (&mut resolved, &mut evicted),
+        woken_out,
+    )
 }

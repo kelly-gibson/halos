@@ -6,3 +6,6 @@ description = "MAC-free Ring-0 pure slot-capability CSpace, generational GenHand
 
 [dependencies]
 halos-abi = { path = "../halos-abi" }
+
+[lints]
+workspace = true

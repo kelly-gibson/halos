@@ -1,4 +1,4 @@
-//! Complete Production 4 KiB CoW Merkle Storage Engine (`VfsEngine`,
+//! Complete Production 4 `KiB` `CoW` Merkle Storage Engine (`VfsEngine`,
 //! `VFS-SPEC-v0_6_0.md §2–§4`, `ARCH-QA-LOG QA-031 §2, §5`).
 //!
 //! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap allocation,
@@ -38,6 +38,9 @@ use crate::wal::{
 
 pub const DEFAULT_MAX_FILES_PER_VOL: usize = 64;
 
+const EXTENT_START_BLOCK_USIZE: usize = 66;
+const _: () = assert!(EXTENT_START_BLOCK_USIZE as u64 == EXTENT_START_BLOCK);
+
 /// Maximum freed blocks buffered in memory before spilling into a chained `FreedListBlock`
 /// (`16` inline + `256 * 500 = 128,016` freed block refs per transaction; `MF-3`).
 const MAX_FREED_LIST_CHAIN_CHUNKS: usize = 256;
@@ -72,18 +75,18 @@ impl<const MAX_FILES: usize> VolumeIndex<MAX_FILES> {
     };
 
     #[inline]
-    fn volume_id(&self) -> VolumeId {
-        self.volume_id.expect("active volume_id")
+    fn volume_id(&self) -> Option<VolumeId> {
+        self.volume_id
     }
 
     #[inline]
-    fn owner_domain(&self) -> DomainId {
-        self.owner_domain.expect("active owner_domain")
+    fn owner_domain(&self) -> Option<DomainId> {
+        self.owner_domain
     }
 
     #[inline]
-    fn live_epoch(&self) -> Epoch {
-        self.live_epoch.expect("active live_epoch")
+    fn live_epoch(&self) -> Option<Epoch> {
+        self.live_epoch
     }
 
     #[inline]
@@ -124,13 +127,13 @@ impl<const MAX_FILES: usize> VolumeIndex<MAX_FILES> {
         let mut hi = self.inode_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let cur = self.inodes[mid].expect("packed sorted inodes").file_id;
-            if cur == file_id {
-                return Ok(mid);
-            } else if cur < file_id {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+            let Some(rec) = self.inodes[mid] else {
+                return Err(lo);
+            };
+            match rec.file_id.cmp(&file_id) {
+                core::cmp::Ordering::Equal => return Ok(mid),
+                core::cmp::Ordering::Less => lo = mid + 1,
+                core::cmp::Ordering::Greater => hi = mid,
             }
         }
         Err(lo)
@@ -213,18 +216,25 @@ impl<const MAX_FILES: usize> VolumeIndex<MAX_FILES> {
             return empty_root();
         }
         let mut leaves = [ZERO_DIGEST; MAX_FILES];
-        for (i, slot) in leaves.iter_mut().enumerate().take(self.inode_count) {
-            *slot = self.inodes[i].expect("packed inodes").file_merkle_root;
+        let mut count = 0usize;
+        for rec in self.inodes.iter().take(self.inode_count).flatten() {
+            leaves[count] = rec.file_merkle_root;
+            count += 1;
         }
-        compute_root(&leaves[..self.inode_count]).unwrap_or_else(empty_root)
+        if count == 0 {
+            return empty_root();
+        }
+        compute_root(&leaves[..count]).unwrap_or_else(empty_root)
     }
 
     fn build_file_proof(&self, file_id: FileId) -> Result<(InodeRecordV2, Digest, MerkleProof), StorageError> {
         let idx = self.find_inode_pos(file_id).map_err(|_| StorageError::FileNotFound)?;
-        let inode = self.inodes[idx].expect("packed inode");
+        let inode = self.inodes[idx].ok_or(StorageError::VolumeCorrupt)?;
         let mut leaves = [ZERO_DIGEST; MAX_FILES];
         for (i, slot) in leaves.iter_mut().enumerate().take(self.inode_count) {
-            *slot = self.inodes[i].expect("packed inodes").file_merkle_root;
+            *slot = self.inodes[i]
+                .ok_or(StorageError::VolumeCorrupt)?
+                .file_merkle_root;
         }
         let root = compute_root(&leaves[..self.inode_count]).ok_or(StorageError::VolumeCorrupt)?;
         let proof = build_proof(&leaves[..self.inode_count], idx).ok_or(StorageError::VolumeCorrupt)?;
@@ -346,8 +356,10 @@ impl FreedListBuilder {
         scratch: &mut [u8; BLK_BLOCK_SIZE],
     ) -> Result<FreedExtentRef, StorageError> {
         self.flush_chunk(alloc, dev, scratch)?;
+        let inline_count =
+            u8::try_from(self.inline_count).map_err(|_| StorageError::OutOfSpace)?;
         Ok(FreedExtentRef {
-            inline_count: self.inline_count as u8,
+            inline_count,
             inline_addrs: self.inline_addrs,
             indirect: self.chain_head,
         })
@@ -358,7 +370,7 @@ impl FreedListBuilder {
     }
 }
 
-/// Complete Production 4 KiB CoW Merkle Filesystem Engine (`#![no_std]`, `#![forbid(unsafe_code)]`).
+/// Complete Production 4 `KiB` `CoW` Merkle Filesystem Engine (`#![no_std]`, `#![forbid(unsafe_code)]`).
 pub struct VfsEngine<
     const MAX_BLOCKS: usize = DEFAULT_MAX_BLOCKS,
     const MAX_FILES_PER_VOL: usize = DEFAULT_MAX_FILES_PER_VOL,
@@ -452,7 +464,8 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
 
     #[inline]
     pub fn status(&self) -> EngineStatus {
-        let volume_count = self.volumes.iter().filter(|v| v.active).count() as u32;
+        let volume_count =
+            u32::try_from(self.volumes.iter().filter(|v| v.active).count()).unwrap_or(u32::MAX);
         EngineStatus {
             boot_mode: self.boot_mode,
             tx_seq: self.tx_seq,
@@ -469,7 +482,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     pub fn volume_owner_and_epoch(&self, volume_id: VolumeId) -> Option<(DomainId, Epoch)> {
         let idx = self.find_vol_slot(volume_id)?;
         let v = &self.volumes[idx];
-        Some((v.owner_domain(), v.live_epoch()))
+        Some((v.owner_domain()?, v.live_epoch()?))
     }
 
     fn find_vol_slot(&self, volume_id: VolumeId) -> Option<usize> {
@@ -483,7 +496,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
 
     #[inline]
     fn owner_tag(vol_slot: usize) -> u8 {
-        (vol_slot + 1) as u8
+        u8::try_from(vol_slot + 1).unwrap_or(u8::MAX)
     }
 
     // ── Format & Cold-Boot Deterministic Recovery (`VFS-SPEC §2.1, §4.1`) ────
@@ -526,8 +539,11 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         total_blocks: u64,
         volume_uuid: [u8; 16],
     ) -> Result<MountReport, StorageError> {
+        let Ok(total_usize) = usize::try_from(total_blocks) else {
+            return Err(StorageError::InvalidArgument);
+        };
         if total_blocks < MIN_VOLUME_BLOCKS
-            || (total_blocks as usize) > MAX_BLOCKS
+            || total_usize > MAX_BLOCKS
             || total_blocks > dev.capacity_blocks()
         {
             return Err(StorageError::InvalidArgument);
@@ -574,6 +590,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     ) -> Result<MountReport, StorageError> {
         self.reset_memory();
         let total = sb.total_blocks;
+        let total_usize = usize::try_from(total).map_err(|_| StorageError::VolumeCorrupt)?;
         self.alloc.reset(total)?;
 
         // 1. Load & verify AllocTree (`sb.alloc_root_block`) streaming leaf-by-leaf (4 KiB stack).
@@ -587,7 +604,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         for (i, ptr) in leaf_ptrs.iter().enumerate().take(leaf_count) {
             let base = (i * ALLOC_LEAF_ENTRIES) as u64;
             dev.read_block(ptr.block_addr, &mut self.blk_a)?;
-            let remain = (total as usize).saturating_sub(covered).min(ALLOC_LEAF_ENTRIES);
+            let remain = total_usize.saturating_sub(covered).min(ALLOC_LEAF_ENTRIES);
             let count = decode_alloc_leaf_block(
                 &self.blk_a,
                 &ptr.blake3,
@@ -598,43 +615,13 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 .load_checkpoint_leaf_entries(covered, &leaf_buf[..count])?;
             covered += count;
         }
-        if covered != total as usize {
+        if covered != total_usize {
             return Err(StorageError::VolumeCorrupt);
         }
 
         // 2. Load & verify CatalogRootBlock (if non-empty).
         if sb.root_extent_block != 0 {
-            let mut descs = [None; MAX_VFS_VOLUMES];
-            dev.read_block(sb.root_extent_block, &mut self.blk_a)?;
-            let (cat_tx, dom_count) =
-                decode_catalog_root_block(&self.blk_a, &sb.merkle_root, total, &mut descs)?;
-            if cat_tx != sb.tx_seq {
-                return Err(StorageError::VolumeCorrupt);
-            }
-            for (slot, maybe_desc) in descs.into_iter().enumerate().take(dom_count) {
-                let desc = maybe_desc.ok_or(StorageError::VolumeCorrupt)?;
-                self.volumes[slot].init_in_place(
-                    desc.volume_id,
-                    desc.owner_domain,
-                    desc.live_epoch,
-                );
-                if !desc.live_inode_tree.is_empty() {
-                    self.load_inode_tree_into_slot(dev, desc.live_inode_tree, total, slot)?;
-                }
-                if !desc.snap_table_block.is_empty() {
-                    dev.read_block(desc.snap_table_block.block_addr, &mut self.blk_a)?;
-                    let mut snaps = [None; MAX_SNAPSHOTS_PER_VOL];
-                    let sc = decode_snap_table_block(
-                        &self.blk_a,
-                        &desc.snap_table_block.blake3,
-                        total,
-                        &mut snaps,
-                    )?;
-                    for s in snaps.into_iter().take(sc).flatten() {
-                        self.volumes[slot].insert_snap(s)?;
-                    }
-                }
-            }
+            self.recover_catalog_from_superblock(dev, &sb, total)?;
         }
 
         self.volume_uuid = sb.volume_uuid;
@@ -645,16 +632,70 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         self.mounted = true;
 
         // 3. Bounded circular WAL forward scan (`<= 64` blocks; `VFS-SPEC §4.1`).
+        let replayed = self.replay_wal_tail(dev, sb.checkpoint_lsn, total)?;
+
+        self.boot_mode = VfsBootMode::Recovered;
+        Ok(MountReport {
+            boot_mode: VfsBootMode::Recovered,
+            sb_gen: self.sb_gen,
+            tx_seq: self.tx_seq,
+            checkpoint_lsn: self.checkpoint_lsn,
+            head_lsn: self.head_lsn,
+            replayed_wal_blocks: replayed,
+        })
+    }
+
+    fn recover_catalog_from_superblock(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        sb: &SuperblockV2,
+        total: u64,
+    ) -> Result<(), StorageError> {
+        let mut descs = [None; MAX_VFS_VOLUMES];
+        dev.read_block(sb.root_extent_block, &mut self.blk_a)?;
+        let (cat_tx, dom_count) =
+            decode_catalog_root_block(&self.blk_a, &sb.merkle_root, total, &mut descs)?;
+        if cat_tx != sb.tx_seq {
+            return Err(StorageError::VolumeCorrupt);
+        }
+        for (slot, maybe_desc) in descs.into_iter().enumerate().take(dom_count) {
+            let desc = maybe_desc.ok_or(StorageError::VolumeCorrupt)?;
+            self.volumes[slot].init_in_place(desc.volume_id, desc.owner_domain, desc.live_epoch);
+            if !desc.live_inode_tree.is_empty() {
+                self.load_inode_tree_into_slot(dev, desc.live_inode_tree, total, slot)?;
+            }
+            if !desc.snap_table_block.is_empty() {
+                dev.read_block(desc.snap_table_block.block_addr, &mut self.blk_a)?;
+                let mut snaps = [None; MAX_SNAPSHOTS_PER_VOL];
+                let sc = decode_snap_table_block(
+                    &self.blk_a,
+                    &desc.snap_table_block.blake3,
+                    total,
+                    &mut snaps,
+                )?;
+                for s in snaps.into_iter().take(sc).flatten() {
+                    self.volumes[slot].insert_snap(s)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn replay_wal_tail(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        checkpoint_lsn: u64,
+        total: u64,
+    ) -> Result<u32, StorageError> {
         let mut replayed = 0u32;
-        for step in 0..(WAL_BLOCK_COUNT as u64) {
-            let expected_lsn = sb.checkpoint_lsn + step;
+        for step in 0..u64::from(WAL_BLOCK_COUNT) {
+            let expected_lsn = checkpoint_lsn + step;
             let phys = wal_phys_block(expected_lsn);
             dev.read_block(phys, &mut self.blk_wal)?;
-            let hdr = match validate_wal_block_v2(&self.blk_wal, total) {
-                Ok(h) => h,
-                Err(_) => break,
+            let Ok(hdr) = validate_wal_block_v2(&self.blk_wal, total) else {
+                break;
             };
-            if hdr.lsn != expected_lsn || hdr.base_checkpoint_lsn > sb.checkpoint_lsn {
+            if hdr.lsn != expected_lsn || hdr.base_checkpoint_lsn > checkpoint_lsn {
                 break;
             }
             let expected_tx = self.tx_seq.checked_add(1).ok_or(StorageError::WalCorrupt)?;
@@ -669,22 +710,13 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                     total,
                     &mut op_cursor,
                 )?;
-                self.replay_wal_op(dev, op)?;
+                self.replay_wal_op(dev, &op)?;
             }
             self.tx_seq = hdr.tx_seq;
             self.head_lsn = expected_lsn + 1;
             replayed += 1;
         }
-
-        self.boot_mode = VfsBootMode::Recovered;
-        Ok(MountReport {
-            boot_mode: VfsBootMode::Recovered,
-            sb_gen: self.sb_gen,
-            tx_seq: self.tx_seq,
-            checkpoint_lsn: self.checkpoint_lsn,
-            head_lsn: self.head_lsn,
-            replayed_wal_blocks: replayed,
-        })
+        Ok(replayed)
     }
 
     fn load_inode_tree_into_slot(
@@ -768,9 +800,9 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     fn replay_wal_op(
         &mut self,
         dev: &mut impl BlockDevice,
-        op: WalDeltaOp,
+        op: &WalDeltaOp,
     ) -> Result<(), StorageError> {
-        match op {
+        match *op {
             WalDeltaOp::CreateOrExpireDomain {
                 volume_id,
                 new_epoch,
@@ -837,7 +869,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 .ok_or(StorageError::WalCorrupt)?;
             let owner = Self::owner_tag(slot);
             let vol = &mut self.volumes[slot];
-            if vol.owner_domain() != owner_domain || new_epoch <= vol.live_epoch() {
+            if vol.owner_domain() != Some(owner_domain) || Some(new_epoch) <= vol.live_epoch() {
                 return Err(StorageError::WalCorrupt);
             }
             let _ = self.alloc.release_all_volume_blocks(owner);
@@ -849,7 +881,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         } else if let Some(slot) = self.find_vol_slot(volume_id) {
             // Epoch rebind on existing volume (`N-1`: enforce owner_domain equality!).
             let vol = &mut self.volumes[slot];
-            if vol.owner_domain() != owner_domain || new_epoch < vol.live_epoch() {
+            if vol.owner_domain() != Some(owner_domain) || Some(new_epoch) < vol.live_epoch() {
                 return Err(StorageError::WalCorrupt);
             }
             vol.set_live_epoch(new_epoch);
@@ -877,7 +909,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .ok_or(StorageError::WalCorrupt)?;
         let owner = Self::owner_tag(slot);
         let live_epoch = self.volumes[slot].live_epoch();
-        if live_epoch != domain_epoch {
+        if live_epoch != Some(domain_epoch) {
             return Err(StorageError::WalCorrupt);
         }
         // Verify EVERY extent of the new inode on disk (Phase B Barrier 1 invariant!),
@@ -902,7 +934,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .ok_or(StorageError::WalCorrupt)?;
         let owner = Self::owner_tag(slot);
         let vol = &mut self.volumes[slot];
-        if vol.live_epoch() != domain_epoch {
+        if vol.live_epoch() != Some(domain_epoch) {
             return Err(StorageError::WalCorrupt);
         }
         if vol.remove_inode(file_id).is_none() {
@@ -924,7 +956,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .find_vol_slot(volume_id)
             .ok_or(StorageError::WalCorrupt)?;
         let owner = Self::owner_tag(slot);
-        if self.volumes[slot].live_epoch() != domain_epoch {
+        if self.volumes[slot].live_epoch() != Some(domain_epoch) {
             return Err(StorageError::WalCorrupt);
         }
         // Verify snapshot's InodeTree blocks & all referenced file extents on disk,
@@ -969,7 +1001,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let owner = Self::owner_tag(slot);
         let snap = {
             let vol = &self.volumes[slot];
-            if vol.live_epoch() != domain_epoch {
+            if vol.live_epoch() != Some(domain_epoch) {
                 return Err(StorageError::WalCorrupt);
             }
             let sidx = vol.find_snap_pos(snap_id).ok_or(StorageError::WalCorrupt)?;
@@ -1010,7 +1042,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let owner = Self::owner_tag(slot);
         {
             let vol = &mut self.volumes[slot];
-            if vol.live_epoch() != domain_epoch {
+            if vol.live_epoch() != Some(domain_epoch) {
                 return Err(StorageError::WalCorrupt);
             }
             if vol.remove_snap(snap_id).is_none() {
@@ -1182,7 +1214,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     /// Upfront checkpoint metadata block reserve guaranteeing `checkpoint_inner` can
     /// NEVER starve for clean shadow-free blocks (`MF-1`).
     fn ckpt_meta_reserve(&self, creating_volume: bool) -> usize {
-        let total = self.alloc.total_blocks() as usize;
+        let total = usize::try_from(self.alloc.total_blocks()).unwrap_or(MAX_BLOCKS);
         let alloc_leaves = total.div_ceil(ALLOC_LEAF_ENTRIES);
         let active_vols =
             self.volumes.iter().filter(|v| v.active).count() + usize::from(creating_volume);
@@ -1221,7 +1253,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         Ok(())
     }
 
-    /// Force an immediate CoW checkpoint + O(1) WAL tail reclaim + zero-fill of
+    /// Force an immediate `CoW` checkpoint + O(1) WAL tail reclaim + zero-fill of
     /// newly released cross-domain blocks (`VFS-SPEC §3.3`).
     pub fn checkpoint(&mut self, dev: &mut impl BlockDevice) -> Result<(u64, Digest), StorageError> {
         if !self.mounted {
@@ -1235,8 +1267,10 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let mut h = Hasher::new_derive_key(crate::crypto::CTX_CATALOG_V2);
         h.update(&self.tx_seq.to_le_bytes());
         for v in self.volumes.iter().filter(|v| v.active) {
-            h.update(&v.volume_id().get().to_le_bytes());
-            h.update(&v.live_merkle_root());
+            if let Some(vid) = v.volume_id() {
+                h.update(&vid.get().to_le_bytes());
+                h.update(&v.live_merkle_root());
+            }
         }
         h.finalize()
     }
@@ -1249,7 +1283,9 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         }
 
         let total = self.alloc.total_blocks();
-        let alloc_leaves = (total as usize).div_ceil(ALLOC_LEAF_ENTRIES);
+        let alloc_leaves = usize::try_from(total)
+            .map_err(|_| StorageError::VolumeCorrupt)?
+            .div_ceil(ALLOC_LEAF_ENTRIES);
 
         // Track every newly allocated checkpoint metadata block so we can include it in
         // the new AllocTree AND cleanly abort on any Phase-A/B I/O error!
@@ -1300,11 +1336,55 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         meta_count: &mut usize,
     ) -> Result<(u64, SuperblockV2), StorageError> {
         let total = self.alloc.total_blocks();
+        let mut log = StagedMetaLog {
+            blocks: meta_blocks,
+            owners: meta_owners,
+            count: *meta_count,
+        };
 
         // 1. Materialize dirty CoW metadata nodes for every active volume.
+        let (root_extent_block, merkle_root) =
+            self.write_catalog_tree_staged(dev, &mut log)?;
+
+        // Pre-allocate exact shadow-free blocks for AllocTreeLeafBlocks + AllocTreeRootBlock
+        // BEFORE encoding them so the new AllocTree accurately records its own blocks!
+        let (alloc_root_block, alloc_merkle_root) =
+            self.write_alloc_tree_staged(dev, alloc_leaves, total, &mut log)?;
+        *meta_count = log.count;
+
+        // 2. Metadata Durability Barrier (Flush 1): all CoW tree & AllocTree blocks durable!
+        dev.flush()?;
+
+        // 3. Advance Alternating Superblock (`sb_gen + 1` at block `sb_gen & 1`) + Flush 2!
+        let new_sb_gen = self.sb_gen.checked_add(1).ok_or(StorageError::EpochOverflow)?;
+        let sb = SuperblockV2 {
+            volume_uuid: self.volume_uuid,
+            total_blocks: total,
+            sb_gen: new_sb_gen,
+            tx_seq: self.tx_seq,
+            checkpoint_lsn: self.head_lsn,
+            root_extent_block,
+            merkle_root,
+            alloc_root_block,
+            alloc_merkle_root,
+        };
+        sb.encode(&mut self.blk_a)?;
+        let target_sb_block = new_sb_gen & 1;
+        dev.write_block(target_sb_block, &self.blk_a)?;
+        dev.flush()?;
+        Ok((new_sb_gen, sb))
+    }
+
+    fn write_catalog_tree_staged(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        log: &mut StagedMetaLog<'_>,
+    ) -> Result<(u64, Digest), StorageError> {
+        let placeholder_vid = VolumeId::new(1).ok_or(StorageError::InvalidVolume)?;
+        let placeholder_dom = DomainId::new(1).ok_or(StorageError::InvalidVolume)?;
         let mut descs = [DomainDescriptor {
-            volume_id: VolumeId::new(1).expect("1 != 0"),
-            owner_domain: DomainId::new(1).expect("1 != 0"),
+            volume_id: placeholder_vid,
+            owner_domain: placeholder_dom,
             live_epoch: Epoch::INITIAL,
             live_inode_tree: ExtentPtr::EMPTY,
             snap_table_block: ExtentPtr::EMPTY,
@@ -1318,48 +1398,34 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 continue;
             }
             let owner = Self::owner_tag(vol_slot);
-            let vol_id = vol.volume_id();
-            let owner_dom = vol.owner_domain();
-            let live_ep = vol.live_epoch();
+            let vol_id = vol.volume_id().ok_or(StorageError::VolumeCorrupt)?;
+            let owner_dom = vol.owner_domain().ok_or(StorageError::VolumeCorrupt)?;
+            let live_ep = vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?;
             let inode_count = vol.inode_count;
             let snap_count = vol.snap_count;
 
-            // Materialize live InodeTree directly from `&vol.inodes[..inode_count]` (zero stack copy!).
             let live_inode_tree = if inode_count == 0 {
                 ExtentPtr::EMPTY
             } else {
-                let mut log = StagedMetaLog {
-                    blocks: meta_blocks,
-                    owners: meta_owners,
-                    count: *meta_count,
-                };
-                let ptr = write_inode_tree_staged(
+                write_inode_tree_staged(
                     &mut self.alloc,
                     &mut self.blk_a,
                     dev,
                     &vol.inodes[..inode_count],
                     owner,
-                    &mut log,
-                )?;
-                *meta_count = log.count;
-                ptr
+                    log,
+                )?
             };
 
-            // Materialize SnapTableBlock (if non-empty).
             let snap_table_block = if snap_count == 0 {
                 ExtentPtr::EMPTY
             } else {
                 let mut snaps_copy = [SnapshotRecordV2::default(); MAX_SNAPSHOTS_PER_VOL];
                 for (i, dst) in snaps_copy.iter_mut().enumerate().take(snap_count) {
-                    *dst = vol.snapshots[i].unwrap();
+                    *dst = vol.snapshots[i].ok_or(StorageError::VolumeCorrupt)?;
                 }
                 let blk = self.alloc.stage_alloc()?;
-                if *meta_count >= meta_blocks.len() || *meta_count >= meta_owners.len() {
-                    return Err(StorageError::OutOfSpace);
-                }
-                meta_blocks[*meta_count] = blk;
-                meta_owners[*meta_count] = owner;
-                *meta_count += 1;
+                log.push(blk, owner)?;
                 let digest = encode_snap_table_block(&snaps_copy[..snap_count], &mut self.blk_a)?;
                 dev.write_block(blk, &self.blk_a)?;
                 ExtentPtr {
@@ -1386,57 +1452,48 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             desc_count += 1;
         }
 
-        // Write CatalogRootBlock if any volume exists.
-        let (root_extent_block, merkle_root) = if desc_count == 0 {
-            (0u64, ZERO_DIGEST)
+        if desc_count == 0 {
+            Ok((0u64, ZERO_DIGEST))
         } else {
             let blk = self.alloc.stage_alloc()?;
-            if *meta_count >= meta_blocks.len() || *meta_count >= meta_owners.len() {
-                return Err(StorageError::OutOfSpace);
-            }
-            meta_blocks[*meta_count] = blk;
-            meta_owners[*meta_count] = ALLOC_OWNER_SHARED_META;
-            *meta_count += 1;
+            log.push(blk, ALLOC_OWNER_SHARED_META)?;
             let digest =
                 encode_catalog_root_block(self.tx_seq, &descs[..desc_count], &mut self.blk_a)?;
             dev.write_block(blk, &self.blk_a)?;
-            (blk, digest)
-        };
+            Ok((blk, digest))
+        }
+    }
 
-        // Pre-allocate exact shadow-free blocks for AllocTreeLeafBlocks + AllocTreeRootBlock
-        // BEFORE encoding them so the new AllocTree accurately records its own blocks!
+    fn write_alloc_tree_staged(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        alloc_leaves: usize,
+        total: u64,
+        log: &mut StagedMetaLog<'_>,
+    ) -> Result<(u64, Digest), StorageError> {
         if alloc_leaves > ALLOC_ROOT_MAX_LEAVES {
             return Err(StorageError::OutOfSpace);
         }
+        let total_usize = usize::try_from(total).map_err(|_| StorageError::VolumeCorrupt)?;
         let mut leaf_addrs = [0u64; ALLOC_ROOT_MAX_LEAVES];
         for slot in leaf_addrs.iter_mut().take(alloc_leaves) {
             let blk = self.alloc.stage_alloc()?;
-            if *meta_count >= meta_blocks.len() || *meta_count >= meta_owners.len() {
-                return Err(StorageError::OutOfSpace);
-            }
-            meta_blocks[*meta_count] = blk;
-            meta_owners[*meta_count] = ALLOC_OWNER_SHARED_META;
-            *meta_count += 1;
+            log.push(blk, ALLOC_OWNER_SHARED_META)?;
             *slot = blk;
         }
         let alloc_root_block = self.alloc.stage_alloc()?;
-        if *meta_count >= meta_blocks.len() || *meta_count >= meta_owners.len() {
-            return Err(StorageError::OutOfSpace);
-        }
-        meta_blocks[*meta_count] = alloc_root_block;
-        meta_owners[*meta_count] = ALLOC_OWNER_SHARED_META;
-        *meta_count += 1;
+        log.push(alloc_root_block, ALLOC_OWNER_SHARED_META)?;
 
         let mut leaf_ptrs = [ExtentPtr::EMPTY; ALLOC_ROOT_MAX_LEAVES];
         let mut leaf_entries = [AllocEntry::FREE; ALLOC_LEAF_ENTRIES];
         for (leaf_idx, &leaf_addr) in leaf_addrs.iter().enumerate().take(alloc_leaves) {
             let base = leaf_idx * ALLOC_LEAF_ENTRIES;
-            let len = (total as usize - base).min(ALLOC_LEAF_ENTRIES);
+            let len = (total_usize - base).min(ALLOC_LEAF_ENTRIES);
             for (i, dst) in leaf_entries.iter_mut().enumerate().take(len) {
                 *dst = self.alloc.staged_checkpoint_entry(
                     base + i,
-                    &meta_blocks[..*meta_count],
-                    &meta_owners[..*meta_count],
+                    &log.blocks[..log.count],
+                    &log.owners[..log.count],
                 );
             }
             let digest =
@@ -1450,28 +1507,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let alloc_merkle_root =
             encode_alloc_root_block(total, &leaf_ptrs[..alloc_leaves], &mut self.blk_a)?;
         dev.write_block(alloc_root_block, &self.blk_a)?;
-
-        // 2. Metadata Durability Barrier (Flush 1): all CoW tree & AllocTree blocks durable!
-        dev.flush()?;
-
-        // 3. Advance Alternating Superblock (`sb_gen + 1` at block `sb_gen & 1`) + Flush 2!
-        let new_sb_gen = self.sb_gen.checked_add(1).ok_or(StorageError::EpochOverflow)?;
-        let sb = SuperblockV2 {
-            volume_uuid: self.volume_uuid,
-            total_blocks: total,
-            sb_gen: new_sb_gen,
-            tx_seq: self.tx_seq,
-            checkpoint_lsn: self.head_lsn,
-            root_extent_block,
-            merkle_root,
-            alloc_root_block,
-            alloc_merkle_root,
-        };
-        sb.encode(&mut self.blk_a)?;
-        let target_sb_block = new_sb_gen & 1;
-        dev.write_block(target_sb_block, &self.blk_a)?;
-        dev.flush()?;
-        Ok((new_sb_gen, sb))
+        Ok((alloc_root_block, alloc_merkle_root))
     }
 
     /// Strict Phases B–D WAL commit helper (Barrier 1 Flush -> Write `WalBlockV2` -> Barrier 2 Flush).
@@ -1479,7 +1515,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         &mut self,
         dev: &mut impl BlockDevice,
         has_phase_a_writes: bool,
-        op: WalDeltaOp,
+        op: &WalDeltaOp,
     ) -> Result<u64, StorageError> {
         if has_phase_a_writes {
             dev.flush()?; // Phase B: Barrier 1 (CoW extents durable before WAL pointer!)
@@ -1489,7 +1525,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             self.head_lsn,
             next_tx,
             self.checkpoint_lsn,
-            &[op],
+            core::slice::from_ref(op),
             &mut self.blk_a,
         )?;
         dev.write_block(wal_phys_block(self.head_lsn), &self.blk_a)?; // Phase C
@@ -1527,7 +1563,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             is_expire: false,
             freed_extents: FreedExtentRef::EMPTY,
         };
-        let next_tx = self.commit_wal_phases_b_to_d(dev, false, op)?;
+        let next_tx = self.commit_wal_phases_b_to_d(dev, false, &op)?;
         self.volumes[free_slot].init_in_place(volume_id, owner_domain, initial_epoch);
         self.tx_seq = next_tx;
         self.head_lsn += 1;
@@ -1549,7 +1585,10 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .ok_or(StorageError::InvalidVolume)?;
         let (owner_domain, cur_epoch) = {
             let v = &self.volumes[slot];
-            (v.owner_domain(), v.live_epoch())
+            (
+                v.owner_domain().ok_or(StorageError::VolumeCorrupt)?,
+                v.live_epoch().ok_or(StorageError::VolumeCorrupt)?,
+            )
         };
         if new_epoch < cur_epoch {
             return Err(StorageError::EpochRegression);
@@ -1562,7 +1601,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             is_expire: false,
             freed_extents: FreedExtentRef::EMPTY,
         };
-        let next_tx = self.commit_wal_phases_b_to_d(dev, false, op)?;
+        let next_tx = self.commit_wal_phases_b_to_d(dev, false, &op)?;
         let vol = &mut self.volumes[slot];
         vol.set_live_epoch(new_epoch);
         let root = vol.live_merkle_root();
@@ -1590,8 +1629,9 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let (owner_domain, new_epoch) = {
             let v = &self.volumes[slot];
             (
-                v.owner_domain(),
+                v.owner_domain().ok_or(StorageError::VolumeCorrupt)?,
                 v.live_epoch()
+                    .ok_or(StorageError::VolumeCorrupt)?
                     .checked_next()
                     .ok_or(StorageError::EpochOverflow)?,
             )
@@ -1605,7 +1645,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             is_expire: true,
             freed_extents: FreedExtentRef::EMPTY,
         };
-        let next_tx = self.commit_wal_phases_b_to_d(dev, false, op)?;
+        let next_tx = self.commit_wal_phases_b_to_d(dev, false, &op)?;
 
         // Phase E: zero-allocation bulk release of all live volume blocks!
         let _ = self.alloc.release_all_volume_blocks(owner);
@@ -1703,7 +1743,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     }
 
     /// Read `[offset .. offset + max_len)` of a live file, cryptographically
-    /// verifying every touched 4 KiB CoW block against its `ExtentPtr` BLAKE3 digest.
+    /// verifying every touched 4 `KiB` `CoW` block against its `ExtentPtr` BLAKE3 digest.
     pub fn read_file_range(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -1728,7 +1768,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         Ok((self.tx_seq, inode.byte_len, copied))
     }
 
-    /// Read `[offset .. offset + max_len)` of a file inside an immutable CoW snapshot.
+    /// Read `[offset .. offset + max_len)` of a file inside an immutable `CoW` snapshot.
     pub fn read_snapshot_range(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -1752,7 +1792,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             let sidx = vol
                 .find_snap_pos(snap_id)
                 .ok_or(StorageError::SnapshotNotFound)?;
-            vol.snapshots[sidx].unwrap()
+            vol.snapshots[sidx].ok_or(StorageError::VolumeCorrupt)?
         };
         if snap.inode_tree_root.is_empty() {
             return Err(StorageError::FileNotFound);
@@ -1783,12 +1823,15 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         if offset >= inode.byte_len {
             return Ok(0);
         }
-        let avail = (inode.byte_len - offset).min(out.len() as u64) as usize;
+        let avail = usize::try_from((inode.byte_len - offset).min(out.len() as u64))
+            .map_err(|_| StorageError::InvalidArgument)?;
         let mut done = 0usize;
         while done < avail {
             let pos = offset + (done as u64);
-            let ext_idx = (pos / (BLK_BLOCK_SIZE as u64)) as usize;
-            let in_blk = (pos % (BLK_BLOCK_SIZE as u64)) as usize;
+            let ext_idx = usize::try_from(pos / (BLK_BLOCK_SIZE as u64))
+                .map_err(|_| StorageError::FileTooLarge)?;
+            let in_blk = usize::try_from(pos % (BLK_BLOCK_SIZE as u64))
+                .map_err(|_| StorageError::InvalidArgument)?;
             let take = (BLK_BLOCK_SIZE - in_blk).min(avail - done);
             let ptr = self.lookup_inode_extent_ptr(dev, inode, ext_idx)?;
             dev.read_block(ptr.block_addr, &mut self.blk_b)?;
@@ -1855,7 +1898,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         }
     }
 
-    /// Strict 4-phase CoW write/overwrite `[offset .. offset + data.len())` (`WriteFileRange`).
+    /// Strict 4-phase `CoW` write/overwrite `[offset .. offset + data.len())` (`WriteFileRange`).
     pub fn write_file_range(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -1881,19 +1924,18 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .find_vol_slot(volume_id)
             .ok_or(StorageError::InvalidVolume)?;
         let owner = Self::owner_tag(slot);
-        let (domain_epoch, old_inode, is_new_file) = {
+        let (domain_epoch, old_inode) = {
             let vol = &self.volumes[slot];
-            match vol.get_inode(file_id) {
-                Some(rec) => (vol.live_epoch(), Some(*rec), false),
-                None => {
-                    if vol.inode_count >= MAX_FILES_PER_VOL {
-                        return Err(StorageError::FileTableFull);
-                    }
-                    (vol.live_epoch(), None, true)
+            let ep = vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?;
+            if let Some(rec) = vol.get_inode(file_id) {
+                (ep, Some(*rec))
+            } else {
+                if vol.inode_count >= MAX_FILES_PER_VOL {
+                    return Err(StorageError::FileTableFull);
                 }
+                (ep, None)
             }
         };
-        let _ = is_new_file;
 
         let old_byte_len = old_inode.map_or(0, |r| r.byte_len);
         let new_byte_len = if (flags & VFS_WRITE_TRUNCATE) != 0 {
@@ -1902,57 +1944,23 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             old_byte_len.max(end_offset)
         };
         let old_ec = old_inode.map_or(0, |r| r.extent_count as usize);
-        let new_ec = new_byte_len.div_ceil(BLK_BLOCK_SIZE as u64) as usize;
+        let new_ec = usize::try_from(new_byte_len.div_ceil(BLK_BLOCK_SIZE as u64))
+            .map_err(|_| StorageError::FileTooLarge)?;
         if new_ec > MAX_FILE_EXTENTS {
             return Err(StorageError::FileTooLarge);
         }
 
-        // Ensure WAL headroom & exact clean shadow blocks + checkpoint metadata headroom
-        // BEFORE starting Phase A (`MF-1`, `MF-3`).
-        let write_first_ext = if data.is_empty() {
-            new_ec
-        } else {
-            (offset / (BLK_BLOCK_SIZE as u64)) as usize
+        let ctx = WritePhaseACtx {
+            file_id,
+            old_inode,
+            offset,
+            data,
+            new_byte_len,
+            old_ec,
+            new_ec,
         };
-        let write_end_ext = if data.is_empty() {
-            new_ec
-        } else {
-            ((offset + data.len() as u64 - 1) / (BLK_BLOCK_SIZE as u64)) as usize + 1
-        };
-        let trunc_tail_ext = if new_ec > 0
-            && new_byte_len < old_byte_len
-            && !(new_byte_len as usize).is_multiple_of(BLK_BLOCK_SIZE)
-        {
-            Some(new_ec - 1)
-        } else {
-            None
-        };
-        let write_span = write_end_ext.saturating_sub(write_first_ext);
-        let gap_exts = new_ec.saturating_sub(old_ec);
-        let max_data_blocks =
-            (write_span + gap_exts + usize::from(trunc_tail_ext.is_some())).min(new_ec);
-        let new_ind_blocks = if new_ec <= DIRECT_EXTENTS {
-            0
-        } else if new_ec <= LEVEL1_MAX_EXTENTS {
-            1
-        } else {
-            let new_l2_len = (new_ec - DIRECT_EXTENTS).div_ceil(EXTENT_IDX_MAX_PTRS);
-            let max_touched_l1 = (write_span.div_ceil(EXTENT_IDX_MAX_PTRS)
-                + 1
-                + gap_exts.div_ceil(EXTENT_IDX_MAX_PTRS)
-                + 1
-                + usize::from(trunc_tail_ext.is_some()))
-            .min(new_l2_len);
-            1 + max_touched_l1
-        };
-        let old_ind_blocks = Self::inode_total_blocks(old_ec).saturating_sub(old_ec);
-        let max_freed = if (flags & VFS_WRITE_TRUNCATE) != 0 && new_ec < old_ec {
-            Self::inode_total_blocks(old_ec)
-        } else {
-            max_data_blocks.min(old_ec) + old_ind_blocks
-        };
-        let tx_blocks_needed =
-            max_data_blocks + new_ind_blocks + Self::freed_list_blocks_for(max_freed);
+        let bounds = WriteRewriteBounds::compute(&ctx)?;
+        let tx_blocks_needed = Self::estimate_write_tx_blocks(&ctx, bounds, flags);
         self.maybe_auto_checkpoint(dev, tx_blocks_needed, false)?;
 
         // Phase A: Stage & write all new CoW data extents, indirect ExtentIndexBlocks,
@@ -1960,19 +1968,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let mut staged_any = false;
         self.freed_builder.reset();
 
-        let stage_res = self.stage_write_file_phase_a(
-            dev,
-            WritePhaseACtx {
-                file_id,
-                old_inode,
-                offset,
-                data,
-                new_byte_len,
-                old_ec,
-                new_ec,
-            },
-            &mut staged_any,
-        );
+        let stage_res = self.stage_write_file_phase_a(dev, &ctx, bounds, &mut staged_any);
         let (new_inode, freed_ref, next_tx) = match stage_res {
             Ok((inode, fref)) => {
                 let op = WalDeltaOp::UpsertFileInode {
@@ -1982,7 +1978,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                     freed_extents: fref,
                 };
                 let has_phase_a = staged_any || !self.freed_builder.meta_blocks().is_empty();
-                match self.commit_wal_phases_b_to_d(dev, has_phase_a, op) {
+                match self.commit_wal_phases_b_to_d(dev, has_phase_a, &op) {
                     Ok(tx) => (inode, fref, tx),
                     Err(e) => {
                         self.alloc.abort_all_staged();
@@ -2012,8 +2008,40 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         Ok((self.tx_seq, root))
     }
 
+    fn estimate_write_tx_blocks(
+        ctx: &WritePhaseACtx<'_>,
+        bounds: WriteRewriteBounds,
+        flags: u32,
+    ) -> usize {
+        let write_span = bounds.end_written.saturating_sub(bounds.first_written);
+        let gap_exts = ctx.new_ec.saturating_sub(ctx.old_ec);
+        let max_data_blocks =
+            (write_span + gap_exts + usize::from(bounds.trunc_tail.is_some())).min(ctx.new_ec);
+        let new_ind_blocks = if ctx.new_ec <= DIRECT_EXTENTS {
+            0
+        } else if ctx.new_ec <= LEVEL1_MAX_EXTENTS {
+            1
+        } else {
+            let new_l2_len = (ctx.new_ec - DIRECT_EXTENTS).div_ceil(EXTENT_IDX_MAX_PTRS);
+            let max_touched_l1 = (write_span.div_ceil(EXTENT_IDX_MAX_PTRS)
+                + 1
+                + gap_exts.div_ceil(EXTENT_IDX_MAX_PTRS)
+                + 1
+                + usize::from(bounds.trunc_tail.is_some()))
+            .min(new_l2_len);
+            1 + max_touched_l1
+        };
+        let old_ind_blocks = Self::inode_total_blocks(ctx.old_ec).saturating_sub(ctx.old_ec);
+        let max_freed = if (flags & VFS_WRITE_TRUNCATE) != 0 && ctx.new_ec < ctx.old_ec {
+            Self::inode_total_blocks(ctx.old_ec)
+        } else {
+            max_data_blocks.min(ctx.old_ec) + old_ind_blocks
+        };
+        max_data_blocks + new_ind_blocks + Self::freed_list_blocks_for(max_freed)
+    }
+
     /// Walk `inode`'s direct and indirect extent pointers and commit every newly
-    /// written (`!is_live`) CoW block into `self.alloc` (`refcount = 1`).
+    /// written (`!is_live`) `CoW` block into `self.alloc` (`refcount = 1`).
     fn commit_new_inode_blocks(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -2034,7 +2062,8 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
     fn stage_write_file_phase_a(
         &mut self,
         dev: &mut impl BlockDevice,
-        ctx: WritePhaseACtx<'_>,
+        ctx: &WritePhaseACtx<'_>,
+        bounds: WriteRewriteBounds,
         staged_any: &mut bool,
     ) -> Result<(InodeRecordV2, FreedExtentRef), StorageError> {
         let total = self.alloc.total_blocks();
@@ -2050,35 +2079,6 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             2u8
         };
 
-        // Determine inclusive extent index range whose data contents change:
-        // - bytes covered by `[offset .. offset + data.len())`
-        // - any zero-extended gap blocks `[old_ec .. new_ec)`
-        // - partial last block if truncated inside a block (`new_byte_len % 4096 != 0 && new_byte_len < old_byte_len`)
-        let write_first_ext = if ctx.data.is_empty() {
-            ctx.new_ec
-        } else {
-            (ctx.offset / (BLK_BLOCK_SIZE as u64)) as usize
-        };
-        let write_end_ext = if ctx.data.is_empty() {
-            ctx.new_ec
-        } else {
-            ((ctx.offset + ctx.data.len() as u64 - 1) / (BLK_BLOCK_SIZE as u64)) as usize + 1
-        };
-        let trunc_tail_ext = if ctx.new_ec > 0
-            && ctx.new_byte_len < ctx.old_inode.map_or(0, |r| r.byte_len)
-            && !(ctx.new_byte_len as usize).is_multiple_of(BLK_BLOCK_SIZE)
-        {
-            Some(ctx.new_ec - 1)
-        } else {
-            None
-        };
-
-        let needs_rewrite = |e: usize| -> bool {
-            (e >= write_first_ext && e < write_end_ext)
-                || e >= ctx.old_ec
-                || trunc_tail_ext == Some(e)
-        };
-
         // First update direct extents `0..DIRECT_EXTENTS`.
         for (e, dir_slot) in direct.iter_mut().enumerate().take(DIRECT_EXTENTS) {
             if e >= ctx.new_ec {
@@ -2091,15 +2091,9 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                     )?;
                     *dir_slot = ExtentPtr::EMPTY;
                 }
-            } else if needs_rewrite(e) {
+            } else if bounds.needs_rewrite(e, ctx.old_ec) {
                 let old_ptr = if e < ctx.old_ec { Some(*dir_slot) } else { None };
-                let new_ptr = self.write_cow_data_extent(
-                    dev,
-                    e,
-                    old_ptr,
-                    &ctx,
-                    staged_any,
-                )?;
+                let new_ptr = self.write_cow_data_extent(dev, e, old_ptr, ctx, staged_any)?;
                 if let Some(op) = old_ptr {
                     self.freed_builder.push(
                         op.block_addr,
@@ -2113,13 +2107,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         }
 
         // Handle indirect extent tree transitions (0/1/2 -> 0/1/2).
-        let old_ind_root = ctx
-            .old_inode
-            .map_or(ExtentPtr::EMPTY, |r| r.indirect_root);
-        let mut new_ind_root = ExtentPtr::EMPTY;
-
-        if new_depth == 0 {
-            // Free entire old indirect tree (if any) via shared visitor (`S-2`).
+        let new_ind_root = if new_depth == 0 {
             if let Some(ref old_rec) = ctx.old_inode
                 && old_depth > 0
             {
@@ -2131,287 +2119,19 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                     freed.push(ptr.block_addr, alloc, dev, blk_b)
                 })?;
             }
+            ExtentPtr::EMPTY
         } else if new_depth == 1 {
-            let new_l1_len = ctx.new_ec - DIRECT_EXTENTS;
-            let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-            let mut old_l1_len = 0usize;
-            let mut l1_dirty = old_depth != 1;
-
-            if old_depth == 1 {
-                dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
-                old_l1_len = decode_extent_index_block(
-                    &self.blk_a,
-                    &old_ind_root.blake3,
-                    1,
-                    total,
-                    &mut l1,
-                )?;
-            } else if old_depth == 2 {
-                dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
-                let mut l2 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-                let l2_n = decode_extent_index_block(
-                    &self.blk_a,
-                    &old_ind_root.blake3,
-                    2,
-                    total,
-                    &mut l2,
-                )?;
-                // Group 0 becomes our retained base L1; groups 1..l2_n are truncated & freed.
-                dev.read_block(l2[0].block_addr, &mut self.blk_a)?;
-                old_l1_len =
-                    decode_extent_index_block(&self.blk_a, &l2[0].blake3, 1, total, &mut l1)?;
-                self.freed_builder.push(
-                    l2[0].block_addr,
-                    &mut self.alloc,
-                    dev,
-                    &mut self.blk_b,
-                )?;
-                let mut extra_l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-                for l1_root in &l2[1..l2_n] {
-                    dev.read_block(l1_root.block_addr, &mut self.blk_a)?;
-                    let en = decode_extent_index_block(
-                        &self.blk_a,
-                        &l1_root.blake3,
-                        1,
-                        total,
-                        &mut extra_l1,
-                    )?;
-                    for ptr in &extra_l1[..en] {
-                        self.freed_builder.push(
-                            ptr.block_addr,
-                            &mut self.alloc,
-                            dev,
-                            &mut self.blk_b,
-                        )?;
-                    }
-                    self.freed_builder.push(
-                        l1_root.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                }
-                self.freed_builder.push(
-                    old_ind_root.block_addr,
-                    &mut self.alloc,
-                    dev,
-                    &mut self.blk_b,
-                )?;
-            }
-
-            if new_l1_len != old_l1_len {
-                l1_dirty = true;
-            }
-            for slot in l1.iter_mut().take(old_l1_len).skip(new_l1_len) {
-                self.freed_builder.push(
-                    slot.block_addr,
-                    &mut self.alloc,
-                    dev,
-                    &mut self.blk_b,
-                )?;
-                *slot = ExtentPtr::EMPTY;
-            }
-            for (i, slot) in l1.iter_mut().enumerate().take(new_l1_len) {
-                let ext_idx = DIRECT_EXTENTS + i;
-                if needs_rewrite(ext_idx) {
-                    let old_ptr = if i < old_l1_len { Some(*slot) } else { None };
-                    let new_ptr = self.write_cow_data_extent(
-                        dev,
-                        ext_idx,
-                        old_ptr,
-                        &ctx,
-                        staged_any,
-                    )?;
-                    if let Some(op) = old_ptr {
-                        self.freed_builder.push(
-                            op.block_addr,
-                            &mut self.alloc,
-                            dev,
-                            &mut self.blk_b,
-                        )?;
-                    }
-                    *slot = new_ptr;
-                    l1_dirty = true;
-                }
-            }
-            if l1_dirty {
-                if old_depth == 1 {
-                    self.freed_builder.push(
-                        old_ind_root.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                }
-                let blk = self.alloc.stage_alloc()?;
-                *staged_any = true;
-                let digest = encode_extent_index_block(1, &l1[..new_l1_len], &mut self.blk_a)?;
-                dev.write_block(blk, &self.blk_a)?;
-                new_ind_root = ExtentPtr {
-                    block_addr: blk,
-                    blake3: digest,
-                };
-            } else {
-                new_ind_root = old_ind_root;
-            }
+            self.stage_indirect_depth1(dev, ctx, bounds, staged_any)?
         } else {
-            // new_depth == 2 (`105..=10_004` extents)
-            let new_ind_total = ctx.new_ec - DIRECT_EXTENTS;
-            let new_l2_len = new_ind_total.div_ceil(EXTENT_IDX_MAX_PTRS);
-            let mut l2 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-            let mut old_l2_len = 0usize;
-            let mut l2_dirty = old_depth != 2;
-
-            if old_depth == 2 {
-                dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
-                old_l2_len = decode_extent_index_block(
-                    &self.blk_a,
-                    &old_ind_root.blake3,
-                    2,
-                    total,
-                    &mut l2,
-                )?;
-            } else if old_depth == 1 {
-                l2[0] = old_ind_root;
-                old_l2_len = 1;
-            }
-
-            if new_l2_len != old_l2_len {
-                l2_dirty = true;
-            }
-            // Free truncated trailing L1 groups.
-            for l2_slot in l2.iter_mut().take(old_l2_len).skip(new_l2_len) {
-                dev.read_block(l2_slot.block_addr, &mut self.blk_a)?;
-                let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-                let l1_n = decode_extent_index_block(
-                    &self.blk_a,
-                    &l2_slot.blake3,
-                    1,
-                    total,
-                    &mut l1,
-                )?;
-                for ptr in &l1[..l1_n] {
-                    self.freed_builder.push(
-                        ptr.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                }
-                self.freed_builder.push(
-                    l2_slot.block_addr,
-                    &mut self.alloc,
-                    dev,
-                    &mut self.blk_b,
-                )?;
-                *l2_slot = ExtentPtr::EMPTY;
-            }
-
-            for (g, l2_slot) in l2.iter_mut().enumerate().take(new_l2_len) {
-                let g_start_ext = DIRECT_EXTENTS + g * EXTENT_IDX_MAX_PTRS;
-                let g_new_len = (new_ind_total - g * EXTENT_IDX_MAX_PTRS).min(EXTENT_IDX_MAX_PTRS);
-                let g_old_len = if g < old_l2_len {
-                    ctx.old_ec
-                        .saturating_sub(g_start_ext)
-                        .min(EXTENT_IDX_MAX_PTRS)
-                } else {
-                    0
-                };
-                let group_touched = g >= old_l2_len
-                    || g_new_len != g_old_len
-                    || (0..g_new_len).any(|s| needs_rewrite(g_start_ext + s));
-                if !group_touched {
-                    continue;
-                }
-                let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
-                if g < old_l2_len {
-                    dev.read_block(l2_slot.block_addr, &mut self.blk_a)?;
-                    let dec_n = decode_extent_index_block(
-                        &self.blk_a,
-                        &l2_slot.blake3,
-                        1,
-                        total,
-                        &mut l1,
-                    )?;
-                    if dec_n != g_old_len {
-                        return Err(StorageError::VolumeCorrupt);
-                    }
-                    self.freed_builder.push(
-                        l2_slot.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                }
-                for l1_slot in l1.iter_mut().take(g_old_len).skip(g_new_len) {
-                    self.freed_builder.push(
-                        l1_slot.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                    *l1_slot = ExtentPtr::EMPTY;
-                }
-                for (s, l1_slot) in l1.iter_mut().enumerate().take(g_new_len) {
-                    let ext_idx = g_start_ext + s;
-                    if needs_rewrite(ext_idx) {
-                        let old_ptr = if s < g_old_len { Some(*l1_slot) } else { None };
-                        let new_ptr = self.write_cow_data_extent(
-                            dev,
-                            ext_idx,
-                            old_ptr,
-                            &ctx,
-                            staged_any,
-                        )?;
-                        if let Some(op) = old_ptr {
-                            self.freed_builder.push(
-                                op.block_addr,
-                                &mut self.alloc,
-                                dev,
-                                &mut self.blk_b,
-                            )?;
-                        }
-                        *l1_slot = new_ptr;
-                    }
-                }
-                let l1_blk = self.alloc.stage_alloc()?;
-                *staged_any = true;
-                let l1_digest = encode_extent_index_block(1, &l1[..g_new_len], &mut self.blk_a)?;
-                dev.write_block(l1_blk, &self.blk_a)?;
-                *l2_slot = ExtentPtr {
-                    block_addr: l1_blk,
-                    blake3: l1_digest,
-                };
-                l2_dirty = true;
-            }
-
-            if l2_dirty {
-                if old_depth == 2 {
-                    self.freed_builder.push(
-                        old_ind_root.block_addr,
-                        &mut self.alloc,
-                        dev,
-                        &mut self.blk_b,
-                    )?;
-                }
-                let l2_blk = self.alloc.stage_alloc()?;
-                *staged_any = true;
-                let l2_digest = encode_extent_index_block(2, &l2[..new_l2_len], &mut self.blk_a)?;
-                dev.write_block(l2_blk, &self.blk_a)?;
-                new_ind_root = ExtentPtr {
-                    block_addr: l2_blk,
-                    blake3: l2_digest,
-                };
-            } else {
-                new_ind_root = old_ind_root;
-            }
-        }
+            self.stage_indirect_depth2(dev, ctx, bounds, staged_any)?
+        };
 
         // Compute canonical `CTX_FILE_V2` `file_merkle_root` over all extent digests.
+        let extent_count = u32::try_from(ctx.new_ec).map_err(|_| StorageError::FileTooLarge)?;
         let mut new_inode = InodeRecordV2 {
             file_id: ctx.file_id,
             byte_len: ctx.new_byte_len,
-            extent_count: ctx.new_ec as u32,
+            extent_count,
             flags: 0,
             direct_extents: direct,
             indirect_root: new_ind_root,
@@ -2422,6 +2142,258 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .freed_builder
             .finish(&mut self.alloc, dev, &mut self.blk_b)?;
         Ok((new_inode, freed_ref))
+    }
+
+    fn stage_indirect_depth1(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        ctx: &WritePhaseACtx<'_>,
+        bounds: WriteRewriteBounds,
+        staged_any: &mut bool,
+    ) -> Result<ExtentPtr, StorageError> {
+        let total = self.alloc.total_blocks();
+        let old_depth = ctx.old_inode.map_or(0u8, |r| r.indirect_depth());
+        let old_ind_root = ctx.old_inode.map_or(ExtentPtr::EMPTY, |r| r.indirect_root);
+        let new_l1_len = ctx.new_ec - DIRECT_EXTENTS;
+        let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+        let mut l1_dirty = old_depth != 1;
+
+        let old_l1_len = if old_depth == 1 {
+            dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
+            decode_extent_index_block(&self.blk_a, &old_ind_root.blake3, 1, total, &mut l1)?
+        } else if old_depth == 2 {
+            self.demote_depth2_to_depth1_l1(dev, old_ind_root, total, &mut l1)?
+        } else {
+            0
+        };
+
+        if new_l1_len != old_l1_len {
+            l1_dirty = true;
+        }
+        for slot in l1.iter_mut().take(old_l1_len).skip(new_l1_len) {
+            self.freed_builder
+                .push(slot.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+            *slot = ExtentPtr::EMPTY;
+        }
+        for (i, slot) in l1.iter_mut().enumerate().take(new_l1_len) {
+            let ext_idx = DIRECT_EXTENTS + i;
+            if bounds.needs_rewrite(ext_idx, ctx.old_ec) {
+                let old_ptr = if i < old_l1_len { Some(*slot) } else { None };
+                let new_ptr = self.write_cow_data_extent(dev, ext_idx, old_ptr, ctx, staged_any)?;
+                if let Some(op) = old_ptr {
+                    self.freed_builder.push(
+                        op.block_addr,
+                        &mut self.alloc,
+                        dev,
+                        &mut self.blk_b,
+                    )?;
+                }
+                *slot = new_ptr;
+                l1_dirty = true;
+            }
+        }
+        if l1_dirty {
+            if old_depth == 1 {
+                self.freed_builder.push(
+                    old_ind_root.block_addr,
+                    &mut self.alloc,
+                    dev,
+                    &mut self.blk_b,
+                )?;
+            }
+            let blk = self.alloc.stage_alloc()?;
+            *staged_any = true;
+            let digest = encode_extent_index_block(1, &l1[..new_l1_len], &mut self.blk_a)?;
+            dev.write_block(blk, &self.blk_a)?;
+            Ok(ExtentPtr {
+                block_addr: blk,
+                blake3: digest,
+            })
+        } else {
+            Ok(old_ind_root)
+        }
+    }
+
+    fn demote_depth2_to_depth1_l1(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        old_ind_root: ExtentPtr,
+        total: u64,
+        l1: &mut [ExtentPtr; EXTENT_IDX_MAX_PTRS],
+    ) -> Result<usize, StorageError> {
+        dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
+        let mut l2 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+        let l2_n =
+            decode_extent_index_block(&self.blk_a, &old_ind_root.blake3, 2, total, &mut l2)?;
+        dev.read_block(l2[0].block_addr, &mut self.blk_a)?;
+        let old_l1_len =
+            decode_extent_index_block(&self.blk_a, &l2[0].blake3, 1, total, l1)?;
+        self.freed_builder
+            .push(l2[0].block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+        let mut extra_l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+        for l1_root in &l2[1..l2_n] {
+            dev.read_block(l1_root.block_addr, &mut self.blk_a)?;
+            let en = decode_extent_index_block(
+                &self.blk_a,
+                &l1_root.blake3,
+                1,
+                total,
+                &mut extra_l1,
+            )?;
+            for ptr in &extra_l1[..en] {
+                self.freed_builder
+                    .push(ptr.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+            }
+            self.freed_builder
+                .push(l1_root.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+        }
+        self.freed_builder.push(
+            old_ind_root.block_addr,
+            &mut self.alloc,
+            dev,
+            &mut self.blk_b,
+        )?;
+        Ok(old_l1_len)
+    }
+
+    fn stage_indirect_depth2(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        ctx: &WritePhaseACtx<'_>,
+        bounds: WriteRewriteBounds,
+        staged_any: &mut bool,
+    ) -> Result<ExtentPtr, StorageError> {
+        let total = self.alloc.total_blocks();
+        let old_depth = ctx.old_inode.map_or(0u8, |r| r.indirect_depth());
+        let old_ind_root = ctx.old_inode.map_or(ExtentPtr::EMPTY, |r| r.indirect_root);
+        let new_ind_total = ctx.new_ec - DIRECT_EXTENTS;
+        let new_l2_len = new_ind_total.div_ceil(EXTENT_IDX_MAX_PTRS);
+        let mut l2 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+        let mut old_l2_len = 0usize;
+        let mut l2_dirty = old_depth != 2;
+
+        if old_depth == 2 {
+            dev.read_block(old_ind_root.block_addr, &mut self.blk_a)?;
+            old_l2_len =
+                decode_extent_index_block(&self.blk_a, &old_ind_root.blake3, 2, total, &mut l2)?;
+        } else if old_depth == 1 {
+            l2[0] = old_ind_root;
+            old_l2_len = 1;
+        }
+
+        if new_l2_len != old_l2_len {
+            l2_dirty = true;
+        }
+        // Free truncated trailing L1 groups.
+        for l2_slot in l2.iter_mut().take(old_l2_len).skip(new_l2_len) {
+            dev.read_block(l2_slot.block_addr, &mut self.blk_a)?;
+            let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+            let l1_n = decode_extent_index_block(&self.blk_a, &l2_slot.blake3, 1, total, &mut l1)?;
+            for ptr in &l1[..l1_n] {
+                self.freed_builder
+                    .push(ptr.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+            }
+            self.freed_builder
+                .push(l2_slot.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+            *l2_slot = ExtentPtr::EMPTY;
+        }
+
+        for (g, l2_slot) in l2.iter_mut().enumerate().take(new_l2_len) {
+            if self.stage_depth2_group(dev, ctx, bounds, (g, old_l2_len), l2_slot, staged_any)? {
+                l2_dirty = true;
+            }
+        }
+
+        if l2_dirty {
+            if old_depth == 2 {
+                self.freed_builder.push(
+                    old_ind_root.block_addr,
+                    &mut self.alloc,
+                    dev,
+                    &mut self.blk_b,
+                )?;
+            }
+            let l2_blk = self.alloc.stage_alloc()?;
+            *staged_any = true;
+            let l2_digest = encode_extent_index_block(2, &l2[..new_l2_len], &mut self.blk_a)?;
+            dev.write_block(l2_blk, &self.blk_a)?;
+            Ok(ExtentPtr {
+                block_addr: l2_blk,
+                blake3: l2_digest,
+            })
+        } else {
+            Ok(old_ind_root)
+        }
+    }
+
+    fn stage_depth2_group(
+        &mut self,
+        dev: &mut impl BlockDevice,
+        ctx: &WritePhaseACtx<'_>,
+        bounds: WriteRewriteBounds,
+        group_info: (usize, usize),
+        l2_slot: &mut ExtentPtr,
+        staged_any: &mut bool,
+    ) -> Result<bool, StorageError> {
+        let (g, old_l2_len) = group_info;
+        let total = self.alloc.total_blocks();
+        let new_ind_total = ctx.new_ec - DIRECT_EXTENTS;
+        let g_start_ext = DIRECT_EXTENTS + g * EXTENT_IDX_MAX_PTRS;
+        let g_new_len = (new_ind_total - g * EXTENT_IDX_MAX_PTRS).min(EXTENT_IDX_MAX_PTRS);
+        let g_old_len = if g < old_l2_len {
+            ctx.old_ec
+                .saturating_sub(g_start_ext)
+                .min(EXTENT_IDX_MAX_PTRS)
+        } else {
+            0
+        };
+        let group_touched = g >= old_l2_len
+            || g_new_len != g_old_len
+            || (0..g_new_len).any(|s| bounds.needs_rewrite(g_start_ext + s, ctx.old_ec));
+        if !group_touched {
+            return Ok(false);
+        }
+        let mut l1 = [ExtentPtr::EMPTY; EXTENT_IDX_MAX_PTRS];
+        if g < old_l2_len {
+            dev.read_block(l2_slot.block_addr, &mut self.blk_a)?;
+            let dec_n =
+                decode_extent_index_block(&self.blk_a, &l2_slot.blake3, 1, total, &mut l1)?;
+            if dec_n != g_old_len {
+                return Err(StorageError::VolumeCorrupt);
+            }
+            self.freed_builder
+                .push(l2_slot.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+        }
+        for l1_slot in l1.iter_mut().take(g_old_len).skip(g_new_len) {
+            self.freed_builder
+                .push(l1_slot.block_addr, &mut self.alloc, dev, &mut self.blk_b)?;
+            *l1_slot = ExtentPtr::EMPTY;
+        }
+        for (s, l1_slot) in l1.iter_mut().enumerate().take(g_new_len) {
+            let ext_idx = g_start_ext + s;
+            if bounds.needs_rewrite(ext_idx, ctx.old_ec) {
+                let old_ptr = if s < g_old_len { Some(*l1_slot) } else { None };
+                let new_ptr = self.write_cow_data_extent(dev, ext_idx, old_ptr, ctx, staged_any)?;
+                if let Some(op) = old_ptr {
+                    self.freed_builder.push(
+                        op.block_addr,
+                        &mut self.alloc,
+                        dev,
+                        &mut self.blk_b,
+                    )?;
+                }
+                *l1_slot = new_ptr;
+            }
+        }
+        let l1_blk = self.alloc.stage_alloc()?;
+        *staged_any = true;
+        let l1_digest = encode_extent_index_block(1, &l1[..g_new_len], &mut self.blk_a)?;
+        dev.write_block(l1_blk, &self.blk_a)?;
+        *l2_slot = ExtentPtr {
+            block_addr: l1_blk,
+            blake3: l1_digest,
+        };
+        Ok(true)
     }
 
     fn write_cow_data_extent(
@@ -2455,15 +2427,19 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         if write_offset < ext_end && write_end > ext_start {
             let copy_start = write_offset.max(ext_start);
             let copy_end = write_end.min(ext_end);
-            let dst_off = (copy_start - ext_start) as usize;
-            let src_off = (copy_start - write_offset) as usize;
-            let len = (copy_end - copy_start) as usize;
+            let dst_off =
+                usize::try_from(copy_start - ext_start).map_err(|_| StorageError::InvalidArgument)?;
+            let src_off = usize::try_from(copy_start - write_offset)
+                .map_err(|_| StorageError::InvalidArgument)?;
+            let len =
+                usize::try_from(copy_end - copy_start).map_err(|_| StorageError::InvalidArgument)?;
             self.blk_a[dst_off..dst_off + len].copy_from_slice(&write_data[src_off..src_off + len]);
         }
 
         // Zero any bytes beyond `new_byte_len` inside the final partial extent.
         if new_byte_len < ext_end {
-            let keep = new_byte_len.saturating_sub(ext_start) as usize;
+            let keep = usize::try_from(new_byte_len.saturating_sub(ext_start))
+                .map_err(|_| StorageError::InvalidArgument)?;
             self.blk_a[keep..BLK_BLOCK_SIZE].fill(0);
         }
 
@@ -2513,7 +2489,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let (domain_epoch, old_inode) = {
             let vol = &self.volumes[slot];
             let rec = *vol.get_inode(file_id).ok_or(StorageError::FileNotFound)?;
-            (vol.live_epoch(), rec)
+            (vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?, rec)
         };
         let min_free =
             Self::freed_list_blocks_for(Self::inode_total_blocks(old_inode.extent_count as usize));
@@ -2537,7 +2513,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 match self.commit_wal_phases_b_to_d(
                     dev,
                     !self.freed_builder.meta_blocks().is_empty(),
-                    op,
+                    &op,
                 ) {
                     Ok(tx) => (fref, tx),
                     Err(e) => {
@@ -2568,7 +2544,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
 
     // ── CoW Snapshot Operations ──────────────────────────────────────────────
 
-    /// Create an immutable CoW snapshot sharing all live file extents within `volume_id`.
+    /// Create an immutable `CoW` snapshot sharing all live file extents within `volume_id`.
     pub fn create_snapshot(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -2590,7 +2566,11 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             if vol.snap_count >= MAX_SNAPSHOTS_PER_VOL {
                 return Err(StorageError::SnapshotTableFull);
             }
-            (vol.live_epoch(), vol.inode_count, vol.live_merkle_root())
+            (
+                vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?,
+                vol.inode_count,
+                vol.live_merkle_root(),
+            )
         };
         let min_free = Self::inode_tree_blocks_for(inode_count);
         self.maybe_auto_checkpoint(dev, min_free, false)?;
@@ -2618,10 +2598,12 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         };
         let (snapshot, next_tx) = match tree_res {
             Ok(inode_tree_root) => {
+                let file_count =
+                    u32::try_from(inode_count).map_err(|_| StorageError::FileTableFull)?;
                 let snap = SnapshotRecordV2 {
                     snap_id,
                     created_tx_seq: next_tx_preview,
-                    file_count: inode_count as u32,
+                    file_count,
                     inode_tree_root,
                     snap_merkle_root,
                 };
@@ -2630,7 +2612,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                     domain_epoch,
                     snapshot: snap,
                 };
-                match self.commit_wal_phases_b_to_d(dev, meta_count > 0, op) {
+                match self.commit_wal_phases_b_to_d(dev, meta_count > 0, &op) {
                     Ok(tx) => (snap, tx),
                     Err(e) => {
                         self.alloc.abort_all_staged();
@@ -2650,7 +2632,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 .commit_new_block(mb, owner, ALLOC_FLAG_SNAPSHOT_META)?;
         }
         for i in 0..inode_count {
-            let rec = self.volumes[slot].inodes[i].unwrap();
+            let rec = self.volumes[slot].inodes[i].ok_or(StorageError::VolumeCorrupt)?;
             self.walk_inode_blocks_and_retain(dev, &rec, owner)?;
         }
         self.volumes[slot].insert_snap(snapshot)?;
@@ -2678,12 +2660,14 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             let sidx = vol
                 .find_snap_pos(snap_id)
                 .ok_or(StorageError::SnapshotNotFound)?;
-            let blocks: usize = (0..vol.inode_count)
-                .map(|i| Self::inode_total_blocks(vol.inodes[i].unwrap().extent_count as usize))
-                .sum();
+            let mut blocks = 0usize;
+            for slot in vol.inodes.iter().take(vol.inode_count) {
+                let rec = slot.ok_or(StorageError::VolumeCorrupt)?;
+                blocks += Self::inode_total_blocks(rec.extent_count as usize);
+            }
             (
-                vol.live_epoch(),
-                vol.snapshots[sidx].unwrap(),
+                vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?,
+                vol.snapshots[sidx].ok_or(StorageError::VolumeCorrupt)?,
                 vol.inode_count,
                 blocks,
             )
@@ -2704,7 +2688,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         self.freed_builder.reset();
         let stage_res = (|| {
             for i in 0..live_count {
-                let rec = self.volumes[slot].inodes[i].unwrap();
+                let rec = self.volumes[slot].inodes[i].ok_or(StorageError::VolumeCorrupt)?;
                 self.collect_inode_blocks_into_freed(dev, &rec)?;
             }
             self.freed_builder
@@ -2721,7 +2705,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 match self.commit_wal_phases_b_to_d(
                     dev,
                     !self.freed_builder.meta_blocks().is_empty(),
-                    op,
+                    &op,
                 ) {
                     Ok(tx) => (fref, tx),
                     Err(e) => {
@@ -2743,7 +2727,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 .commit_new_block(mb, ALLOC_OWNER_SHARED_META, ALLOC_FLAG_CHECKPOINT_META)?;
         }
         for i in 0..n_restored {
-            let rec = self.inode_scratch[i].unwrap();
+            let rec = self.inode_scratch[i].ok_or(StorageError::VolumeCorrupt)?;
             self.walk_inode_blocks_and_retain(dev, &rec, owner)?;
         }
         self.release_freed_extents_committed(dev, freed_ref, owner)?;
@@ -2757,7 +2741,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         Ok((self.tx_seq, root))
     }
 
-    /// Delete snapshot `snap_id` and release all unshared CoW extents + snapshot metadata.
+    /// Delete snapshot `snap_id` and release all unshared `CoW` extents + snapshot metadata.
     pub fn delete_snapshot(
         &mut self,
         dev: &mut impl BlockDevice,
@@ -2776,7 +2760,10 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             let sidx = vol
                 .find_snap_pos(snap_id)
                 .ok_or(StorageError::SnapshotNotFound)?;
-            (vol.live_epoch(), vol.snapshots[sidx].unwrap())
+            (
+                vol.live_epoch().ok_or(StorageError::VolumeCorrupt)?,
+                vol.snapshots[sidx].ok_or(StorageError::VolumeCorrupt)?,
+            )
         };
 
         // Load snapshot tree read-only first to compute exact freed block count for
@@ -2798,7 +2785,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         self.freed_builder.reset();
         let stage_res = (|| {
             for i in 0..ni {
-                let rec = self.inode_scratch[i].unwrap();
+                let rec = self.inode_scratch[i].ok_or(StorageError::VolumeCorrupt)?;
                 self.collect_inode_blocks_into_freed(dev, &rec)?;
             }
             for &mb in &snap_meta[..nm] {
@@ -2819,7 +2806,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 match self.commit_wal_phases_b_to_d(
                     dev,
                     !self.freed_builder.meta_blocks().is_empty(),
-                    op,
+                    &op,
                 ) {
                     Ok(tx) => (fref, tx),
                     Err(e) => {
@@ -2865,18 +2852,19 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             .ok_or(StorageError::InvalidVolume)?;
         let owner = Self::owner_tag(slot);
         let total = self.alloc.total_blocks();
+        let total_usize = usize::try_from(total).map_err(|_| StorageError::VolumeCorrupt)?;
 
         let (inode_count, snap_count) = {
             let vol = &self.volumes[slot];
             (vol.inode_count, vol.snap_count)
         };
 
-        self.scrub_refs[..total as usize].fill(0);
+        self.scrub_refs[..total_usize].fill(0);
         let mut blocks_checked = 0u64;
         let mut corrupted_blocks = 0u64;
 
         for i in 0..inode_count {
-            let rec = self.volumes[slot].inodes[i].unwrap();
+            let rec = self.volumes[slot].inodes[i].ok_or(StorageError::VolumeCorrupt)?;
             let mut local_checked = 0u64;
             match self.verify_inode_extents_on_disk(dev, &rec, |_addr, _flag| {
                 local_checked += 1;
@@ -2891,7 +2879,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         }
 
         for si in 0..snap_count {
-            let snap = self.volumes[slot].snapshots[si].unwrap();
+            let snap = self.volumes[slot].snapshots[si].ok_or(StorageError::VolumeCorrupt)?;
             if snap.inode_tree_root.is_empty() {
                 continue;
             }
@@ -2901,11 +2889,12 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
                 Ok((ni, nm)) => {
                     blocks_checked += nm as u64;
                     for &mb in &snap_meta[..nm] {
-                        self.scrub_refs[mb as usize] =
-                            self.scrub_refs[mb as usize].saturating_add(1);
+                        let mb_idx =
+                            usize::try_from(mb).map_err(|_| StorageError::VolumeCorrupt)?;
+                        self.scrub_refs[mb_idx] = self.scrub_refs[mb_idx].saturating_add(1);
                     }
                     for ii in 0..ni {
-                        let rec = self.inode_scratch[ii].unwrap();
+                        let rec = self.inode_scratch[ii].ok_or(StorageError::VolumeCorrupt)?;
                         let mut local_checked = 0u64;
                         match self.verify_inode_extents_on_disk(dev, &rec, |_addr, _flag| {
                             local_checked += 1;
@@ -2925,7 +2914,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
 
         // Exact block-allocation & refcount conservation audit for `owner`!
         let mut orphan_blocks = 0u64;
-        for b in (EXTENT_START_BLOCK as usize)..(total as usize) {
+        for b in EXTENT_START_BLOCK_USIZE..total_usize {
             let exp_ref = self.scrub_refs[b];
             let entry = self.alloc.entry(b as u64).unwrap_or(AllocEntry::FREE);
             let is_ckpt_meta = (entry.flags & ALLOC_FLAG_CHECKPOINT_META) != 0;
@@ -2943,8 +2932,8 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
             blocks_checked,
             corrupted_blocks,
             orphan_blocks,
-            live_files: inode_count as u32,
-            snapshots: snap_count as u32,
+            live_files: u32::try_from(inode_count).map_err(|_| StorageError::FileTableFull)?,
+            snapshots: u32::try_from(snap_count).map_err(|_| StorageError::SnapshotTableFull)?,
         })
     }
 
@@ -2957,7 +2946,7 @@ impl<const MAX_BLOCKS: usize, const MAX_FILES_PER_VOL: usize>
         let scrub_refs = &mut self.scrub_refs;
         let blk_a = &mut self.blk_a;
         visit_inode_extents(dev, total, inode, true, blk_a, |_dev, ptr, _flag| {
-            let idx = ptr.block_addr as usize;
+            let idx = usize::try_from(ptr.block_addr).map_err(|_| StorageError::VolumeCorrupt)?;
             scrub_refs[idx] = scrub_refs[idx].saturating_add(1);
             Ok(())
         })
@@ -3124,4 +3113,49 @@ struct WritePhaseACtx<'a> {
     new_byte_len: u64,
     old_ec: usize,
     new_ec: usize,
+}
+
+#[derive(Copy, Clone)]
+struct WriteRewriteBounds {
+    first_written: usize,
+    end_written: usize,
+    trunc_tail: Option<usize>,
+}
+
+impl WriteRewriteBounds {
+    fn compute(ctx: &WritePhaseACtx<'_>) -> Result<Self, StorageError> {
+        let first_written = if ctx.data.is_empty() {
+            ctx.new_ec
+        } else {
+            usize::try_from(ctx.offset / (BLK_BLOCK_SIZE as u64))
+                .map_err(|_| StorageError::FileTooLarge)?
+        };
+        let end_written = if ctx.data.is_empty() {
+            ctx.new_ec
+        } else {
+            usize::try_from((ctx.offset + ctx.data.len() as u64 - 1) / (BLK_BLOCK_SIZE as u64))
+                .map_err(|_| StorageError::FileTooLarge)?
+                + 1
+        };
+        let old_byte_len = ctx.old_inode.map_or(0, |r| r.byte_len);
+        let trunc_tail = if ctx.new_ec > 0
+            && ctx.new_byte_len < old_byte_len
+            && !ctx.new_byte_len.is_multiple_of(BLK_BLOCK_SIZE as u64)
+        {
+            Some(ctx.new_ec - 1)
+        } else {
+            None
+        };
+        Ok(Self {
+            first_written,
+            end_written,
+            trunc_tail,
+        })
+    }
+
+    const fn needs_rewrite(self, e: usize, old_ec: usize) -> bool {
+        (e >= self.first_written && e < self.end_written)
+            || e >= old_ec
+            || matches!(self.trunc_tail, Some(t) if t == e)
+    }
 }

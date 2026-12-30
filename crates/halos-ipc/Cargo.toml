@@ -9,3 +9,6 @@ halos-abi = { path = "../halos-abi", features = ["privileged"] }
 halos-kmem = { path = "../halos-kmem" }
 halos-cap = { path = "../halos-cap" }
 halos-mem = { path = "../halos-mem" }
+
+[lints]
+workspace = true

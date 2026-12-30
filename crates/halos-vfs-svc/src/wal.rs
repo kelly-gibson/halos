@@ -41,6 +41,9 @@ pub struct FreedExtentRef {
     pub indirect: ExtentPtr,
 }
 
+const WAL_INLINE_FREED_MAX_U32: u32 = 16;
+const _: () = assert!(WAL_INLINE_FREED_MAX_U32 as usize == WAL_INLINE_FREED_MAX);
+
 impl FreedExtentRef {
     pub const EMPTY: Self = Self {
         inline_count: 0,
@@ -59,7 +62,7 @@ impl FreedExtentRef {
         if n > WAL_INLINE_FREED_MAX {
             return Err(WireError::CountExceedsMax {
                 count: u32::from(self.inline_count),
-                max: WAL_INLINE_FREED_MAX as u32,
+                max: WAL_INLINE_FREED_MAX_U32,
             });
         }
         w.write_u8(self.inline_count)?;
@@ -103,9 +106,8 @@ impl FreedExtentRef {
 
 /// Metadata-only transactional WAL delta operation (`VFS-SPEC §2.2`).
 ///
-/// File data bytes are NEVER stored in `WalBlockV2`; every CoW extent block
+/// File data bytes are NEVER stored in `WalBlockV2`; every `CoW` extent block
 /// referenced here was written and flushed in Phases A–B before this WAL record.
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum WalDeltaOp {
     UpsertFileInode {
@@ -342,7 +344,7 @@ pub fn encode_wal_block_v2(
     if ops.is_empty() || ops.len() > WAL_MAX_OPS_PER_BLOCK {
         return Err(StorageError::InvalidArgument);
     }
-    if lsn < base_checkpoint_lsn || (lsn - base_checkpoint_lsn) >= (WAL_BLOCK_COUNT as u64) {
+    if lsn < base_checkpoint_lsn || (lsn - base_checkpoint_lsn) >= u64::from(WAL_BLOCK_COUNT) {
         return Err(StorageError::WalFull);
     }
     dst.fill(0);
@@ -357,13 +359,15 @@ pub fn encode_wal_block_v2(
         return Err(StorageError::WalFull);
     }
 
+    let ops_len = u16::try_from(ops.len()).map_err(|_| StorageError::InvalidArgument)?;
+    let payload_len_u32 = u32::try_from(payload_len).map_err(|_| StorageError::WalFull)?;
     dst[0x000..0x004].copy_from_slice(&WAL_MAGIC);
     dst[0x004..0x006].copy_from_slice(&WAL_VERSION.to_le_bytes());
-    dst[0x006..0x008].copy_from_slice(&(ops.len() as u16).to_le_bytes());
+    dst[0x006..0x008].copy_from_slice(&ops_len.to_le_bytes());
     dst[0x008..0x010].copy_from_slice(&lsn.to_le_bytes());
     dst[0x010..0x018].copy_from_slice(&tx_seq.to_le_bytes());
     dst[0x018..0x020].copy_from_slice(&base_checkpoint_lsn.to_le_bytes());
-    dst[0x020..0x024].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    dst[0x020..0x024].copy_from_slice(&payload_len_u32.to_le_bytes());
 
     let crc = crc32c_parts(&[&dst[0x000..0x024], &dst[WAL_HEADER_SIZE..BLK_BLOCK_SIZE]]);
     dst[0x024..0x028].copy_from_slice(&crc.to_le_bytes());
@@ -434,7 +438,7 @@ fn verify_wal_block_v2_envelope(
     if payload_len == 0 || (payload_len as usize) > WAL_PAYLOAD_CAP {
         return Err(StorageError::WalCorrupt);
     }
-    if lsn < base_checkpoint_lsn || (lsn - base_checkpoint_lsn) >= (WAL_BLOCK_COUNT as u64) {
+    if lsn < base_checkpoint_lsn || (lsn - base_checkpoint_lsn) >= u64::from(WAL_BLOCK_COUNT) {
         return Err(StorageError::WalCorrupt);
     }
     let computed_crc = crc32c_parts(&[&src[0x000..0x024], &src[WAL_HEADER_SIZE..BLK_BLOCK_SIZE]]);

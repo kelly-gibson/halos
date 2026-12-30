@@ -120,13 +120,16 @@ impl SlptTree {
             "SLPT PML4 frame {phys:#x} outside direct-map"
         );
         let va = phys_to_virt(phys);
+        let va_usize = usize::try_from(va).unwrap_or(0);
+        // SAFETY: `pml4_frame` is a newly allocated, uniquely owned 4 KiB SLPT frame
+        // mapped RW+NX in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::write_bytes(va as usize as *mut u8, 0, FRAME_SIZE);
+            ptr::write_bytes(va_usize as *mut u8, 0, FRAME_SIZE);
         }
-        if !coherent {
-            paging::clflush_range(va, FRAME_SIZE);
-        } else {
+        if coherent {
             fence(Ordering::Release);
+        } else {
+            paging::clflush_range(va, FRAME_SIZE);
         }
         let _ = owner_tag;
         Ok(Self {
@@ -162,10 +165,10 @@ impl SlptTree {
         let slot_idx = self
             .grants
             .iter()
-            .position(|g| g.is_none())
+            .position(Option::is_none)
             .ok_or(SyscallStatus::CapacityExceeded)?;
         let page = FRAME_SIZE as u64;
-        let span = (page_count as u64)
+        let span = u64::from(page_count)
             .checked_mul(page)
             .ok_or(SyscallStatus::OutOfMemory)?;
         let stride = span.checked_add(page).ok_or(SyscallStatus::OutOfMemory)?;
@@ -200,6 +203,26 @@ impl SlptTree {
         false
     }
 
+    #[inline]
+    fn read_pte(table_phys: u64, idx: usize) -> u64 {
+        let va = usize::try_from(phys_to_virt(table_phys) + (idx as u64) * 8).unwrap_or(0);
+        // SAFETY: `table_phys` is a live 4 KiB SLPT page-table frame mapped in `PHYS_MAP_BASE`
+        // and `idx < 512`.
+        unsafe { ptr::read_volatile(va as *const u64) }
+    }
+
+    #[inline]
+    fn write_pte(table_phys: u64, idx: usize, val: u64) -> u64 {
+        let entry_va = phys_to_virt(table_phys) + (idx as u64) * 8;
+        let va = usize::try_from(entry_va).unwrap_or(0);
+        // SAFETY: `table_phys` is a uniquely owned 4 KiB SLPT page-table frame mapped RW in
+        // `PHYS_MAP_BASE` and `idx < 512`.
+        unsafe {
+            ptr::write_volatile(va as *mut u64, val);
+        }
+        entry_va
+    }
+
     fn alloc_child_table(
         &mut self,
         frame_alloc: &FrameAllocator,
@@ -214,13 +237,15 @@ impl SlptTree {
             return Err(SyscallStatus::OutOfMemory);
         }
         let va = phys_to_virt(phys);
+        let va_usize = usize::try_from(va).unwrap_or(0);
+        // SAFETY: `frame` is a newly allocated, uniquely owned 4 KiB SLPT frame in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::write_bytes(va as usize as *mut u8, 0, FRAME_SIZE);
+            ptr::write_bytes(va_usize as *mut u8, 0, FRAME_SIZE);
         }
-        if !self.coherent {
-            paging::clflush_range(va, FRAME_SIZE);
-        } else {
+        if self.coherent {
             fence(Ordering::Release);
+        } else {
+            paging::clflush_range(va, FRAME_SIZE);
         }
         frame_alloc.link_frame_chain(&mut self.pt_head, frame, owner_tag);
         self.pt_frame_count = self.pt_frame_count.saturating_add(1);
@@ -235,21 +260,17 @@ impl SlptTree {
         frame_alloc: &FrameAllocator,
         owner_tag: u32,
     ) -> Result<u64, SyscallStatus> {
-        let entry_va = phys_to_virt(table_phys) + (idx as u64) * 8;
-        let entry_ptr = entry_va as usize as *mut u64;
-        let cur = unsafe { ptr::read_volatile(entry_ptr) };
+        let cur = Self::read_pte(table_phys, idx);
         if pte_is_present(self.format, cur) {
             return Ok(cur & PTE_ADDR_MASK);
         }
         let child_phys = self.alloc_child_table(frame_alloc, owner_tag)?;
         let new_val = encode_intermediate_pte(self.format, child_phys, next_level);
-        unsafe {
-            ptr::write_volatile(entry_ptr, new_val);
-        }
-        if !self.coherent {
-            paging::clflush_range(entry_va, 8);
-        } else {
+        let entry_va = Self::write_pte(table_phys, idx, new_val);
+        if self.coherent {
             fence(Ordering::Release);
+        } else {
+            paging::clflush_range(entry_va, 8);
         }
         Ok(child_phys)
     }
@@ -278,24 +299,20 @@ impl SlptTree {
 
         let pml4_phys = self.pml4_frame.phys_addr();
         let pdpt_phys = self.get_or_create_child(pml4_phys, p4, 3, frame_alloc, owner_tag)?;
-        let pd_phys = self.get_or_create_child(pdpt_phys, p3, 2, frame_alloc, owner_tag)?;
-        let pt_phys = self.get_or_create_child(pd_phys, p2, 1, frame_alloc, owner_tag)?;
+        let pdir_phys = self.get_or_create_child(pdpt_phys, p3, 2, frame_alloc, owner_tag)?;
+        let ptab_phys = self.get_or_create_child(pdir_phys, p2, 1, frame_alloc, owner_tag)?;
 
-        let leaf_va = phys_to_virt(pt_phys) + (p1 as u64) * 8;
-        let leaf_ptr = leaf_va as usize as *mut u64;
-        let cur = unsafe { ptr::read_volatile(leaf_ptr) };
+        let cur = Self::read_pte(ptab_phys, p1);
         if pte_is_present(self.format, cur) {
             return Err(SyscallStatus::AlreadyExists);
         }
 
         let pte = encode_leaf_pte(self.format, frame.byte_addr(), perm);
-        unsafe {
-            ptr::write_volatile(leaf_ptr, pte);
-        }
-        if !self.coherent {
-            paging::clflush_range(leaf_va, 8);
-        } else {
+        let leaf_va = Self::write_pte(ptab_phys, p1, pte);
+        if self.coherent {
             fence(Ordering::Release);
+        } else {
+            paging::clflush_range(leaf_va, 8);
         }
         Ok(())
     }
@@ -315,8 +332,10 @@ impl SlptTree {
         for (i, &fid) in frames.iter().enumerate() {
             let page_iova = IoVa(iova_base.0 + (i as u64) * (FRAME_SIZE as u64));
             if let Err(err) = self.map_page(page_iova, fid, perm, frame_alloc, owner_tag) {
-                if i > 0 {
-                    self.unmap_range(iova_base, i as u32);
+                if let Ok(mapped_cnt) = u32::try_from(i)
+                    && mapped_cnt > 0
+                {
+                    self.unmap_range(iova_base, mapped_cnt);
                 }
                 self.release_iova_record(iova_base, count);
                 return Err(err);
@@ -332,34 +351,32 @@ impl SlptTree {
         let mut unmapped = 0u32;
         let pml4_phys = self.pml4_frame.phys_addr();
         for i in 0..page_count {
-            let addr = iova_base.0.saturating_add((i as u64) * (FRAME_SIZE as u64));
+            let addr = iova_base
+                .0
+                .saturating_add(u64::from(i) * (FRAME_SIZE as u64));
             let p4 = ((addr >> 39) & 0x1FF) as usize;
             let p3 = ((addr >> 30) & 0x1FF) as usize;
             let p2 = ((addr >> 21) & 0x1FF) as usize;
             let p1 = ((addr >> 12) & 0x1FF) as usize;
 
-            let e4 = unsafe { ptr::read_volatile((phys_to_virt(pml4_phys) + (p4 as u64) * 8) as usize as *const u64) };
+            let e4 = Self::read_pte(pml4_phys, p4);
             if !pte_is_present(self.format, e4) {
                 continue;
             }
             let pdpt_phys = e4 & PTE_ADDR_MASK;
-            let e3 = unsafe { ptr::read_volatile((phys_to_virt(pdpt_phys) + (p3 as u64) * 8) as usize as *const u64) };
+            let e3 = Self::read_pte(pdpt_phys, p3);
             if !pte_is_present(self.format, e3) {
                 continue;
             }
-            let pd_phys = e3 & PTE_ADDR_MASK;
-            let e2 = unsafe { ptr::read_volatile((phys_to_virt(pd_phys) + (p2 as u64) * 8) as usize as *const u64) };
+            let pdir_phys = e3 & PTE_ADDR_MASK;
+            let e2 = Self::read_pte(pdir_phys, p2);
             if !pte_is_present(self.format, e2) {
                 continue;
             }
-            let pt_phys = e2 & PTE_ADDR_MASK;
-            let leaf_va = phys_to_virt(pt_phys) + (p1 as u64) * 8;
-            let leaf_ptr = leaf_va as usize as *mut u64;
-            let e1 = unsafe { ptr::read_volatile(leaf_ptr) };
+            let ptab_phys = e2 & PTE_ADDR_MASK;
+            let e1 = Self::read_pte(ptab_phys, p1);
             if pte_is_present(self.format, e1) {
-                unsafe {
-                    ptr::write_volatile(leaf_ptr, 0u64);
-                }
+                let leaf_va = Self::write_pte(ptab_phys, p1, 0u64);
                 if !self.coherent {
                     paging::clflush_range(leaf_va, 8);
                 }
@@ -382,19 +399,19 @@ impl SlptTree {
         let p1 = ((addr >> 12) & 0x1FF) as usize;
 
         let pml4_phys = self.pml4_frame.phys_addr();
-        let e4 = unsafe { ptr::read_volatile((phys_to_virt(pml4_phys) + (p4 as u64) * 8) as usize as *const u64) };
+        let e4 = Self::read_pte(pml4_phys, p4);
         if !pte_is_present(self.format, e4) {
             return None;
         }
-        let e3 = unsafe { ptr::read_volatile((phys_to_virt(e4 & PTE_ADDR_MASK) + (p3 as u64) * 8) as usize as *const u64) };
+        let e3 = Self::read_pte(e4 & PTE_ADDR_MASK, p3);
         if !pte_is_present(self.format, e3) {
             return None;
         }
-        let e2 = unsafe { ptr::read_volatile((phys_to_virt(e3 & PTE_ADDR_MASK) + (p2 as u64) * 8) as usize as *const u64) };
+        let e2 = Self::read_pte(e3 & PTE_ADDR_MASK, p2);
         if !pte_is_present(self.format, e2) {
             return None;
         }
-        let e1 = unsafe { ptr::read_volatile((phys_to_virt(e2 & PTE_ADDR_MASK) + (p1 as u64) * 8) as usize as *const u64) };
+        let e1 = Self::read_pte(e2 & PTE_ADDR_MASK, p1);
         if !pte_is_present(self.format, e1) {
             return None;
         }

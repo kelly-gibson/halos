@@ -72,7 +72,6 @@ impl<R> AddressSpace<R> {
     /// Construct an [`AddressSpace`] with explicit monotonic reservation bounds
     /// `[next_base, limit)`. On invalid bounds, returns `Err((err, root))` so
     /// linear page-table roots are never leaked.
-    #[allow(clippy::result_large_err)]
     pub fn new(root: R, next_base: usize, limit: usize) -> Result<Self, (MemError, R)> {
         if let Err(err) = Self::validate_bounds(next_base, limit) {
             return Err((err, root));
@@ -84,6 +83,19 @@ impl<R> AddressSpace<R> {
             mapped_ranges: [None; MAX_REGIONS],
             mapped_count: 0,
         })
+    }
+
+    /// Construct an [`AddressSpace`] from bounds already verified by
+    /// [`Self::validate_bounds`], avoiding intermediate `Result` stack copies.
+    #[inline]
+    pub(crate) const fn from_validated(root: R, next_base: usize, limit: usize) -> Self {
+        Self {
+            root,
+            next_base,
+            limit,
+            mapped_ranges: [None; MAX_REGIONS],
+            mapped_count: 0,
+        }
     }
 
     /// Construct an [`AddressSpace`] using the default canonical user-space
@@ -123,6 +135,16 @@ impl<R> AddressSpace<R> {
         &self.mapped_ranges
     }
 
+    /// Copy tracked mapped ranges and count from another address space in-place
+    /// without constructing an intermediate stack copy.
+    #[inline]
+    pub(crate) fn copy_mapped_ranges_from<R2>(&mut self, src: &AddressSpace<R2>) {
+        for (dst, src_slot) in self.mapped_ranges.iter_mut().zip(src.mapped_ranges.iter()) {
+            *dst = *src_slot;
+        }
+        self.mapped_count = src.mapped_count;
+    }
+
     /// Consume this [`AddressSpace`] and return its inner page-table root.
     #[inline]
     pub fn into_root(self) -> R {
@@ -132,7 +154,6 @@ impl<R> AddressSpace<R> {
     /// Linearly convert the inner page-table root (`StagingRoot` → `PublishedRoot`),
     /// returning `Self` intact on error so callers can roll back without leaking
     /// frames (`QA-011`).
-    #[allow(clippy::result_large_err)]
     pub fn map_root<R2>(
         self,
         f: impl FnOnce(R) -> Result<R2, (MemError, R)>,
@@ -258,18 +279,15 @@ impl<R> AddressSpace<R> {
                 }
             }
 
-            match max_conflict_end {
-                Some(conflict_end) => {
-                    let next_cand = align_up(conflict_end, FRAME_SIZE)?;
-                    if next_cand <= candidate {
-                        return None;
-                    }
-                    candidate = next_cand;
+            if let Some(conflict_end) = max_conflict_end {
+                let next_cand = align_up(conflict_end, FRAME_SIZE)?;
+                if next_cand <= candidate {
+                    return None;
                 }
-                None => {
-                    self.next_base = end;
-                    return Some(cand);
-                }
+                candidate = next_cand;
+            } else {
+                self.next_base = end;
+                return Some(cand);
             }
         }
 
@@ -294,7 +312,7 @@ pub struct ProcessMemory<R> {
     pub exec: ExecState,
     /// Per-process region budget from `ResourceBudget.max_regions` (`<= MAX_REGIONS`).
     pub max_regions: u32,
-    /// Total active physical frames (UserRam + PageTable + DmaPinned) currently
+    /// Total active physical frames (`UserRam` + `PageTable` + `DmaPinned`) currently
     /// charged against `self.domain` in `DomainTable`.
     pub(crate) charged_frames: u32,
     pub(crate) regions: [Option<Region>; MAX_REGIONS],
@@ -404,13 +422,16 @@ impl<R> ProcessMemory<R> {
         if self.region_count >= limit {
             return Err((MemError::RegionLimitExceeded, region));
         }
-        let Some(slot_idx) = self.regions.iter().position(|r| r.is_none()) else {
+        let Some(slot_idx) = self.regions.iter().position(Option::is_none) else {
+            return Err((MemError::RegionLimitExceeded, region));
+        };
+        let Ok(slot_u16) = u16::try_from(slot_idx) else {
             return Err((MemError::RegionLimitExceeded, region));
         };
         if let Err(err) = self.space.record_range(region.pages) {
             return Err((err, region));
         }
-        let id = RegionId(slot_idx as u16);
+        let id = RegionId(slot_u16);
         region.id = id;
         region.epoch = self.epoch;
         self.regions[slot_idx] = Some(region);
@@ -430,7 +451,7 @@ impl<R> ProcessMemory<R> {
             return None;
         }
         let idx = core::hint::black_box(id.index() & (MAX_REGIONS - 1));
-        if !self.regions[idx].as_ref().is_some_and(|r| r.id == id) {
+        if self.regions[idx].as_ref().is_none_or(|r| r.id != id) {
             return None;
         }
         let region = self.regions[idx].take()?;
@@ -467,12 +488,13 @@ impl<R> ProcessMemory<R> {
     }
 
     /// Linearly convert the inner page-table root (`StagingRoot` → `PublishedRoot`),
-    /// returning `Self` intact on error (`QA-011`).
-    #[allow(clippy::result_large_err)]
+    /// passing `Self` intact to `on_err` on failure so callers roll back without
+    /// leaking frames or returning a 3 KiB error value (`QA-011`).
     pub fn map_root<R2>(
         self,
         f: impl FnOnce(R) -> Result<R2, (MemError, R)>,
-    ) -> Result<ProcessMemory<R2>, (MemError, Self)> {
+        on_err: impl FnOnce(Self),
+    ) -> Result<ProcessMemory<R2>, MemError> {
         let Self {
             pid,
             epoch,
@@ -500,9 +522,8 @@ impl<R> ProcessMemory<R> {
                 regions,
                 region_count,
             }),
-            Err((err, old_space)) => Err((
-                err,
-                Self {
+            Err((err, old_space)) => {
+                on_err(Self {
                     pid,
                     epoch,
                     domain,
@@ -514,8 +535,9 @@ impl<R> ProcessMemory<R> {
                     charged_frames,
                     regions,
                     region_count,
-                },
-            )),
+                });
+                Err(err)
+            }
         }
     }
 
@@ -745,17 +767,14 @@ pub fn reclaim_published_root_and_frames<M: PageMapper>(
 ) -> (DomainHandle, u32) {
     let domain = mem.domain;
     let charged = mem.charged_frames;
-    let regions = core::mem::replace(&mut mem.regions, [const { None }; MAX_REGIONS]);
-    mem.region_count = 0;
-    mem.charged_frames = 0;
 
     // 1. Destroy published page-table root FIRST: asserts `active_cpus == 0`,
     //    fires <= 1 batched targeted shootdown IPI to `ever_loaded_cpus \ {local_cpu}`,
     //    and reclaims `pt_head` + `pml4_frame` (`QA-011`).
     mapper.destroy_published_root(mem.space.into_root());
 
-    // 2. Strictly AFTER TLB teardown completes, reclaim all physical region chains.
-    reclaim_region_chains(regions, frame_alloc);
+    // 2. Strictly AFTER TLB teardown completes, reclaim all physical region chains in-place.
+    reclaim_region_chains_in_place(&mut mem.regions, frame_alloc);
     (domain, charged)
 }
 
@@ -775,29 +794,169 @@ pub fn reclaim_published_memory<M: PageMapper>(
     domains.credit_frames(domain, charged);
 }
 
-/// Zero-IPI teardown for an unpublished [`ProcessMemory<M::StagingRoot>`] on
-/// constructor rollback (`QA-011`).
+/// Linearly publish `mem` (`Option<StagingRoot>` -> `PublishedRoot`) directly
+/// into `out` in-place via `&mut ProcessMemory<Option<M::StagingRoot>>` without
+/// moving the `~3 KiB` struct by value, rolling back 100% of staged frames and
+/// domain charges on `publish_root` error (`QA-011`).
+#[inline(never)]
+pub(crate) fn publish_staging_memory_into_slot<M: PageMapper>(
+    mem: &mut ProcessMemory<Option<M::StagingRoot>>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    domains: &mut DomainTable,
+    out: &mut Option<ProcessMemory<M::PublishedRoot>>,
+) -> Result<(), MemError> {
+    let Some(root) = mem.space.root.take() else {
+        return Err(MemError::InvalidAddressSpaceBounds);
+    };
+    match mapper.publish_root(root) {
+        Ok(pub_root) => {
+            let charged_frames = core::mem::replace(&mut mem.charged_frames, 0);
+            let region_count = core::mem::replace(&mut mem.region_count, 0);
+            let dst = out.insert(ProcessMemory {
+                pid: mem.pid,
+                epoch: mem.epoch,
+                domain: mem.domain,
+                space: AddressSpace::from_validated(
+                    pub_root,
+                    mem.space.next_base(),
+                    mem.space.limit(),
+                ),
+                heap_range: mem.heap_range,
+                heap_bump_start: mem.heap_bump_start,
+                exec: mem.exec,
+                max_regions: mem.max_regions,
+                charged_frames,
+                regions: [const { None }; MAX_REGIONS],
+                region_count,
+            });
+            dst.space.copy_mapped_ranges_from(&mem.space);
+            for (d, s) in dst.regions.iter_mut().zip(mem.regions.iter_mut()) {
+                *d = s.take();
+            }
+            Ok(())
+        }
+        Err((err, old_root)) => {
+            mapper.destroy_staging_root(old_root);
+            reclaim_region_chains_in_place(&mut mem.regions, frame_alloc);
+            let charged = core::mem::replace(&mut mem.charged_frames, 0);
+            if charged > 0 {
+                domains.credit_frames(mem.domain, charged);
+            }
+            mem.region_count = 0;
+            Err(err)
+        }
+    }
+}
+
+/// Linearly publish `mem` (`StagingRoot` -> `PublishedRoot`) directly into `out`
+/// without creating intermediate `Option`/`Result` stack copies, rolling back
+/// 100% of staged frames and domain charges on `publish_root` error (`QA-011`).
+#[inline(never)]
+pub(crate) fn publish_memory_into_slot<M: PageMapper>(
+    mem: ProcessMemory<M::StagingRoot>,
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    domains: &mut DomainTable,
+    out: &mut Option<ProcessMemory<M::PublishedRoot>>,
+) -> Result<(), MemError> {
+    let ProcessMemory {
+        pid,
+        epoch,
+        domain,
+        space,
+        heap_range,
+        heap_bump_start,
+        exec,
+        max_regions,
+        charged_frames,
+        mut regions,
+        region_count,
+    } = mem;
+    let AddressSpace {
+        root,
+        next_base,
+        limit,
+        mapped_ranges,
+        mapped_count,
+    } = space;
+    match mapper.publish_root(root) {
+        Ok(pub_root) => {
+            *out = Some(ProcessMemory {
+                pid,
+                epoch,
+                domain,
+                space: AddressSpace {
+                    root: pub_root,
+                    next_base,
+                    limit,
+                    mapped_ranges,
+                    mapped_count,
+                },
+                heap_range,
+                heap_bump_start,
+                exec,
+                max_regions,
+                charged_frames,
+                regions,
+                region_count,
+            });
+            Ok(())
+        }
+        Err((err, old_root)) => {
+            mapper.destroy_staging_root(old_root);
+            reclaim_region_chains_in_place(&mut regions, frame_alloc);
+            domains.credit_frames(domain, charged_frames);
+            Err(err)
+        }
+    }
+}
+
+/// Zero-IPI in-place teardown for an unpublished [`ProcessMemory<Option<M::StagingRoot>>`]
+/// on constructor rollback without moving the `~3 KiB` struct by value (`QA-011`).
+#[inline(never)]
 pub(crate) fn reclaim_staging_memory<M: PageMapper>(
-    mut mem: ProcessMemory<M::StagingRoot>,
+    mem: &mut ProcessMemory<Option<M::StagingRoot>>,
     mapper: &mut M,
     frame_alloc: &FrameAllocator,
     domains: &mut DomainTable,
 ) {
-    let domain = mem.domain;
-    let charged = mem.charged_frames;
-    let regions = core::mem::replace(&mut mem.regions, [const { None }; MAX_REGIONS]);
+    if let Some(root) = mem.space.root.take() {
+        // Unpublished root: 0 TLB flushes, 0 IPIs.
+        mapper.destroy_staging_root(root);
+    }
+    reclaim_region_chains_in_place(&mut mem.regions, frame_alloc);
+    let charged = core::mem::replace(&mut mem.charged_frames, 0);
+    if charged > 0 {
+        domains.credit_frames(mem.domain, charged);
+    }
     mem.region_count = 0;
-    mem.charged_frames = 0;
-
-    // Unpublished root: 0 TLB flushes, 0 IPIs.
-    mapper.destroy_staging_root(mem.space.into_root());
-
-    reclaim_region_chains(regions, frame_alloc);
-    domains.credit_frames(domain, charged);
 }
 
-fn reclaim_region_chains(mut regions: [Option<Region>; MAX_REGIONS], frame_alloc: &FrameAllocator) {
-    for region_opt in &mut regions {
+/// Zero-IPI teardown for a decomposed unpublished staging root + regions slice
+/// (used by [`crate::StagedAddressSpace::rollback`] without moving `ProcessMemory`).
+#[inline(never)]
+pub(crate) fn reclaim_staging_root_and_regions<M: PageMapper>(
+    root: M::StagingRoot,
+    domain: DomainHandle,
+    charged_frames: u32,
+    regions: &mut [Option<Region>; MAX_REGIONS],
+    mapper: &mut M,
+    frame_alloc: &FrameAllocator,
+    domains: &mut DomainTable,
+) {
+    mapper.destroy_staging_root(root);
+    reclaim_region_chains_in_place(regions, frame_alloc);
+    if charged_frames > 0 {
+        domains.credit_frames(domain, charged_frames);
+    }
+}
+
+fn reclaim_region_chains_in_place(
+    regions: &mut [Option<Region>; MAX_REGIONS],
+    frame_alloc: &FrameAllocator,
+) {
+    for region_opt in regions.iter_mut() {
         if let Some(mut region) = region_opt.take() {
             match region.backing {
                 RegionBacking::Ram => {

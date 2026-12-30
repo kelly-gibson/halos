@@ -83,7 +83,7 @@ impl Region {
         }
     }
 
-    /// Construct a PCIe [`RegionBacking::MmioBar`] region (`ReadWrite` UC+NX;
+    /// Construct a `PCIe` [`RegionBacking::MmioBar`] region (`ReadWrite` UC+NX;
     /// physical BAR pages are never passed to `FrameAllocator`).
     #[inline]
     pub const fn new_mmio_bar(

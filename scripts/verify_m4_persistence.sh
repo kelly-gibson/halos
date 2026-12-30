@@ -63,7 +63,7 @@ fi
 BOOT_PUBKEY_HEX="$(tr -d '[:space:]' < "$PUB_FILE")"
 
 # Ensure release halos-trace-replay is built (--locked)
-cargo +nightly build \
+cargo build \
   --manifest-path "$REPO_ROOT/tools/halos-trace-replay/Cargo.toml" \
   --target "$HOST_TRIPLE" \
   --release \
@@ -93,7 +93,7 @@ HALOS_QEMU_SMP="$SMP_CPUS" \
 HALOS_DISK="$DISK_IMG" \
 HALOS_HTRACE_OUT="$HTRACE1" \
 HALOS_INITRD="$BUNDLE" \
-  cargo +nightly kernel-run --release --features require-signed-boot | tee "$LOG1"
+  cargo kernel-run --release --features require-signed-boot | tee "$LOG1"
 
 echo ""
 echo "=== Unified Qual Boot 2 (${MODE_LABEL}, -smp ${SMP_CPUS}, COLD REBOOT on SAME 16 MiB ${DISK_IMG}) ==="
@@ -103,7 +103,7 @@ HALOS_QEMU_SMP="$SMP_CPUS" \
 HALOS_DISK="$DISK_IMG" \
 HALOS_HTRACE_OUT="$HTRACE2" \
 HALOS_INITRD="$BUNDLE" \
-  cargo +nightly kernel-run --release --features require-signed-boot | tee "$LOG2"
+  cargo kernel-run --release --features require-signed-boot | tee "$LOG2"
 
 echo ""
 echo "=== Offline Binary HTRACE02 Replay & Bit-for-Bit TraceProbeEngine Parity (Boot 1 & Boot 2) ==="
@@ -132,7 +132,7 @@ UNIT_ARGS=(
 
 echo ""
 echo "=== Auditing COM1 Zero-[R3-TRACE], Signed Boot, Zero Frame Leaks, & Boot 1 == Boot 2 32-Byte Merkle Root ==="
-python3 - "$LOG1" "$LOG2" "$JSON1" "$JSON2" "$SMP_CPUS" <<'PY'
+python3 -B - "$LOG1" "$LOG2" "$JSON1" "$JSON2" "$SMP_CPUS" <<'PY'
 import json, pathlib, re, sys
 
 log1 = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")

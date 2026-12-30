@@ -77,9 +77,13 @@ impl WireCodec for MerkleProof {
         let mut steps = [EMPTY_PROOF_STEP; MAX_MERKLE_DEPTH];
         let count = r.read_bounded_array(&mut steps)?;
         let leaf_count = r.read_u32()?;
+        let len = u8::try_from(count).map_err(|_| WireError::CountExceedsMax {
+            count,
+            max: u32::from(u8::MAX),
+        })?;
         Ok(Self {
             steps,
-            len: count as u8,
+            len,
             leaf_count,
         })
     }
@@ -91,7 +95,7 @@ pub const fn tree_depth(leaf_count: usize) -> usize {
     if leaf_count <= 1 {
         0
     } else {
-        (usize::BITS - (leaf_count - 1).leading_zeros()) as usize
+        (leaf_count - 1).ilog2() as usize + 1
     }
 }
 
@@ -166,7 +170,8 @@ pub fn compute_root(leaves: &[Digest]) -> Option<Digest> {
     }
     let depth = tree_depth(leaves.len());
     let tree_root = raw_subtree_root(leaves, depth);
-    Some(commit_root(leaves.len() as u32, &tree_root))
+    let leaf_count = u32::try_from(leaves.len()).ok()?;
+    Some(commit_root(leaf_count, &tree_root))
 }
 
 /// Builds a fixed-capacity Merkle inclusion proof for `leaves[leaf_index]`.
@@ -205,8 +210,8 @@ pub fn build_proof(leaves: &[Digest], leaf_index: usize) -> Option<MerkleProof> 
 
     Some(MerkleProof {
         steps,
-        len: depth as u8,
-        leaf_count: n as u32,
+        len: u8::try_from(depth).ok()?,
+        leaf_count: u32::try_from(n).ok()?,
     })
 }
 

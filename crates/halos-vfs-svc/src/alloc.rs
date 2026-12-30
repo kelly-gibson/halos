@@ -2,7 +2,7 @@
 //! `QA-031 §5`).
 //!
 //! Enforces three structural invariants:
-//! 1. **Shadow safety:** A block `b in 66..total_blocks` is eligible for new CoW
+//! 1. **Shadow safety:** A block `b in 66..total_blocks` is eligible for new `CoW`
 //!    allocation iff `states[b] == 0` (`!CKPT && !LIVE && !STAGED && !NEEDS_ZERO`).
 //! 2. **Zero cross-domain deduplication:** Every live block is tagged by its
 //!    exact owning `owner_vol_slot` (`1..=28`) or `ALLOC_OWNER_SHARED_META (0xFF)`.
@@ -28,7 +28,7 @@ pub(crate) const STATE_WAL_PINNED: u8 = 1 << 4;
 
 pub const ZERO_BLOCK: [u8; BLK_BLOCK_SIZE] = [0u8; BLK_BLOCK_SIZE];
 
-/// Fixed-capacity two-generation shadow-safe CoW block allocator (`#![no_std]`, zero alloc).
+/// Fixed-capacity two-generation shadow-safe `CoW` block allocator (`#![no_std]`, zero alloc).
 pub struct ShadowAllocator<const MAX_BLOCKS: usize = DEFAULT_MAX_BLOCKS> {
     total_blocks: usize,
     live_count: u64,
@@ -42,6 +42,9 @@ impl<const MAX_BLOCKS: usize> Default for ShadowAllocator<MAX_BLOCKS> {
         Self::new()
     }
 }
+
+const EXTENT_START_BLOCK_USIZE: usize = 66;
+const _: () = assert!(EXTENT_START_BLOCK_USIZE as u64 == EXTENT_START_BLOCK);
 
 impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// Construct an empty allocator suitable for `ClaimOnceStatic` `.bss` placement.
@@ -58,13 +61,15 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
 
     /// Reset in-place for a volume of `total_blocks` (`128..=MAX_BLOCKS`).
     pub fn reset(&mut self, total_blocks: u64) -> Result<(), StorageError> {
-        if total_blocks < MIN_VOLUME_BLOCKS || (total_blocks as usize) > MAX_BLOCKS {
+        let Ok(n) = usize::try_from(total_blocks) else {
+            return Err(StorageError::InvalidArgument);
+        };
+        if total_blocks < MIN_VOLUME_BLOCKS || n > MAX_BLOCKS {
             return Err(StorageError::InvalidArgument);
         }
-        let n = total_blocks as usize;
         self.total_blocks = n;
         self.live_count = 0;
-        self.cursor = EXTENT_START_BLOCK as usize;
+        self.cursor = EXTENT_START_BLOCK_USIZE;
         self.states[..n].fill(0);
         self.entries[..n].fill(AllocEntry::FREE);
         Ok(())
@@ -129,7 +134,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
             if !e.is_valid() {
                 return Err(StorageError::VolumeCorrupt);
             }
-            if b < (EXTENT_START_BLOCK as usize) {
+            if b < EXTENT_START_BLOCK_USIZE {
                 if !e.is_free() {
                     return Err(StorageError::VolumeCorrupt);
                 }
@@ -147,7 +152,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// Reserve one shadow-free physical block (`states[b] == 0`) by setting `STATE_STAGED`.
     /// Does NOT touch `live_allocated`, `checkpoint_allocated`, or `entries`.
     pub fn stage_alloc(&mut self) -> Result<u64, StorageError> {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         if self.total_blocks <= start {
             return Err(StorageError::OutOfSpace);
         }
@@ -167,7 +172,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
 
     /// Release all transient `STATE_STAGED` reservations in O(N) on transaction abort/rollback.
     pub fn abort_all_staged(&mut self) {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         for s in &mut self.states[start..self.total_blocks] {
             *s &= !STATE_STAGED;
         }
@@ -191,7 +196,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
         flags: u8,
     ) -> Result<(), StorageError> {
         let idx = usize::try_from(block).map_err(|_| StorageError::VolumeCorrupt)?;
-        if idx < (EXTENT_START_BLOCK as usize) || idx >= self.total_blocks {
+        if idx < EXTENT_START_BLOCK_USIZE || idx >= self.total_blocks {
             return Err(StorageError::VolumeCorrupt);
         }
         if (self.states[idx] & STATE_LIVE) != 0 || !self.entries[idx].is_free() {
@@ -215,7 +220,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// same `owner_vol_slot` (enforcing zero cross-domain deduplication!).
     pub fn retain_block(&mut self, block: u64, expected_owner: u8) -> Result<(), StorageError> {
         let idx = usize::try_from(block).map_err(|_| StorageError::VolumeCorrupt)?;
-        if idx < (EXTENT_START_BLOCK as usize) || idx >= self.total_blocks {
+        if idx < EXTENT_START_BLOCK_USIZE || idx >= self.total_blocks {
             return Err(StorageError::VolumeCorrupt);
         }
         if (self.states[idx] & STATE_LIVE) == 0 {
@@ -238,7 +243,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
         flags: u8,
     ) -> Result<(), StorageError> {
         let idx = usize::try_from(block).map_err(|_| StorageError::VolumeCorrupt)?;
-        if idx < (EXTENT_START_BLOCK as usize) || idx >= self.total_blocks {
+        if idx < EXTENT_START_BLOCK_USIZE || idx >= self.total_blocks {
             return Err(StorageError::VolumeCorrupt);
         }
         if (self.states[idx] & STATE_LIVE) == 0 {
@@ -254,7 +259,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// safety AND WAL-epoch immutability hold until the next `SuperblockV2` Flush 2.
     pub fn release_block(&mut self, block: u64, expected_owner: u8) -> Result<bool, StorageError> {
         let idx = usize::try_from(block).map_err(|_| StorageError::VolumeCorrupt)?;
-        if idx < (EXTENT_START_BLOCK as usize) || idx >= self.total_blocks {
+        if idx < EXTENT_START_BLOCK_USIZE || idx >= self.total_blocks {
             return Err(StorageError::VolumeCorrupt);
         }
         if (self.states[idx] & STATE_LIVE) == 0 {
@@ -280,7 +285,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// `owner_vol_slot` (`1..=MAX_VFS_VOLUMES`) in zero allocations (used by
     /// `ExpireDomain` live commit and WAL replay).
     pub fn release_all_volume_blocks(&mut self, owner_vol_slot: u8) -> u64 {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         let mut released = 0u64;
         for idx in start..self.total_blocks {
             if (self.states[idx] & STATE_LIVE) != 0
@@ -300,7 +305,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// Force-release a live block regardless of owner check (used for checkpoint metadata
     /// reclamation where `flags == ALLOC_FLAG_CHECKPOINT_META`).
     pub fn release_checkpoint_meta_blocks(&mut self) {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         for idx in start..self.total_blocks {
             if (self.states[idx] & STATE_LIVE) != 0
                 && (self.entries[idx].flags & crate::format::ALLOC_FLAG_CHECKPOINT_META) != 0
@@ -321,7 +326,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
     /// the now-reclaimed WAL epoch, yet still quarantined from `stage_alloc()` until
     /// `zero_and_unlock_freed_blocks` finishes writing `[0u8; 4096]` + `Flush`).
     pub fn advance_checkpoint_state(&mut self) {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         for idx in start..self.total_blocks {
             let st = self.states[idx];
             self.states[idx] = if (st & STATE_LIVE) != 0 {
@@ -344,7 +349,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
         &mut self,
         dev: &mut impl BlockDevice,
     ) -> Result<u64, StorageError> {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         let mut zeroed = 0u64;
         for (idx, &st) in self
             .states
@@ -371,33 +376,29 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
 
     /// Count how many blocks are currently clean and free (`states[b] == 0`).
     pub fn clean_free_blocks(&self) -> usize {
-        let start = EXTENT_START_BLOCK as usize;
-        self.states[start..self.total_blocks]
+        self.states[EXTENT_START_BLOCK_USIZE..self.total_blocks]
             .iter()
-            .filter(|&&s| s == 0)
-            .count()
+            .fold(0usize, |acc, &s| acc + usize::from(s == 0))
     }
 
     /// Count post-checkpoint quarantined blocks awaiting zero-fill + flush (`states[b] == STATE_NEEDS_ZERO`).
     pub fn pending_zero_blocks(&self) -> usize {
-        let start = EXTENT_START_BLOCK as usize;
-        self.states[start..self.total_blocks]
+        self.states[EXTENT_START_BLOCK_USIZE..self.total_blocks]
             .iter()
-            .filter(|&&s| s == STATE_NEEDS_ZERO)
-            .count()
+            .fold(0usize, |acc, &s| acc + usize::from(s == STATE_NEEDS_ZERO))
     }
 
     /// Returns `true` if any post-checkpoint blocks are awaiting zero-fill + flush.
     #[inline]
     pub fn has_pending_zero_blocks(&self) -> bool {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         self.states[start..self.total_blocks].contains(&STATE_NEEDS_ZERO)
     }
 
     /// Returns `true` if any non-live blocks are held in checkpoint/WAL quarantine
     /// and can be reclaimed by checkpointing + zero-filling.
     pub fn has_reclaimable_blocks(&self) -> bool {
-        let start = EXTENT_START_BLOCK as usize;
+        let start = EXTENT_START_BLOCK_USIZE;
         self.states[start..self.total_blocks].iter().any(|&st| {
             (st & STATE_LIVE) == 0 && (st & (STATE_CKPT | STATE_NEEDS_ZERO | STATE_WAL_PINNED)) != 0
         })
@@ -413,7 +414,7 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
         new_meta_owners: &[u8],
     ) -> AllocEntry {
         for (i, &b) in new_meta_blocks.iter().enumerate() {
-            if b as usize == idx {
+            if usize::try_from(b) == Ok(idx) {
                 return AllocEntry {
                     owner_vol_slot: new_meta_owners[i],
                     flags: crate::format::ALLOC_FLAG_CHECKPOINT_META,
@@ -445,9 +446,11 @@ impl<const MAX_BLOCKS: usize> ShadowAllocator<MAX_BLOCKS> {
             } else {
                 new_meta_owners[i]
             };
-            let idx = b as usize;
+            let Ok(idx) = usize::try_from(b) else {
+                panic!("checkpoint metadata block index out of range");
+            };
             assert!(
-                idx >= (EXTENT_START_BLOCK as usize)
+                idx >= EXTENT_START_BLOCK_USIZE
                     && idx < self.total_blocks
                     && (self.states[idx] & STATE_LIVE) == 0
                     && self.entries[idx].is_free(),

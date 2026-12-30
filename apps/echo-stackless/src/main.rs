@@ -8,7 +8,7 @@
 //!   running on per-CPU Option B `CorePollStack` and parking in `QuiescentAwait` via
 //!   `OpSelector::PollPark (0x05)`
 //! - Cross-CR3 copy-only Tier-A & Tier-B echo replies stamped with live `EchoFrame.counter`
-//! - Process-scoped HTrace confinement proof (`ECHO_SCOPE_PROOF_TAG`, `READ_RING | CONFIGURE`)
+//! - Process-scoped `HTrace` confinement proof (`ECHO_SCOPE_PROOF_TAG`, `READ_RING | CONFIGURE`)
 //! - Cross-domain VFS confinement attack proof (`ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG`,
 //!   pure cooperative stackless IPC over optional `CapSlot(4)`/`CapSlot(5)`)
 //! - Deliberate Ring-3 `#PF` (`0xDEAD_BEEF`) on `ECHO_FAULT_TAG` (`#[cfg(feature = "fault-injection")]`)
@@ -88,6 +88,7 @@ const OWN_SCOPE_PROVIDER_MASK: u64 = 0x41;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
+    // SAFETY: Ring-3 panic terminates this isolated stackless echo actor via `#UD`.
     unsafe { asm!("ud2", options(noreturn)) }
 }
 
@@ -116,7 +117,7 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
         tx_buf[8..12].copy_from_slice(&0u32.to_le_bytes());
         tx_buf[12..16].copy_from_slice(&0u32.to_le_bytes());
         tx_buf[16..24].copy_from_slice(&0u64.to_le_bytes());
-        let _ = syscall_send(
+        let _sent = syscall_send(
             SLOT_ECHO_REPLY.slot(),
             ECHO_SCOPE_PROOF_REPLY_TAG,
             &tx_buf[..24],
@@ -127,15 +128,13 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
     }
 
     // Mode 1: full `READ_RING | CONFIGURE` process-scoped session (`QA-033 §2a`).
-    // 1. Enable SYSCALL | USDT exclusively on our own `Process(expected_pid)` session.
     let config_status = match syscall_trace_configure(trace_slot, OWN_SCOPE_PROVIDER_MASK, None) {
         Ok(_) => SyscallStatus::Ok as u32,
         Err(st) => st as u32,
     };
 
-    // 2. Emit 8 own-PID USDT probes to guarantee deterministic non-empty capture.
     for seq in 1..=8u64 {
-        let _ = syscall_trace(&TraceRecord::new(
+        let _traced = syscall_trace(&TraceRecord::new(
             TRACE_ECHO_SCOPE_USDT,
             TraceLevel::Info,
             0,
@@ -143,7 +142,6 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
         ));
     }
 
-    // 3. Drain & audit every event's PID field (offset 8..16 in 64 B ProbeEvent) + missed count.
     let mut scope_buf = [0u8; SCOPE_DRAIN_EVENTS * PROBE_EVENT_BYTES];
     let mut drain_status = SyscallStatus::Ok as u32;
     let mut own_events = 0u32;
@@ -155,7 +153,7 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
         {
             Ok((written, _missed_clamped)) => {
                 missed_total = missed_total.saturating_add(missed);
-                let n = (written as usize).min(SCOPE_DRAIN_EVENTS);
+                let n = usize::try_from(written).unwrap_or(SCOPE_DRAIN_EVENTS).min(SCOPE_DRAIN_EVENTS);
                 if n == 0 {
                     break;
                 }
@@ -190,13 +188,160 @@ fn handle_scope_proof(rx_buf: &[u8], len: usize, tx_buf: &mut [u8]) {
     tx_buf[8..12].copy_from_slice(&own_events.to_le_bytes());
     tx_buf[12..16].copy_from_slice(&foreign_leaks.to_le_bytes());
     tx_buf[16..24].copy_from_slice(&missed_total.to_le_bytes());
-    let _ = syscall_send(
+    let _sent = syscall_send(
         SLOT_ECHO_REPLY.slot(),
         ECHO_SCOPE_PROOF_REPLY_TAG,
         &tx_buf[..24],
         None,
         0,
     );
+}
+
+fn drain_pending_vfs_attack(
+    state: &mut EchoFrame,
+    rx_buf: &mut [u8; MAX_ECHO_PAYLOAD],
+    tx_buf: &mut [u8; MAX_ECHO_PAYLOAD + 4],
+) {
+    if state.vfs_attack_pending == 0 {
+        return;
+    }
+    match syscall_recv(SLOT_VFS_ALT_RECV.slot(), RecvMode::NonBlocking, rx_buf) {
+        Ok(meta) => {
+            state.vfs_attack_pending = 0;
+            let (is_err, err_code) = if meta.tag == VFS_REPLY_TAG {
+                match decode_vfs_response(&rx_buf[..(meta.len as usize).min(rx_buf.len())]) {
+                    Ok(resp) => match resp.header {
+                        VfsResponseHeader::Err(e) => (1u32, e as u32),
+                        _ => (0u32, u32::MAX),
+                    },
+                    Err(_) => (1u32, 0xFFFF),
+                }
+            } else {
+                (1u32, 0xFFFE)
+            };
+            tx_buf[0..4].copy_from_slice(&is_err.to_le_bytes());
+            tx_buf[4..8].copy_from_slice(&err_code.to_le_bytes());
+            let _sent = syscall_send(
+                SLOT_ECHO_REPLY.slot(),
+                ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                &tx_buf[..8],
+                None,
+                0,
+            );
+        }
+        Err(SyscallStatus::WouldBlock) => {}
+        Err(_) => {
+            state.vfs_attack_pending = 0;
+            tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+            tx_buf[4..8].copy_from_slice(&0xFFFDu32.to_le_bytes());
+            let _sent = syscall_send(
+                SLOT_ECHO_REPLY.slot(),
+                ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                &tx_buf[..8],
+                None,
+                0,
+            );
+        }
+    }
+}
+
+fn dispatch_echo_msg(
+    tag: u32,
+    len: usize,
+    heap_start: u64,
+    state: &mut EchoFrame,
+    rx_buf: &[u8; MAX_ECHO_PAYLOAD],
+    tx_buf: &mut [u8; MAX_ECHO_PAYLOAD + 4],
+) -> bool {
+    match tag {
+        ECHO_PING_TAG => {
+            let copy_len = len.min(MAX_ECHO_PAYLOAD);
+            state.counter = state.counter.wrapping_add(1);
+            state.last_heap_start = heap_start;
+            let counter_u32 = u32::from_le_bytes([
+                state.counter.to_le_bytes()[0],
+                state.counter.to_le_bytes()[1],
+                state.counter.to_le_bytes()[2],
+                state.counter.to_le_bytes()[3],
+            ]);
+
+            tx_buf[0..4].copy_from_slice(&counter_u32.to_le_bytes());
+            tx_buf[4..4 + copy_len].copy_from_slice(&rx_buf[..copy_len]);
+            let _sent = syscall_send(
+                SLOT_ECHO_REPLY.slot(),
+                ECHO_PONG_TAG,
+                &tx_buf[..4 + copy_len],
+                None,
+                0,
+            );
+            let _traced = syscall_trace(&TraceRecord::new(
+                TRACE_ECHO_PONG,
+                TraceLevel::Info,
+                0,
+                &[state.counter, copy_len as u64, heap_start, 0],
+            ));
+        }
+        ECHO_SCOPE_PROOF_TAG => {
+            handle_scope_proof(rx_buf, len, tx_buf);
+        }
+        ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG => {
+            let claimed_slot = if len >= 4 {
+                u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
+            } else {
+                11
+            };
+            let req = VfsRequest {
+                header: VfsRequestHeader::ReadFileRange {
+                    cap_slot: CapSlot(claimed_slot),
+                    file_id: FileId(1),
+                    offset: 0,
+                    max_len: 64,
+                },
+                data: &[],
+            };
+            if let Ok(wlen) = encode_vfs_request(&req, tx_buf)
+                && syscall_send(
+                    SLOT_VFS_ALT_SEND.slot(),
+                    VFS_CMD_TAG,
+                    &tx_buf[..wlen],
+                    None,
+                    0,
+                )
+                .is_ok()
+            {
+                state.vfs_attack_pending = 1;
+                return true;
+            }
+            tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+            tx_buf[4..8].copy_from_slice(&0xFFFCu32.to_le_bytes());
+            let _sent = syscall_send(
+                SLOT_ECHO_REPLY.slot(),
+                ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
+                &tx_buf[..8],
+                None,
+                0,
+            );
+        }
+        #[cfg(feature = "fault-injection")]
+        ECHO_FAULT_TAG => {
+            halos_abi::mark_fault_injection_active();
+            let _traced = syscall_trace(&TraceRecord::new(
+                TRACE_ECHO_FAULT_TRIGGER,
+                TraceLevel::Warn,
+                0,
+                &[0xDEAD_BEEF, 0, 0, 0],
+            ));
+            // SAFETY: Fault-injection test intentionally reads an unmapped address (`0xDEAD_BEEF`)
+            // to trigger a Ring-3 `#PF` caught by the kernel fault handler.
+            let _fault_val = unsafe {
+                core::ptr::read_volatile(core::ptr::with_exposed_provenance::<u64>(0xDEAD_BEEF))
+            };
+            // SAFETY: Fallback trap if fault read unexpectedly returns; terminates Ring-3 actor.
+            unsafe { core::arch::asm!("ud2", options(noreturn)) }
+        }
+        _ => {}
+    }
+    false
 }
 
 fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -> PollDisposition {
@@ -213,13 +358,13 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
             state.counter = 1;
             state.last_heap_start = heap_start;
             state.vfs_attack_pending = 0;
-            let _ = syscall_trace(&TraceRecord::new(
+            let _traced = syscall_trace(&TraceRecord::new(
                 TRACE_ECHO_STATE0_POLL,
                 TraceLevel::Info,
                 0,
                 &[
-                    SLOT_ECHO_REQ.raw() as u64,
-                    SLOT_ECHO_REPLY.raw() as u64,
+                    u64::from(SLOT_ECHO_REQ.raw()),
+                    u64::from(SLOT_ECHO_REPLY.raw()),
                     heap_start,
                     state.counter,
                 ],
@@ -227,13 +372,13 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
         }
         PollInput::Rehydrated { .. } => {
             state.last_heap_start = heap_start;
-            let _ = syscall_trace(&TraceRecord::new(
+            let _traced = syscall_trace(&TraceRecord::new(
                 TRACE_ECHO_STATE0_POLL,
                 TraceLevel::Info,
                 0,
                 &[
-                    SLOT_ECHO_REQ.raw() as u64,
-                    SLOT_ECHO_REPLY.raw() as u64,
+                    u64::from(SLOT_ECHO_REQ.raw()),
+                    u64::from(SLOT_ECHO_REPLY.raw()),
                     heap_start,
                     state.counter,
                 ],
@@ -244,54 +389,11 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
 
     let mut rx_buf = [0u8; MAX_ECHO_PAYLOAD];
     let mut tx_buf = [0u8; MAX_ECHO_PAYLOAD + 4];
+    drain_pending_vfs_attack(state, &mut rx_buf, &mut tx_buf);
 
-    // If awaiting cross-domain VFS attack reply on `SLOT_VFS_ALT_RECV`, drain it first.
-    if state.vfs_attack_pending != 0 {
-        match syscall_recv(SLOT_VFS_ALT_RECV.slot(), RecvMode::NonBlocking, &mut rx_buf) {
-            Ok(meta) => {
-                state.vfs_attack_pending = 0;
-                let (is_err, err_code) = if meta.tag == VFS_REPLY_TAG {
-                    match decode_vfs_response(&rx_buf[..(meta.len as usize).min(rx_buf.len())]) {
-                        Ok(resp) => match resp.header {
-                            VfsResponseHeader::Err(e) => (1u32, e as u32),
-                            _ => (0u32, u32::MAX),
-                        },
-                        Err(_) => (1u32, 0xFFFF),
-                    }
-                } else {
-                    (1u32, 0xFFFE)
-                };
-                tx_buf[0..4].copy_from_slice(&is_err.to_le_bytes());
-                tx_buf[4..8].copy_from_slice(&err_code.to_le_bytes());
-                let _ = syscall_send(
-                    SLOT_ECHO_REPLY.slot(),
-                    ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
-                    &tx_buf[..8],
-                    None,
-                    0,
-                );
-            }
-            Err(SyscallStatus::WouldBlock) => {}
-            Err(_) => {
-                state.vfs_attack_pending = 0;
-                tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-                tx_buf[4..8].copy_from_slice(&0xFFFDu32.to_le_bytes());
-                let _ = syscall_send(
-                    SLOT_ECHO_REPLY.slot(),
-                    ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
-                    &tx_buf[..8],
-                    None,
-                    0,
-                );
-            }
-        }
-    }
-
-    // Drain ready messages on `SLOT_ECHO_REQ` non-blockingly, then unwind into `QuiescentAwait`.
     for _ in 0..8 {
         let meta = match syscall_recv(SLOT_ECHO_REQ.slot(), RecvMode::NonBlocking, &mut rx_buf) {
             Ok(m) => m,
-            Err(SyscallStatus::WouldBlock) => break,
             Err(
                 SyscallStatus::NotFound
                 | SyscallStatus::StaleEpoch
@@ -300,85 +402,8 @@ fn echo_poll_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -
             Err(_) => break,
         };
         let len = meta.len as usize;
-
-        match meta.tag {
-            ECHO_PING_TAG => {
-                let copy_len = len.min(MAX_ECHO_PAYLOAD);
-                state.counter = state.counter.wrapping_add(1);
-                state.last_heap_start = heap_start;
-                let counter_u32 = state.counter as u32;
-
-                tx_buf[0..4].copy_from_slice(&counter_u32.to_le_bytes());
-                tx_buf[4..4 + copy_len].copy_from_slice(&rx_buf[..copy_len]);
-                let _ = syscall_send(
-                    SLOT_ECHO_REPLY.slot(),
-                    ECHO_PONG_TAG,
-                    &tx_buf[..4 + copy_len],
-                    None,
-                    0,
-                );
-                let _ = syscall_trace(&TraceRecord::new(
-                    TRACE_ECHO_PONG,
-                    TraceLevel::Info,
-                    0,
-                    &[state.counter, copy_len as u64, heap_start, 0],
-                ));
-            }
-            ECHO_SCOPE_PROOF_TAG => {
-                handle_scope_proof(&rx_buf, len, &mut tx_buf);
-            }
-            ECHO_VFS_CROSS_DOMAIN_ATTACK_TAG => {
-                let claimed_slot = if len >= 4 {
-                    u32::from_le_bytes([rx_buf[0], rx_buf[1], rx_buf[2], rx_buf[3]])
-                } else {
-                    11
-                };
-                let req = VfsRequest {
-                    header: VfsRequestHeader::ReadFileRange {
-                        cap_slot: CapSlot(claimed_slot),
-                        file_id: FileId(1),
-                        offset: 0,
-                        max_len: 64,
-                    },
-                    data: &[],
-                };
-                if let Ok(wlen) = encode_vfs_request(&req, &mut tx_buf)
-                    && syscall_send(
-                        SLOT_VFS_ALT_SEND.slot(),
-                        VFS_CMD_TAG,
-                        &tx_buf[..wlen],
-                        None,
-                        0,
-                    )
-                    .is_ok()
-                {
-                    state.vfs_attack_pending = 1;
-                    break;
-                } else {
-                    tx_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
-                    tx_buf[4..8].copy_from_slice(&0xFFFCu32.to_le_bytes());
-                    let _ = syscall_send(
-                        SLOT_ECHO_REPLY.slot(),
-                        ECHO_VFS_CROSS_DOMAIN_REPLY_TAG,
-                        &tx_buf[..8],
-                        None,
-                        0,
-                    );
-                }
-            }
-            #[cfg(feature = "fault-injection")]
-            ECHO_FAULT_TAG => {
-                halos_abi::mark_fault_injection_active();
-                let _ = syscall_trace(&TraceRecord::new(
-                    TRACE_ECHO_FAULT_TRIGGER,
-                    TraceLevel::Warn,
-                    0,
-                    &[0xDEAD_BEEF, 0, 0, 0],
-                ));
-                let _ = unsafe { core::ptr::read_volatile(0xDEAD_BEEF as *const u64) };
-                unsafe { core::arch::asm!("ud2", options(noreturn)) }
-            }
-            _ => {}
+        if dispatch_echo_msg(meta.tag, len, heap_start, state, &rx_buf, &mut tx_buf) {
+            break;
         }
     }
 

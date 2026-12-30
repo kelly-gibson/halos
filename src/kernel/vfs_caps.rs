@@ -106,7 +106,8 @@ impl VfsMountRegistry {
             refcount: 1,
         };
         self.active_count += 1;
-        let handle = self.minter.mint(idx as u16, epoch);
+        let idx_u16 = u16::try_from(idx).map_err(|_| CapError::CSpaceFull)?;
+        let handle = self.minter.mint(idx_u16, epoch);
         Ok(OwnedVfsMount::new(handle, volume_id, volume_epoch, rights))
     }
 

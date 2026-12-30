@@ -96,7 +96,7 @@ pub(crate) fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 /// Read a little-endian `i64` at `off`, returning `None` on overflow or truncation.
 #[inline]
 pub(crate) fn read_i64_le(bytes: &[u8], off: usize) -> Option<i64> {
-    read_u64_le(bytes, off).map(|v| v as i64)
+    read_u64_le(bytes, off).map(u64::cast_signed)
 }
 
 /// Slice `bytes[offset..offset + size]` with overflow-checked `u64` arithmetic
@@ -172,13 +172,13 @@ impl Ehdr64 {
         let e_machine = read_u16_le(bytes, 18).ok_or(ParseError::InvalidElf)?;
         let e_version = read_u32_le(bytes, 20).ok_or(ParseError::InvalidElf)?;
         let e_entry = read_u64_le(bytes, 24).ok_or(ParseError::InvalidElf)?;
-        let e_phoff_u64 = read_u64_le(bytes, 32).ok_or(ParseError::InvalidElf)?;
-        let e_shoff_u64 = read_u64_le(bytes, 40).ok_or(ParseError::InvalidElf)?;
-        let e_ehsize = read_u16_le(bytes, 52).ok_or(ParseError::InvalidElf)?;
-        let e_phentsize = read_u16_le(bytes, 54).ok_or(ParseError::InvalidElf)?;
-        let e_phnum = read_u16_le(bytes, 56).ok_or(ParseError::InvalidElf)?;
-        let e_shentsize = read_u16_le(bytes, 58).ok_or(ParseError::InvalidElf)?;
-        let e_shnum = read_u16_le(bytes, 60).ok_or(ParseError::InvalidElf)?;
+        let phdr_off_raw = read_u64_le(bytes, 32).ok_or(ParseError::InvalidElf)?;
+        let shdr_off_raw = read_u64_le(bytes, 40).ok_or(ParseError::InvalidElf)?;
+        let ehdr_size = read_u16_le(bytes, 52).ok_or(ParseError::InvalidElf)?;
+        let phdr_entsize = read_u16_le(bytes, 54).ok_or(ParseError::InvalidElf)?;
+        let phdr_count = read_u16_le(bytes, 56).ok_or(ParseError::InvalidElf)?;
+        let shdr_entsize = read_u16_le(bytes, 58).ok_or(ParseError::InvalidElf)?;
+        let shdr_count = read_u16_le(bytes, 60).ok_or(ParseError::InvalidElf)?;
 
         if e_type != ET_EXEC && e_type != ET_DYN {
             return Err(ParseError::InvalidElf);
@@ -186,22 +186,22 @@ impl Ehdr64 {
         if e_machine != EM_X86_64 {
             return Err(ParseError::UnsupportedAbi);
         }
-        if e_version != u32::from(EV_CURRENT) || e_ehsize != EHDR64_SIZE || e_entry == 0 {
+        if e_version != u32::from(EV_CURRENT) || ehdr_size != EHDR64_SIZE || e_entry == 0 {
             return Err(ParseError::InvalidElf);
         }
 
         // Exact program header table bounds check.
-        let e_phoff = if e_phnum > 0 {
-            if e_phentsize != PHDR64_SIZE {
+        let e_phoff = if phdr_count > 0 {
+            if phdr_entsize != PHDR64_SIZE {
                 return Err(ParseError::InvalidElf);
             }
-            let ph_table_size = u64::from(e_phnum)
+            let ph_table_size = u64::from(phdr_count)
                 .checked_mul(u64::from(PHDR64_SIZE))
                 .ok_or(ParseError::InvalidElf)?;
-            let ph_table_end = e_phoff_u64
+            let ph_table_end = phdr_off_raw
                 .checked_add(ph_table_size)
                 .ok_or(ParseError::InvalidElf)?;
-            let start = usize::try_from(e_phoff_u64).map_err(|_| ParseError::InvalidElf)?;
+            let start = usize::try_from(phdr_off_raw).map_err(|_| ParseError::InvalidElf)?;
             let end = usize::try_from(ph_table_end).map_err(|_| ParseError::InvalidElf)?;
             if end > bytes.len() {
                 return Err(ParseError::InvalidElf);
@@ -212,17 +212,17 @@ impl Ehdr64 {
         };
 
         // Exact section header table bounds check.
-        let e_shoff = if e_shnum > 0 {
-            if e_shentsize != SHDR64_SIZE {
+        let sect_hdr_off = if shdr_count > 0 {
+            if shdr_entsize != SHDR64_SIZE {
                 return Err(ParseError::InvalidElf);
             }
-            let sh_table_size = u64::from(e_shnum)
+            let sh_table_size = u64::from(shdr_count)
                 .checked_mul(u64::from(SHDR64_SIZE))
                 .ok_or(ParseError::InvalidElf)?;
-            let sh_table_end = e_shoff_u64
+            let sh_table_end = shdr_off_raw
                 .checked_add(sh_table_size)
                 .ok_or(ParseError::InvalidElf)?;
-            let start = usize::try_from(e_shoff_u64).map_err(|_| ParseError::InvalidElf)?;
+            let start = usize::try_from(shdr_off_raw).map_err(|_| ParseError::InvalidElf)?;
             let end = usize::try_from(sh_table_end).map_err(|_| ParseError::InvalidElf)?;
             if end > bytes.len() {
                 return Err(ParseError::InvalidElf);
@@ -236,9 +236,9 @@ impl Ehdr64 {
             osabi,
             e_entry,
             e_phoff,
-            e_phnum,
-            e_shoff,
-            e_shnum,
+            e_phnum: phdr_count,
+            e_shoff: sect_hdr_off,
+            e_shnum: shdr_count,
         })
     }
 }

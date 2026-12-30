@@ -48,7 +48,7 @@ pub const MAX_BOOT_SLOT_GRANTS: usize = 128;
 /// Maximum topology edges declared in one [`SystemBootManifest`].
 pub const MAX_BOOT_EDGES: usize = 64;
 
-/// Maximum PCIe device bindings declared in one [`SystemBootManifest`].
+/// Maximum `PCIe` device bindings declared in one [`SystemBootManifest`].
 pub const MAX_BOOT_DEVICE_BINDINGS: usize = 16;
 
 /// Maximum service indices inline in one [`GroupBootSpec`].
@@ -156,6 +156,7 @@ impl TopologyBankId {
     }
 
     /// Return the alternate inactive bank (`BankA <-> BankB`).
+    #[must_use]
     #[inline]
     pub const fn other(self) -> Self {
         match self {
@@ -205,7 +206,7 @@ pub struct KernelRecoveryHeader {
     /// `FaultKind as u32` of the prior Core epoch when `recovery_count > 0` (`0` otherwise).
     pub last_fault_kind: u32,
     /// Reserved alignment padding; MUST equal `0`.
-    pub _reserved: u32,
+    pub reserved: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<KernelRecoveryHeader>() == TOPOLOGY_RECOVERY_HEADER_SIZE);
@@ -222,7 +223,7 @@ impl KernelRecoveryHeader {
             committed_seq: 0,
             current_core_epoch: initial_core_epoch.get(),
             last_fault_kind: 0,
-            _reserved: 0,
+            reserved: 0,
         }
     }
 
@@ -253,7 +254,7 @@ impl KernelRecoveryHeader {
         }
     }
 
-    /// Validate structural header invariants (`magic`, `_reserved == 0`,
+    /// Validate structural header invariants (`magic`, `reserved == 0`,
     /// `current_core_epoch >= 1`, `active_bank` consistent with `committed_seq`,
     /// and valid `last_fault_kind` when `recovery_count > 0`).
     #[inline]
@@ -265,7 +266,7 @@ impl KernelRecoveryHeader {
             }
             i += 1;
         }
-        if self._reserved != 0 || self.current_core_epoch == 0 {
+        if self.reserved != 0 || self.current_core_epoch == 0 {
             return false;
         }
         let bank_ok = match self.active_bank {
@@ -292,7 +293,7 @@ impl KernelRecoveryHeader {
         out[16..24].copy_from_slice(&self.committed_seq.to_le_bytes());
         out[24..32].copy_from_slice(&self.current_core_epoch.to_le_bytes());
         out[32..36].copy_from_slice(&self.last_fault_kind.to_le_bytes());
-        out[36..40].copy_from_slice(&self._reserved.to_le_bytes());
+        out[36..40].copy_from_slice(&self.reserved.to_le_bytes());
         out
     }
 
@@ -313,7 +314,7 @@ impl KernelRecoveryHeader {
                 bytes[31],
             ]),
             last_fault_kind: u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
-            _reserved: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
+            reserved: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
         };
         if hdr.is_valid() { Some(hdr) } else { None }
     }
@@ -332,14 +333,14 @@ pub struct TopologyBankHeader {
     pub commit_seq: u64,
     pub authoring_core_epoch: u64,
     pub payload_bytes: u32,
-    pub _reserved: u32,
+    pub reserved: u32,
     pub bank_blake3: [u8; 32],
 }
 
 const _: () = assert!(core::mem::size_of::<TopologyBankHeader>() == TOPOLOGY_BANK_HEADER_SIZE);
 
 impl TopologyBankHeader {
-    /// Construct a new [`TopologyBankHeader`] with `magic`, `version = 1`, and `_reserved = 0`.
+    /// Construct a new [`TopologyBankHeader`] with `magic`, `version = 1`, and `reserved = 0`.
     #[inline]
     pub const fn new(
         bank_id: TopologyBankId,
@@ -355,7 +356,7 @@ impl TopologyBankHeader {
             commit_seq,
             authoring_core_epoch: authoring_core_epoch.get(),
             payload_bytes,
-            _reserved: 0,
+            reserved: 0,
             bank_blake3,
         }
     }
@@ -368,7 +369,7 @@ impl TopologyBankHeader {
 
     /// Validate structural invariants (`magic`, `version == 1`, `bank_id in 0..=1`,
     /// `commit_seq >= 1`, `authoring_core_epoch >= 1`, `payload_bytes <= 65_464`,
-    /// `_reserved == 0`).
+    /// `reserved == 0`).
     #[inline]
     pub const fn is_valid(&self) -> bool {
         let mut i = 0;
@@ -383,7 +384,7 @@ impl TopologyBankHeader {
             && self.commit_seq > 0
             && self.authoring_core_epoch > 0
             && (self.payload_bytes as usize) <= TOPOLOGY_BANK_MAX_PAYLOAD
-            && self._reserved == 0
+            && self.reserved == 0
     }
 
     /// Exact 40-byte little-endian prefix `[0..40]` authenticated ahead of
@@ -397,7 +398,7 @@ impl TopologyBankHeader {
         out[16..24].copy_from_slice(&self.commit_seq.to_le_bytes());
         out[24..32].copy_from_slice(&self.authoring_core_epoch.to_le_bytes());
         out[32..36].copy_from_slice(&self.payload_bytes.to_le_bytes());
-        out[36..40].copy_from_slice(&self._reserved.to_le_bytes());
+        out[36..40].copy_from_slice(&self.reserved.to_le_bytes());
         out
     }
 
@@ -429,7 +430,7 @@ impl TopologyBankHeader {
                 bytes[31],
             ]),
             payload_bytes: u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]),
-            _reserved: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
+            reserved: u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]),
             bank_blake3,
         };
         if hdr.is_valid() { Some(hdr) } else { None }
@@ -536,15 +537,15 @@ pub enum DeviceIsolationMode {
         iommu_domain: DomainId,
         rights: IoClass,
     },
-    /// Kernel-validated VirtIO descriptor queue (`ExpectedCapKind::IoQueue`) for
-    /// vIOMMU-less microVMs (Firecracker `--enable-pci`).
+    /// Kernel-validated `VirtIO` descriptor queue (`ExpectedCapKind::IoQueue`) for
+    /// vIOMMU-less `microVMs` (Firecracker `--enable-pci`).
     ParavirtIoQueue {
         queue_index: u16,
         max_descriptors: u16,
     },
 }
 
-/// Deterministic PCIe device match rule resolved via `cap_invoke::FIND_PCI_DEVICE = 0x07`
+/// Deterministic `PCIe` device match rule resolved via `cap_invoke::FIND_PCI_DEVICE = 0x07`
 /// (`BOOT-SUPPLY-CHAIN-SPEC §1.2`, `QA-008`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct PciMatchRule {
@@ -571,7 +572,7 @@ impl PciMatchRule {
     }
 }
 
-/// PCIe hardware device binding inside [`SystemBootManifest`] (`BOOT-SUPPLY-CHAIN-SPEC §1.2`).
+/// `PCIe` hardware device binding inside [`SystemBootManifest`] (`BOOT-SUPPLY-CHAIN-SPEC §1.2`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct DeviceBindingSpec {
     pub match_rule: PciMatchRule,
@@ -902,7 +903,7 @@ impl SystemBootManifest {
         }
         self.device_bindings[idx] = spec;
         self.device_binding_count += 1;
-        Ok(idx as u16)
+        u16::try_from(idx).map_err(|_| CapacityError)
     }
 
     pub fn push_service(&mut self, spec: ServiceBootSpec) -> Result<u16, CapacityError> {
@@ -912,7 +913,7 @@ impl SystemBootManifest {
         }
         self.services[idx] = spec;
         self.service_count += 1;
-        Ok(idx as u16)
+        u16::try_from(idx).map_err(|_| CapacityError)
     }
 
     pub fn push_slot_grant(&mut self, spec: ServiceSlotGrantSpec) -> Result<(), CapacityError> {
@@ -946,6 +947,14 @@ impl SystemBootManifest {
     /// Returns `true` iff any domain enables `DomainPolicy::allow_shutdown`.
     pub fn has_shutdown_domain(&self) -> bool {
         self.domains().iter().any(|d| d.policy.allow_shutdown)
+    }
+
+    /// Returns `true` iff any device binding requests [`DeviceIsolationMode::ParavirtIoQueue`]
+    /// (`BOOT-SUPPLY-CHAIN-SPEC §1.2, §2.2`, `QA-037 §3`).
+    pub fn has_paravirt_ioqueue_binding(&self) -> bool {
+        self.device_bindings()
+            .iter()
+            .any(|b| matches!(b.isolation, DeviceIsolationMode::ParavirtIoQueue { .. }))
     }
 
     /// Look up a domain specification by [`DomainId`].
@@ -1035,6 +1044,17 @@ impl SystemBootManifest {
             return Err(TopologyManifestError::CountOutOfBounds);
         }
 
+        self.validate_domains()?;
+        self.validate_endpoints()?;
+        self.validate_device_bindings()?;
+        self.validate_groups()?;
+        self.validate_services()?;
+        self.validate_group_members()?;
+        self.validate_slot_grants()?;
+        self.validate_edges()
+    }
+
+    fn validate_domains(&self) -> Result<(), TopologyManifestError> {
         let domains = self.domains();
         if domains.is_empty() {
             return Err(TopologyManifestError::MissingRootDomain);
@@ -1044,7 +1064,6 @@ impl SystemBootManifest {
         if domains[0].id != root_dom_id || domains[0].parent.is_some() {
             return Err(TopologyManifestError::InvalidRootDomain);
         }
-
         for (i, d) in domains.iter().enumerate() {
             let d_name = d.name_str().ok_or(TopologyManifestError::InvalidName)?;
             if !d.policy.is_well_formed() {
@@ -1074,8 +1093,10 @@ impl SystemBootManifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate endpoints.
+    fn validate_endpoints(&self) -> Result<(), TopologyManifestError> {
         let endpoints = self.endpoints();
         for (i, ep) in endpoints.iter().enumerate() {
             if self.find_domain(ep.owner_domain).is_none() {
@@ -1094,10 +1115,11 @@ impl SystemBootManifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate device bindings.
-        let bindings = self.device_bindings();
-        for (i, b) in bindings.iter().enumerate() {
+    fn validate_device_bindings(&self) -> Result<(), TopologyManifestError> {
+        for (i, b) in self.device_bindings().iter().enumerate() {
             if !b.match_rule.is_valid() {
                 return Err(TopologyManifestError::InvalidDeviceBinding(i));
             }
@@ -1124,8 +1146,10 @@ impl SystemBootManifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate groups (basic uniqueness & domain check before services).
+    fn validate_groups(&self) -> Result<(), TopologyManifestError> {
         let groups = self.groups();
         for (i, g) in groups.iter().enumerate() {
             if (g.member_count as usize) > MAX_BOOT_GROUP_MEMBERS {
@@ -1140,13 +1164,17 @@ impl SystemBootManifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate services (and enforce unique `boot_wave == 0` bootstrap parser; `QA-025 §1`).
+    fn validate_services(&self) -> Result<(), TopologyManifestError> {
+        const FRAME_SIZE_U64: u64 = FRAME_SIZE as u64;
         let services = self.services();
         if services.iter().filter(|s| s.boot_wave == 0).count() != 1 {
             return Err(TopologyManifestError::InvalidBootstrapWaveCount);
         }
         for (i, s) in services.iter().enumerate() {
+            let svc_idx = u16::try_from(i).map_err(|_| TopologyManifestError::CountOutOfBounds)?;
             let s_name = s.name_str().ok_or(TopologyManifestError::InvalidName)?;
             for prev in &services[..i] {
                 if prev.name_str() == Some(s_name) {
@@ -1163,13 +1191,13 @@ impl SystemBootManifest {
                 if grp.domain != s.domain {
                     return Err(TopologyManifestError::GroupMemberDomainMismatch {
                         group: gid,
-                        service_idx: i as u16,
+                        service_idx: svc_idx,
                     });
                 }
-                if !grp.members().contains(&(i as u16)) {
+                if !grp.members().contains(&svc_idx) {
                     return Err(TopologyManifestError::GroupMemberMismatch {
                         group: gid,
-                        service_idx: i as u16,
+                        service_idx: svc_idx,
                     });
                 }
             }
@@ -1180,7 +1208,7 @@ impl SystemBootManifest {
                 ))?;
             if entry_ep.owner_domain != s.domain && entry_ep.peer_domain != Some(s.domain) {
                 return Err(TopologyManifestError::ServiceEndpointDomainMismatch {
-                    service_idx: i as u16,
+                    service_idx: svc_idx,
                     endpoint: s.entry_endpoint,
                     domain: s.domain,
                 });
@@ -1189,17 +1217,20 @@ impl SystemBootManifest {
                 return Err(TopologyManifestError::InvalidServicePriority(s.priority));
             }
             if s.budget.arena_bytes == 0
-                || !(s.budget.arena_bytes as usize).is_multiple_of(FRAME_SIZE)
-                || !(s.budget.stack_bytes as usize).is_multiple_of(FRAME_SIZE)
+                || !s.budget.arena_bytes.is_multiple_of(FRAME_SIZE_U64)
+                || !s.budget.stack_bytes.is_multiple_of(FRAME_SIZE_U64)
                 || s.budget.max_regions == 0
                 || (s.budget.max_regions as usize) > MAX_REGIONS
             {
                 return Err(TopologyManifestError::InvalidServiceBudget);
             }
         }
+        Ok(())
+    }
 
-        // Validate group member indices bidirectionally against services.
-        for g in groups {
+    fn validate_group_members(&self) -> Result<(), TopologyManifestError> {
+        let services = self.services();
+        for g in self.groups() {
             let members = g.members();
             for (mi, &svc_idx) in members.iter().enumerate() {
                 if (svc_idx as usize) >= services.len() {
@@ -1228,12 +1259,171 @@ impl SystemBootManifest {
                 }
             }
         }
+        Ok(())
+    }
 
-        // Validate slot grants (slot range, uniqueness per service, domain policy ceilings).
-        let grants = self.slot_grants();
+    fn validate_single_slot_grant(
+        &self,
+        g: &ServiceSlotGrantSpec,
+        svc: &ServiceBootSpec,
+        dom: &DomainBootSpec,
+        seen_bindings: &mut [bool; MAX_BOOT_DEVICE_BINDINGS],
+    ) -> Result<(), TopologyManifestError> {
+        match g.grant {
+            BootGrantKind::Endpoint { endpoint, rights } => {
+                let ep = self
+                    .find_endpoint(endpoint)
+                    .ok_or(TopologyManifestError::UnknownGrantEndpoint(endpoint))?;
+                if (ep.owner_domain != svc.domain && ep.peer_domain != Some(svc.domain))
+                    || !rights
+                        .required_cap_class()
+                        .is_subset_of(dom.policy.allowed_cap_classes)
+                {
+                    return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+            BootGrantKind::ImageRead { .. } => {
+                if !crate::cap::CapClass::IMAGE_READ.is_subset_of(dom.policy.allowed_cap_classes) {
+                    return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+            BootGrantKind::DeviceBinding { binding_idx } => {
+                self.validate_device_binding_grant(g, svc, dom, binding_idx, seen_bindings)?;
+            }
+            BootGrantKind::TraceSession {
+                scope,
+                rights,
+                ring_pages_per_cpu,
+                ..
+            } => {
+                Self::validate_trace_grant(g, svc, dom, scope, rights, ring_pages_per_cpu)?;
+            }
+            BootGrantKind::VfsMount { .. } => {
+                if !dom.policy.allow_vfs_mount {
+                    return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+            BootGrantKind::SystemShutdown => {
+                if !dom.policy.allow_shutdown {
+                    return Err(TopologyManifestError::ShutdownGrantForbidden {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_device_binding_grant(
+        &self,
+        g: &ServiceSlotGrantSpec,
+        svc: &ServiceBootSpec,
+        dom: &DomainBootSpec,
+        binding_idx: u16,
+        seen_bindings: &mut [bool; MAX_BOOT_DEVICE_BINDINGS],
+    ) -> Result<(), TopologyManifestError> {
+        let bindings = self.device_bindings();
+        let b_idx = binding_idx as usize;
+        if b_idx >= bindings.len() {
+            return Err(TopologyManifestError::UnknownGrantDeviceBinding(
+                binding_idx,
+            ));
+        }
+        if seen_bindings[b_idx] {
+            return Err(TopologyManifestError::DuplicateDeviceBindingGrant(
+                binding_idx,
+            ));
+        }
+        seen_bindings[b_idx] = true;
+        match bindings[b_idx].isolation {
+            DeviceIsolationMode::HardwareIommu {
+                iommu_domain,
+                rights,
+            } => {
+                if iommu_domain != svc.domain {
+                    return Err(TopologyManifestError::DeviceBindingDomainMismatch {
+                        service_idx: g.service_idx,
+                        binding_idx,
+                        domain: svc.domain,
+                        iommu_domain,
+                    });
+                }
+                if !rights.is_subset_of(dom.policy.allowed_io_classes) {
+                    return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+            DeviceIsolationMode::ParavirtIoQueue { .. } => {
+                if !dom.policy.allow_io_queue {
+                    return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                        service_idx: g.service_idx,
+                        domain: svc.domain,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_trace_grant(
+        g: &ServiceSlotGrantSpec,
+        svc: &ServiceBootSpec,
+        dom: &DomainBootSpec,
+        scope: TraceScope,
+        rights: TraceClass,
+        ring_pages_per_cpu: u16,
+    ) -> Result<(), TopologyManifestError> {
+        if TraceClass::from_bits(rights.0).is_none()
+            || rights.is_empty()
+            || crate::trace::validate_trace_ring_pages(ring_pages_per_cpu).is_none()
+        {
+            return Err(TopologyManifestError::InvalidGrantRights);
+        }
+        if !rights.is_subset_of(dom.policy.allowed_trace_classes) {
+            return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                service_idx: g.service_idx,
+                domain: svc.domain,
+            });
+        }
+        let scope_ok = match scope {
+            TraceScope::System => {
+                dom.policy.max_trace_scope == crate::trace::TraceScopeCeiling::System
+            }
+            TraceScope::Domain(d) => {
+                dom.policy.max_trace_scope == crate::trace::TraceScopeCeiling::System
+                    || (dom.policy.max_trace_scope == crate::trace::TraceScopeCeiling::OwnDomain
+                        && d == svc.domain)
+            }
+            TraceScope::Process(_) => {
+                dom.policy.max_trace_scope != crate::trace::TraceScopeCeiling::None
+            }
+        };
+        if !scope_ok {
+            return Err(TopologyManifestError::GrantExceedsDomainPolicy {
+                service_idx: g.service_idx,
+                domain: svc.domain,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_slot_grants(&self) -> Result<(), TopologyManifestError> {
+        let services = self.services();
         let mut seen_slots = [0u64; MAX_BOOT_SERVICES];
         let mut seen_bindings = [false; MAX_BOOT_DEVICE_BINDINGS];
-        for g in grants {
+        for g in self.slot_grants() {
             let s_idx = g.service_idx as usize;
             if s_idx >= services.len() {
                 return Err(TopologyManifestError::InvalidGrantServiceIndex(
@@ -1256,139 +1446,13 @@ impl SystemBootManifest {
             let dom = self
                 .find_domain(svc.domain)
                 .ok_or(TopologyManifestError::UnknownServiceDomain(svc.domain))?;
-            match g.grant {
-                BootGrantKind::Endpoint { endpoint, rights } => {
-                    let ep = self
-                        .find_endpoint(endpoint)
-                        .ok_or(TopologyManifestError::UnknownGrantEndpoint(endpoint))?;
-                    if ep.owner_domain != svc.domain && ep.peer_domain != Some(svc.domain) {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                    if !rights
-                        .required_cap_class()
-                        .is_subset_of(dom.policy.allowed_cap_classes)
-                    {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                }
-                BootGrantKind::ImageRead { .. } => {
-                    if !crate::cap::CapClass::IMAGE_READ
-                        .is_subset_of(dom.policy.allowed_cap_classes)
-                    {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                }
-                BootGrantKind::DeviceBinding { binding_idx } => {
-                    let b_idx = binding_idx as usize;
-                    if b_idx >= bindings.len() {
-                        return Err(TopologyManifestError::UnknownGrantDeviceBinding(
-                            binding_idx,
-                        ));
-                    }
-                    if seen_bindings[b_idx] {
-                        return Err(TopologyManifestError::DuplicateDeviceBindingGrant(
-                            binding_idx,
-                        ));
-                    }
-                    seen_bindings[b_idx] = true;
-                    match bindings[b_idx].isolation {
-                        DeviceIsolationMode::HardwareIommu {
-                            iommu_domain,
-                            rights,
-                        } => {
-                            if iommu_domain != svc.domain {
-                                return Err(TopologyManifestError::DeviceBindingDomainMismatch {
-                                    service_idx: g.service_idx,
-                                    binding_idx,
-                                    domain: svc.domain,
-                                    iommu_domain,
-                                });
-                            }
-                            if !rights.is_subset_of(dom.policy.allowed_io_classes) {
-                                return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                                    service_idx: g.service_idx,
-                                    domain: svc.domain,
-                                });
-                            }
-                        }
-                        DeviceIsolationMode::ParavirtIoQueue { .. } => {
-                            if !dom.policy.allow_io_queue {
-                                return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                                    service_idx: g.service_idx,
-                                    domain: svc.domain,
-                                });
-                            }
-                        }
-                    }
-                }
-                BootGrantKind::TraceSession {
-                    scope,
-                    rights,
-                    ring_pages_per_cpu,
-                    ..
-                } => {
-                    if TraceClass::from_bits(rights.0).is_none()
-                        || rights.is_empty()
-                        || crate::trace::validate_trace_ring_pages(ring_pages_per_cpu).is_none()
-                    {
-                        return Err(TopologyManifestError::InvalidGrantRights);
-                    }
-                    if !rights.is_subset_of(dom.policy.allowed_trace_classes) {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                    let scope_ok = match scope {
-                        TraceScope::System => {
-                            dom.policy.max_trace_scope == crate::trace::TraceScopeCeiling::System
-                        }
-                        TraceScope::Domain(d) => {
-                            dom.policy.max_trace_scope == crate::trace::TraceScopeCeiling::System
-                                || (dom.policy.max_trace_scope
-                                    == crate::trace::TraceScopeCeiling::OwnDomain
-                                    && d == svc.domain)
-                        }
-                        TraceScope::Process(_) => {
-                            dom.policy.max_trace_scope != crate::trace::TraceScopeCeiling::None
-                        }
-                    };
-                    if !scope_ok {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                }
-                BootGrantKind::VfsMount { .. } => {
-                    if !dom.policy.allow_vfs_mount {
-                        return Err(TopologyManifestError::GrantExceedsDomainPolicy {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                }
-                BootGrantKind::SystemShutdown => {
-                    if !dom.policy.allow_shutdown {
-                        return Err(TopologyManifestError::ShutdownGrantForbidden {
-                            service_idx: g.service_idx,
-                            domain: svc.domain,
-                        });
-                    }
-                }
-            }
+            self.validate_single_slot_grant(g, svc, dom, &mut seen_bindings)?;
         }
+        Ok(())
+    }
 
-        // Validate edges (bounds, no self-edge, no duplicates, acyclic `DependsOn`).
+    fn validate_edges(&self) -> Result<(), TopologyManifestError> {
+        let services = self.services();
         let edges = self.edges();
         for (i, e) in edges.iter().enumerate() {
             if (e.from_service_idx as usize) >= services.len() {
@@ -1447,7 +1511,6 @@ impl SystemBootManifest {
         if visited != n {
             return Err(TopologyManifestError::DependencyCycle);
         }
-
         Ok(())
     }
 }
@@ -1880,11 +1943,7 @@ mod tests {
     use crate::cap::CapClass;
     use crate::trace::TraceScopeCeiling;
 
-    fn sample_manifest() -> SystemBootManifest {
-        let mut m = SystemBootManifest::empty(
-            ModuleId::new(3).unwrap(),
-            ModuleId::new(2).unwrap(),
-        );
+    fn push_sample_domains_and_endpoints(m: &mut SystemBootManifest) {
         m.push_domain(DomainBootSpec {
             id: DomainId::new(1).unwrap(),
             parent: None,
@@ -1916,13 +1975,12 @@ mod tests {
                 max_trace_scope: TraceScopeCeiling::None,
                 allow_vfs_mount: false,
                 allow_shutdown: false,
-                _pad: 0,
+                pad: 0,
                 max_processes: 1,
                 max_memory_frames: 1024,
             },
         })
         .unwrap();
-
         m.push_endpoint(EndpointBootSpec {
             id: EndpointId::new(10).unwrap(),
             owner_domain: DomainId::new(2).unwrap(),
@@ -1937,6 +1995,14 @@ mod tests {
             tier_b_bulk_quota: 4,
         })
         .unwrap();
+    }
+
+    fn sample_manifest() -> SystemBootManifest {
+        let mut m = SystemBootManifest::empty(
+            ModuleId::new(3).unwrap(),
+            ModuleId::new(2).unwrap(),
+        );
+        push_sample_domains_and_endpoints(&mut m);
 
         let b_idx = m
             .push_device_binding(DeviceBindingSpec {
@@ -2151,7 +2217,8 @@ mod tests {
 
         // Oversized payload_bytes (> 65_464) rejected fail-closed.
         let mut over = raw;
-        over[32..36].copy_from_slice(&((TOPOLOGY_BANK_MAX_PAYLOAD as u32) + 1).to_le_bytes());
+        let max_u32 = u32::try_from(TOPOLOGY_BANK_MAX_PAYLOAD).unwrap();
+        over[32..36].copy_from_slice(&(max_u32 + 1).to_le_bytes());
         assert_eq!(TopologyBankHeader::from_bytes(&over), None);
     }
 }

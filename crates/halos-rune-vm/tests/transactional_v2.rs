@@ -34,7 +34,10 @@ impl CapInvokeHost for MockCapHost {
             (self.ret_val, self.status)
         } else {
             (
-                self.ret_val.wrapping_add(slot as i64).wrapping_add(selector as i64).wrapping_add(sum as i64),
+                self.ret_val
+                    .wrapping_add(i64::from(slot))
+                    .wrapping_add(i64::from(selector))
+                    .wrapping_add(sum.cast_signed()),
                 0,
             )
         }
@@ -49,36 +52,77 @@ fn reseal_v2(buf: &mut [u8]) {
     buf[64..96].copy_from_slice(&digest);
 }
 
+fn pid_checked(v: u64) -> ProcessId {
+    let Some(p) = ProcessId::new(v) else {
+        panic!("valid pid");
+    };
+    p
+}
+
 fn sample_policy_event() -> PolicyEvent {
-    PolicyEvent::new(
+    let Some(ep) = Epoch::new(2) else {
+        panic!("valid epoch");
+    };
+    let Some(dom) = DomainId::new(3) else {
+        panic!("valid domain");
+    };
+    let Some(grp) = GroupId::new(1) else {
+        panic!("valid group");
+    };
+    let Ok(ev) = PolicyEvent::new(
         PolicyEventKind::Fault,
-        ProcessId::new(10).unwrap(),
-        Epoch::new(2).unwrap(),
-        DomainId::new(3).unwrap(),
-        Some(GroupId::new(1).unwrap()),
+        pid_checked(10),
+        ep,
+        dom,
+        Some(grp),
         4,
         99_000,
     )
-    .with_group_members(&[
-        ProcessId::new(8).unwrap(),
-        ProcessId::new(10).unwrap(),
-        ProcessId::new(12).unwrap(),
-    ])
-    .unwrap()
+    .with_group_members(&[pid_checked(8), pid_checked(10), pid_checked(12)]) else {
+        panic!("valid group members");
+    };
+    ev
 }
 
 fn sample_probe_event() -> ProbeEvent {
+    let Some(dom) = DomainId::new(2) else {
+        panic!("valid domain");
+    };
     let mut ev = ProbeEvent::new(
         ProbeProvider::SYSCALL,
         0x0101,
-        ProcessId::new(7).unwrap(),
-        DomainId::new(2).unwrap(),
+        pid_checked(7),
+        dom,
         [0x02, 10, 20, 30],
     );
     ev.timestamp_tsc = 50_000;
     ev.cpu_id = 1;
     ev.flags = 3;
     ev
+}
+
+fn encode_policy_unit(init_globals: &[i64], ops: &[Opcode], out: &mut [u8]) -> usize {
+    let mut b = UnitBuilder::new(UnitKind::Policy);
+    assert!(b.set_init_globals(init_globals).is_ok());
+    for &op in ops {
+        assert!(b.emit(op).is_ok());
+    }
+    let Ok(n) = b.encode(out) else {
+        panic!("encode policy unit");
+    };
+    n
+}
+
+fn encode_probe_unit(init_globals: &[i64], ops: &[Opcode], out: &mut [u8]) -> usize {
+    let mut b = UnitBuilder::new(UnitKind::TraceProbe);
+    assert!(b.set_init_globals(init_globals).is_ok());
+    for &op in ops {
+        assert!(b.emit(op).is_ok());
+    }
+    let Ok(n) = b.encode(out) else {
+        panic!("encode probe unit");
+    };
+    n
 }
 
 #[test]
@@ -122,7 +166,7 @@ fn hrneunit_v2_header_padding_version_and_digest_fail_closed() {
     assert_eq!(Unit::parse(&bad_sig[..n]), Err(UnitError::DigestMismatch));
 
     // Reject trailing bytes.
-    assert_eq!(Unit::parse(&raw[..n + 1]), Err(UnitError::TrailingBytes));
+    assert_eq!(Unit::parse(&raw[..=n]), Err(UnitError::TrailingBytes));
 }
 
 #[test]
@@ -213,39 +257,111 @@ fn capability_matrix_undeclared_slots_and_static_acyclicity_enforced_at_parse() 
     }
 }
 
+fn assert_policy_error_rollbacks(vm: &mut Vm, ev: &PolicyEvent) {
+    let mut raw = [0u8; 512];
+    let n = encode_policy_unit(
+        &[55],
+        &[
+            Opcode::PushInt(999),
+            Opcode::StoreGlobal(0),
+            Opcode::LoadPolicyField(POLICY_FIELD_PID),
+            Opcode::PushInt(1),
+            Opcode::EmitPolicyTeardown,
+            Opcode::PushInt(99),
+            Opcode::LoadPolicyGroupMember,
+            Opcode::Halt,
+        ],
+        &mut raw,
+    );
+    let Ok(u_oob) = Unit::parse(&raw[..n]) else {
+        panic!("parse u_oob");
+    };
+    vm.load_unit_globals(&u_oob);
+    let before = *vm.globals();
+    assert_eq!(
+        vm.eval_policy_step(&u_oob, ev, 500),
+        Err(VmError::GroupIndexOutOfBounds)
+    );
+    assert_eq!(*vm.globals(), before);
+
+    let n = encode_policy_unit(
+        &[77],
+        &[
+            Opcode::PushInt(888),
+            Opcode::StoreGlobal(0),
+            Opcode::LoadPolicyField(POLICY_FIELD_PID),
+            Opcode::PushInt(1),
+            Opcode::EmitPolicyTeardown,
+            Opcode::Jump(2),
+        ],
+        &mut raw,
+    );
+    let Ok(u_ovf) = Unit::parse(&raw[..n]) else {
+        panic!("parse u_ovf");
+    };
+    vm.load_unit_globals(&u_ovf);
+    let before = *vm.globals();
+    assert_eq!(
+        vm.eval_policy_step(&u_ovf, ev, 500),
+        Err(VmError::EffectsOverflow)
+    );
+    assert_eq!(*vm.globals(), before);
+
+    let n = encode_policy_unit(
+        &[12],
+        &[
+            Opcode::PushInt(99),
+            Opcode::StoreGlobal(0),
+            Opcode::PushInt(1),
+            Opcode::PushInt(0),
+            Opcode::Div,
+            Opcode::Halt,
+        ],
+        &mut raw,
+    );
+    let Ok(u_div) = Unit::parse(&raw[..n]) else {
+        panic!("parse u_div");
+    };
+    vm.load_unit_globals(&u_div);
+    let before = *vm.globals();
+    assert_eq!(
+        vm.eval_policy_step(&u_div, ev, 500),
+        Err(VmError::DivisionByZero)
+    );
+    assert_eq!(*vm.globals(), before);
+    assert_eq!(
+        vm.eval_policy_step(&u_div, ev, 2),
+        Err(VmError::FuelExhausted)
+    );
+    assert_eq!(*vm.globals(), before);
+}
+
 #[test]
 fn policy_transactional_commit_and_rollback_on_all_error_classes() {
-    // 1. Happy path: rest_for_one + rebind + revoke + non-zero init_globals.
-    let mut b = UnitBuilder::new(UnitKind::Policy);
-    b.set_init_globals(&[100]).unwrap();
-    // globals[0] += ev.group_len()
-    b.emit(Opcode::LoadGlobal(0)).unwrap();
-    b.emit(Opcode::LoadPolicyField(POLICY_FIELD_GROUP_LEN))
-        .unwrap();
-    b.emit(Opcode::Add).unwrap();
-    b.emit(Opcode::StoreGlobal(0)).unwrap();
-    // emit_restart(ev.group_member(2), RehydrateIfAvailable, 0x3002)
-    b.emit(Opcode::PushInt(2)).unwrap();
-    b.emit(Opcode::LoadPolicyGroupMember).unwrap();
-    b.emit(Opcode::PushInt(0x3002)).unwrap();
-    b.emit(Opcode::EmitPolicyRestart(RESTART_MODE_REHYDRATE))
-        .unwrap();
-    // emit_rebind_endpoint(ev.pid, 2, 99, SendRecv=3)
-    b.emit(Opcode::LoadPolicyField(POLICY_FIELD_PID)).unwrap();
-    b.emit(Opcode::PushInt(2)).unwrap();
-    b.emit(Opcode::PushInt(99)).unwrap();
-    b.emit(Opcode::PushInt(3)).unwrap();
-    b.emit(Opcode::EmitPolicyRebind(REBIND_SUB_ENDPOINT))
-        .unwrap();
-    // emit_revoke_slot(ev.pid, 3)
-    b.emit(Opcode::LoadPolicyField(POLICY_FIELD_PID)).unwrap();
-    b.emit(Opcode::PushInt(3)).unwrap();
-    b.emit(Opcode::EmitPolicyRebind(REBIND_SUB_REVOKE_SLOT))
-        .unwrap();
-    b.emit(Opcode::Halt).unwrap();
-
     let mut raw = [0u8; 512];
-    let n = b.encode(&mut raw).unwrap();
+    let n = encode_policy_unit(
+        &[100],
+        &[
+            Opcode::LoadGlobal(0),
+            Opcode::LoadPolicyField(POLICY_FIELD_GROUP_LEN),
+            Opcode::Add,
+            Opcode::StoreGlobal(0),
+            Opcode::PushInt(2),
+            Opcode::LoadPolicyGroupMember,
+            Opcode::PushInt(0x3002),
+            Opcode::EmitPolicyRestart(RESTART_MODE_REHYDRATE),
+            Opcode::LoadPolicyField(POLICY_FIELD_PID),
+            Opcode::PushInt(2),
+            Opcode::PushInt(99),
+            Opcode::PushInt(3),
+            Opcode::EmitPolicyRebind(REBIND_SUB_ENDPOINT),
+            Opcode::LoadPolicyField(POLICY_FIELD_PID),
+            Opcode::PushInt(3),
+            Opcode::EmitPolicyRebind(REBIND_SUB_REVOKE_SLOT),
+            Opcode::Halt,
+        ],
+        &mut raw,
+    );
     let unit = Unit::parse(&raw[..n]).unwrap();
     let mut vm = Vm::new();
     vm.load_unit_globals(&unit);
@@ -282,70 +398,7 @@ fn policy_transactional_commit_and_rollback_on_all_error_classes() {
         })
     );
 
-    // 2. Rollback on GroupIndexOutOfBounds after mutating globals + staging action.
-    let mut b_oob = UnitBuilder::new(UnitKind::Policy);
-    b_oob.set_init_globals(&[55]).unwrap();
-    b_oob.emit(Opcode::PushInt(999)).unwrap();
-    b_oob.emit(Opcode::StoreGlobal(0)).unwrap();
-    b_oob.emit(Opcode::LoadPolicyField(POLICY_FIELD_PID)).unwrap();
-    b_oob.emit(Opcode::PushInt(1)).unwrap();
-    b_oob.emit(Opcode::EmitPolicyTeardown).unwrap();
-    b_oob.emit(Opcode::PushInt(99)).unwrap();
-    b_oob.emit(Opcode::LoadPolicyGroupMember).unwrap(); // traps!
-    b_oob.emit(Opcode::Halt).unwrap();
-    let n = b_oob.encode(&mut raw).unwrap();
-    let u_oob = Unit::parse(&raw[..n]).unwrap();
-    vm.load_unit_globals(&u_oob);
-    let before = *vm.globals();
-    assert_eq!(
-        vm.eval_policy_step(&u_oob, &ev, 500),
-        Err(VmError::GroupIndexOutOfBounds)
-    );
-    assert_eq!(*vm.globals(), before);
-
-    // 3. Rollback on EffectsOverflow (> 16 actions).
-    let mut b_ovf = UnitBuilder::new(UnitKind::Policy);
-    b_ovf.set_init_globals(&[77]).unwrap();
-    b_ovf.emit(Opcode::PushInt(888)).unwrap();
-    b_ovf.emit(Opcode::StoreGlobal(0)).unwrap();
-    let loop_pc = b_ovf.current_pc();
-    b_ovf.emit(Opcode::LoadPolicyField(POLICY_FIELD_PID)).unwrap();
-    b_ovf.emit(Opcode::PushInt(1)).unwrap();
-    b_ovf.emit(Opcode::EmitPolicyTeardown).unwrap();
-    b_ovf.emit(Opcode::Jump(loop_pc)).unwrap();
-    let n = b_ovf.encode(&mut raw).unwrap();
-    let u_ovf = Unit::parse(&raw[..n]).unwrap();
-    vm.load_unit_globals(&u_ovf);
-    let before = *vm.globals();
-    assert_eq!(
-        vm.eval_policy_step(&u_ovf, &ev, 500),
-        Err(VmError::EffectsOverflow)
-    );
-    assert_eq!(*vm.globals(), before);
-
-    // 4. Rollback on DivisionByZero & FuelExhausted.
-    let mut b_div = UnitBuilder::new(UnitKind::Policy);
-    b_div.set_init_globals(&[12]).unwrap();
-    b_div.emit(Opcode::PushInt(99)).unwrap();
-    b_div.emit(Opcode::StoreGlobal(0)).unwrap();
-    b_div.emit(Opcode::PushInt(1)).unwrap();
-    b_div.emit(Opcode::PushInt(0)).unwrap();
-    b_div.emit(Opcode::Div).unwrap();
-    b_div.emit(Opcode::Halt).unwrap();
-    let n = b_div.encode(&mut raw).unwrap();
-    let u_div = Unit::parse(&raw[..n]).unwrap();
-    vm.load_unit_globals(&u_div);
-    let before = *vm.globals();
-    assert_eq!(
-        vm.eval_policy_step(&u_div, &ev, 500),
-        Err(VmError::DivisionByZero)
-    );
-    assert_eq!(*vm.globals(), before);
-    assert_eq!(
-        vm.eval_policy_step(&u_div, &ev, 2),
-        Err(VmError::FuelExhausted)
-    );
-    assert_eq!(*vm.globals(), before);
+    assert_policy_error_rollbacks(&mut vm, &ev);
 }
 
 #[test]
@@ -463,58 +516,117 @@ fn stackless_transactional_frame_rollback_and_ipc_park_await() {
     );
 }
 
+fn assert_probe_error_rollbacks(
+    vm: &mut Vm,
+    ev: &ProbeEvent,
+    scratch: &[ScratchMap<DEFAULT_SCRATCH_MAP_CAP>; NUM_SCRATCH_MAPS],
+    agg: &AggregationTableV2,
+) {
+    let mut raw = [0u8; 512];
+    let nt = encode_probe_unit(
+        &[1],
+        &[
+            Opcode::PushInt(77),
+            Opcode::StoreGlobal(0),
+            Opcode::PushInt(99),
+            Opcode::PushInt(1234),
+            Opcode::ScratchSet(0),
+            Opcode::Pop,
+            Opcode::PushInt(7),
+            Opcode::PushInt(0),
+            Opcode::PushInt(1),
+            Opcode::EmitProbeCount(2),
+            Opcode::PushInt(1),
+            Opcode::PushInt(0),
+            Opcode::Div,
+            Opcode::PushInt(1),
+            Opcode::Halt,
+        ],
+        &mut raw,
+    );
+    let Ok(ut) = Unit::parse(&raw[..nt]) else {
+        panic!("parse ut");
+    };
+    vm.load_unit_globals(&ut);
+    let saved_globals = *vm.globals();
+    let saved_scratch = scratch.clone();
+    let saved_agg = agg.clone();
+    assert_eq!(
+        vm.eval_probe_step(&ut, ev, scratch, 500),
+        Err(VmError::DivisionByZero)
+    );
+    assert_eq!(*vm.globals(), saved_globals);
+    assert_eq!(*scratch, saved_scratch);
+    assert_eq!(*agg, saved_agg);
+
+    let no = encode_probe_unit(
+        &[],
+        &[
+            Opcode::PushInt(1),
+            Opcode::PushInt(0),
+            Opcode::PushInt(1),
+            Opcode::EmitProbeCount(0),
+            Opcode::Jump(0),
+        ],
+        &mut raw,
+    );
+    let Ok(uo) = Unit::parse(&raw[..no]) else {
+        panic!("parse uo");
+    };
+    assert_eq!(
+        vm.eval_probe_step(&uo, ev, scratch, 500),
+        Err(VmError::EffectsOverflow)
+    );
+    assert_eq!(*scratch, saved_scratch);
+    assert_eq!(*agg, saved_agg);
+}
+
 #[test]
 fn trace_probe_ryow_scratch_all_aggs_and_full_rollback_on_trap() {
-    let mut b = UnitBuilder::new(UnitKind::TraceProbe);
-    b.set_init_globals(&[5]).unwrap();
-    // scratch_set(0, probe_pid(), probe_tsc())
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_TSC)).unwrap();
-    b.emit(Opcode::ScratchSet(0)).unwrap();
-    b.emit(Opcode::Pop).unwrap();
-    // scratch_take(0, probe_pid()) -> reads staged value (read-your-own-writes!) + stages Delete
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::ScratchGet {
-        map_id: 0,
-        take: true,
-    })
-    .unwrap();
-    b.emit(Opcode::Pop).unwrap(); // ok == 1
-    // agg_quantize(0, pid, arg0, val_from_scratch)
-    b.emit(Opcode::StoreLocal(0)).unwrap();
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_ARG0)).unwrap();
-    b.emit(Opcode::LoadLocal(0)).unwrap();
-    b.emit(Opcode::EmitProbeQuantize(0)).unwrap();
-    // agg_lquantize(1, pid, arg0, 1200, base=0, step=500, steps=10)
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_ARG0)).unwrap();
-    b.emit(Opcode::PushInt(1200)).unwrap();
-    b.emit(Opcode::PushInt(0)).unwrap();
-    b.emit(Opcode::EmitProbeLQuantize {
-        steps: 10,
-        agg_id: 1,
-        step: 500,
-    })
-    .unwrap();
-    // agg_count(2, pid, 0, 3) & agg_scalar(3, pid, 0, 99)
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::PushInt(0)).unwrap();
-    b.emit(Opcode::PushInt(3)).unwrap();
-    b.emit(Opcode::EmitProbeCount(2)).unwrap();
-    b.emit(Opcode::LoadProbeField(PROBE_FIELD_PID)).unwrap();
-    b.emit(Opcode::PushInt(0)).unwrap();
-    b.emit(Opcode::PushInt(99)).unwrap();
-    b.emit(Opcode::EmitProbeScalar {
-        scalar_op: SCALAR_OP_STATS,
-        agg_id: 3,
-    })
-    .unwrap();
-    b.emit(Opcode::PushInt(1)).unwrap(); // ProbeOutcome::RecordRawEvent
-    b.emit(Opcode::Halt).unwrap();
-
     let mut raw = [0u8; 512];
-    let n = b.encode(&mut raw).unwrap();
+    let n = encode_probe_unit(
+        &[5],
+        &[
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::LoadProbeField(PROBE_FIELD_TSC),
+            Opcode::ScratchSet(0),
+            Opcode::Pop,
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::ScratchGet {
+                map_id: 0,
+                take: true,
+            },
+            Opcode::Pop,
+            Opcode::StoreLocal(0),
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::LoadProbeField(PROBE_FIELD_ARG0),
+            Opcode::LoadLocal(0),
+            Opcode::EmitProbeQuantize(0),
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::LoadProbeField(PROBE_FIELD_ARG0),
+            Opcode::PushInt(1200),
+            Opcode::PushInt(0),
+            Opcode::EmitProbeLQuantize {
+                steps: 10,
+                agg_id: 1,
+                step: 500,
+            },
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::PushInt(0),
+            Opcode::PushInt(3),
+            Opcode::EmitProbeCount(2),
+            Opcode::LoadProbeField(PROBE_FIELD_PID),
+            Opcode::PushInt(0),
+            Opcode::PushInt(99),
+            Opcode::EmitProbeScalar {
+                scalar_op: SCALAR_OP_STATS,
+                agg_id: 3,
+            },
+            Opcode::PushInt(1),
+            Opcode::Halt,
+        ],
+        &mut raw,
+    );
     let unit = Unit::parse(&raw[..n]).unwrap();
     let mut vm = Vm::new();
     vm.load_unit_globals(&unit);
@@ -541,54 +653,7 @@ fn trace_probe_ryow_scratch_all_aggs_and_full_rollback_on_trap() {
     assert_eq!(agg.get(2, AggKey::one_d(7)).unwrap().count, 3);
     assert_eq!(agg.get(3, AggKey::one_d(7)).unwrap().max, 99);
 
-    // Trap on DivisionByZero after staging scratch + agg -> 100% rollback!
-    let mut b_trap = UnitBuilder::new(UnitKind::TraceProbe);
-    b_trap.set_init_globals(&[1]).unwrap();
-    b_trap.emit(Opcode::PushInt(77)).unwrap();
-    b_trap.emit(Opcode::StoreGlobal(0)).unwrap();
-    b_trap.emit(Opcode::PushInt(99)).unwrap();
-    b_trap.emit(Opcode::PushInt(1234)).unwrap();
-    b_trap.emit(Opcode::ScratchSet(0)).unwrap();
-    b_trap.emit(Opcode::Pop).unwrap();
-    b_trap.emit(Opcode::PushInt(7)).unwrap();
-    b_trap.emit(Opcode::PushInt(0)).unwrap();
-    b_trap.emit(Opcode::PushInt(1)).unwrap();
-    b_trap.emit(Opcode::EmitProbeCount(2)).unwrap();
-    b_trap.emit(Opcode::PushInt(1)).unwrap();
-    b_trap.emit(Opcode::PushInt(0)).unwrap();
-    b_trap.emit(Opcode::Div).unwrap();
-    b_trap.emit(Opcode::PushInt(1)).unwrap();
-    b_trap.emit(Opcode::Halt).unwrap();
-    let nt = b_trap.encode(&mut raw).unwrap();
-    let ut = Unit::parse(&raw[..nt]).unwrap();
-    vm.load_unit_globals(&ut);
-    let saved_globals = *vm.globals();
-    let saved_scratch = scratch.clone();
-    let saved_agg = agg.clone();
-    assert_eq!(
-        vm.eval_probe_step(&ut, &ev, &scratch, 500),
-        Err(VmError::DivisionByZero)
-    );
-    assert_eq!(*vm.globals(), saved_globals);
-    assert_eq!(scratch, saved_scratch);
-    assert_eq!(agg, saved_agg);
-
-    // Trap on EffectsOverflow (> 16 probe emissions) -> 100% rollback!
-    let mut b_ovf = UnitBuilder::new(UnitKind::TraceProbe);
-    let lp = b_ovf.current_pc();
-    b_ovf.emit(Opcode::PushInt(1)).unwrap();
-    b_ovf.emit(Opcode::PushInt(0)).unwrap();
-    b_ovf.emit(Opcode::PushInt(1)).unwrap();
-    b_ovf.emit(Opcode::EmitProbeCount(0)).unwrap();
-    b_ovf.emit(Opcode::Jump(lp)).unwrap();
-    let no = b_ovf.encode(&mut raw).unwrap();
-    let uo = Unit::parse(&raw[..no]).unwrap();
-    assert_eq!(
-        vm.eval_probe_step(&uo, &ev, &scratch, 500),
-        Err(VmError::EffectsOverflow)
-    );
-    assert_eq!(scratch, saved_scratch);
-    assert_eq!(agg, saved_agg);
+    assert_probe_error_rollbacks(&mut vm, &ev, &scratch, &agg);
 }
 
 #[test]

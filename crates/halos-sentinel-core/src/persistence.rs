@@ -148,7 +148,7 @@ impl Default for ReconcileReport {
 }
 
 /// Logical endpoints and slots used to rebind `sentinel-logic` to Core's new
-/// epoch after a SupervisorCore recovery (`SENTINEL-SPEC §4.3.2`).
+/// epoch after a `SupervisorCore` recovery (`SENTINEL-SPEC §4.3.2`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct LogicRebindEndpoints {
     pub logic_pid: ProcessId,
@@ -169,7 +169,7 @@ impl CoreController {
     pub fn next_inactive_bank(
         header: &KernelRecoveryHeader,
     ) -> Result<(TopologyBankId, u64), CoreError> {
-        if header.magic != TOPOLOGY_HDR_MAGIC || header._reserved != 0 {
+        if header.magic != TOPOLOGY_HDR_MAGIC || header.reserved != 0 {
             return Err(CoreError::InvalidRecoveryHeader);
         }
         let next_seq = header
@@ -192,7 +192,7 @@ impl CoreController {
     pub fn committed_recovery_bank(
         header: &KernelRecoveryHeader,
     ) -> Result<(TopologyBankId, u64), CoreError> {
-        if header.magic != TOPOLOGY_HDR_MAGIC || header._reserved != 0 {
+        if header.magic != TOPOLOGY_HDR_MAGIC || header.reserved != 0 {
             return Err(CoreError::InvalidRecoveryHeader);
         }
         if header.active_bank == TOPOLOGY_ACTIVE_BANK_NONE || header.committed_seq == 0 {
@@ -236,10 +236,10 @@ impl CoreController {
 
         // Section counts (16 bytes).
         let topo = self.topology();
-        cur.put_u32(topo.domain_count() as u32)?;
-        cur.put_u32(topo.group_count() as u32)?;
-        cur.put_u32(topo.node_count() as u32)?;
-        cur.put_u32(topo.edge_count() as u32)?;
+        cur.put_u32(u32::try_from(topo.domain_count()).map_err(|_| CoreError::InvalidTopologyBank)?)?;
+        cur.put_u32(u32::try_from(topo.group_count()).map_err(|_| CoreError::InvalidTopologyBank)?)?;
+        cur.put_u32(u32::try_from(topo.node_count()).map_err(|_| CoreError::InvalidTopologyBank)?)?;
+        cur.put_u32(u32::try_from(topo.edge_count()).map_err(|_| CoreError::InvalidTopologyBank)?)?;
 
         // Active domains (16 bytes each).
         for dom in topo.domain_slots().iter().flatten() {
@@ -253,7 +253,7 @@ impl CoreController {
             let members = grp.members();
             cur.put_u64(grp.id.get())?;
             cur.put_u64(grp.domain.get())?;
-            cur.put_u32(members.len() as u32)?;
+            cur.put_u32(u32::try_from(members.len()).map_err(|_| CoreError::InvalidTopologyBank)?)?;
             cur.put_u32(0)?;
             for &opt_pid in members {
                 let pid = opt_pid.ok_or(CoreError::InvalidTopologyBank)?;
@@ -296,8 +296,9 @@ impl CoreController {
             bank_id: bank_id as u32,
             commit_seq,
             authoring_core_epoch: authoring_core_epoch.get(),
-            payload_bytes: payload_bytes as u32,
-            _reserved: 0,
+            payload_bytes: u32::try_from(payload_bytes)
+                .map_err(|_| CoreError::InvalidTopologyBank)?,
+            reserved: 0,
             bank_blake3: [0u8; 32],
         };
         let prefix = header.authenticated_prefix_bytes();
@@ -336,7 +337,7 @@ impl CoreController {
             || header.version != TOPOLOGY_BANK_VERSION
             || header.bank_id != expected_bank as u32
             || header.commit_seq != expected_seq
-            || header._reserved != 0
+            || header.reserved != 0
         {
             return Err(CoreError::InvalidTopologyBank);
         }
@@ -362,6 +363,11 @@ impl CoreController {
         validate_payload_pass(payload)?;
 
         // 3. Populate `self` in place (zero stack clone).
+        self.populate_hydrated_payload(payload)?;
+        Ok(header)
+    }
+
+    fn populate_hydrated_payload(&mut self, payload: &[u8]) -> Result<(), CoreError> {
         let mut r = BufReader::new(payload);
         let _fmt_ver = r.get_u32()?;
         let _rsv = r.get_u32()?;
@@ -405,7 +411,7 @@ impl CoreController {
             for slot in members.iter_mut().take(member_count as usize) {
                 *slot = Some(ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?);
             }
-            self.topology_mut().push_raw_group(Group {
+            self.topology_mut().push_raw_group(&Group {
                 id,
                 domain,
                 members,
@@ -418,40 +424,19 @@ impl CoreController {
             let epoch = Epoch::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
             let domain = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
             let group_raw = r.get_u64()?;
-            let group = if group_raw == 0 {
-                None
-            } else {
-                Some(GroupId::new(group_raw).ok_or(CoreError::InvalidTopologyBank)?)
-            };
-            let state =
-                LifecycleState::from_u32(r.get_u32()?).ok_or(CoreError::InvalidTopologyBank)?;
+            let group = if group_raw == 0 { None } else { Some(GroupId::new(group_raw).ok_or(CoreError::InvalidTopologyBank)?) };
+            let state = LifecycleState::from_u32(r.get_u32()?).ok_or(CoreError::InvalidTopologyBank)?;
             let priority = r.get_u8()?;
             r.expect_zeros(3)?;
             let ep_raw = r.get_u64()?;
-            let entry_endpoint = if ep_raw == 0 {
-                None
-            } else {
-                Some(EndpointId::new(ep_raw).ok_or(CoreError::InvalidTopologyBank)?)
+            let entry_endpoint = if ep_raw == 0 { None } else { Some(EndpointId::new(ep_raw).ok_or(CoreError::InvalidTopologyBank)?) };
+            let budget = ResourceBudget {
+                arena_bytes: r.get_u64()?,
+                stack_bytes: r.get_u64()?,
+                max_regions: r.get_u32()?,
+                poll_quota_tsc: r.get_u32()?,
             };
-            let arena_bytes = r.get_u64()?;
-            let stack_bytes = r.get_u64()?;
-            let max_regions = r.get_u32()?;
-            let poll_quota_tsc = r.get_u32()?;
-            self.topology_mut().push_raw_node(Node {
-                pid,
-                epoch,
-                domain,
-                group,
-                state,
-                budget: ResourceBudget {
-                    arena_bytes,
-                    stack_bytes,
-                    max_regions,
-                    poll_quota_tsc,
-                },
-                entry_endpoint,
-                priority,
-            })?;
+            self.topology_mut().push_raw_node(Node { pid, epoch, domain, group, state, budget, entry_endpoint, priority })?;
         }
 
         for _ in 0..edge_count {
@@ -474,7 +459,7 @@ impl CoreController {
             return Err(CoreError::TopologyInvariantViolation(v));
         }
 
-        Ok(header)
+        Ok(())
     }
 
     /// Reconcile the hydrated [`Topology`] against live typed
@@ -614,9 +599,10 @@ impl CoreController {
         if spec.req_ep_slot == CAP_SLOT_HEAP || spec.reply_ep_slot == CAP_SLOT_HEAP {
             return Err(CoreError::ImmutableHeapSlot);
         }
+        let max_slots = u32::try_from(MAX_CSPACE_SLOTS).unwrap_or(u32::MAX);
         if spec.req_ep_slot == spec.reply_ep_slot
-            || spec.req_ep_slot.0 >= MAX_CSPACE_SLOTS as u32
-            || spec.reply_ep_slot.0 >= MAX_CSPACE_SLOTS as u32
+            || spec.req_ep_slot.0 >= max_slots
+            || spec.reply_ep_slot.0 >= max_slots
         {
             return Err(CoreError::InvalidActionBatch);
         }
@@ -676,12 +662,279 @@ fn advance_to_active(
     }
 }
 
+struct ValidatedTables {
+    dom_ids: [u64; MAX_DOMAINS],
+    dom_bridge: [bool; MAX_DOMAINS],
+    domain_count: usize,
+    grp_ids: [u64; MAX_GROUPS],
+    grp_dom_idx: [u8; MAX_GROUPS],
+    group_count: usize,
+    groups_start_pos: usize,
+    node_pids: [u64; MAX_NODES],
+    node_dom_idx: [u8; MAX_NODES],
+    node_grp_idx: [u8; MAX_NODES],
+    node_count: usize,
+}
+
+fn validate_domains_and_groups(
+    r: &mut BufReader<'_>,
+    domain_count: usize,
+    group_count: usize,
+    tables: &mut ValidatedTables,
+) -> Result<(), CoreError> {
+    for d_idx in 0..domain_count {
+        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let bridge = r.get_bool()?;
+        r.expect_zeros(7)?;
+        if tables.dom_ids[..d_idx].contains(&dom_id.get()) {
+            return Err(CoreError::TopologyInvariantViolation(
+                InvariantViolation::DuplicateDomain(dom_id),
+            ));
+        }
+        tables.dom_ids[d_idx] = dom_id.get();
+        tables.dom_bridge[d_idx] = bridge;
+    }
+
+    tables.groups_start_pos = r.pos;
+    for g_idx in 0..group_count {
+        let gid = GroupId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let member_count = r.get_u32()? as usize;
+        if member_count > MAX_GROUP_MEMBERS || r.get_u32()? != 0 {
+            return Err(CoreError::InvalidTopologyBank);
+        }
+        if tables.grp_ids[..g_idx].contains(&gid.get()) {
+            return Err(CoreError::TopologyInvariantViolation(
+                InvariantViolation::DuplicateGroup(gid),
+            ));
+        }
+        let Some(d_pos) = tables.dom_ids[..domain_count]
+            .iter()
+            .position(|&d| d == dom_id.get())
+        else {
+            return Err(CoreError::TopologyInvariantViolation(
+                InvariantViolation::DanglingGroupDomain {
+                    group: gid,
+                    domain: dom_id,
+                },
+            ));
+        };
+        tables.grp_ids[g_idx] = gid.get();
+        tables.grp_dom_idx[g_idx] =
+            u8::try_from(d_pos).map_err(|_| CoreError::InvalidTopologyBank)?;
+
+        let mut seen_members = [0u64; MAX_GROUP_MEMBERS];
+        for m_idx in 0..member_count {
+            let pid = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+            if seen_members[..m_idx].contains(&pid.get()) {
+                return Err(CoreError::TopologyInvariantViolation(
+                    InvariantViolation::DuplicateGroupMember { group: gid, pid },
+                ));
+            }
+            seen_members[m_idx] = pid.get();
+        }
+    }
+    Ok(())
+}
+
+fn validate_nodes_and_group_links(
+    r: &mut BufReader<'_>,
+    payload: &[u8],
+    next_pid: u64,
+    tables: &mut ValidatedTables,
+) -> Result<(), CoreError> {
+    for n_idx in 0..tables.node_count {
+        let pid = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let _epoch = Epoch::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let group_raw = r.get_u64()?;
+        if LifecycleState::from_u32(r.get_u32()?).is_none() {
+            return Err(CoreError::InvalidTopologyBank);
+        }
+        let priority = r.get_u8()?;
+        r.expect_zeros(3)?;
+        let _entry_ep_raw = r.get_u64()?;
+        let _arena_bytes = r.get_u64()?;
+        let _stack_bytes = r.get_u64()?;
+        let _max_regions = r.get_u32()?;
+        let _poll_quota_tsc = r.get_u32()?;
+
+        if pid.get() >= next_pid || priority >= 64 {
+            return Err(CoreError::InvalidTopologyBank);
+        }
+        if tables.node_pids[..n_idx].contains(&pid.get()) {
+            return Err(CoreError::TopologyInvariantViolation(
+                InvariantViolation::DuplicateNode(pid),
+            ));
+        }
+        let Some(d_pos) = tables.dom_ids[..tables.domain_count].iter().position(|&d| d == dom_id.get()) else {
+            return Err(CoreError::TopologyInvariantViolation(InvariantViolation::DanglingNodeDomain { pid, domain: dom_id }));
+        };
+        let g_pos = if group_raw == 0 {
+            u8::MAX
+        } else {
+            let gid = GroupId::new(group_raw).ok_or(CoreError::InvalidTopologyBank)?;
+            let Some(gp) = tables.grp_ids[..tables.group_count].iter().position(|&g| g == gid.get()) else {
+                return Err(CoreError::TopologyInvariantViolation(InvariantViolation::DanglingNodeGroup { pid, group: gid }));
+            };
+            if tables.grp_dom_idx[gp] as usize != d_pos {
+                return Err(CoreError::TopologyInvariantViolation(InvariantViolation::GroupDomainMismatch { group: gid, pid }));
+            }
+            u8::try_from(gp).map_err(|_| CoreError::InvalidTopologyBank)?
+        };
+
+        tables.node_pids[n_idx] = pid.get();
+        tables.node_dom_idx[n_idx] =
+            u8::try_from(d_pos).map_err(|_| CoreError::InvalidTopologyBank)?;
+        tables.node_grp_idx[n_idx] = g_pos;
+    }
+
+    let mut node_in_group_seen = [false; MAX_NODES];
+    let mut gr = BufReader::new(&payload[tables.groups_start_pos..]);
+    for (g_idx, &g_dom_idx) in tables.grp_dom_idx.iter().enumerate().take(tables.group_count) {
+        let gid = GroupId::new(gr.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let _dom_raw = gr.get_u64()?;
+        let member_count = gr.get_u32()? as usize;
+        let _rsv = gr.get_u32()?;
+        for _ in 0..member_count {
+            let pid = ProcessId::new(gr.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+            let Some(n_pos) = tables.node_pids[..tables.node_count]
+                .iter()
+                .position(|&p| p == pid.get())
+            else {
+                return Err(CoreError::TopologyInvariantViolation(
+                    InvariantViolation::DanglingGroupMember { group: gid, pid },
+                ));
+            };
+            if tables.node_grp_idx[n_pos] as usize != g_idx {
+                return Err(CoreError::TopologyInvariantViolation(
+                    InvariantViolation::GroupNodeBacklinkMismatch { group: gid, pid },
+                ));
+            }
+            if tables.node_dom_idx[n_pos] != g_dom_idx {
+                return Err(CoreError::TopologyInvariantViolation(
+                    InvariantViolation::GroupDomainMismatch { group: gid, pid },
+                ));
+            }
+            node_in_group_seen[n_pos] = true;
+        }
+    }
+    for n_idx in 0..tables.node_count {
+        let gp = tables.node_grp_idx[n_idx];
+        if gp != u8::MAX && !node_in_group_seen[n_idx] {
+            let pid =
+                ProcessId::new(tables.node_pids[n_idx]).ok_or(CoreError::InvalidTopologyBank)?;
+            let gid =
+                GroupId::new(tables.grp_ids[gp as usize]).ok_or(CoreError::InvalidTopologyBank)?;
+            return Err(CoreError::TopologyInvariantViolation(
+                InvariantViolation::NodeGroupForwardLinkMissing { pid, group: gid },
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_depends_on_acyclicity(
+    edge_count: usize,
+    edge_from_idx: &[u8; MAX_EDGES],
+    edge_to_idx: &[u8; MAX_EDGES],
+    edge_kind_raw: &[u8; MAX_EDGES],
+    tables: &ValidatedTables,
+) -> Result<(), CoreError> {
+    let mut indegree = [0u8; MAX_NODES];
+    let depends_on = EdgeKind::DependsOn as u8;
+    for e_idx in 0..edge_count {
+        if edge_kind_raw[e_idx] == depends_on {
+            indegree[edge_to_idx[e_idx] as usize] += 1;
+        }
+    }
+    let mut queue = [0u8; MAX_NODES];
+    let mut head = 0usize;
+    let mut tail = 0usize;
+    for (n_idx, &deg) in indegree.iter().enumerate().take(tables.node_count) {
+        if deg == 0 {
+            queue[tail] = u8::try_from(n_idx).map_err(|_| CoreError::InvalidTopologyBank)?;
+            tail += 1;
+        }
+    }
+    let mut visited = 0usize;
+    while head < tail {
+        let cur = queue[head];
+        head += 1;
+        visited += 1;
+        for e_idx in 0..edge_count {
+            if edge_kind_raw[e_idx] == depends_on && edge_from_idx[e_idx] == cur {
+                let next = edge_to_idx[e_idx] as usize;
+                indegree[next] -= 1;
+                if indegree[next] == 0 {
+                    queue[tail] = u8::try_from(next).map_err(|_| CoreError::InvalidTopologyBank)?;
+                    tail += 1;
+                }
+            }
+        }
+    }
+    if visited != tables.node_count {
+        let cyc_idx = indegree.iter().take(tables.node_count).position(|&d| d > 0).unwrap_or(0);
+        let cyc_pid = ProcessId::new(tables.node_pids[cyc_idx]).ok_or(CoreError::InvalidTopologyBank)?;
+        return Err(CoreError::TopologyInvariantViolation(
+            InvariantViolation::DependencyCycleDetected(cyc_pid),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_edges_and_acyclicity(
+    r: &mut BufReader<'_>,
+    edge_count: usize,
+    tables: &ValidatedTables,
+) -> Result<(), CoreError> {
+    let mut edge_from_idx = [0u8; MAX_EDGES];
+    let mut edge_to_idx = [0u8; MAX_EDGES];
+    let mut edge_kind_raw = [0u8; MAX_EDGES];
+    for e_idx in 0..edge_count {
+        let from = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let to = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
+        let kind = EdgeKind::from_u32(r.get_u32()?).ok_or(CoreError::InvalidTopologyBank)?;
+        if r.get_u32()? != 0 {
+            return Err(CoreError::InvalidTopologyBank);
+        }
+        let edge = Edge { from, to, kind };
+        if from == to {
+            return Err(CoreError::TopologyInvariantViolation(InvariantViolation::SelfEdgePresent(edge)));
+        }
+        let Some(f_pos) = tables.node_pids[..tables.node_count].iter().position(|&p| p == from.get()) else {
+            return Err(CoreError::TopologyInvariantViolation(InvariantViolation::DanglingEdgeEndpoint(edge)));
+        };
+        let Some(t_pos) = tables.node_pids[..tables.node_count].iter().position(|&p| p == to.get()) else {
+            return Err(CoreError::TopologyInvariantViolation(InvariantViolation::DanglingEdgeEndpoint(edge)));
+        };
+        let f_u8 = u8::try_from(f_pos).map_err(|_| CoreError::InvalidTopologyBank)?;
+        let t_u8 = u8::try_from(t_pos).map_err(|_| CoreError::InvalidTopologyBank)?;
+        let k_u8 = kind as u8;
+        for prev in 0..e_idx {
+            if edge_from_idx[prev] == f_u8 && edge_to_idx[prev] == t_u8 && edge_kind_raw[prev] == k_u8 {
+                return Err(CoreError::TopologyInvariantViolation(InvariantViolation::DuplicateEdge(edge)));
+            }
+        }
+        let f_dom = tables.node_dom_idx[f_pos] as usize;
+        let t_dom = tables.node_dom_idx[t_pos] as usize;
+        if f_dom != t_dom && (!tables.dom_bridge[f_dom] || !tables.dom_bridge[t_dom]) {
+            return Err(CoreError::TopologyInvariantViolation(InvariantViolation::CrossDomainIsolationBreach(edge)));
+        }
+        edge_from_idx[e_idx] = f_u8;
+        edge_to_idx[e_idx] = t_u8;
+        edge_kind_raw[e_idx] = k_u8;
+    }
+
+    if r.remaining() != 0 {
+        return Err(CoreError::InvalidTopologyBank);
+    }
+
+    check_depends_on_acyclicity(edge_count, &edge_from_idx, &edge_to_idx, &edge_kind_raw, tables)
+}
+
 /// Full read-only structural, domain/group/node/edge invariant, priority,
 /// `next_pid`, cross-domain isolation, and `DependsOn` acyclicity pre-pass.
-///
-/// Runs strictly BEFORE [`CoreController::hydrate_from_bank`] clears or mutates
-/// `self`, keeping stack usage compact (`< 2.5 KiB`) so Ring-3 `sentinel-core`
-/// never blows its 16 KiB stack and any error leaves `self` 100% untouched.
 fn validate_payload_pass(payload: &[u8]) -> Result<(), CoreError> {
     let mut r = BufReader::new(payload);
     let fmt_ver = r.get_u32()?;
@@ -709,274 +962,22 @@ fn validate_payload_pass(payload: &[u8]) -> Result<(), CoreError> {
         return Err(CoreError::InvalidTopologyBank);
     }
 
-    // 1. Domains: unique IDs + cross-domain bridge flag (`144 B` stack).
-    let mut dom_ids = [0u64; MAX_DOMAINS];
-    let mut dom_bridge = [false; MAX_DOMAINS];
-    for d_idx in 0..domain_count {
-        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let bridge = r.get_bool()?;
-        r.expect_zeros(7)?;
-        if dom_ids[..d_idx].contains(&dom_id.get()) {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DuplicateDomain(dom_id),
-            ));
-        }
-        dom_ids[d_idx] = dom_id.get();
-        dom_bridge[d_idx] = bridge;
-    }
-
-    // 2. Groups pass 1: unique IDs, valid domain refs, bounded & unique members (`544 B` stack).
-    let groups_start_pos = r.pos;
-    let mut grp_ids = [0u64; MAX_GROUPS];
-    let mut grp_dom_idx = [0u8; MAX_GROUPS];
-    for g_idx in 0..group_count {
-        let gid = GroupId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let member_count = r.get_u32()? as usize;
-        if member_count > MAX_GROUP_MEMBERS || r.get_u32()? != 0 {
-            return Err(CoreError::InvalidTopologyBank);
-        }
-        if grp_ids[..g_idx].contains(&gid.get()) {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DuplicateGroup(gid),
-            ));
-        }
-        let Some(d_pos) = dom_ids[..domain_count]
-            .iter()
-            .position(|&d| d == dom_id.get())
-        else {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DanglingGroupDomain {
-                    group: gid,
-                    domain: dom_id,
-                },
-            ));
-        };
-        grp_ids[g_idx] = gid.get();
-        grp_dom_idx[g_idx] = d_pos as u8;
-
-        let mut seen_members = [0u64; MAX_GROUP_MEMBERS];
-        for m_idx in 0..member_count {
-            let pid = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-            if seen_members[..m_idx].contains(&pid.get()) {
-                return Err(CoreError::TopologyInvariantViolation(
-                    InvariantViolation::DuplicateGroupMember { group: gid, pid },
-                ));
-            }
-            seen_members[m_idx] = pid.get();
-        }
-    }
-
-    // 3. Nodes: unique PIDs, `pid < next_pid`, `priority < 64`, valid domain & group refs (`640 B`).
-    let mut node_pids = [0u64; MAX_NODES];
-    let mut node_dom_idx = [0u8; MAX_NODES];
-    let mut node_grp_idx = [u8::MAX; MAX_NODES];
-    for n_idx in 0..node_count {
-        let pid = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let _epoch = Epoch::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let dom_id = DomainId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let group_raw = r.get_u64()?;
-        if LifecycleState::from_u32(r.get_u32()?).is_none() {
-            return Err(CoreError::InvalidTopologyBank);
-        }
-        let priority = r.get_u8()?;
-        r.expect_zeros(3)?;
-        let _entry_ep_raw = r.get_u64()?;
-        let _arena_bytes = r.get_u64()?;
-        let _stack_bytes = r.get_u64()?;
-        let _max_regions = r.get_u32()?;
-        let _poll_quota_tsc = r.get_u32()?;
-
-        if pid.get() >= next_pid || priority >= 64 {
-            return Err(CoreError::InvalidTopologyBank);
-        }
-        if node_pids[..n_idx].contains(&pid.get()) {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DuplicateNode(pid),
-            ));
-        }
-        let Some(d_pos) = dom_ids[..domain_count]
-            .iter()
-            .position(|&d| d == dom_id.get())
-        else {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DanglingNodeDomain {
-                    pid,
-                    domain: dom_id,
-                },
-            ));
-        };
-        let g_pos = if group_raw == 0 {
-            u8::MAX
-        } else {
-            let gid = GroupId::new(group_raw).ok_or(CoreError::InvalidTopologyBank)?;
-            let Some(gp) = grp_ids[..group_count].iter().position(|&g| g == gid.get()) else {
-                return Err(CoreError::TopologyInvariantViolation(
-                    InvariantViolation::DanglingNodeGroup { pid, group: gid },
-                ));
-            };
-            if grp_dom_idx[gp] as usize != d_pos {
-                return Err(CoreError::TopologyInvariantViolation(
-                    InvariantViolation::GroupDomainMismatch { group: gid, pid },
-                ));
-            }
-            gp as u8
-        };
-
-        node_pids[n_idx] = pid.get();
-        node_dom_idx[n_idx] = d_pos as u8;
-        node_grp_idx[n_idx] = g_pos;
-    }
-
-    // 4. Groups pass 2: bidirectional Group <-> Node membership verification (`64 B`).
-    let mut node_in_group_seen = [false; MAX_NODES];
-    {
-        let mut gr = BufReader::new(&payload[groups_start_pos..]);
-        for (g_idx, &g_dom_idx) in grp_dom_idx.iter().enumerate().take(group_count) {
-            let gid = GroupId::new(gr.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-            let _dom_raw = gr.get_u64()?;
-            let member_count = gr.get_u32()? as usize;
-            let _rsv = gr.get_u32()?;
-            for _ in 0..member_count {
-                let pid = ProcessId::new(gr.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-                let Some(n_pos) = node_pids[..node_count]
-                    .iter()
-                    .position(|&p| p == pid.get())
-                else {
-                    return Err(CoreError::TopologyInvariantViolation(
-                        InvariantViolation::DanglingGroupMember { group: gid, pid },
-                    ));
-                };
-                if node_grp_idx[n_pos] as usize != g_idx {
-                    return Err(CoreError::TopologyInvariantViolation(
-                        InvariantViolation::GroupNodeBacklinkMismatch { group: gid, pid },
-                    ));
-                }
-                if node_dom_idx[n_pos] != g_dom_idx {
-                    return Err(CoreError::TopologyInvariantViolation(
-                        InvariantViolation::GroupDomainMismatch { group: gid, pid },
-                    ));
-                }
-                node_in_group_seen[n_pos] = true;
-            }
-        }
-    }
-    for n_idx in 0..node_count {
-        let gp = node_grp_idx[n_idx];
-        if gp != u8::MAX && !node_in_group_seen[n_idx] {
-            let pid = ProcessId::new(node_pids[n_idx]).ok_or(CoreError::InvalidTopologyBank)?;
-            let gid = GroupId::new(grp_ids[gp as usize]).ok_or(CoreError::InvalidTopologyBank)?;
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::NodeGroupForwardLinkMissing { pid, group: gid },
-            ));
-        }
-    }
-
-    // 5. Edges: valid endpoints, no self-edge, no duplicates, cross-domain rules (`384 B`).
-    let mut edge_from_idx = [0u8; MAX_EDGES];
-    let mut edge_to_idx = [0u8; MAX_EDGES];
-    let mut edge_kind_raw = [0u8; MAX_EDGES];
-    for e_idx in 0..edge_count {
-        let from = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let to = ProcessId::new(r.get_u64()?).ok_or(CoreError::InvalidTopologyBank)?;
-        let kind = EdgeKind::from_u32(r.get_u32()?).ok_or(CoreError::InvalidTopologyBank)?;
-        if r.get_u32()? != 0 {
-            return Err(CoreError::InvalidTopologyBank);
-        }
-        let edge = Edge { from, to, kind };
-        if from == to {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::SelfEdgePresent(edge),
-            ));
-        }
-        let Some(f_pos) = node_pids[..node_count]
-            .iter()
-            .position(|&p| p == from.get())
-        else {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DanglingEdgeEndpoint(edge),
-            ));
-        };
-        let Some(t_pos) = node_pids[..node_count].iter().position(|&p| p == to.get()) else {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::DanglingEdgeEndpoint(edge),
-            ));
-        };
-        let f_u8 = f_pos as u8;
-        let t_u8 = t_pos as u8;
-        let k_u8 = kind as u8;
-        for prev in 0..e_idx {
-            if edge_from_idx[prev] == f_u8
-                && edge_to_idx[prev] == t_u8
-                && edge_kind_raw[prev] == k_u8
-            {
-                return Err(CoreError::TopologyInvariantViolation(
-                    InvariantViolation::DuplicateEdge(edge),
-                ));
-            }
-        }
-        let f_dom = node_dom_idx[f_pos] as usize;
-        let t_dom = node_dom_idx[t_pos] as usize;
-        if f_dom != t_dom && (!dom_bridge[f_dom] || !dom_bridge[t_dom]) {
-            return Err(CoreError::TopologyInvariantViolation(
-                InvariantViolation::CrossDomainIsolationBreach(edge),
-            ));
-        }
-        edge_from_idx[e_idx] = f_u8;
-        edge_to_idx[e_idx] = t_u8;
-        edge_kind_raw[e_idx] = k_u8;
-    }
-
-    if r.remaining() != 0 {
-        return Err(CoreError::InvalidTopologyBank);
-    }
-
-    // 6. Iterative Kahn's algorithm for `DependsOn` DAG acyclicity (`128 B`).
-    let mut indegree = [0u8; MAX_NODES];
-    let depends_on = EdgeKind::DependsOn as u8;
-    for e_idx in 0..edge_count {
-        if edge_kind_raw[e_idx] == depends_on {
-            indegree[edge_to_idx[e_idx] as usize] += 1;
-        }
-    }
-    let mut queue = [0u8; MAX_NODES];
-    let mut head = 0usize;
-    let mut tail = 0usize;
-    for (n_idx, &deg) in indegree.iter().enumerate().take(node_count) {
-        if deg == 0 {
-            queue[tail] = n_idx as u8;
-            tail += 1;
-        }
-    }
-    let mut visited = 0usize;
-    while head < tail {
-        let cur = queue[head];
-        head += 1;
-        visited += 1;
-        for e_idx in 0..edge_count {
-            if edge_kind_raw[e_idx] == depends_on && edge_from_idx[e_idx] == cur {
-                let next = edge_to_idx[e_idx] as usize;
-                indegree[next] -= 1;
-                if indegree[next] == 0 {
-                    queue[tail] = next as u8;
-                    tail += 1;
-                }
-            }
-        }
-    }
-    if visited != node_count {
-        let cyc_idx = indegree
-            .iter()
-            .take(node_count)
-            .position(|&d| d > 0)
-            .unwrap_or(0);
-        let cyc_pid = ProcessId::new(node_pids[cyc_idx]).ok_or(CoreError::InvalidTopologyBank)?;
-        return Err(CoreError::TopologyInvariantViolation(
-            InvariantViolation::DependencyCycleDetected(cyc_pid),
-        ));
-    }
-
-    Ok(())
+    let mut tables = ValidatedTables {
+        dom_ids: [0u64; MAX_DOMAINS],
+        dom_bridge: [false; MAX_DOMAINS],
+        domain_count,
+        grp_ids: [0u64; MAX_GROUPS],
+        grp_dom_idx: [0u8; MAX_GROUPS],
+        group_count,
+        groups_start_pos: 0,
+        node_pids: [0u64; MAX_NODES],
+        node_dom_idx: [0u8; MAX_NODES],
+        node_grp_idx: [u8::MAX; MAX_NODES],
+        node_count,
+    };
+    validate_domains_and_groups(&mut r, domain_count, group_count, &mut tables)?;
+    validate_nodes_and_group_links(&mut r, payload, next_pid, &mut tables)?;
+    validate_edges_and_acyclicity(&mut r, edge_count, &tables)
 }
 
 struct BufWriter<'a> {

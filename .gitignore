@@ -22,3 +22,11 @@ target/
 /.ai/
 /candidates/
 
+# out-of-TCB cargo-fuzz crash/minimized artifacts
+/fuzz/artifacts/
+
+# Python bytecode artifacts
+__pycache__/
+*.py[cod]
+
+

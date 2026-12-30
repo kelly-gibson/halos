@@ -16,6 +16,7 @@
 pub mod boot_info;
 pub mod modules;
 pub mod pvh_info;
+pub mod uefi_info;
 
 use core::arch::global_asm;
 
@@ -32,10 +33,29 @@ global_asm!(
     .long _pvh_start32
 .balign 4
 
+/* ---------- ELF Notes: HALOS_ELFNOTE_UEFI64_ENTRY & BOOT_STACK_GUARD (QA-036) ---------- */
+.section .note.HalosBoot, "a", @note
+.balign 4
+    .long 6                 /* n_namesz = strlen("HALOS") + 1 */
+    .long 8                 /* n_descsz = sizeof(uint64_t) */
+    .long 0x48410010        /* HALOS_ELFNOTE_UEFI64_ENTRY */
+    .asciz "HALOS"
+.balign 4
+    .quad _uefi_start64
+.balign 4
+    .long 6                 /* n_namesz = strlen("HALOS") + 1 */
+    .long 8                 /* n_descsz = sizeof(uint64_t) */
+    .long 0x48410011        /* HALOS_ELFNOTE_BOOT_STACK_GUARD */
+    .asciz "HALOS"
+.balign 4
+    .quad _boot_stack_guard
+.balign 4
+
 /* ---------- 32-bit PVH Entry Trampoline (physical 0x0010_0000) ---------- */
 .section .text.boot, "ax", @progbits
 .code32
 .global _pvh_start32
+.type _pvh_start32, @function
 _pvh_start32:
     cli
     cld
@@ -164,9 +184,11 @@ _pvh_start32:
     .byte 0xea
     .long _pvh_start64_low
     .word 0x08
+.size _pvh_start32, . - _pvh_start32
 
 /* ---------- Low 64-bit Trampoline -> Absolute Jump into Higher-Half ---------- */
 .code64
+.type _pvh_start64_low, @function
 _pvh_start64_low:
     mov ax, 0x10
     mov ds, ax
@@ -177,23 +199,29 @@ _pvh_start64_low:
 
     movabs rax, offset _pvh_start64
     jmp rax
+.size _pvh_start64_low, . - _pvh_start64_low
 
 /* ---------- Minimal Temporary 64-bit GDT (replaced by higher-half GDT in arch::gdt::init) ---------- */
 .balign 8
+.type _pvh_gdt, @object
 _pvh_gdt:
     .quad 0x0000000000000000    /* 0x00: null descriptor */
     .quad 0x00AF9A000000FFFF    /* 0x08: 64-bit kernel code (L=1, P=1, DPL=0, RX) */
     .quad 0x00CF92000000FFFF    /* 0x10: 64-bit kernel data (P=1, DPL=0, RW) */
 _pvh_gdt_end:
+.size _pvh_gdt, . - _pvh_gdt
 
+.type _pvh_gdt_desc, @object
 _pvh_gdt_desc:
     .word (_pvh_gdt_end - _pvh_gdt - 1)
     .quad _pvh_gdt
+.size _pvh_gdt_desc, . - _pvh_gdt_desc
 
 /* ---------- Higher-Half 64-bit Entry (0xFFFF_FFFF_8000_0000+) ---------- */
 .section .text, "ax", @progbits
 .code64
 .global _pvh_start64
+.type _pvh_start64, @function
 _pvh_start64:
     /* Establish 16-byte-aligned higher-half guard-bounded boot stack */
     lea rsp, [rip + _boot_stack_top]
@@ -207,6 +235,28 @@ _pvh_start64:
 4:
     hlt
     jmp 4b
+.size _pvh_start64, . - _pvh_start64
+
+/* ---------- Higher-Half 64-bit UEFI Entry (QA-036) ---------- */
+.section .text, "ax", @progbits
+.code64
+.global _uefi_start64
+.type _uefi_start64, @function
+_uefi_start64:
+    cli
+    cld
+    /* Establish 16-byte-aligned higher-half guard-bounded boot stack */
+    lea rsp, [rip + _boot_stack_top]
+    and rsp, -16
+    xor rbp, rbp
+
+    /* First SysV argument RDI already holds UefiBootHandoff physical address */
+    call uefi_rust_entry
+
+5:
+    hlt
+    jmp 5b
+.size _uefi_start64, . - _uefi_start64
 
 /* ---------- Boot Page Tables (12 x 4 KiB = 48 KiB contiguous in low physical .bss.boot) ---------- */
 .section .bss.boot, "aw", @nobits

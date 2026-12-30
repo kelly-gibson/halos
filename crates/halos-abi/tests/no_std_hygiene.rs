@@ -48,18 +48,20 @@ fn transparent_nonzero_newtypes_and_niche_layouts() {
     assert_eq!(ModuleId::new(0), None);
 
     // Dense index types: 0 is valid!
+    let max_reg_u16 = u16::try_from(MAX_REGIONS).unwrap();
     assert_eq!(size_of::<RegionId>(), size_of::<u16>());
     assert!(RegionId(0).is_valid());
-    assert!(RegionId((MAX_REGIONS - 1) as u16).is_valid());
-    assert!(!RegionId(MAX_REGIONS as u16).is_valid());
+    assert!(RegionId(max_reg_u16 - 1).is_valid());
+    assert!(!RegionId(max_reg_u16).is_valid());
     assert_eq!(RegionId(5).index(), 5);
 
+    let max_slot_u32 = u32::try_from(MAX_CSPACE_SLOTS).unwrap();
     assert_eq!(size_of::<CapSlot>(), size_of::<u32>());
     assert_eq!(CAP_SLOT_HEAP, CapSlot(0));
     assert_eq!(SLOT_SELF_HEAP, CapSlot(0));
     assert!(CapSlot(0).is_valid());
-    assert!(CapSlot((MAX_CSPACE_SLOTS - 1) as u32).is_valid());
-    assert!(!CapSlot(MAX_CSPACE_SLOTS as u32).is_valid());
+    assert!(CapSlot(max_slot_u32 - 1).is_valid());
+    assert!(!CapSlot(max_slot_u32).is_valid());
 }
 
 #[test]
@@ -260,7 +262,7 @@ fn protection_none_and_wx_subset_matrix() {
     assert_eq!(bdf.dev(), 2);
     assert_eq!(bdf.func(), 3);
     assert_eq!(PciBdf::from_u32(bdf.to_u32()), bdf);
-    let _backings = [
+    let backings = [
         RegionBacking::Ram,
         RegionBacking::Guard,
         RegionBacking::MmioBar { bdf, bar_index: 2 },
@@ -272,6 +274,7 @@ fn protection_none_and_wx_subset_matrix() {
         RegionBacking::IoQueuePool { bdf },
         RegionBacking::TopologyState,
     ];
+    assert_eq!(backings.len(), 6);
 }
 
 #[test]
@@ -317,9 +320,10 @@ fn start_record_v2_and_scope_buf_and_page_range() {
     rec.rehydrated_from_epoch = 42;
     assert_eq!(rec.rehydrated_epoch(), Epoch::new(42));
     for i in 0..MAX_START_HANDLES {
+        let i_u32 = u32::try_from(i).unwrap();
         rec.push_handle(StartHandle {
-            slot: i as u32,
-            kind: HandleKind::from_u32((i % 9) as u32).unwrap(),
+            slot: i_u32,
+            kind: HandleKind::from_u32(i_u32 % 9).unwrap(),
         })
         .expect("within capacity");
     }
@@ -362,7 +366,7 @@ fn segment_perms_relro_and_manifest_load_bias() {
     assert!(!SegmentPerms::ReadExecute.permits_relocation());
     assert!(SegmentPerms::ReadWrite.permits_relocation());
     assert!(SegmentPerms::RelRo.permits_relocation());
-    assert_eq!(SegmentPerms::ReadOnlyAfterReloc, SegmentPerms::RelRo);
+    assert_eq!(SegmentPerms::READ_ONLY_AFTER_RELOC, SegmentPerms::RelRo);
 
     assert_eq!(SegmentPerms::ReadOnly.final_protection(), Protection::ReadOnly);
     assert_eq!(SegmentPerms::RelRo.final_protection(), Protection::ReadOnly);
@@ -396,7 +400,7 @@ fn segment_perms_relro_and_manifest_load_bias() {
         m.push_relocation(Relocation {
             at_virt_addr: 0x50_0000 + (i as u64) * 8,
             kind: RelocationKind::Relative64,
-            addend: -(i as i64),
+            addend: -i64::try_from(i).unwrap(),
         })
         .expect("reloc fits");
     }

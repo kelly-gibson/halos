@@ -1,4 +1,4 @@
-//! Unified `#![forbid(unsafe_code)]` VirtIO 1.2 Entropy Driver (`0x1AF4:0x1044`,
+//! Unified `#![forbid(unsafe_code)]` `VirtIO` 1.2 Entropy Driver (`0x1AF4:0x1044`,
 //! `VirtIO 1.2 §5.4`, `IOMMU-IO-SPEC-v0_6_0.md §7.3`).
 //!
 //! Uses strictly `BufDir::DevWrite` (`DmaPerm::DevWrite`, `SLPT: R=0, W=1`) on
@@ -9,7 +9,7 @@ use halos_abi::IoQueueCqe;
 
 use crate::transport::{BufDir, TransportBuf, VirtioError, VirtqueueTransport};
 
-/// Transport-agnostic VirtIO 1.2 Entropy driver (`DeviceIo` & `IoQueue`).
+/// Transport-agnostic `VirtIO` 1.2 Entropy driver (`DeviceIo` & `IoQueue`).
 #[derive(Debug)]
 pub struct VirtioRng<T: VirtqueueTransport> {
     transport: T,
@@ -102,7 +102,7 @@ impl<T: VirtqueueTransport> VirtioRng<T> {
     pub fn fill_bytes(&mut self, mut dst: &mut [u8]) -> Result<(), VirtioError> {
         let mut seq = 1u64;
         while !dst.is_empty() {
-            let ask = dst.len().min(self.max_chunk as usize) as u32;
+            let ask = u32::try_from(dst.len().min(self.max_chunk as usize)).unwrap_or(self.max_chunk);
             self.submit_fill(seq, ask)?;
             let got = loop {
                 if let Some((_cookie, n)) = self.poll_fill(dst)? {

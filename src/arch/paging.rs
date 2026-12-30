@@ -18,6 +18,7 @@
 //! dropping `PML4[0..256]` forever.
 
 use core::arch::asm;
+use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering, fence};
@@ -32,15 +33,12 @@ use halos_kmem::{
     OwnedPhysFrame, PhysFrameId,
 };
 use halos_mem::{ActivePollStackFrames, CacheMode, MemError, PageMapper, USER_VA_MIN};
-use x86_64::PhysAddr;
-use x86_64::VirtAddr as X86VirtAddr;
-use x86_64::instructions::tlb;
-use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr3Flags};
-use x86_64::registers::model_specific::{Efer, EferFlags};
-use x86_64::structures::paging::{PageTable, PageTableFlags, PhysFrame as X86PhysFrame};
+use crate::arch::x86::{
+    Cr0, Cr0Flags, Cr3, Efer, EferFlags, PageTable, PageTableFlags, PhysAddr,
+    VirtAddr as X86VirtAddr, invlpg,
+};
 
 use crate::boot::boot_info::BootInfo;
-use crate::boot::pvh_info::HvmStartInfo;
 use crate::serial::IrqSpinLock;
 
 /// Physical memory direct-map base (`PML4[256..384]`, mapped 2 MiB RW+NX).
@@ -86,6 +84,15 @@ static MAX_USABLE_RAM_PHYS: AtomicU64 = AtomicU64::new(0);
 static MAX_PHYS_ADDR_ONCE: OnceInit<u64> = OnceInit::new();
 static CACHE_FLUSH_INFO_ONCE: OnceInit<(bool, usize)> = OnceInit::new();
 
+#[derive(Copy, Clone, Debug)]
+struct UefiKernelPhysWindow {
+    vma_base: u64,
+    phys_base: u64,
+    phys_size: u64,
+}
+
+static UEFI_KERNEL_WINDOW: OnceInit<UefiKernelPhysWindow> = OnceInit::new();
+
 const MAX_MMIO_CACHED: usize = 512;
 const MAX_MMIO_RANGES_CACHED: usize = 64;
 /// Maximum 4 KiB pages addressable within a single 512 GiB PML4 slot (`1 << 27`).
@@ -126,14 +133,11 @@ pub struct GuardedKernelStack {
 impl GuardedKernelStack {
     /// Construct the corresponding [`halos_mem::SchedulerStack`] descriptor.
     #[inline]
-    pub const fn as_scheduler_stack(
-        &self,
-        region: halos_abi::RegionId,
-    ) -> halos_mem::SchedulerStack {
+    pub fn as_scheduler_stack(&self, region: halos_abi::RegionId) -> halos_mem::SchedulerStack {
         halos_mem::SchedulerStack {
             region,
-            base: self.top_va as usize,
-            limit: self.bottom_va as usize,
+            base: usize::try_from(self.top_va).unwrap_or(0),
+            limit: usize::try_from(self.bottom_va).unwrap_or(0),
         }
     }
 }
@@ -158,32 +162,9 @@ pub fn max_usable_ram_phys() -> u64 {
 #[inline]
 pub fn max_phys_addr() -> u64 {
     *MAX_PHYS_ADDR_ONCE.init(|| {
-        let max_ext_leaf: u32;
-        unsafe {
-            asm!(
-                "push rbx",
-                "cpuid",
-                "pop rbx",
-                inout("eax") 0x8000_0000u32 => max_ext_leaf,
-                out("ecx") _,
-                out("edx") _,
-                options(nomem, preserves_flags),
-            );
-        }
+        let max_ext_leaf = __cpuid(0x8000_0000).eax;
         let bits = if max_ext_leaf >= 0x8000_0008 {
-            let eax: u32;
-            unsafe {
-                asm!(
-                    "push rbx",
-                    "cpuid",
-                    "pop rbx",
-                    inout("eax") 0x8000_0008u32 => eax,
-                    out("ecx") _,
-                    out("edx") _,
-                    options(nomem, preserves_flags),
-                );
-            }
-            let raw = eax & 0xFF;
+            let raw = __cpuid(0x8000_0008).eax & 0xFF;
             if (32..=52).contains(&raw) { raw } else { 39 }
         } else {
             39
@@ -195,32 +176,11 @@ pub fn max_phys_addr() -> u64 {
 /// Detect `(has_clflushopt, cache_line_bytes)` via CPUID (`0x01` & `0x07`) once.
 fn cache_flush_info() -> (bool, usize) {
     *CACHE_FLUSH_INFO_ONCE.init(|| {
-        let (max_basic, ebx1, edx1): (u32, u32, u32);
-        unsafe {
-            asm!(
-                "push rbx",
-                "cpuid",
-                "pop rbx",
-                inout("eax") 0u32 => max_basic,
-                out("ecx") _,
-                out("edx") _,
-                options(nomem, preserves_flags),
-            );
-            asm!(
-                "push rbx",
-                "cpuid",
-                "mov {out_ebx:e}, ebx",
-                "pop rbx",
-                inout("eax") 1u32 => _,
-                out("ecx") _,
-                out("edx") edx1,
-                out_ebx = out(reg) ebx1,
-                options(nomem, preserves_flags),
-            );
-        }
-        let has_clfsh = (edx1 & (1 << 19)) != 0;
+        let max_basic = __cpuid(0).eax;
+        let leaf1 = __cpuid(1);
+        let has_clfsh = (leaf1.edx & (1 << 19)) != 0;
         let line_size = if has_clfsh {
-            let raw = (((ebx1 >> 8) & 0xFF) as usize) * 8;
+            let raw = (((leaf1.ebx >> 8) & 0xFF) as usize) * 8;
             if raw.is_power_of_two() && (16..=256).contains(&raw) {
                 raw
             } else {
@@ -229,25 +189,7 @@ fn cache_flush_info() -> (bool, usize) {
         } else {
             64
         };
-        let has_clflushopt = if max_basic >= 7 {
-            let ebx7: u32;
-            unsafe {
-                asm!(
-                    "push rbx",
-                    "cpuid",
-                    "mov {out_ebx:e}, ebx",
-                    "pop rbx",
-                    inout("eax") 7u32 => _,
-                    inout("ecx") 0u32 => _,
-                    out("edx") _,
-                    out_ebx = out(reg) ebx7,
-                    options(nomem, preserves_flags),
-                );
-            }
-            (ebx7 & (1 << 23)) != 0
-        } else {
-            false
-        };
+        let has_clflushopt = max_basic >= 7 && (__cpuid_count(7, 0).ebx & (1 << 23)) != 0;
         (has_clflushopt, line_size)
     })
 }
@@ -264,18 +206,25 @@ pub fn clflush_range(va: u64, len: usize) {
     let mask = (line_size as u64) - 1;
     let mut cur = va & !mask;
     let end = va.saturating_add(len as u64);
-    unsafe {
-        if has_clflushopt {
-            while cur < end {
+    if has_clflushopt {
+        while cur < end {
+            // SAFETY: `has_clflushopt` was verified by CPUID leaf 7; `cur` lies in mapped kernel memory.
+            unsafe {
                 asm!("clflushopt [{}]", in(reg) cur, options(nostack, preserves_flags));
-                cur = cur.saturating_add(line_size as u64);
             }
-        } else {
-            while cur < end {
-                asm!("clflush [{}]", in(reg) cur, options(nostack, preserves_flags));
-                cur = cur.saturating_add(line_size as u64);
-            }
+            cur = cur.saturating_add(line_size as u64);
         }
+    } else {
+        while cur < end {
+            // SAFETY: `clflush` is architectural on x86_64; `cur` lies in mapped kernel memory.
+            unsafe {
+                asm!("clflush [{}]", in(reg) cur, options(nostack, preserves_flags));
+            }
+            cur = cur.saturating_add(line_size as u64);
+        }
+    }
+    // SAFETY: `sfence` orders preceding cache-line flushes globally on x86_64.
+    unsafe {
         asm!("sfence", options(nostack, preserves_flags));
     }
 }
@@ -294,7 +243,7 @@ fn phys_to_mut_ptr<T>(phys: u64) -> *mut T {
         phys < limit,
         "physical address {phys:#x} outside active direct-map ({limit:#x})"
     );
-    phys_to_virt(phys) as usize as *mut T
+    usize::try_from(phys_to_virt(phys)).unwrap_or(0) as *mut T
 }
 
 /// Translate a physical address `< direct_map_limit()` to its direct-mapped kernel const pointer.
@@ -305,32 +254,103 @@ fn phys_to_const_ptr<T>(phys: u64) -> *const T {
         phys < limit,
         "physical address {phys:#x} outside active direct-map ({limit:#x})"
     );
-    phys_to_virt(phys) as usize as *const T
+    usize::try_from(phys_to_virt(phys)).unwrap_or(0) as *const T
 }
 
 #[inline]
 const fn align_up_u64(val: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
+    assert!(align.is_power_of_two());
     let mask = align - 1;
-    val.checked_add(mask)
-        .expect("physical address alignment overflow")
-        & !mask
+    let Some(sum) = val.checked_add(mask) else {
+        panic!("physical address alignment overflow");
+    };
+    sum & !mask
 }
 
 #[inline]
 const fn align_down_u64(val: u64, align: u64) -> u64 {
-    debug_assert!(align.is_power_of_two());
+    assert!(align.is_power_of_two());
     val & !(align - 1)
 }
 
-/// Physical `[start, end)` bounds of the loaded kernel image exported by `linker/pvh.ld`.
+#[inline]
+fn checked_add_or_panic(a: u64, b: u64, msg: &str) -> u64 {
+    let Some(v) = a.checked_add(b) else {
+        panic!("{msg}");
+    };
+    v
+}
+
+#[inline]
+fn checked_mul_or_panic(a: u64, b: u64, msg: &str) -> u64 {
+    let Some(v) = a.checked_mul(b) else {
+        panic!("{msg}");
+    };
+    v
+}
+
+/// Record the dynamic physical backing window allocated by `boot/halos-uefi-loader`
+/// for the higher-half kernel segments (`QA-036 §3(1)-(2)`).
 ///
-/// Uses `movabs` (`R_X86_64_64`) because physical addresses (`0x0010_0000+`) lie outside
-/// the `-2 GiB` range addressable by `code-model: kernel` PC-relative relocations.
+/// Must be called strictly once during early `uefi_rust_entry` BEFORE `arch::init`.
+pub fn set_uefi_kernel_phys_window(vma_base: u64, phys_base: u64, phys_size: u64) {
+    let text_start = (&raw const _text_start) as u64;
+    let data_end = (&raw const _data_end) as u64;
+    let expected_size = data_end.saturating_sub(text_start);
+    let page = FRAME_SIZE as u64;
+    assert_eq!(
+        vma_base, text_start,
+        "UEFI handoff kernel_vma_base ({vma_base:#x}) != _text_start ({text_start:#x})"
+    );
+    assert_eq!(
+        phys_size, expected_size,
+        "UEFI handoff kernel_phys_size ({phys_size:#x}) != _data_end - _text_start ({expected_size:#x})"
+    );
+    assert!(
+        phys_base >= 0x0010_0000
+            && phys_base.is_multiple_of(page)
+            && phys_base
+                .checked_add(phys_size)
+                .is_some_and(|end| end <= BOOT_DIRECT_MAP_LIMIT),
+        "UEFI handoff kernel physical window [{phys_base:#x}, +{phys_size:#x}) out of valid <4 GiB range"
+    );
+    let _ = UEFI_KERNEL_WINDOW.init(|| UefiKernelPhysWindow {
+        vma_base,
+        phys_base,
+        phys_size,
+    });
+}
+
+/// Translate a higher-half kernel virtual address in `[_text_start, _data_end)`
+/// to its physical frame address for both PVH (`va - KERNEL_VMA_BASE`) and UEFI
+/// dynamic allocation (`kernel_phys_base + (va - kernel_vma_base)`).
+#[inline]
+fn kernel_va_to_phys(va: u64) -> u64 {
+    if let Some(w) = UEFI_KERNEL_WINDOW.get() {
+        assert!(
+            va >= w.vma_base && va < w.vma_base + w.phys_size,
+            "higher-half kernel VA {va:#x} outside UEFI kernel window [{:#x}, {:#x})",
+            w.vma_base,
+            w.vma_base + w.phys_size,
+        );
+        w.phys_base + (va - w.vma_base)
+    } else {
+        va - KERNEL_VMA_BASE
+    }
+}
+
+/// Physical `[start, end)` bounds of the loaded kernel image.
+///
+/// Returns the dynamic UEFI allocation window when booted via `boot/halos-uefi-loader`
+/// (`QA-036 §3(2)`), or the linked `_kernel_phys_start.._kernel_phys_end` range on PVH.
 #[inline]
 pub fn kernel_phys_range() -> (u64, u64) {
+    if let Some(w) = UEFI_KERNEL_WINDOW.get() {
+        return (w.phys_base, w.phys_base + w.phys_size);
+    }
     let start: u64;
     let end: u64;
+    // SAFETY: `_kernel_phys_start` and `_kernel_phys_end` are immutable linker symbols from `pvh.ld`.
     unsafe {
         asm!(
             "movabs {start}, offset _kernel_phys_start",
@@ -382,16 +402,19 @@ pub fn boot_stack_top_va() -> u64 {
 /// Enable real x86_64 hardware W^X enforcement (`IA32_EFER.NXE = 1`, `CR0.WP = 1`)
 /// and record the initial boot PML4 physical address.
 pub fn enable_hw_wx_enforcement() -> u64 {
+    // SAFETY: Ring-0 early boot enables `IA32_EFER.NXE` to enforce hardware W^X page protection.
     unsafe {
         Efer::update(|flags| {
             flags.insert(EferFlags::NO_EXECUTE_ENABLE);
         });
+    }
+    // SAFETY: Ring-0 early boot enables `CR0.WP` so Ring 0 honors read-only page protections.
+    unsafe {
         Cr0::update(|flags| {
             flags.insert(Cr0Flags::WRITE_PROTECT);
         });
     }
-    let (boot_frame, _flags) = Cr3::read();
-    let cr3_phys = boot_frame.start_address().as_u64();
+    let cr3_phys = Cr3::read_phys().as_u64();
     BOOT_CR3_PHYS.store(cr3_phys, Ordering::Release);
     cr3_phys
 }
@@ -405,12 +428,7 @@ pub fn boot_cr3_phys() -> u64 {
 /// Read the raw 64-bit `CR3` register (including PCID bits `[11:0]` when `CR4.PCIDE = 1`).
 #[inline]
 pub fn read_cr3_raw() -> u64 {
-    let val: u64;
-    // SAFETY: Reading CR3 in Ring 0 has no memory side effects.
-    unsafe {
-        asm!("mov {}, cr3", out(reg) val, options(nomem, nostack, preserves_flags));
-    }
-    val
+    Cr3::read_raw()
 }
 
 /// Write a raw 64-bit value directly to `CR3` (caller is responsible for valid
@@ -421,6 +439,7 @@ pub fn read_cr3_raw() -> u64 {
 /// and bit 63 (`NOFLUSH`) / non-zero bits `[11:0]` (`PCID`) may only be set when `CR4.PCIDE = 1`.
 #[inline]
 pub unsafe fn write_cr3_raw(cr3_val: u64) {
+    // SAFETY: Caller guarantees `cr3_val` is a valid higher-half PML4 with legal PCID/NOFLUSH bits.
     unsafe {
         asm!("mov cr3, {}", in(reg) cr3_val, options(nostack, preserves_flags));
     }
@@ -443,6 +462,7 @@ pub unsafe fn write_cr3_phys(cr3_phys: u64) {
         0,
         "CR3 physical address must be 4 KiB-aligned with PCID/NOFLUSH bits clear"
     );
+    // SAFETY: Caller guarantees `cr3_phys` is a valid 4-level PML4 mapping the higher-half kernel.
     unsafe {
         write_cr3_raw(cr3_phys);
     }
@@ -465,6 +485,7 @@ pub unsafe fn write_cr3_kernel(master_pml4_phys: u64) {
     } else {
         master_pml4_phys
     };
+    // SAFETY: Caller guarantees `master_pml4_phys` is the valid finalized master kernel PML4.
     unsafe {
         write_cr3_raw(val);
     }
@@ -599,8 +620,8 @@ fn seal_range_in_tables(
         return;
     }
     let page = FRAME_SIZE as u64;
-    let first = (start_phys / page) as usize;
-    let last = end_phys.div_ceil(page) as usize;
+    let first = usize::try_from(start_phys / page).unwrap_or(0);
+    let last = usize::try_from(end_phys.div_ceil(page)).unwrap_or(usize::MAX);
     for (f, m) in meta
         .iter()
         .enumerate()
@@ -617,6 +638,64 @@ fn seal_range_in_tables(
     }
 }
 
+fn collect_boot_reservations(
+    boot: &BootInfo,
+    kernel_phys_start: u64,
+    kernel_phys_end: u64,
+) -> ReservedSpans {
+    let mut reserved = ReservedSpans::new();
+    reserved.push_byte_range(0, 0x0010_0000);
+    reserved.push_byte_range(
+        kernel_phys_start,
+        kernel_phys_end.saturating_sub(kernel_phys_start),
+    );
+    if boot.source_info_phys != 0 && boot.source_info_len > 0 {
+        reserved.push_byte_range(boot.source_info_phys, boot.source_info_len);
+    }
+    reserved.push_byte_range(boot.memmap_phys_range.0, boot.memmap_phys_range.1);
+    reserved.push_byte_range(boot.modlist_phys_range.0, boot.modlist_phys_range.1);
+    reserved.push_byte_range(boot.cmdline_phys_range.0, boot.cmdline_phys_range.1);
+    for m in boot.modules() {
+        reserved.push_byte_range(m.phys_start, m.len);
+        reserved.push_byte_range(m.cmdline_phys_range.0, m.cmdline_phys_range.1);
+    }
+    reserved
+}
+
+/// Initialize carved boot allocator tables (`bitmap` + `FrameMeta`) in-place as all-`Reserved`.
+///
+/// # Safety
+/// `[carve_phys, carve_phys + carve_bytes)` must be exclusive usable RAM `< 4 GiB` mapped
+/// RW+NX in `PHYS_MAP_BASE`, page-aligned, and permanently reserved for `'static`.
+unsafe fn init_carved_allocator_tables(
+    carve_phys: u64,
+    meta_offset: u64,
+    bitmap_words: usize,
+    frame_count: usize,
+) -> (&'static [AtomicU64], &'static [FrameMeta]) {
+    let bitmap_ptr = phys_to_mut_ptr::<AtomicU64>(carve_phys);
+    let meta_ptr = phys_to_mut_ptr::<FrameMeta>(carve_phys + meta_offset);
+    for w in 0..bitmap_words {
+        let dst = bitmap_ptr.wrapping_add(w);
+        // SAFETY: `w < bitmap_words` stays within the carved bitmap region.
+        unsafe {
+            ptr::write(dst, AtomicU64::new(u64::MAX));
+        }
+    }
+    for f in 0..frame_count {
+        let dst = meta_ptr.wrapping_add(f);
+        // SAFETY: `f < frame_count` stays within the carved `FrameMeta` region.
+        unsafe {
+            ptr::write(dst, FrameMeta::reserved());
+        }
+    }
+    // SAFETY: All `bitmap_words` entries were initialized above and live for `'static`.
+    let bitmap = unsafe { core::slice::from_raw_parts(bitmap_ptr, bitmap_words) };
+    // SAFETY: All `frame_count` entries were initialized above and live for `'static`.
+    let meta = unsafe { core::slice::from_raw_parts(meta_ptr, frame_count) };
+    (bitmap, meta)
+}
+
 /// Initialize the global physical [`FrameAllocator`] from platform-neutral [`BootInfo`].
 ///
 /// Dynamically computes `max_usable_ram_phys` across all E820/PVH usable RAM
@@ -625,6 +704,7 @@ fn seal_range_in_tables(
 /// kernel image, PVH metadata, boot modules, and the carved metadata frames
 /// themselves as `FrameState::Reserved`, seals phantom tail bits, and publishes
 /// `&'static FrameAllocator` via `halos_kmem::OnceInit` (`Release`/`Acquire` per `ADR-0001`).
+#[inline(never)]
 pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
     PHYS_ALLOC.init(|| {
         let page = FRAME_SIZE as u64;
@@ -633,14 +713,14 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
             kernel_phys_start >= 0x0010_0000
                 && kernel_phys_end_raw > kernel_phys_start
                 && kernel_phys_end_raw < BOOT_DIRECT_MAP_LIMIT,
-            "invalid physical kernel bounds: [{:#x}, {:#x})",
-            kernel_phys_start,
-            kernel_phys_end_raw
+            "invalid physical kernel bounds: [{kernel_phys_start:#x}, {kernel_phys_end_raw:#x})"
         );
         let kernel_phys_end = align_up_u64(kernel_phys_end_raw, page);
-        let min_usable_addr = kernel_phys_end.max(0x0010_0000);
+        // Reserve `[kernel_phys_start, kernel_phys_end)` via `ReservedSpans` rather than
+        // advancing `min_usable_addr` so UEFI top-down allocations near < 2 GiB never
+        // discard usable RAM below `kernel_phys_start` (`QA-036 §3(2)`).
+        let min_usable_addr = 0x0010_0000u64;
 
-        // Compute the highest usable RAM physical address (capped by 64 TiB direct-map slot range).
         let mut max_ram = 0u64;
         for region in boot.usable_regions() {
             if let Some(end) = region.phys_start.checked_add(region.len) {
@@ -654,73 +734,44 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
             max_ram > min_usable_addr,
             "insufficient usable physical RAM reported by loader ({max_ram:#x} <= {min_usable_addr:#x})"
         );
-        let frame_count = usize::try_from(max_ram / page)
-            .expect("physical frame count exceeds usize");
+        let Ok(frame_count) = usize::try_from(max_ram / page) else {
+            panic!("physical frame count exceeds usize");
+        };
         assert!(frame_count > 0, "zero physical frames discovered");
 
-        // Collect all physical boot reservations before carving allocator metadata.
-        let mut reserved = ReservedSpans::new();
-        reserved.push_byte_range(0, 0x0010_0000);
-        reserved.push_byte_range(
-            kernel_phys_start,
-            kernel_phys_end.saturating_sub(kernel_phys_start),
-        );
-        if boot.source_info_phys != 0 {
-            reserved.push_byte_range(
-                boot.source_info_phys,
-                size_of::<HvmStartInfo>() as u64,
-            );
-        }
-        reserved.push_byte_range(boot.memmap_phys_range.0, boot.memmap_phys_range.1);
-        reserved.push_byte_range(boot.modlist_phys_range.0, boot.modlist_phys_range.1);
-        reserved.push_byte_range(boot.cmdline_phys_range.0, boot.cmdline_phys_range.1);
-        for m in boot.modules() {
-            reserved.push_byte_range(m.phys_start, m.len);
-            reserved.push_byte_range(m.cmdline_phys_range.0, m.cmdline_phys_range.1);
-        }
+        let mut reserved = collect_boot_reservations(boot, kernel_phys_start, kernel_phys_end);
 
-        // Compute exact boot-carve layout: `[AtomicU64; bitmap_words]` followed by
-        // 16-byte aligned `[FrameMeta; frame_count]`.
         let bitmap_words = frame_count.div_ceil(64);
-        let bitmap_bytes = (bitmap_words as u64)
-            .checked_mul(size_of::<AtomicU64>() as u64)
-            .expect("bitmap size overflow");
+        let bitmap_bytes = checked_mul_or_panic(
+            bitmap_words as u64,
+            size_of::<AtomicU64>() as u64,
+            "bitmap size overflow",
+        );
         let meta_offset = align_up_u64(bitmap_bytes, align_of::<FrameMeta>() as u64);
-        let meta_bytes = (frame_count as u64)
-            .checked_mul(size_of::<FrameMeta>() as u64)
-            .expect("FrameMeta table size overflow");
+        let meta_bytes = checked_mul_or_panic(
+            frame_count as u64,
+            size_of::<FrameMeta>() as u64,
+            "FrameMeta table size overflow",
+        );
         let carve_bytes = align_up_u64(
-            meta_offset
-                .checked_add(meta_bytes)
-                .expect("allocator metadata carve overflow"),
+            checked_add_or_panic(meta_offset, meta_bytes, "allocator metadata carve overflow"),
             page,
         );
 
-        let carve_phys = find_boot_carve_span(boot, min_usable_addr, carve_bytes, reserved.slice())
-            .expect("unable to boot-carve contiguous RAM below 4 GiB for bitmap + [FrameMeta; N]");
+        let Some(carve_phys) =
+            find_boot_carve_span(boot, min_usable_addr, carve_bytes, reserved.slice())
+        else {
+            panic!("unable to boot-carve contiguous RAM below 4 GiB for bitmap + [FrameMeta; N]");
+        };
         let carve_end = carve_phys + carve_bytes;
         reserved.push_byte_range(carve_phys, carve_bytes);
 
-        // Initialize every word to all-1s (`Reserved`) and every FrameMeta to `FrameState::Reserved`.
-        let bitmap_ptr = phys_to_mut_ptr::<AtomicU64>(carve_phys);
-        let meta_ptr = phys_to_mut_ptr::<FrameMeta>(carve_phys + meta_offset);
-        // SAFETY: `[carve_phys, carve_end)` is exclusive usable RAM < 4 GiB, mapped
-        // RW+NX in `PHYS_MAP_BASE`, page-aligned (>= 16-byte aligned), and reserved
-        // permanently for the `'static` lifetime of the kernel.
-        let (bitmap, meta): (&'static [AtomicU64], &'static [FrameMeta]) = unsafe {
-            for w in 0..bitmap_words {
-                ptr::write(bitmap_ptr.add(w), AtomicU64::new(u64::MAX));
-            }
-            for f in 0..frame_count {
-                ptr::write(meta_ptr.add(f), FrameMeta::reserved());
-            }
-            (
-                core::slice::from_raw_parts(bitmap_ptr, bitmap_words),
-                core::slice::from_raw_parts(meta_ptr, frame_count),
-            )
+        // SAFETY: `find_boot_carve_span` guaranteed `[carve_phys, carve_end)` is exclusive usable
+        // RAM < 4 GiB mapped RW+NX in `PHYS_MAP_BASE`, and we reserved it above.
+        let (bitmap, meta) = unsafe {
+            init_carved_allocator_tables(carve_phys, meta_offset, bitmap_words, frame_count)
         };
 
-        // Release free frames within usable RAM regions.
         for region in boot.usable_regions() {
             let Some(region_end) = region.phys_start.checked_add(region.len) else {
                 continue;
@@ -730,8 +781,8 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
             if start >= end {
                 continue;
             }
-            let first_frame = (start / page) as usize;
-            let last_frame = (end / page) as usize;
+            let first_frame = usize::try_from(start / page).unwrap_or(0);
+            let last_frame = usize::try_from(end / page).unwrap_or(frame_count);
             for (f, m) in meta.iter().enumerate().take(last_frame).skip(first_frame) {
                 let word = f / 64;
                 let bit = 1u64 << (f % 64);
@@ -743,11 +794,9 @@ pub fn init_phys_memory(boot: &BootInfo) -> &'static FrameAllocator {
             }
         }
 
-        // Re-seal every reserved span (low 1 MiB, kernel, PVH tables, modules, and carved metadata).
         for &(r_start, r_end) in reserved.slice() {
             seal_range_in_tables(bitmap, meta, frame_count, r_start, r_end);
         }
-        // Belt-and-suspenders: explicitly ensure carved metadata stays reserved.
         seal_range_in_tables(bitmap, meta, frame_count, carve_phys, carve_end);
 
         MAX_USABLE_RAM_PHYS.store(max_ram, Ordering::Release);
@@ -762,10 +811,11 @@ pub fn phys_frame_allocator() -> Option<&'static FrameAllocator> {
 }
 
 fn alloc_zeroed_kernel_table(phys_alloc: &'static FrameAllocator) -> u64 {
-    let frame = phys_alloc
-        .alloc_frame_from(0, FrameState::KernelStatic)
-        .expect("out of physical frames while building master kernel page tables");
+    let Some(frame) = phys_alloc.alloc_frame_from(0, FrameState::KernelStatic) else {
+        panic!("out of physical frames while building master kernel page tables");
+    };
     let phys = frame.phys_addr();
+    // SAFETY: `frame` is a newly allocated, uniquely owned `KernelStatic` frame in `PHYS_MAP_BASE`.
     unsafe {
         ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
     }
@@ -779,6 +829,7 @@ fn kernel_get_or_create_table_with_flags(
     index: usize,
     entry_flags: PageTableFlags,
 ) -> u64 {
+    // SAFETY: `table_phys` is a serialized boot/locked kernel page-table frame in `PHYS_MAP_BASE`.
     let table = unsafe { &mut *phys_to_mut_ptr::<PageTable>(table_phys) };
     let entry = &mut table[index];
     if entry.is_unused() {
@@ -817,13 +868,11 @@ fn map_kernel_4k_page(
 ) {
     assert!(
         va.is_multiple_of(FRAME_SIZE as u64),
-        "unaligned kernel VA {:#x}",
-        va
+        "unaligned kernel VA {va:#x}"
     );
     assert!(
         phys.is_multiple_of(FRAME_SIZE as u64),
-        "unaligned kernel PA {:#x}",
-        phys
+        "unaligned kernel PA {phys:#x}"
     );
     let p4 = ((va >> 39) & 0x1FF) as usize;
     let p3 = ((va >> 30) & 0x1FF) as usize;
@@ -831,14 +880,14 @@ fn map_kernel_4k_page(
     let p1 = ((va >> 12) & 0x1FF) as usize;
 
     let pdpt_phys = kernel_get_or_create_table(phys_alloc, pml4_phys, p4);
-    let pd_phys = kernel_get_or_create_table(phys_alloc, pdpt_phys, p3);
-    let pt_phys = kernel_get_or_create_table(phys_alloc, pd_phys, p2);
+    let pdir_phys = kernel_get_or_create_table(phys_alloc, pdpt_phys, p3);
+    let ptab_phys = kernel_get_or_create_table(phys_alloc, pdir_phys, p2);
 
-    let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+    // SAFETY: `ptab_phys` is a boot/locked kernel leaf page table in `PHYS_MAP_BASE`.
+    let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
     assert!(
         pt[p1].is_unused(),
-        "overlapping kernel section mapping at VA {:#x}",
-        va
+        "overlapping kernel section mapping at VA {va:#x}"
     );
     pt[p1].set_addr(PhysAddr::new(phys), flags);
 }
@@ -884,9 +933,34 @@ fn map_dynamic_direct_map(
             p3,
             upper_flags,
         );
+        // SAFETY: `pd_phys` is a freshly allocated boot kernel PD table in `PHYS_MAP_BASE`.
         let pd = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pd_phys) };
         pd[p2].set_addr(PhysAddr::new(phys), leaf_2m_flags);
         phys += HUGE_PAGE_2M;
+    }
+}
+
+fn map_kernel_wx_range(
+    master_pml4_phys: u64,
+    phys_alloc: &'static FrameAllocator,
+    start_va: u64,
+    end_va: u64,
+    skip_va: Option<u64>,
+    flags: PageTableFlags,
+) {
+    let page = FRAME_SIZE as u64;
+    let mut va = start_va;
+    while va < end_va {
+        if skip_va != Some(va) {
+            map_kernel_4k_page(
+                master_pml4_phys,
+                phys_alloc,
+                va,
+                kernel_va_to_phys(va),
+                flags,
+            );
+        }
+        va += page;
     }
 }
 
@@ -899,6 +973,7 @@ fn map_dynamic_direct_map(
 /// 4. Leaves `_boot_stack_guard` strictly NOT PRESENT so boot-stack overflow faults cleanly.
 /// 5. Leaves `PML4[0..256]` completely empty (permanently drops the temporary low identity map).
 /// 6. Loads the master PML4 into `CR3`, updates [`boot_cr3_phys`], and publishes [`direct_map_limit`].
+#[inline(never)]
 pub fn finalize_kernel_page_tables(phys_alloc: &'static FrameAllocator) -> u64 {
     *MASTER_CR3_ONCE.init(|| {
         let old_cr3_phys = boot_cr3_phys();
@@ -928,8 +1003,7 @@ pub fn finalize_kernel_page_tables(phys_alloc: &'static FrameAllocator) -> u64 {
         ] {
             assert!(
                 sym >= KERNEL_VMA_BASE && sym.is_multiple_of(page),
-                "higher-half kernel symbol {:#x} must be >= KERNEL_VMA_BASE and 4 KiB aligned",
-                sym
+                "higher-half kernel symbol {sym:#x} must be >= KERNEL_VMA_BASE and 4 KiB aligned"
             );
         }
         assert!(
@@ -966,41 +1040,27 @@ pub fn finalize_kernel_page_tables(phys_alloc: &'static FrameAllocator) -> u64 {
         //   .data / .bss -> PRESENT | WRITABLE | NO_EXECUTE (RW+NX: W=1, NX=1),
         //                   EXCLUDING `_boot_stack_guard` (left strictly NOT PRESENT!).
         let rx_flags = PageTableFlags::PRESENT;
-        let ro_nx_flags = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
-        let rw_nx_flags =
+        let readonly_nx_flags = PageTableFlags::PRESENT | PageTableFlags::NO_EXECUTE;
+        let writable_nx_flags =
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
 
-        let mut va = text_start;
-        while va < text_end {
-            map_kernel_4k_page(master_pml4_phys, phys_alloc, va, va - KERNEL_VMA_BASE, rx_flags);
-            va += page;
-        }
-
-        va = rodata_start;
-        while va < rodata_end {
-            map_kernel_4k_page(
-                master_pml4_phys,
-                phys_alloc,
-                va,
-                va - KERNEL_VMA_BASE,
-                ro_nx_flags,
-            );
-            va += page;
-        }
-
-        va = data_start;
-        while va < data_end {
-            if va != guard_va {
-                map_kernel_4k_page(
-                    master_pml4_phys,
-                    phys_alloc,
-                    va,
-                    va - KERNEL_VMA_BASE,
-                    rw_nx_flags,
-                );
-            }
-            va += page;
-        }
+        map_kernel_wx_range(master_pml4_phys, phys_alloc, text_start, text_end, None, rx_flags);
+        map_kernel_wx_range(
+            master_pml4_phys,
+            phys_alloc,
+            rodata_start,
+            rodata_end,
+            None,
+            readonly_nx_flags,
+        );
+        map_kernel_wx_range(
+            master_pml4_phys,
+            phys_alloc,
+            data_start,
+            data_end,
+            Some(guard_va),
+            writable_nx_flags,
+        );
 
         // Pre-allocate empty supervisor PDPT frames for PML4[384] (MMIO_WINDOW_BASE)
         // and PML4[416] (KERNEL_STACK_WINDOW_BASE) BEFORE returning master_pml4_phys.
@@ -1015,9 +1075,9 @@ pub fn finalize_kernel_page_tables(phys_alloc: &'static FrameAllocator) -> u64 {
         let _ = kernel_get_or_create_table(phys_alloc, master_pml4_phys, kstack_p4);
 
         // Switch hardware CR3 to the master kernel PML4 (flushes TLB, drops PML4[0] forever).
-        let master_frame = X86PhysFrame::containing_address(PhysAddr::new(master_pml4_phys));
+        // SAFETY: `master_pml4_phys` maps the active higher-half kernel image and stacks.
         unsafe {
-            Cr3::write(master_frame, Cr3Flags::empty());
+            Cr3::write_phys(PhysAddr::new(master_pml4_phys));
         }
         DIRECT_MAP_LIMIT_BYTES.store(target_direct_map, Ordering::Release);
         BOOT_CR3_PHYS.store(master_pml4_phys, Ordering::Release);
@@ -1033,8 +1093,7 @@ pub fn map_mmio_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64
     let page = FRAME_SIZE as u64;
     assert!(
         phys_base.is_multiple_of(page),
-        "MMIO physical base {:#x} must be 4 KiB aligned",
-        phys_base
+        "MMIO physical base {phys_base:#x} must be 4 KiB aligned"
     );
     let master_pml4 = boot_cr3_phys();
     assert!(
@@ -1049,21 +1108,13 @@ pub fn map_mmio_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64
         }
     }
 
-    let next_page = vm
-        .mmio_next_page
-        .checked_add(1)
-        .expect("MMIO window page count overflow");
+    let next_page = checked_add_or_panic(vm.mmio_next_page, 1, "MMIO window page count overflow");
     assert!(
         next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
         "MMIO window exceeded single PML4 slot"
     );
-    let offset = vm
-        .mmio_next_page
-        .checked_mul(page)
-        .expect("MMIO window byte offset overflow");
-    let va = MMIO_WINDOW_BASE
-        .checked_add(offset)
-        .expect("MMIO window virtual address overflow");
+    let offset = checked_mul_or_panic(vm.mmio_next_page, page, "MMIO window byte offset overflow");
+    let va = checked_add_or_panic(MMIO_WINDOW_BASE, offset, "MMIO window virtual address overflow");
     vm.mmio_next_page = next_page;
 
     let mmio_flags = PageTableFlags::PRESENT
@@ -1072,7 +1123,7 @@ pub fn map_mmio_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64
         | PageTableFlags::NO_CACHE
         | PageTableFlags::WRITE_THROUGH;
     map_kernel_4k_page(master_pml4, phys_alloc, va, phys_base, mmio_flags);
-    tlb::flush(X86VirtAddr::new(va));
+    invlpg(X86VirtAddr::new(va));
 
     if vm.mmio_cache_len < MAX_MMIO_CACHED {
         let idx = vm.mmio_cache_len;
@@ -1095,8 +1146,7 @@ pub fn map_mmio_range(
     let page = FRAME_SIZE as u64;
     assert!(
         phys_base.is_multiple_of(page),
-        "MMIO range physical base {:#x} must be 4 KiB aligned",
-        phys_base
+        "MMIO range physical base {phys_base:#x} must be 4 KiB aligned"
     );
     let page_count = (byte_len as u64).div_ceil(page);
     if page_count == 1 {
@@ -1116,21 +1166,16 @@ pub fn map_mmio_range(
         }
     }
 
-    let next_page = vm
-        .mmio_next_page
-        .checked_add(page_count)
-        .expect("MMIO range page count overflow");
+    let next_page =
+        checked_add_or_panic(vm.mmio_next_page, page_count, "MMIO range page count overflow");
     assert!(
         next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
         "MMIO window exceeded single PML4 slot"
     );
-    let base_offset = vm
-        .mmio_next_page
-        .checked_mul(page)
-        .expect("MMIO window byte offset overflow");
-    let base_va = MMIO_WINDOW_BASE
-        .checked_add(base_offset)
-        .expect("MMIO window virtual address overflow");
+    let base_offset =
+        checked_mul_or_panic(vm.mmio_next_page, page, "MMIO window byte offset overflow");
+    let base_va =
+        checked_add_or_panic(MMIO_WINDOW_BASE, base_offset, "MMIO window virtual address overflow");
     vm.mmio_next_page = next_page;
 
     let mmio_flags = PageTableFlags::PRESENT
@@ -1142,7 +1187,7 @@ pub fn map_mmio_range(
         let va = base_va + i * page;
         let pa = phys_base + i * page;
         map_kernel_4k_page(master_pml4, phys_alloc, va, pa, mmio_flags);
-        tlb::flush(X86VirtAddr::new(va));
+        invlpg(X86VirtAddr::new(va));
     }
 
     if vm.mmio_range_cache_len < MAX_MMIO_RANGES_CACHED {
@@ -1180,18 +1225,17 @@ pub fn map_phys_window(
     Some(va_base + page_off)
 }
 
-/// Repoint the single dedicated boot-time PCIe ECAM probe page in [`MMIO_WINDOW_BASE`]
+/// Repoint the single dedicated boot-time `PCIe` ECAM probe page in [`MMIO_WINDOW_BASE`]
 /// to `phys_base` (4 KiB aligned), flushing the local TLB entry via `INVLPG`.
 ///
-/// Allows multi-bus PCIe ECAM probing across 0..=255 without permanently consuming
+/// Allows multi-bus `PCIe` ECAM probing across 0..=255 without permanently consuming
 /// thousands of MMIO page-table entries (`IOMMU-IO-SPEC §2.3`). Caller MUST hold
 /// `PCI_CFG_LOCK` (boot-time serialized access).
 pub fn remap_ecam_probe_page(phys_alloc: &'static FrameAllocator, phys_base: u64) -> u64 {
     let page = FRAME_SIZE as u64;
     assert!(
         phys_base.is_multiple_of(page),
-        "ECAM probe physical base {:#x} must be 4 KiB aligned",
-        phys_base
+        "ECAM probe physical base {phys_base:#x} must be 4 KiB aligned"
     );
     let master_pml4 = boot_cr3_phys();
     assert!(
@@ -1203,21 +1247,16 @@ pub fn remap_ecam_probe_page(phys_alloc: &'static FrameAllocator, phys_base: u64
     let va = if vm.ecam_probe_va != 0 {
         vm.ecam_probe_va
     } else {
-        let next_page = vm
-            .mmio_next_page
-            .checked_add(1)
-            .expect("MMIO window page count overflow");
+        let next_page =
+            checked_add_or_panic(vm.mmio_next_page, 1, "MMIO window page count overflow");
         assert!(
             next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
             "MMIO window exceeded single PML4 slot"
         );
-        let offset = vm
-            .mmio_next_page
-            .checked_mul(page)
-            .expect("MMIO window byte offset overflow");
-        let new_va = MMIO_WINDOW_BASE
-            .checked_add(offset)
-            .expect("MMIO window virtual address overflow");
+        let offset =
+            checked_mul_or_panic(vm.mmio_next_page, page, "MMIO window byte offset overflow");
+        let new_va =
+            checked_add_or_panic(MMIO_WINDOW_BASE, offset, "MMIO window virtual address overflow");
         vm.mmio_next_page = next_page;
         vm.ecam_probe_va = new_va;
         new_va
@@ -1228,9 +1267,10 @@ pub fn remap_ecam_probe_page(phys_alloc: &'static FrameAllocator, phys_base: u64
     let p2 = ((va >> 21) & 0x1FF) as usize;
     let p1 = ((va >> 12) & 0x1FF) as usize;
     let pdpt_phys = kernel_get_or_create_table(phys_alloc, master_pml4, p4);
-    let pd_phys = kernel_get_or_create_table(phys_alloc, pdpt_phys, p3);
-    let pt_phys = kernel_get_or_create_table(phys_alloc, pd_phys, p2);
-    let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+    let pdir_phys = kernel_get_or_create_table(phys_alloc, pdpt_phys, p3);
+    let ptab_phys = kernel_get_or_create_table(phys_alloc, pdir_phys, p2);
+    // SAFETY: Protected by `KERNEL_VM` + `PCI_CFG_LOCK`; `ptab_phys` is a valid kernel PT frame.
+    let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
     let mmio_flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::NO_EXECUTE
@@ -1238,7 +1278,7 @@ pub fn remap_ecam_probe_page(phys_alloc: &'static FrameAllocator, phys_base: u64
         | PageTableFlags::WRITE_THROUGH;
     pt[p1].set_addr(PhysAddr::new(phys_base), mmio_flags);
     fence(Ordering::Release);
-    tlb::flush(X86VirtAddr::new(va));
+    invlpg(X86VirtAddr::new(va));
     va
 }
 
@@ -1260,52 +1300,52 @@ pub fn alloc_guarded_kernel_stack(
         PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
 
     let mut vm = KERNEL_VM.lock();
-    let span_pages = (pages as u64)
-        .checked_add(1)
-        .expect("kernel stack page count overflow");
-    let next_page = vm
-        .kstack_next_page
-        .checked_add(span_pages)
-        .expect("kernel stack window page count overflow");
+    let span_pages = checked_add_or_panic(pages as u64, 1, "kernel stack page count overflow");
+    let next_page = checked_add_or_panic(
+        vm.kstack_next_page,
+        span_pages,
+        "kernel stack window page count overflow",
+    );
     assert!(
         next_page < MAX_SINGLE_PML4_WINDOW_PAGES,
         "kernel stack window exceeded single PML4 slot"
     );
-    let base_offset = vm
-        .kstack_next_page
-        .checked_mul(page)
-        .expect("kernel stack window byte offset overflow");
-    let guard_va = KERNEL_STACK_WINDOW_BASE
-        .checked_add(base_offset)
-        .expect("kernel stack window virtual address overflow");
-    let bottom_va = guard_va
-        .checked_add(page)
-        .expect("kernel stack bottom virtual address overflow");
-    let stack_bytes = (pages as u64)
-        .checked_mul(page)
-        .expect("kernel stack byte size overflow");
-    let top_va = bottom_va
-        .checked_add(stack_bytes)
-        .expect("kernel stack top virtual address overflow");
+    let base_offset = checked_mul_or_panic(
+        vm.kstack_next_page,
+        page,
+        "kernel stack window byte offset overflow",
+    );
+    let guard_va = checked_add_or_panic(
+        KERNEL_STACK_WINDOW_BASE,
+        base_offset,
+        "kernel stack window virtual address overflow",
+    );
+    let bottom_va =
+        checked_add_or_panic(guard_va, page, "kernel stack bottom virtual address overflow");
+    let stack_bytes = checked_mul_or_panic(pages as u64, page, "kernel stack byte size overflow");
+    let top_va = checked_add_or_panic(
+        bottom_va,
+        stack_bytes,
+        "kernel stack top virtual address overflow",
+    );
     vm.kstack_next_page = next_page;
 
     for i in 0..pages {
-        let frame = phys_alloc
-            .alloc_frame_from(0, FrameState::KernelStatic)
-            .expect("out of physical frames while allocating guarded kernel stack");
+        let Some(frame) = phys_alloc.alloc_frame_from(0, FrameState::KernelStatic) else {
+            panic!("out of physical frames while allocating guarded kernel stack");
+        };
         let phys = frame.phys_addr();
+        // SAFETY: `frame` is a newly allocated, uniquely owned `KernelStatic` frame in `PHYS_MAP_BASE`.
         unsafe {
             ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
         }
         let _ = frame.leak_static();
-        let page_offset = (i as u64)
-            .checked_mul(page)
-            .expect("kernel stack page offset overflow");
-        let va = bottom_va
-            .checked_add(page_offset)
-            .expect("kernel stack page virtual address overflow");
+        let page_offset =
+            checked_mul_or_panic(i as u64, page, "kernel stack page offset overflow");
+        let va =
+            checked_add_or_panic(bottom_va, page_offset, "kernel stack page virtual address overflow");
         map_kernel_4k_page(master_pml4, phys_alloc, va, phys, rw_nx_flags);
-        tlb::flush(X86VirtAddr::new(va));
+        invlpg(X86VirtAddr::new(va));
     }
 
     GuardedKernelStack {
@@ -1321,6 +1361,7 @@ pub fn pml4_entry_flags(cr3_phys: u64, index: usize) -> Option<PageTableFlags> {
     if cr3_phys == 0 || index >= 512 {
         return None;
     }
+    // SAFETY: `cr3_phys` is a valid 4 KiB-aligned PML4 frame mapped in `PHYS_MAP_BASE`.
     let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(cr3_phys) };
     let entry = &pml4[index];
     if entry.is_unused() {
@@ -1347,12 +1388,14 @@ pub fn lookup_kernel_pte(va: u64) -> Option<(u64, PageTableFlags)> {
     let p2 = ((va >> 21) & 0x1FF) as usize;
     let p1 = ((va >> 12) & 0x1FF) as usize;
 
+    // SAFETY: `cr3_phys` is the finalized master kernel PML4 in `PHYS_MAP_BASE`.
     let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(cr3_phys) };
     let e4 = &pml4[p4];
     if !e4.flags().contains(PageTableFlags::PRESENT) {
         return None;
     }
 
+    // SAFETY: Present PML4 entry points to a valid `KernelStatic` PDPT frame in `PHYS_MAP_BASE`.
     let pdpt = unsafe { &*phys_to_const_ptr::<PageTable>(e4.addr().as_u64()) };
     let e3 = &pdpt[p3];
     if !e3.flags().contains(PageTableFlags::PRESENT) {
@@ -1362,6 +1405,7 @@ pub fn lookup_kernel_pte(va: u64) -> Option<(u64, PageTableFlags)> {
         return Some((e3.addr().as_u64(), e3.flags()));
     }
 
+    // SAFETY: Present non-huge PDPT entry points to a valid `KernelStatic` PD frame.
     let pd = unsafe { &*phys_to_const_ptr::<PageTable>(e3.addr().as_u64()) };
     let e2 = &pd[p2];
     if !e2.flags().contains(PageTableFlags::PRESENT) {
@@ -1371,6 +1415,7 @@ pub fn lookup_kernel_pte(va: u64) -> Option<(u64, PageTableFlags)> {
         return Some((e2.addr().as_u64(), e2.flags()));
     }
 
+    // SAFETY: Present non-huge PD entry points to a valid `KernelStatic` PT frame.
     let pt = unsafe { &*phys_to_const_ptr::<PageTable>(e2.addr().as_u64()) };
     let e1 = &pt[p1];
     if !e1.flags().contains(PageTableFlags::PRESENT) {
@@ -1546,6 +1591,7 @@ impl X86PublishedRoot {
         } else {
             self.pml4_phys()
         };
+        // SAFETY: `self.pml4_phys()` is a valid published PML4 mapping the higher-half kernel.
         unsafe {
             write_cr3_raw(cr3_val);
         }
@@ -1561,6 +1607,7 @@ impl X86PublishedRoot {
         assert!(core_id < 64, "core_id {core_id} out of 64-bit CPU mask bounds");
         let master = boot_cr3_phys();
         assert!(master != 0, "master kernel PML4 must be initialized");
+        // SAFETY: `master` is the finalized master kernel PML4.
         unsafe {
             write_cr3_kernel(master);
         }
@@ -1592,19 +1639,20 @@ impl CorePollStack {
     pub fn alloc(phys_alloc: &'static FrameAllocator, core_id: u32) -> Self {
         const _: () = {
             assert!(((CORE_POLL_GUARD_LOWER_VA >> 39) & 0x1FF) == CORE_POLL_STACK_PML4_IDX);
-            assert!(((CORE_POLL_GUARD_LOWER_VA >> 30) & 0x1FF) == 0);
-            assert!(((CORE_POLL_GUARD_LOWER_VA >> 21) & 0x1FF) == 0);
-            assert!(((CORE_POLL_GUARD_LOWER_VA >> 12) & 0x1FF) == 0);
+            assert!((CORE_POLL_GUARD_LOWER_VA >> 30).trailing_zeros() >= 9);
+            assert!((CORE_POLL_GUARD_LOWER_VA >> 21).trailing_zeros() >= 9);
+            assert!((CORE_POLL_GUARD_LOWER_VA >> 12).trailing_zeros() >= 9);
             assert!(((CORE_POLL_STACK_VA >> 12) & 0x1FF) == 1);
             assert!(((CORE_POLL_STACK_TOP_VA >> 12) & 0x1FF) == 1 + CORE_POLL_STACK_PAGES);
         };
 
         let alloc_zeroed = |cid: usize| -> (PhysFrameId, u64) {
-            let frame = phys_alloc
-                .alloc_frame_from(cid, FrameState::KernelStatic)
-                .expect("out of physical frames while allocating per-CPU CorePollStack");
+            let Some(frame) = phys_alloc.alloc_frame_from(cid, FrameState::KernelStatic) else {
+                panic!("out of physical frames while allocating per-CPU CorePollStack");
+            };
             let phys = frame.phys_addr();
             let id = PhysFrameId(phys / (FRAME_SIZE as u64));
+            // SAFETY: `frame` is a newly allocated, uniquely owned `KernelStatic` frame in `PHYS_MAP_BASE`.
             unsafe {
                 ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
             }
@@ -1614,8 +1662,8 @@ impl CorePollStack {
 
         let cid = core_id as usize;
         let (_pdpt_id, pdpt_phys) = alloc_zeroed(cid);
-        let (_pd_id, pd_phys) = alloc_zeroed(cid);
-        let (_pt_id, pt_phys) = alloc_zeroed(cid);
+        let (_pdir_id, pdir_phys) = alloc_zeroed(cid);
+        let (_ptab_id, ptab_phys) = alloc_zeroed(cid);
 
         let mut stack_frames = [PhysFrameId(0); CORE_POLL_STACK_PAGES];
         let mut stack_phys = [0u64; CORE_POLL_STACK_PAGES];
@@ -1632,26 +1680,27 @@ impl CorePollStack {
             | PageTableFlags::USER_ACCESSIBLE
             | PageTableFlags::NO_EXECUTE;
 
-        unsafe {
-            let pdpt = &mut *phys_to_mut_ptr::<PageTable>(pdpt_phys);
-            pdpt[0].set_addr(PhysAddr::new(pd_phys), upper_flags);
+        // SAFETY: `pdpt_phys` is a freshly allocated, uniquely owned `KernelStatic` PDPT frame.
+        let pdpt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pdpt_phys) };
+        pdpt[0].set_addr(PhysAddr::new(pdir_phys), upper_flags);
 
-            let pd = &mut *phys_to_mut_ptr::<PageTable>(pd_phys);
-            pd[0].set_addr(PhysAddr::new(pt_phys), upper_flags);
+        // SAFETY: `pdir_phys` is a freshly allocated, uniquely owned `KernelStatic` PD frame.
+        let pd = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pdir_phys) };
+        pd[0].set_addr(PhysAddr::new(ptab_phys), upper_flags);
 
-            let pt = &mut *phys_to_mut_ptr::<PageTable>(pt_phys);
-            // PT[0] (lower guard) and PT[5] (upper guard) stay strictly NOT PRESENT.
-            for (k, &phys) in stack_phys.iter().enumerate() {
-                pt[k + 1].set_addr(PhysAddr::new(phys), leaf_flags);
-            }
+        // SAFETY: `ptab_phys` is a freshly allocated, uniquely owned `KernelStatic` PT frame.
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
+        // PT[0] (lower guard) and PT[5] (upper guard) stay strictly NOT PRESENT.
+        for (k, &phys) in stack_phys.iter().enumerate() {
+            pt[k + 1].set_addr(PhysAddr::new(phys), leaf_flags);
         }
         fence(Ordering::Release);
 
         Self {
             core_id,
             pdpt_phys,
-            pd_phys,
-            pt_phys,
+            pd_phys: pdir_phys,
+            pt_phys: ptab_phys,
             stack_frames,
         }
     }
@@ -1681,6 +1730,7 @@ impl CorePollStack {
             "cannot graft CorePollStack onto root active on another CPU (active_cpus={:#x})",
             target_root.active_cpus()
         );
+        // SAFETY: Caller holds `KERNEL_STATE` and verified `target_root.active_cpus() == 0`.
         let pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(target_root.pml4_phys()) };
         assert!(
             pml4[CORE_POLL_STACK_PML4_IDX].is_unused(),
@@ -1708,6 +1758,7 @@ impl CorePollStack {
         target_root: &X86PublishedRoot,
         kernel_dirty_mask: u8,
     ) -> usize {
+        // SAFETY: Caller executes exclusively on `self.core_id` with IF=0 after grafting `self`.
         let pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(target_root.pml4_phys()) };
         let entry = &mut pml4[CORE_POLL_STACK_PML4_IDX];
         assert!(
@@ -1728,12 +1779,14 @@ impl CorePollStack {
         let pt_raw = phys_to_mut_ptr::<u64>(self.pt_phys);
         let mut scrubbed = 0usize;
         for (k, &frame_id) in self.stack_frames.iter().enumerate() {
-            let pte_ptr = unsafe { pt_raw.add(k + 1) };
+            let pte_ptr = pt_raw.wrapping_add(k + 1);
+            // SAFETY: `k + 1` is in `1..=4`, pointing to a valid leaf PTE in `self.pt_phys`.
             let raw_pte = unsafe { ptr::read_volatile(pte_ptr) };
             let hw_dirty = (raw_pte & dirty_bit) != 0;
             let kern_dirty = (kernel_dirty_mask & (1u8 << k)) != 0;
             if hw_dirty || kern_dirty {
                 let frame_phys = frame_id.0 * (FRAME_SIZE as u64);
+                // SAFETY: `PML4[255]` is unmapped; zeroing this CPU's private `CorePollStack` page.
                 unsafe {
                     ptr::write_bytes(phys_to_mut_ptr::<u8>(frame_phys), 0, FRAME_SIZE);
                 }
@@ -1741,6 +1794,7 @@ impl CorePollStack {
             }
             let cleaned_pte = raw_pte & clear_ad_mask;
             if cleaned_pte != raw_pte {
+                // SAFETY: Clearing `A|D` bits on this CPU's private `CorePollStack` leaf PTE.
                 unsafe {
                     ptr::write_volatile(pte_ptr, cleaned_pte);
                 }
@@ -1773,6 +1827,7 @@ impl X86PageMapper {
             .alloc_frame_from(self.core, FrameState::PageTable)
             .ok_or(MemError::OutOfFrames)?;
         let phys = frame.phys_addr();
+        // SAFETY: `frame` is a freshly allocated, uniquely owned `PageTable` frame in `PHYS_MAP_BASE`.
         unsafe {
             ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
         }
@@ -1819,6 +1874,7 @@ impl X86PageMapper {
         table_phys: u64,
         index: usize,
     ) -> Result<u64, MemError> {
+        // SAFETY: `table_phys` belongs exclusively to the `&mut` staging/published root.
         let table = unsafe { &mut *phys_to_mut_ptr::<PageTable>(table_phys) };
         let entry = &mut table[index];
         if entry.is_unused() {
@@ -1844,16 +1900,19 @@ impl X86PageMapper {
     /// Read-only walk to the leaf PT physical address + P1 index, if all levels exist.
     fn walk_to_leaf_pt_raw(pml4_phys: u64, virt: VirtAddr) -> Result<Option<(u64, usize)>, MemError> {
         let (p4, p3, p2, p1) = Self::table_indices(virt)?;
+        // SAFETY: `pml4_phys` is a valid live user PML4 in `PHYS_MAP_BASE`.
         let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(pml4_phys) };
         let e4 = &pml4[p4];
         if e4.is_unused() || e4.flags().contains(PageTableFlags::HUGE_PAGE) {
             return Ok(None);
         }
+        // SAFETY: Present non-huge PML4 entry points to a live user PDPT frame in `PHYS_MAP_BASE`.
         let pdpt = unsafe { &*phys_to_const_ptr::<PageTable>(e4.addr().as_u64()) };
         let e3 = &pdpt[p3];
         if e3.is_unused() || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
             return Ok(None);
         }
+        // SAFETY: Present non-huge PDPT entry points to a live user PD frame in `PHYS_MAP_BASE`.
         let pd = unsafe { &*phys_to_const_ptr::<PageTable>(e3.addr().as_u64()) };
         let e2 = &pd[p2];
         if e2.is_unused() || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
@@ -1864,6 +1923,7 @@ impl X86PageMapper {
 
     fn lookup_raw(pml4_phys: u64, virt: VirtAddr) -> Option<(PhysFrameId, Protection)> {
         let (pt_phys, p1) = Self::walk_to_leaf_pt_raw(pml4_phys, virt).ok()??;
+        // SAFETY: `walk_to_leaf_pt_raw` validated `pt_phys` is a live leaf PT frame.
         let pt = unsafe { &*phys_to_const_ptr::<PageTable>(pt_phys) };
         let entry = &pt[p1];
         if entry.is_unused() {
@@ -1880,6 +1940,7 @@ impl X86PageMapper {
         let Ok((p4, p3, p2, _p1)) = Self::table_indices(virt) else {
             return 0;
         };
+        // SAFETY: `pml4_phys` is a valid live user PML4 in `PHYS_MAP_BASE`.
         let pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(pml4_phys) };
         let e4 = &pml4[p4];
         if e4.is_unused() {
@@ -1888,6 +1949,7 @@ impl X86PageMapper {
         if e4.flags().contains(PageTableFlags::HUGE_PAGE) {
             return 0;
         }
+        // SAFETY: Present non-huge PML4 entry points to a live user PDPT frame.
         let pdpt = unsafe { &*phys_to_const_ptr::<PageTable>(e4.addr().as_u64()) };
         let e3 = &pdpt[p3];
         if e3.is_unused() {
@@ -1896,6 +1958,7 @@ impl X86PageMapper {
         if e3.flags().contains(PageTableFlags::HUGE_PAGE) {
             return 0;
         }
+        // SAFETY: Present non-huge PDPT entry points to a live user PD frame.
         let pd = unsafe { &*phys_to_const_ptr::<PageTable>(e3.addr().as_u64()) };
         let e2 = &pd[p2];
         if e2.is_unused() {
@@ -1904,7 +1967,7 @@ impl X86PageMapper {
         0
     }
 
-    /// Map a 4 KiB physical PCIe/MMIO BAR page into a published Ring-3 address space
+    /// Map a 4 KiB physical `PCIe`/MMIO BAR page into a published Ring-3 address space
     /// with strong-uncacheable user flags (`NOT PRESENT -> PRESENT`, **0 IPIs**).
     ///
     /// Device MMIO physical addresses lie outside RAM `FrameAllocator` bounds and
@@ -1926,20 +1989,21 @@ impl X86PageMapper {
             pml4_phys,
             p4,
         )?;
-        let pd_phys = self.get_or_create_next_table_raw(
+        let pdir_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
             pdpt_phys,
             p3,
         )?;
-        let pt_phys = self.get_or_create_next_table_raw(
+        let ptab_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
-            pd_phys,
+            pdir_phys,
             p2,
         )?;
 
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        // SAFETY: `ptab_phys` is exclusively owned by `&mut root` in `PHYS_MAP_BASE`.
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
         if !pt[p1].is_unused() {
             return Err(MemError::AlreadyMapped(virt));
         }
@@ -1972,6 +2036,7 @@ impl X86PageMapper {
         for i in 0..page_count {
             let va = VirtAddr(start + i * FRAME_SIZE);
             if let Some((pt_phys, p1)) = Self::walk_to_leaf_pt_raw(root.pml4_phys(), va)? {
+                // SAFETY: `pt_phys` is owned by `&mut root` and validated by `walk_to_leaf_pt_raw`.
                 let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
                 if !pt[p1].is_unused() {
                     pt[p1].set_unused();
@@ -2002,13 +2067,15 @@ impl PageMapper for X86PageMapper {
             master_phys != 0,
             "master kernel PML4 must be initialized before create_staging_root"
         );
+        // SAFETY: `master_phys` is the finalized immutable higher-half master kernel PML4.
         let master_pml4 = unsafe { &*phys_to_const_ptr::<PageTable>(master_phys) };
+        // SAFETY: `pml4_phys` is the freshly allocated, uniquely owned staging PML4.
         let new_pml4 = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pml4_phys) };
         // Clone ONLY higher-half supervisor kernel entries PML4[256..512]
         // (PML4[384] MMIO & PML4[416] KSTACK PDPTs are already pre-populated in master_pml4);
         // PML4[0..256] stay 100% empty for Ring-3 user space.
         for idx in 256..512 {
-            new_pml4[idx] = master_pml4[idx].clone();
+            new_pml4[idx] = master_pml4[idx];
         }
 
         Ok(X86StagingRoot {
@@ -2037,20 +2104,21 @@ impl PageMapper for X86PageMapper {
             pml4_phys,
             p4,
         )?;
-        let pd_phys = self.get_or_create_next_table_raw(
+        let pdir_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
             pdpt_phys,
             p3,
         )?;
-        let pt_phys = self.get_or_create_next_table_raw(
+        let ptab_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
-            pd_phys,
+            pdir_phys,
             p2,
         )?;
 
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        // SAFETY: `ptab_phys` is exclusively owned by unpublished `&mut root`.
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
         if !pt[p1].is_unused() {
             return Err(MemError::AlreadyMapped(virt));
         }
@@ -2118,20 +2186,21 @@ impl PageMapper for X86PageMapper {
             pml4_phys,
             p4,
         )?;
-        let pd_phys = self.get_or_create_next_table_raw(
+        let pdir_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
             pdpt_phys,
             p3,
         )?;
-        let pt_phys = self.get_or_create_next_table_raw(
+        let ptab_phys = self.get_or_create_next_table_raw(
             &mut root.pt_head,
             &mut root.pt_frame_count,
-            pd_phys,
+            pdir_phys,
             p2,
         )?;
 
-        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
+        // SAFETY: `ptab_phys` is exclusively owned by `&mut root` in `PHYS_MAP_BASE`.
+        let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(ptab_phys) };
         if !pt[p1].is_unused() {
             return Err(MemError::AlreadyMapped(virt));
         }
@@ -2161,6 +2230,7 @@ impl PageMapper for X86PageMapper {
         for i in 0..page_count {
             let va = VirtAddr(start + i * FRAME_SIZE);
             if let Some((pt_phys, p1)) = Self::walk_to_leaf_pt_raw(root.pml4_phys(), va)? {
+                // SAFETY: `pt_phys` is owned by `&mut root` and validated by `walk_to_leaf_pt_raw`.
                 let pt = unsafe { &mut *phys_to_mut_ptr::<PageTable>(pt_phys) };
                 if !pt[p1].is_unused() {
                     pt[p1].set_unused();
@@ -2231,12 +2301,10 @@ impl PageMapper for X86PageMapper {
             return Err(MemError::FrameOffsetOutOfBounds);
         }
         if !data.is_empty() {
+            let dst = phys_to_mut_ptr::<u8>(phys + offset as u64);
+            // SAFETY: `frame` was validated `< direct_map_limit()` and `offset + data.len() <= FRAME_SIZE`.
             unsafe {
-                ptr::copy_nonoverlapping(
-                    data.as_ptr(),
-                    phys_to_mut_ptr::<u8>(phys + offset as u64),
-                    data.len(),
-                );
+                ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
             }
         }
         Ok(())
@@ -2244,8 +2312,10 @@ impl PageMapper for X86PageMapper {
 
     fn zero_frame(&mut self, frame: PhysFrameId) -> Result<(), MemError> {
         let phys = self.validate_frame(frame)?;
+        let dst = phys_to_mut_ptr::<u8>(phys);
+        // SAFETY: `frame` was validated `< direct_map_limit()` and mapped RW in `PHYS_MAP_BASE`.
         unsafe {
-            ptr::write_bytes(phys_to_mut_ptr::<u8>(phys), 0, FRAME_SIZE);
+            ptr::write_bytes(dst, 0, FRAME_SIZE);
         }
         Ok(())
     }
@@ -2264,12 +2334,10 @@ impl PageMapper for X86PageMapper {
             return Err(MemError::FrameOffsetOutOfBounds);
         }
         if !out.is_empty() {
+            let src = phys_to_const_ptr::<u8>(phys + offset as u64);
+            // SAFETY: `frame` was validated `< direct_map_limit()` and `offset + out.len() <= FRAME_SIZE`.
             unsafe {
-                ptr::copy_nonoverlapping(
-                    phys_to_const_ptr::<u8>(phys + offset as u64),
-                    out.as_mut_ptr(),
-                    out.len(),
-                );
+                ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len());
             }
         }
         Ok(())
@@ -2298,12 +2366,16 @@ impl PageMapper for X86PageMapper {
             return Ok(());
         }
         // Direct PHYS_MAP_BASE copy: 0 CR3 switches, 0 STAC/CLAC!
-        unsafe {
-            let src_ptr = phys_to_const_ptr::<u8>(src_phys + src_off as u64);
-            let dst_ptr = phys_to_mut_ptr::<u8>(dst_phys + dst_off as u64);
-            if src == dst {
+        let src_ptr = phys_to_const_ptr::<u8>(src_phys + src_off as u64);
+        let dst_ptr = phys_to_mut_ptr::<u8>(dst_phys + dst_off as u64);
+        if src == dst {
+            // SAFETY: Same validated direct-mapped frame; `ptr::copy` handles overlapping spans.
+            unsafe {
                 ptr::copy(src_ptr, dst_ptr, len);
-            } else {
+            }
+        } else {
+            // SAFETY: Distinct validated direct-mapped frames are non-overlapping.
+            unsafe {
                 ptr::copy_nonoverlapping(src_ptr, dst_ptr, len);
             }
         }

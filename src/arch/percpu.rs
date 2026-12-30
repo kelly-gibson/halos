@@ -28,7 +28,7 @@ use halos_abi::{
     CORE_POLL_STACK_PAGES, CORE_POLL_STACK_TOP_VA, CORE_POLL_STACK_VA, DomainId, Epoch, FRAME_SIZE,
     ProcessId,
 };
-use halos_ipc::{BitmapRunQueue, MAX_PROCESSES};
+use halos_ipc::{BitmapRunQueue, EvictedWaiters, MAX_PROCESSES, WokenWaiters};
 use halos_kmem::OnceInit;
 use halos_mem::ActivePollStackFrames;
 use halos_trace::PROBE_EVENT_WIRE_SIZE;
@@ -36,7 +36,7 @@ use halos_trace::PROBE_EVENT_WIRE_SIZE;
 use crate::arch::acpi::MAX_CPUS;
 use crate::arch::context::SavedRegs;
 use crate::arch::paging::CorePollStack;
-use crate::kernel::pcb::DeferredMemSlot;
+use crate::kernel::pcb::{DeferredMemSlot, ResolvedGrantTable};
 use crate::serial::IrqSpinLock;
 
 /// Size of the per-CPU privileged syscall wire command staging buffer (16 KiB).
@@ -71,6 +71,14 @@ pub struct SyscallScratchArena {
     /// Per-CPU deferred memory + I/O reclaim scratch (`NEW-MF-2`: keeps `MAX_DEFERRED_IO_BATCH = 24`
     /// reclamation batches off Ring-0 debug kernel stacks!).
     pub deferred: DeferredMemSlot,
+    /// Per-CPU pre-resolved grant table keeping `ResolvedGrantTable` (~2.1 KiB) off Ring-0 stacks.
+    pub resolved_grants: ResolvedGrantTable,
+    /// Per-CPU woken-waiter scratch keeping `WokenWaiters` (~2 KiB) off Ring-0 stacks.
+    pub woken: WokenWaiters,
+    /// Per-CPU evicted-waiter scratch keeping `EvictedWaiters` (~1 KiB) off Ring-0 stacks.
+    pub evicted: EvictedWaiters,
+    /// Per-CPU slot-mutation scratch for `ConstructAddressSpace` wire decoding.
+    pub install_mutations: [halos_abi::SlotMutation; halos_abi::MAX_SLOT_MUTATIONS],
 }
 
 impl SyscallScratchArena {
@@ -88,11 +96,39 @@ impl SyscallScratchArena {
             frame: [0u8; FRAME_SCRATCH_BYTES],
             drain_wire: [0u8; DRAIN_CHUNK_EVENTS * PROBE_EVENT_WIRE_SIZE],
             deferred: DeferredMemSlot::new(),
+            resolved_grants: ResolvedGrantTable::empty(),
+            woken: WokenWaiters::new(),
+            evicted: EvictedWaiters::new(),
+            install_mutations: [halos_abi::SlotMutation::EMPTY; halos_abi::MAX_SLOT_MUTATIONS],
         }
     }
 }
 
 impl Default for SyscallScratchArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Dedicated per-CPU fault/ISR deferred reclamation scratch (strictly disjoint
+/// from [`SyscallScratchArena`] so `IDT 0x42` IOMMU faults or async fault
+/// isolation can NEVER collide with an in-progress syscall scratch borrow!).
+#[repr(C, align(64))]
+pub struct FaultScratchArena {
+    pub deferred: DeferredMemSlot,
+    pub woken: WokenWaiters,
+}
+
+impl FaultScratchArena {
+    pub const fn new() -> Self {
+        Self {
+            deferred: DeferredMemSlot::new(),
+            woken: WokenWaiters::new(),
+        }
+    }
+}
+
+impl Default for FaultScratchArena {
     fn default() -> Self {
         Self::new()
     }
@@ -128,8 +164,10 @@ pub struct PerCpu {
     pub local_runq: IrqSpinLock<BitmapRunQueue>,
     core_poll_stack: OnceInit<CorePollStack>,
     scratch_in_use: AtomicBool,
+    fault_scratch_in_use: AtomicBool,
     staging_regs: UnsafeCell<SavedRegs>,
     pub scratch: UnsafeCell<SyscallScratchArena>,
+    fault_scratch: UnsafeCell<FaultScratchArena>,
 }
 
 // SAFETY:
@@ -140,6 +178,8 @@ pub struct PerCpu {
 // - All cross-core fields (`current_*`, `resched_pending`, `in_scheduler`, `dispatch_count`,
 //   `idle_ticks`, `local_runq`) are atomics or `IrqSpinLock`-protected.
 unsafe impl Sync for PerCpu {}
+// SAFETY: `PerCpu` slots are permanently pinned in static `.bss` and never moved across threads;
+// all shared fields are atomic or `IrqSpinLock`-protected.
 unsafe impl Send for PerCpu {}
 
 const _: () = {
@@ -173,8 +213,10 @@ impl PerCpu {
             local_runq: IrqSpinLock::new(BitmapRunQueue::new()),
             core_poll_stack: OnceInit::new(),
             scratch_in_use: AtomicBool::new(false),
+            fault_scratch_in_use: AtomicBool::new(false),
             staging_regs: UnsafeCell::new(SavedRegs::new_user(0, 0)),
             scratch: UnsafeCell::new(SyscallScratchArena::new()),
+            fault_scratch: UnsafeCell::new(FaultScratchArena::new()),
         }
     }
 
@@ -213,9 +255,10 @@ impl PerCpu {
     /// Access this CPU's Option B [`CorePollStack`].
     #[inline]
     pub fn core_poll_stack(&self) -> &CorePollStack {
-        self.core_poll_stack
-            .get()
-            .expect("CorePollStack must be initialized during CPU bring-up")
+        let Some(stack) = self.core_poll_stack.get() else {
+            panic!("CorePollStack must be initialized during CPU bring-up");
+        };
+        stack
     }
 
     /// Snapshot the 4 physical RAM frame IDs backing this CPU's `CorePollStack`
@@ -251,8 +294,10 @@ impl PerCpu {
         }
         let overlap_start = va.max(ps_start);
         let overlap_end = end.min(ps_top);
-        let first_page = ((overlap_start - ps_start) / (FRAME_SIZE as u64)) as usize;
-        let last_page = ((overlap_end - 1 - ps_start) / (FRAME_SIZE as u64)) as usize;
+        let first_page =
+            usize::try_from((overlap_start - ps_start) / (FRAME_SIZE as u64)).unwrap_or(0);
+        let last_page =
+            usize::try_from((overlap_end - 1 - ps_start) / (FRAME_SIZE as u64)).unwrap_or(0);
         let mut mask = 0u8;
         for k in first_page..=last_page.min(CORE_POLL_STACK_PAGES - 1) {
             mask |= 1u8 << k;
@@ -274,14 +319,14 @@ impl PerCpu {
     #[inline]
     pub fn stage_regs_for_iret(&self, regs: &SavedRegs) -> *const SavedRegs {
         assert!(
-            !x86_64::instructions::interrupts::are_enabled(),
+            !crate::arch::x86::interrupts::are_enabled(),
             "stage_regs_for_iret requires IF=0"
         );
         // SAFETY: Accessed strictly by local CPU with IF=0 right before IRETQ.
         unsafe {
             self.staging_regs.get().write(*regs);
-            self.staging_regs.get() as *const SavedRegs
         }
+        self.staging_regs.get().cast_const()
     }
 
     /// Exclusively borrow this CPU's lock-free [`SyscallScratchArena`].
@@ -292,7 +337,7 @@ impl PerCpu {
     #[inline]
     pub fn borrow_scratch(&self) -> SyscallScratchGuard<'_> {
         assert!(
-            !x86_64::instructions::interrupts::are_enabled(),
+            !crate::arch::x86::interrupts::are_enabled(),
             "PerCpu::borrow_scratch requires IF=0 (non-preemptible syscall context)"
         );
         assert!(
@@ -301,6 +346,53 @@ impl PerCpu {
             self.core_id
         );
         SyscallScratchGuard { cpu: self }
+    }
+
+    /// Exclusively borrow this CPU's dedicated fault/ISR [`FaultScratchArena`]
+    /// (disjoint from [`Self::borrow_scratch`] so `IDT 0x42` / async faults
+    /// never collide with syscall scratch).
+    #[inline]
+    pub fn borrow_fault_scratch(&self) -> FaultScratchGuard<'_> {
+        assert!(
+            !crate::arch::x86::interrupts::are_enabled(),
+            "PerCpu::borrow_fault_scratch requires IF=0"
+        );
+        assert!(
+            !self.fault_scratch_in_use.swap(true, Ordering::Acquire),
+            "re-entrant borrow of PerCpu.fault_scratch on core {}",
+            self.core_id
+        );
+        FaultScratchGuard { cpu: self }
+    }
+}
+
+/// RAII non-reentrant guard over the executing CPU's [`FaultScratchArena`].
+pub struct FaultScratchGuard<'a> {
+    cpu: &'a PerCpu,
+}
+
+impl Deref for FaultScratchGuard<'_> {
+    type Target = FaultScratchArena;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: Exclusive borrow on local CPU with IF=0 enforced by `fault_scratch_in_use`.
+        unsafe { &*self.cpu.fault_scratch.get() }
+    }
+}
+
+impl DerefMut for FaultScratchGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: Exclusive borrow on local CPU with IF=0 enforced by `fault_scratch_in_use`.
+        unsafe { &mut *self.cpu.fault_scratch.get() }
+    }
+}
+
+impl Drop for FaultScratchGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.cpu.fault_scratch_in_use.store(false, Ordering::Release);
     }
 }
 
@@ -348,13 +440,42 @@ pub unsafe fn init_slot(core_id: usize, lapic_id: u32, kernel_rsp: u64) -> *mut 
         kernel_rsp != 0 && kernel_rsp.is_multiple_of(16),
         "PerCpu kernel_rsp must be non-zero and 16-byte aligned"
     );
-    let slot_ptr = (&raw const PER_CPU_TABLE[core_id]) as *mut PerCpu;
+    let slot_ptr = (&raw const PER_CPU_TABLE[core_id]).cast_mut();
+    let core_id_u32 = u32::try_from(core_id).unwrap_or(0);
+    let self_ptr_dst = slot_ptr
+        .wrapping_byte_add(offset_of!(PerCpu, self_ptr))
+        .cast::<*mut PerCpu>();
+    let kernel_rsp_dst = slot_ptr
+        .wrapping_byte_add(offset_of!(PerCpu, kernel_rsp))
+        .cast::<u64>();
+    let user_rsp_dst = slot_ptr
+        .wrapping_byte_add(offset_of!(PerCpu, user_rsp_scratch))
+        .cast::<u64>();
+    let core_id_dst = slot_ptr
+        .wrapping_byte_add(offset_of!(PerCpu, core_id))
+        .cast::<u32>();
+    let lapic_id_dst = slot_ptr
+        .wrapping_byte_add(offset_of!(PerCpu, lapic_id))
+        .cast::<u32>();
+    // SAFETY: Caller guarantees single-init ownership of CPU `core_id`'s static `PerCpu` slot.
     unsafe {
-        ptr::addr_of_mut!((*slot_ptr).self_ptr).write(slot_ptr);
-        ptr::addr_of_mut!((*slot_ptr).kernel_rsp).write(kernel_rsp);
-        ptr::addr_of_mut!((*slot_ptr).user_rsp_scratch).write(0);
-        ptr::addr_of_mut!((*slot_ptr).core_id).write(core_id as u32);
-        ptr::addr_of_mut!((*slot_ptr).lapic_id).write(lapic_id);
+        self_ptr_dst.write(slot_ptr);
+    }
+    // SAFETY: Single-init write to CPU `core_id`'s static `PerCpu::kernel_rsp`.
+    unsafe {
+        kernel_rsp_dst.write(kernel_rsp);
+    }
+    // SAFETY: Single-init write to CPU `core_id`'s static `PerCpu::user_rsp_scratch`.
+    unsafe {
+        user_rsp_dst.write(0);
+    }
+    // SAFETY: Single-init write to CPU `core_id`'s static `PerCpu::core_id`.
+    unsafe {
+        core_id_dst.write(core_id_u32);
+    }
+    // SAFETY: Single-init write to CPU `core_id`'s static `PerCpu::lapic_id`.
+    unsafe {
+        lapic_id_dst.write(lapic_id);
     }
     compiler_fence(Ordering::SeqCst);
     slot_ptr
@@ -362,9 +483,13 @@ pub unsafe fn init_slot(core_id: usize, lapic_id: u32, kernel_rsp: u64) -> *mut 
 
 /// Update BSP (`core_id = 0`) `lapic_id` once LAPIC MMIO is mapped.
 pub fn set_bsp_lapic_id(lapic_id: u32) {
-    let slot_ptr = (&raw const PER_CPU_TABLE[0]) as *mut PerCpu;
+    let lapic_id_dst = (&raw const PER_CPU_TABLE[0])
+        .cast_mut()
+        .wrapping_byte_add(offset_of!(PerCpu, lapic_id))
+        .cast::<u32>();
+    // SAFETY: Called once on BSP before SMP bring-up to record BSP's LAPIC ID.
     unsafe {
-        ptr::addr_of_mut!((*slot_ptr).lapic_id).write(lapic_id);
+        lapic_id_dst.write(lapic_id);
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -379,9 +504,13 @@ pub unsafe fn set_bsp_kernel_rsp(kernel_rsp: u64) {
         kernel_rsp != 0 && kernel_rsp.is_multiple_of(16),
         "BSP kernel_rsp must be 16-byte aligned"
     );
-    let slot_ptr = (&raw const PER_CPU_TABLE[0]) as *mut PerCpu;
+    let kernel_rsp_dst = (&raw const PER_CPU_TABLE[0])
+        .cast_mut()
+        .wrapping_byte_add(offset_of!(PerCpu, kernel_rsp))
+        .cast::<u64>();
+    // SAFETY: Caller guarantees BSP execution with IRQs disabled and no active Ring-3 process.
     unsafe {
-        ptr::addr_of_mut!((*slot_ptr).kernel_rsp).write(kernel_rsp);
+        kernel_rsp_dst.write(kernel_rsp);
     }
     compiler_fence(Ordering::SeqCst);
 }
@@ -401,9 +530,10 @@ pub fn current() -> &'static PerCpu {
             out(reg) ptr,
             options(nostack, preserves_flags, readonly),
         );
-        debug_assert!(!ptr.is_null(), "PerCpu::current() read null gs:[0]");
-        &*ptr
     }
+    assert!(!ptr.is_null(), "PerCpu::current() read null gs:[0]");
+    // SAFETY: `ptr` was initialized by `init_slot` to a `'static` entry in `PER_CPU_TABLE`.
+    unsafe { &*ptr }
 }
 
 /// Direct lookup of `&'static PerCpu` for logical core `core_id` (`0..MAX_CPUS`).

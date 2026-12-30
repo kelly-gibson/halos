@@ -6,3 +6,6 @@ description = "Unprivileged, zero-dependency, no_std ELF64-to-Manifest parser fo
 
 [dependencies]
 halos-abi = { path = "../halos-abi", features = ["manifest"] }
+
+[lints]
+workspace = true

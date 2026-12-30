@@ -24,7 +24,7 @@ pub use constructor::{
     construct_address_space, construct_address_space_with_rehydration, decode_auxv_handle,
     decode_start_record_bytes, encode_auxv_handle, encode_start_record_bytes,
     kernel_cap_handle_kind, read_start_record, stage_address_space_standalone,
-    synthesized_region_count,
+    stage_and_publish_into_slot, synthesized_region_count,
 };
 pub use error::MemError;
 pub use exec::{

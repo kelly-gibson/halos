@@ -19,7 +19,7 @@ const WAKE_BANK_COUNT: usize = 64;
 
 /// Overflow sentinel bank id used if more than `WAKE_BANK_COUNT` reactors
 /// exist simultaneously.
-const OVERFLOW_BANK: u8 = WAKE_BANK_COUNT as u8;
+const OVERFLOW_BANK: u8 = 64;
 
 /// Bit `i` in `WAKE_BANKS[bank]` indicates that task slot `i` (or any slot
 /// `>= 63` when `i == 63`) has been woken by a [`Waker`].
@@ -54,7 +54,7 @@ fn claim_wake_bank() -> u8 {
             Ok(_) => {
                 WAKE_BANKS[bit as usize].store(0, Ordering::Release);
                 POLL_WATCH_ACCUM[bit as usize].store(0, Ordering::Release);
-                return bit as u8;
+                return u8::try_from(bit).unwrap_or(OVERFLOW_BANK);
             }
             Err(observed) => word = observed,
         }
@@ -84,6 +84,7 @@ unsafe fn waker_clone(data: *const ()) -> RawWaker {
 }
 
 unsafe fn waker_wake(data: *const ()) {
+    // SAFETY: Upheld by `RawWakerVTable` contract; delegates directly to `waker_wake_by_ref`.
     unsafe { waker_wake_by_ref(data) };
 }
 
@@ -113,14 +114,14 @@ fn make_waker(bank: u8, slot: usize) -> Waker {
 }
 
 /// Record that the currently polled [`Reactor`] task owning `waker` is awaiting
-/// readiness on CSpace endpoint `slot` (`0..64`), enabling zero-spin blocking
+/// readiness on `CSpace` endpoint `slot` (`0..64`), enabling zero-spin blocking
 /// via `OpSelector::EndpointWait` (`EXEC-MODEL-SPEC §3.2`).
 ///
 /// Safe no-op if `slot.0 >= 64` or if `waker` did not originate from a
 /// [`Reactor`].
 #[inline]
 pub fn record_watched_endpoint(slot: CapSlot, waker: &Waker) {
-    if slot.0 >= 64 || !core::ptr::eq(waker.vtable(), &WAKER_VTABLE) {
+    if slot.0 >= 64 || !core::ptr::eq(waker.vtable(), core::ptr::from_ref(&WAKER_VTABLE)) {
         return;
     }
     let bit = 1u64 << slot.0;
@@ -152,7 +153,7 @@ pub enum RecvOutcome {
 /// stackless async state machines can be driven deterministically under
 /// `cargo test` and Miri.
 pub trait EndpointPoller {
-    /// Attempt to receive one message from CSpace `slot` into `buf` using
+    /// Attempt to receive one message from `CSpace` `slot` into `buf` using
     /// `mode` (`NonBlocking` for stackless futures, `Blocking` for stackful
     /// programs).
     fn endpoint_recv(&self, slot: CapSlot, mode: RecvMode, buf: &mut [u8]) -> RecvOutcome;
@@ -208,7 +209,7 @@ impl<'p, 'b, P: EndpointPoller + ?Sized> EndpointRecvFuture<'p, 'b, P> {
         }
     }
 
-    /// Return the CSpace endpoint slot targeted by this future.
+    /// Return the `CSpace` endpoint slot targeted by this future.
     #[inline]
     pub const fn slot(&self) -> CapSlot {
         self.slot
@@ -339,7 +340,7 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
         }
     }
 
-    /// Union of all CSpace endpoint slot bits (`0..64`) currently awaited by
+    /// Union of all `CSpace` endpoint slot bits (`0..64`) currently awaited by
     /// active tasks in this reactor (`EXEC-MODEL-SPEC §3.2`).
     #[inline]
     pub fn watched_ep_mask(&self) -> u64 {
@@ -352,7 +353,7 @@ impl<'a, const MAX_TASKS: usize> Reactor<'a, MAX_TASKS> {
         mask
     }
 
-    /// Watched CSpace endpoint slot bitmask for a specific task slot.
+    /// Watched `CSpace` endpoint slot bitmask for a specific task slot.
     #[inline]
     pub fn task_watched_ep_mask(&self, id: TaskId) -> u64 {
         if id.0 < MAX_TASKS && self.slots[id.0].is_some() {
@@ -591,7 +592,7 @@ mod tests {
     type MockMsgQueue = RefCell<VecDeque<(u32, Vec<u8>)>>;
 
     /// Deterministic in-memory mock implementing [`EndpointPoller`] over fixed
-    /// CSpace slots with per-slot message queues, stored wakers, and optional
+    /// `CSpace` slots with per-slot message queues, stored wakers, and optional
     /// injected error status.
     struct MockEndpointHub<const SLOTS: usize> {
         queues: [MockMsgQueue; SLOTS],
@@ -813,7 +814,7 @@ mod tests {
 
         let t1 = pin!(async {
             let mut buf = [0u8; 4];
-            let _ = endpoint_recv(&hub, ep, &mut buf).await;
+            let _res = endpoint_recv(&hub, ep, &mut buf).await;
         });
         let t2 = pin!(async {});
         let t3 = pin!(async {});
@@ -865,48 +866,68 @@ mod tests {
         waker.wake();
     }
 
+    /// Mock poller matching `SyscallEndpointPoller::register_waker` behavior:
+    /// records watched endpoint slots into `Reactor` without waking eagerly.
+    struct WaitBitmaskHub<const SLOTS: usize> {
+        queues: [MockMsgQueue; SLOTS],
+        polls: [Cell<usize>; SLOTS],
+    }
+
+    impl<const SLOTS: usize> WaitBitmaskHub<SLOTS> {
+        fn new() -> Self {
+            Self {
+                queues: [const { RefCell::new(VecDeque::new()) }; SLOTS],
+                polls: [const { Cell::new(0) }; SLOTS],
+            }
+        }
+
+        fn push(&self, slot: CapSlot, tag: u32, payload: &[u8]) {
+            self.queues[slot.0 as usize]
+                .borrow_mut()
+                .push_back((tag, payload.to_vec()));
+        }
+    }
+
+    impl<const SLOTS: usize> EndpointPoller for WaitBitmaskHub<SLOTS> {
+        fn endpoint_recv(&self, slot: CapSlot, _mode: RecvMode, buf: &mut [u8]) -> RecvOutcome {
+            let idx = slot.0 as usize;
+            self.polls[idx].set(self.polls[idx].get() + 1);
+            if let Some((tag, msg)) = self.queues[idx].borrow_mut().pop_front() {
+                let n = msg.len().min(buf.len());
+                buf[..n].copy_from_slice(&msg[..n]);
+                RecvOutcome::Received { tag, len: n }
+            } else {
+                RecvOutcome::WouldBlock
+            }
+        }
+
+        fn register_waker(&self, slot: CapSlot, waker: &Waker) {
+            record_watched_endpoint(slot, waker);
+        }
+    }
+
+    /// Multi-endpoint test future registering two watched endpoints in one poll.
+    struct DualWaitFut<'a>(&'a WaitBitmaskHub<8>, CapSlot, CapSlot, &'a Cell<bool>);
+
+    impl Future for DualWaitFut<'_> {
+        type Output = ();
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            let mut buf = [0u8; 8];
+            if let RecvOutcome::Received { tag, .. } =
+                self.0.endpoint_recv(self.2, RecvMode::NonBlocking, &mut buf)
+            {
+                assert_eq!(tag, 30);
+                self.3.set(true);
+                return Poll::Ready(());
+            }
+            self.0.register_waker(self.1, cx.waker());
+            self.0.register_waker(self.2, cx.waker());
+            Poll::Pending
+        }
+    }
+
     #[test]
     fn reactor_multi_endpoint_watch_bitmask_and_targeted_wait_for_ready() {
-        /// Mock poller matching `SyscallEndpointPoller::register_waker` behavior:
-        /// records watched endpoint slots into `Reactor` without waking eagerly.
-        struct WaitBitmaskHub<const SLOTS: usize> {
-            queues: [MockMsgQueue; SLOTS],
-            polls: [Cell<usize>; SLOTS],
-        }
-
-        impl<const SLOTS: usize> WaitBitmaskHub<SLOTS> {
-            fn new() -> Self {
-                Self {
-                    queues: [const { RefCell::new(VecDeque::new()) }; SLOTS],
-                    polls: [const { Cell::new(0) }; SLOTS],
-                }
-            }
-
-            fn push(&self, slot: CapSlot, tag: u32, payload: &[u8]) {
-                self.queues[slot.0 as usize]
-                    .borrow_mut()
-                    .push_back((tag, payload.to_vec()));
-            }
-        }
-
-        impl<const SLOTS: usize> EndpointPoller for WaitBitmaskHub<SLOTS> {
-            fn endpoint_recv(&self, slot: CapSlot, _mode: RecvMode, buf: &mut [u8]) -> RecvOutcome {
-                let idx = slot.0 as usize;
-                self.polls[idx].set(self.polls[idx].get() + 1);
-                if let Some((tag, msg)) = self.queues[idx].borrow_mut().pop_front() {
-                    let n = msg.len().min(buf.len());
-                    buf[..n].copy_from_slice(&msg[..n]);
-                    RecvOutcome::Received { tag, len: n }
-                } else {
-                    RecvOutcome::WouldBlock
-                }
-            }
-
-            fn register_waker(&self, slot: CapSlot, waker: &Waker) {
-                record_watched_endpoint(slot, waker);
-            }
-        }
-
         let hub = WaitBitmaskHub::<8>::new();
         let ep_a = CapSlot(1);
         let ep_b = CapSlot(5);
@@ -929,24 +950,6 @@ mod tests {
             assert_eq!(&buf[..n], b"bbb");
             b_done.set(true);
         });
-        // Multi-endpoint task: registers BOTH ep_b and ep_c in a single poll.
-        struct DualWaitFut<'a>(&'a WaitBitmaskHub<8>, CapSlot, CapSlot, &'a Cell<bool>);
-        impl Future for DualWaitFut<'_> {
-            type Output = ();
-            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-                let mut buf = [0u8; 8];
-                if let RecvOutcome::Received { tag, .. } =
-                    self.0.endpoint_recv(self.2, RecvMode::NonBlocking, &mut buf)
-                {
-                    assert_eq!(tag, 30);
-                    self.3.set(true);
-                    return Poll::Ready(());
-                }
-                self.0.register_waker(self.1, cx.waker());
-                self.0.register_waker(self.2, cx.waker());
-                Poll::Pending
-            }
-        }
         let task_c = pin!(DualWaitFut(&hub, ep_b, ep_c, &c_done));
 
         let mut reactor = Reactor::<4>::new();
@@ -954,7 +957,6 @@ mod tests {
         let id_b = reactor.spawn(task_b).unwrap();
         let id_c = reactor.spawn(task_c).unwrap();
 
-        // While tasks are already ready, wait_for_ready_with MUST NOT invoke wait_fn.
         let called = Cell::new(false);
         assert_eq!(
             reactor
@@ -967,7 +969,6 @@ mod tests {
         );
         assert!(!called.get());
 
-        // Initial proactive polls park all 3 tasks and record exact watch bits.
         assert_eq!(reactor.run_until_stalled(), 3);
         assert_eq!(reactor.task_watched_ep_mask(id_a), 1u64 << ep_a.0);
         assert_eq!(reactor.task_watched_ep_mask(id_b), 1u64 << ep_b.0);
@@ -980,7 +981,6 @@ mod tests {
             (1u64 << ep_a.0) | (1u64 << ep_b.0) | (1u64 << ep_c.0)
         );
 
-        // Timeout (`WouldBlock`) returns Ok(0) and wakes 0 tasks.
         let timeout_res = reactor
             .wait_for_ready_with(1_000, |mask, timeout| {
                 assert_eq!(mask, (1u64 << 1) | (1u64 << 5) | (1u64 << 6));
@@ -991,7 +991,6 @@ mod tests {
         assert_eq!(timeout_res, 0);
         assert_eq!(reactor.run_until_stalled(), 0);
 
-        // Deliver ONLY on ep_b: wakes task_b and task_c, NOT task_a!
         hub.push(ep_b, 20, b"bbb");
         let woken = reactor
             .wait_for_ready_with(u64::MAX, |mask, timeout| {
@@ -1007,7 +1006,6 @@ mod tests {
         assert!(!c_done.get());
         assert_eq!(hub.polls[ep_a.0 as usize].get(), 1, "task_a must NOT be polled");
 
-        // Now deliver on ep_a and ep_c simultaneously.
         hub.push(ep_a, 10, b"aaa");
         hub.push(ep_c, 30, b"ccc");
         let woken2 = reactor
@@ -1023,7 +1021,6 @@ mod tests {
         assert!(reactor.is_idle());
         assert_eq!(reactor.watched_ep_mask(), 0);
 
-        // Empty watched mask MUST NOT invoke wait_fn (would pass ep_slot_mask == 0).
         let empty_called = Cell::new(false);
         assert_eq!(
             reactor
@@ -1150,7 +1147,7 @@ mod tests {
         {
             let task = pin!(async {
                 let mut buf = [0u8; 8];
-                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+                let _res = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
             });
             let mut reactor = Reactor::<2>::new();
             reactor.spawn(task).unwrap();
@@ -1169,7 +1166,7 @@ mod tests {
         {
             let task = pin!(async {
                 let mut buf = [0u8; 8];
-                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+                let _res = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
             });
             let mut reactor = Reactor::<2>::new();
             reactor.spawn(task).unwrap();
@@ -1187,7 +1184,7 @@ mod tests {
         {
             let task = pin!(async {
                 let mut buf = [0u8; 8];
-                let _ = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
+                let _res = endpoint_recv(&hub, CapSlot(3), &mut buf).await;
             });
             let mut reactor = Reactor::<2>::new();
             reactor.spawn(task).unwrap();
@@ -1239,7 +1236,7 @@ mod tests {
                         | SyscallStatus::StaleEpoch
                         | SyscallStatus::InvalidCapability,
                     ) => break,
-                    Err(other) => panic!("unexpected endpoint_recv error: {:?}", other),
+                    Err(other) => panic!("unexpected endpoint_recv error: {other:?}"),
                 }
             }
             exited_cleanly.set(true);

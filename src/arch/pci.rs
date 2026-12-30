@@ -1,10 +1,10 @@
-//! Multi-bus PCIe ECAM (`ACPI MCFG`) + legacy bridge-traversing fallback
-//! enumerator, 64-bit BAR validator, VirtIO 1.2 multi-BAR & MSI-X capability
+//! Multi-bus `PCIe` ECAM (`ACPI MCFG`) + legacy bridge-traversing fallback
+//! enumerator, 64-bit BAR validator, `VirtIO` 1.2 multi-BAR & MSI-X capability
 //! parser, and bounded [`PciDeviceRegistry`] (`MAX_PCI_FUNCTIONS = 64`;
 //! `IOMMU-IO-SPEC-v0_6_0.md §2`).
 //!
 //! # Security Invariants
-//! - **Fail-closed boot posture:** Every discovered non-bridge PCIe function has
+//! - **Fail-closed boot posture:** Every discovered non-bridge `PCIe` function has
 //!   `PCI_CMD_BUS_MASTER = 0`, `PCI_CMD_INTX_DISABLE = 1`, and `MSIX_CTRL.MASKALL = 1`
 //!   before any Ring-3 process executes.
 //! - **Full 64-bit physical width:** Validates BARs up to `paging::max_phys_addr()`
@@ -22,17 +22,17 @@ use halos_abi::{
     VIRTIO_PCI_DEV_BLK_MODERN, VIRTIO_PCI_DEV_IOMMU_MODERN, VIRTIO_PCI_VENDOR_ID,
 };
 use halos_kmem::FrameAllocator;
-use x86_64::instructions::port::Port;
 
 use crate::arch::acpi::AcpiInfo;
+use crate::arch::x86::{inl, outl};
 use crate::arch::{self, idt, paging};
 use crate::boot::boot_info::BootInfo;
-use crate::serial::IrqSpinLock;
+use crate::serial::{IrqSpinGuard, IrqSpinLock};
 
 const PCI_CONFIG_ADDRESS: u16 = 0x0CF8;
 const PCI_CONFIG_DATA: u16 = 0x0CFC;
 
-/// VirtIO Transitional PCIe Block Device ID (`0x1001`).
+/// `VirtIO` Transitional `PCIe` Block Device ID (`0x1001`).
 pub const VIRTIO_BLK_DEVICE_ID_TRANSITIONAL: u16 = 0x1001;
 
 // PCI Command register (`0x04`) bits.
@@ -68,7 +68,7 @@ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 pub const COMMON_CFG_DEVICE_STATUS_OFF: usize = 0x14;
 pub const COMMON_CFG_CONFIG_GENERATION_OFF: usize = 0x15;
 
-/// Validated 32-bit or 64-bit PCIe Memory BAR (`IOMMU-IO-SPEC §2.4`).
+/// Validated 32-bit or 64-bit `PCIe` Memory BAR (`IOMMU-IO-SPEC §2.4`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
 pub struct PciMemoryBar {
     pub phys_base: u64,
@@ -77,7 +77,7 @@ pub struct PciMemoryBar {
     pub prefetchable: bool,
 }
 
-/// Parsed VirtIO 1.0/1.2 PCI vendor capability locations across up to 2 Memory BARs.
+/// Parsed `VirtIO` 1.0/1.2 PCI vendor capability locations across up to 2 Memory BARs.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct VirtioPciCaps {
     pub common_bar: u8,
@@ -101,7 +101,7 @@ pub struct VirtioPciCaps {
     pub kernel_device_va: u64,
 }
 
-/// Parsed PCIe MSI-X capability & supervisor-only Table mapping (`IOMMU-IO-SPEC §2.4, §5.1`).
+/// Parsed `PCIe` MSI-X capability & supervisor-only Table mapping (`IOMMU-IO-SPEC §2.4, §5.1`).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct MsixCapInfo {
     pub cap_off: u8,
@@ -125,16 +125,16 @@ impl MsixCapInfo {
         let mut n = 0usize;
 
         if self.table_bar == bar_idx && self.table_size > 0 {
-            let start = (self.table_offset as u64) & !(page - 1);
-            let raw_end = (self.table_offset as u64).saturating_add((self.table_size as u64) * 16);
+            let start = u64::from(self.table_offset) & !(page - 1);
+            let raw_end = u64::from(self.table_offset).saturating_add(u64::from(self.table_size) * 16);
             let end = raw_end.div_ceil(page).saturating_mul(page);
             out[n] = Some((start, end));
             n += 1;
         }
         if self.pba_bar == bar_idx && self.table_size > 0 {
-            let pba_bytes = ((self.table_size as u64).div_ceil(64)).saturating_mul(8);
-            let start = (self.pba_offset as u64) & !(page - 1);
-            let raw_end = (self.pba_offset as u64).saturating_add(pba_bytes);
+            let pba_bytes = (u64::from(self.table_size).div_ceil(64)).saturating_mul(8);
+            let start = u64::from(self.pba_offset) & !(page - 1);
+            let raw_end = u64::from(self.pba_offset).saturating_add(pba_bytes);
             let end = raw_end.div_ceil(page).saturating_mul(page);
             out[n] = Some((start, end));
         }
@@ -154,7 +154,7 @@ impl MsixCapInfo {
         false
     }
 
-    /// Returns `true` iff any VirtIO capability window (`COMMON_CFG`, `NOTIFY_CFG`,
+    /// Returns `true` iff any `VirtIO` capability window (`COMMON_CFG`, `NOTIFY_CFG`,
     /// `ISR_CFG`, `DEVICE_CFG`) shares a 4 KiB page with the MSI-X Table or PBA
     /// (`IOMMU-IO-SPEC §2.4(4)` fail-closed gate).
     pub fn collides_with_virtio_caps(&self, vcaps: &VirtioPciCaps, bar_idx: u8) -> bool {
@@ -163,9 +163,9 @@ impl MsixCapInfo {
             if cap_bar != bar_idx || len == 0 {
                 return false;
             }
-            let start = (off as u64) & !(page - 1);
-            let end = (off as u64)
-                .saturating_add(len as u64)
+            let start = u64::from(off) & !(page - 1);
+            let end = u64::from(off)
+                .saturating_add(u64::from(len))
                 .div_ceil(page)
                 .saturating_mul(page);
             let mut cur = start;
@@ -185,7 +185,7 @@ impl MsixCapInfo {
     }
 }
 
-/// Discovered PCIe function record stored in [`PciDeviceRegistry`].
+/// Discovered `PCIe` function record stored in [`PciDeviceRegistry`].
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct PciFunctionDesc {
     pub bdf: PciBdf,
@@ -220,14 +220,14 @@ impl PciFunctionDesc {
             | (self.prog_if as u32)
     }
 
-    /// Returns `true` iff this PCIe function is a bridge (Header Type != 0).
+    /// Returns `true` iff this `PCIe` function is a bridge (Header Type != 0).
     #[inline]
     pub const fn is_bridge(&self) -> bool {
         (self.header_type & 0x7F) != 0
     }
 
-    /// Returns `true` iff this function has BOTH MSI-X and VirtIO capabilities
-    /// and any VirtIO capability shares a 4 KiB page with the MSI-X Table or PBA.
+    /// Returns `true` iff this function has BOTH MSI-X and `VirtIO` capabilities
+    /// and any `VirtIO` capability shares a 4 KiB page with the MSI-X Table or PBA.
     pub fn has_msix_virtio_collision(&self) -> bool {
         if let (Some(msix), Some(vcaps)) = (self.msix, self.virtio) {
             for bar_idx in 0..6u8 {
@@ -239,7 +239,7 @@ impl PciFunctionDesc {
         false
     }
 
-    /// Returns `true` iff this function is a verified VirtIO 1.0/1.2 PCIe device.
+    /// Returns `true` iff this function is a verified `VirtIO` 1.0/1.2 `PCIe` device.
     #[inline]
     pub const fn is_virtio_modern(&self) -> bool {
         self.vendor_id == VIRTIO_PCI_VENDOR_ID
@@ -249,7 +249,7 @@ impl PciFunctionDesc {
     }
 
     /// Build the canonical 48-byte [`PciBarMapInfo`] for `bar_idx` (`u32::MAX` for
-    /// VirtIO capabilities not residing in `bar_idx`; `IOMMU-IO-SPEC §6.3`).
+    /// `VirtIO` capabilities not residing in `bar_idx`; `IOMMU-IO-SPEC §6.3`).
     pub fn build_bar_map_info(
         &self,
         bar_idx: u8,
@@ -309,15 +309,13 @@ struct PciDeviceRegistry {
 }
 
 impl PciDeviceRegistry {
-    const fn new() -> Self {
-        Self {
-            entries: [None; MAX_PCI_FUNCTIONS],
-            count: 0,
-            used_ecam: false,
-        }
+    fn clear(&mut self) {
+        self.entries.fill(None);
+        self.count = 0;
+        self.used_ecam = false;
     }
 
-    fn insert(&mut self, desc: PciFunctionDesc) -> bool {
+    fn insert(&mut self, desc: &PciFunctionDesc) -> bool {
         if self.entries[..self.count]
             .iter()
             .flatten()
@@ -328,7 +326,7 @@ impl PciDeviceRegistry {
         if self.count >= MAX_PCI_FUNCTIONS {
             return false;
         }
-        self.entries[self.count] = Some(desc);
+        self.entries[self.count] = Some(*desc);
         self.count += 1;
         true
     }
@@ -344,38 +342,73 @@ impl PciDeviceRegistry {
 }
 
 static PCI_CFG_LOCK: IrqSpinLock<()> = IrqSpinLock::new(());
-static PCI_REGISTRY: IrqSpinLock<PciDeviceRegistry> = IrqSpinLock::new(PciDeviceRegistry::new());
+static PCI_REGISTRY: IrqSpinLock<PciDeviceRegistry> = IrqSpinLock::new(PciDeviceRegistry {
+    entries: [None; MAX_PCI_FUNCTIONS],
+    count: 0,
+    used_ecam: false,
+});
+
+#[inline]
+fn va_usize(va: u64) -> usize {
+    usize::try_from(va).unwrap_or(0)
+}
+
+#[inline]
+fn mask_msix_table_entry(table_va: u64, entry: u16) {
+    let ctrl_va = va_usize(table_va + u64::from(entry) * 16 + 12);
+    // SAFETY: `table_va` is a mapped UC MSI-X Table in `MMIO_WINDOW_BASE` and `entry < table_size`.
+    let cur = unsafe { ptr::read_volatile(ctrl_va as *const u32) };
+    // SAFETY: Setting bit 0 masks this MSI-X table vector control register.
+    unsafe {
+        ptr::write_volatile(ctrl_va as *mut u32, cur | 1);
+    }
+}
 
 // ── Low-Level Config Space Accessors (ECAM primary, 0xCF8/0xCFC fallback) ──
 
 #[inline]
 fn legacy_cfg_addr(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     0x8000_0000u32
-        | ((bus as u32) << 16)
-        | (((dev & 0x1F) as u32) << 11)
-        | (((func & 0x07) as u32) << 8)
-        | ((offset & 0xFC) as u32)
+        | (u32::from(bus) << 16)
+        | (u32::from(dev & 0x1F) << 11)
+        | (u32::from(func & 0x07) << 8)
+        | u32::from(offset & 0xFC)
 }
 
 #[inline]
-fn legacy_read_u32_locked(_locked: &(), bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+fn legacy_read_u32_locked(
+    _locked: &IrqSpinGuard<'_, ()>,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u8,
+) -> u32 {
     let addr = legacy_cfg_addr(bus, dev, func, offset);
+    // SAFETY: Caller holds `PCI_CFG_LOCK`, serializing Mechanism #1 `0xCF8`/`0xCFC` accesses.
     unsafe {
-        let mut addr_port = Port::<u32>::new(PCI_CONFIG_ADDRESS);
-        let mut data_port = Port::<u32>::new(PCI_CONFIG_DATA);
-        addr_port.write(addr);
-        data_port.read()
+        outl(PCI_CONFIG_ADDRESS, addr);
     }
+    // SAFETY: `PCI_CONFIG_ADDRESS` was programmed under `PCI_CFG_LOCK`.
+    unsafe { inl(PCI_CONFIG_DATA) }
 }
 
 #[inline]
-fn legacy_write_u32_locked(_locked: &(), bus: u8, dev: u8, func: u8, offset: u8, value: u32) {
+fn legacy_write_u32_locked(
+    _locked: &IrqSpinGuard<'_, ()>,
+    bus: u8,
+    dev: u8,
+    func: u8,
+    offset: u8,
+    value: u32,
+) {
     let addr = legacy_cfg_addr(bus, dev, func, offset);
+    // SAFETY: Caller holds `PCI_CFG_LOCK`, serializing Mechanism #1 `0xCF8`/`0xCFC` accesses.
     unsafe {
-        let mut addr_port = Port::<u32>::new(PCI_CONFIG_ADDRESS);
-        let mut data_port = Port::<u32>::new(PCI_CONFIG_DATA);
-        addr_port.write(addr);
-        data_port.write(value);
+        outl(PCI_CONFIG_ADDRESS, addr);
+    }
+    // SAFETY: `PCI_CONFIG_ADDRESS` was programmed under `PCI_CFG_LOCK`.
+    unsafe {
+        outl(PCI_CONFIG_DATA, value);
     }
 }
 
@@ -387,60 +420,71 @@ enum CfgAccess {
 
 impl CfgAccess {
     #[inline]
-    fn read_u32(&self, locked: &(), offset: u16) -> u32 {
+    fn read_u32(&self, locked: &IrqSpinGuard<'_, ()>, offset: u16) -> u32 {
         let aligned = offset & 0xFFC;
         match *self {
-            Self::Ecam(va) => unsafe { ptr::read_volatile((va + aligned as u64) as usize as *const u32) },
+            Self::Ecam(va) => {
+                let addr = va_usize(va + u64::from(aligned));
+                // SAFETY: `va` is a mapped 4 KiB UC PCIe ECAM page and `aligned <= 0xFFC`.
+                unsafe { ptr::read_volatile(addr as *const u32) }
+            }
             Self::Legacy(bus, dev, func) => {
-                if aligned > 0xFC {
-                    u32::MAX
+                if let Ok(off_u8) = u8::try_from(aligned) {
+                    legacy_read_u32_locked(locked, bus, dev, func, off_u8)
                 } else {
-                    legacy_read_u32_locked(locked, bus, dev, func, aligned as u8)
+                    u32::MAX
                 }
             }
         }
     }
 
     #[inline]
-    fn write_u32(&self, locked: &(), offset: u16, value: u32) {
+    fn write_u32(&self, locked: &IrqSpinGuard<'_, ()>, offset: u16, value: u32) {
         let aligned = offset & 0xFFC;
         match *self {
-            Self::Ecam(va) => unsafe {
-                ptr::write_volatile((va + aligned as u64) as usize as *mut u32, value);
-            },
+            Self::Ecam(va) => {
+                let addr = va_usize(va + u64::from(aligned));
+                // SAFETY: `va` is a mapped 4 KiB UC PCIe ECAM page and `aligned <= 0xFFC`.
+                unsafe {
+                    ptr::write_volatile(addr as *mut u32, value);
+                }
+            }
             Self::Legacy(bus, dev, func) => {
-                if aligned <= 0xFC {
-                    legacy_write_u32_locked(locked, bus, dev, func, aligned as u8, value);
+                if let Ok(off_u8) = u8::try_from(aligned) {
+                    legacy_write_u32_locked(locked, bus, dev, func, off_u8, value);
                 }
             }
         }
     }
 
     #[inline]
-    fn read_u16(&self, locked: &(), offset: u16) -> u16 {
+    fn read_u16(&self, locked: &IrqSpinGuard<'_, ()>, offset: u16) -> u16 {
         let dword = self.read_u32(locked, offset & 0xFFC);
-        let shift = ((offset & 0x02) as u32) * 8;
+        let shift = u32::from(offset & 0x02) * 8;
         ((dword >> shift) & 0xFFFF) as u16
     }
 
     #[inline]
-    fn write_u16(&self, locked: &(), offset: u16, val: u16) {
+    fn write_u16(&self, locked: &IrqSpinGuard<'_, ()>, offset: u16, val: u16) {
         match *self {
-            Self::Ecam(va) => unsafe {
-                ptr::write_volatile((va + (offset & 0xFFE) as u64) as usize as *mut u16, val);
-            },
+            Self::Ecam(va) => {
+                let addr = va_usize(va + u64::from(offset & 0xFFE));
+                // SAFETY: `va` is a mapped 4 KiB UC PCIe ECAM page and `offset & 0xFFE <= 0xFFE`.
+                unsafe {
+                    ptr::write_volatile(addr as *mut u16, val);
+                }
+            }
             Self::Legacy(bus, dev, func) => {
-                if offset <= 0xFE {
-                    let aligned = (offset & 0xFC) as u8;
-                    let shift = ((offset & 0x02) as u32) * 8;
+                if let Ok(aligned) = u8::try_from(offset & 0xFC) {
+                    let shift = u32::from(offset & 0x02) * 8;
                     let cur = if aligned == 0x04 {
                         // Never write 1s into RW1C Status bits [31:16].
                         self.read_u32(locked, 0x04) & 0x0000_FFFF
                     } else {
-                        self.read_u32(locked, aligned as u16)
+                        self.read_u32(locked, u16::from(aligned))
                     };
                     let mask = !(0xFFFFu32 << shift);
-                    let next = (cur & mask) | ((val as u32) << shift);
+                    let next = (cur & mask) | (u32::from(val) << shift);
                     legacy_write_u32_locked(locked, bus, dev, func, aligned, next);
                 }
             }
@@ -448,20 +492,20 @@ impl CfgAccess {
     }
 
     #[inline]
-    fn read_u8(&self, locked: &(), offset: u16) -> u8 {
+    fn read_u8(&self, locked: &IrqSpinGuard<'_, ()>, offset: u16) -> u8 {
         let dword = self.read_u32(locked, offset & 0xFFC);
-        let shift = ((offset & 0x03) as u32) * 8;
+        let shift = u32::from(offset & 0x03) * 8;
         ((dword >> shift) & 0xFF) as u8
     }
 
     /// Write PCI `COMMAND` (`0x04`) while preserving RW1C `STATUS` (`0x06`) bits as 0.
     #[inline]
-    fn write_cmd(&self, locked: &(), cmd: u16) {
-        self.write_u32(locked, 0x04, cmd as u32);
+    fn write_cmd(&self, locked: &IrqSpinGuard<'_, ()>, cmd: u16) {
+        self.write_u32(locked, 0x04, u32::from(cmd));
     }
 
     #[inline]
-    fn update_cmd(&self, locked: &(), set_mask: u16, clear_mask: u16) -> u16 {
+    fn update_cmd(&self, locked: &IrqSpinGuard<'_, ()>, set_mask: u16, clear_mask: u16) -> u16 {
         let cur = self.read_u16(locked, 0x04);
         let next = (cur | set_mask) & !clear_mask;
         self.write_cmd(locked, next);
@@ -549,7 +593,7 @@ fn bar_range_is_safe(phys_base: u64, bar_size: u64, ctx: &PciDiscoverCtx<'_>) ->
             return false;
         }
         for ioapic in acpi.ioapics() {
-            if ranges_overlap(phys_base, bar_end, ioapic.mmio_phys as u64, page) {
+            if ranges_overlap(phys_base, bar_end, u64::from(ioapic.mmio_phys), page) {
                 return false;
             }
         }
@@ -578,7 +622,7 @@ fn bar_range_is_safe(phys_base: u64, bar_size: u64, ctx: &PciDiscoverCtx<'_>) ->
 }
 
 fn probe_all_memory_bars(
-    locked: &(),
+    locked: &IrqSpinGuard<'_, ()>,
     cfg: CfgAccess,
     ctx: &PciDiscoverCtx<'_>,
 ) -> [Option<PciMemoryBar>; 6] {
@@ -593,7 +637,7 @@ fn probe_all_memory_bars(
 
     let mut idx = 0u8;
     while idx < 6 {
-        let bar_off = 0x10u16 + (idx as u16) * 4;
+        let bar_off = 0x10u16 + u16::from(idx) * 4;
         let orig_lo = cfg.read_u32(locked, bar_off);
         if (orig_lo & 0x01) != 0 {
             // I/O Space BAR: skip.
@@ -622,13 +666,13 @@ fn probe_all_memory_bars(
             let size_hi = cfg.read_u32(locked, bar_off + 4);
             cfg.write_u32(locked, bar_off + 4, orig_hi);
 
-            let base = ((orig_hi as u64) << 32) | ((orig_lo & !0xFu32) as u64);
-            let mask = ((size_hi as u64) << 32) | ((size_lo & !0xFu32) as u64);
+            let base = (u64::from(orig_hi) << 32) | u64::from(orig_lo & !0xFu32);
+            let mask = (u64::from(size_hi) << 32) | u64::from(size_lo & !0xFu32);
             let size = (!mask).wrapping_add(1);
             (base, size)
         } else {
-            let base = (orig_lo & !0xFu32) as u64;
-            let mask = (size_lo & !0xFu32) as u64;
+            let base = u64::from(orig_lo & !0xFu32);
+            let mask = u64::from(size_lo & !0xFu32);
             let size = ((!mask) & 0xFFFF_FFFF).wrapping_add(1);
             (base, size)
         };
@@ -673,25 +717,164 @@ fn map_supervisor_cap_window(
     length: u32,
     max_map_bytes: usize,
 ) -> Option<u64> {
-    let len = length.min(max_map_bytes as u32);
+    let max_u32 = u32::try_from(max_map_bytes).unwrap_or(u32::MAX);
+    let len = length.min(max_u32);
     if len == 0 {
         return None;
     }
-    let end = (offset as u64).checked_add(len as u64)?;
+    let end = u64::from(offset).checked_add(u64::from(len))?;
     if end > bar.size {
         return None;
     }
-    let phys = bar.phys_base.checked_add(offset as u64)?;
+    let phys = bar.phys_base.checked_add(u64::from(offset))?;
     let page = FRAME_SIZE as u64;
     let aligned_phys = phys & !(page - 1);
     let page_off = phys - aligned_phys;
-    let span = ((page_off + len as u64).div_ceil(page) * page) as usize;
+    let span = usize::try_from((page_off + u64::from(len)).div_ceil(page) * page).ok()?;
     let va_base = paging::map_mmio_range(phys_alloc, aligned_phys, span);
     Some(va_base + page_off)
 }
 
+fn parse_msix_capability(
+    locked: &IrqSpinGuard<'_, ()>,
+    cfg: CfgAccess,
+    cap_ptr: u8,
+    bars: &[Option<PciMemoryBar>; 6],
+    phys_alloc: &'static FrameAllocator,
+) -> MsixCapInfo {
+    let cp = u16::from(cap_ptr);
+    let msg_ctrl = cfg.read_u16(locked, cp + 2);
+    let table_reg = cfg.read_u32(locked, cp + 4);
+    let pba_reg = cfg.read_u32(locked, cp + 8);
+    let table_size = (msg_ctrl & MSIX_CTRL_TABLE_SIZE_MASK) + 1;
+    let table_bar = (table_reg & 0x07) as u8;
+    let table_offset = table_reg & !0x07u32;
+    let pba_bar = (pba_reg & 0x07) as u8;
+    let pba_offset = pba_reg & !0x07u32;
+
+    // Mask all MSI-X interrupts at boot (`IOMMU-IO-SPEC §2.3`).
+    let masked_ctrl = (msg_ctrl | MSIX_CTRL_FUNCTION_MASK) & !MSIX_CTRL_ENABLE;
+    cfg.write_u16(locked, cp + 2, masked_ctrl);
+
+    let table_bytes = u32::from(table_size).saturating_mul(16);
+    let kernel_table_va = bars
+        .get(table_bar as usize)
+        .and_then(|b| *b)
+        .and_then(|bar| map_supervisor_cap_window(phys_alloc, bar, table_offset, table_bytes, 64 * 1024))
+        .unwrap_or(0);
+
+    // Mask every individual MSI-X Table vector entry at boot.
+    if kernel_table_va != 0 {
+        for entry in 0..table_size {
+            mask_msix_table_entry(kernel_table_va, entry);
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    MsixCapInfo {
+        cap_off: cap_ptr,
+        table_bar,
+        table_offset,
+        pba_bar,
+        pba_offset,
+        table_size,
+        kernel_table_va,
+    }
+}
+
+fn finalize_virtio_caps(
+    v_common: RawVirtioCap,
+    v_notify: RawVirtioCap,
+    v_isr: RawVirtioCap,
+    v_device: RawVirtioCap,
+    bars: &[Option<PciMemoryBar>; 6],
+    phys_alloc: &'static FrameAllocator,
+) -> Option<VirtioPciCaps> {
+    if !(v_common.found && v_notify.found && v_isr.found) {
+        return None;
+    }
+    // Validate up to 2 distinct Memory BARs (`IOMMU-IO-SPEC §2.4(4)`).
+    let mut distinct_bars = [u8::MAX; 4];
+    let mut distinct_count = 0usize;
+    let bar_list = [
+        Some(v_common.bar),
+        Some(v_notify.bar),
+        Some(v_isr.bar),
+        v_device.found.then_some(v_device.bar),
+    ];
+    for b in bar_list.into_iter().flatten() {
+        if !distinct_bars[..distinct_count].contains(&b) {
+            distinct_bars[distinct_count] = b;
+            distinct_count += 1;
+        }
+    }
+    if distinct_count > 2 {
+        return None;
+    }
+    let common_bar_desc = (*bars.get(v_common.bar as usize)?)?;
+    let notify_bar_desc = (*bars.get(v_notify.bar as usize)?)?;
+    let isr_bar_desc = (*bars.get(v_isr.bar as usize)?)?;
+    let device_bar_desc = if v_device.found {
+        Some((*bars.get(v_device.bar as usize)?)?)
+    } else {
+        None
+    };
+
+    let common_ok = u64::from(v_common.offset)
+        .checked_add(u64::from(v_common.length))
+        .is_some_and(|e| e <= common_bar_desc.size);
+    let notify_ok = u64::from(v_notify.offset)
+        .checked_add(u64::from(v_notify.length))
+        .is_some_and(|e| e <= notify_bar_desc.size);
+    let isr_ok = u64::from(v_isr.offset)
+        .checked_add(u64::from(v_isr.length))
+        .is_some_and(|e| e <= isr_bar_desc.size);
+    let dev_ok = device_bar_desc.is_none_or(|db| {
+        u64::from(v_device.offset)
+            .checked_add(u64::from(v_device.length))
+            .is_some_and(|e| e <= db.size)
+    });
+    if !(common_ok && notify_ok && isr_ok && dev_ok) {
+        return None;
+    }
+
+    let kernel_common_va =
+        map_supervisor_cap_window(phys_alloc, common_bar_desc, v_common.offset, v_common.length, 4096)
+            .unwrap_or(0);
+    let kernel_notify_va =
+        map_supervisor_cap_window(phys_alloc, notify_bar_desc, v_notify.offset, v_notify.length, 4096)
+            .unwrap_or(0);
+    let kernel_isr_va =
+        map_supervisor_cap_window(phys_alloc, isr_bar_desc, v_isr.offset, v_isr.length, 4096)
+            .unwrap_or(0);
+    let kernel_device_va = device_bar_desc
+        .and_then(|db| map_supervisor_cap_window(phys_alloc, db, v_device.offset, v_device.length, 4096))
+        .unwrap_or(0);
+
+    Some(VirtioPciCaps {
+        common_bar: v_common.bar,
+        common_off: v_common.offset,
+        common_len: v_common.length,
+        notify_bar: v_notify.bar,
+        notify_off: v_notify.offset,
+        notify_len: v_notify.length,
+        notify_off_multiplier: v_notify.notify_mult,
+        isr_bar: v_isr.bar,
+        isr_off: v_isr.offset,
+        isr_len: v_isr.length,
+        has_device_cfg: v_device.found,
+        device_bar: v_device.bar,
+        device_off: v_device.offset,
+        device_len: v_device.length,
+        kernel_common_va,
+        kernel_notify_va,
+        kernel_isr_va,
+        kernel_device_va,
+    })
+}
+
 fn parse_function_capabilities(
-    locked: &(),
+    locked: &IrqSpinGuard<'_, ()>,
     cfg: CfgAccess,
     vendor_id: u16,
     device_id: u16,
@@ -716,7 +899,7 @@ fn parse_function_capabilities(
         if cap_ptr < 0x40 {
             break;
         }
-        let cp = cap_ptr as u16;
+        let cp = u16::from(cap_ptr);
         let cap_id = cfg.read_u8(locked, cp);
         let next_ptr = cfg.read_u8(locked, cp + 1) & 0xFC;
 
@@ -732,99 +915,24 @@ fn parse_function_capabilities(
                     let length = cfg.read_u32(locked, cp + 12);
                     match cfg_type {
                         VIRTIO_PCI_CAP_COMMON_CFG if !v_common.found && length >= 0x38 => {
-                            v_common = RawVirtioCap {
-                                found: true,
-                                bar,
-                                offset,
-                                length,
-                                notify_mult: 0,
-                            };
+                            v_common = RawVirtioCap { found: true, bar, offset, length, notify_mult: 0 };
                         }
-                        VIRTIO_PCI_CAP_NOTIFY_CFG
-                            if !v_notify.found && cap_len >= 20 && length >= 2 =>
-                        {
+                        VIRTIO_PCI_CAP_NOTIFY_CFG if !v_notify.found && cap_len >= 20 && length >= 2 => {
                             let mult = cfg.read_u32(locked, cp + 16);
-                            v_notify = RawVirtioCap {
-                                found: true,
-                                bar,
-                                offset,
-                                length,
-                                notify_mult: mult,
-                            };
+                            v_notify = RawVirtioCap { found: true, bar, offset, length, notify_mult: mult };
                         }
                         VIRTIO_PCI_CAP_ISR_CFG if !v_isr.found && length >= 1 => {
-                            v_isr = RawVirtioCap {
-                                found: true,
-                                bar,
-                                offset,
-                                length,
-                                notify_mult: 0,
-                            };
+                            v_isr = RawVirtioCap { found: true, bar, offset, length, notify_mult: 0 };
                         }
                         VIRTIO_PCI_CAP_DEVICE_CFG if !v_device.found && length >= 1 => {
-                            v_device = RawVirtioCap {
-                                found: true,
-                                bar,
-                                offset,
-                                length,
-                                notify_mult: 0,
-                            };
+                            v_device = RawVirtioCap { found: true, bar, offset, length, notify_mult: 0 };
                         }
                         _ => {}
                     }
                 }
             }
             PCI_CAP_ID_MSIX if msix.is_none() => {
-                let msg_ctrl = cfg.read_u16(locked, cp + 2);
-                let table_reg = cfg.read_u32(locked, cp + 4);
-                let pba_reg = cfg.read_u32(locked, cp + 8);
-                let table_size = (msg_ctrl & MSIX_CTRL_TABLE_SIZE_MASK) + 1;
-                let table_bar = (table_reg & 0x07) as u8;
-                let table_offset = table_reg & !0x07u32;
-                let pba_bar = (pba_reg & 0x07) as u8;
-                let pba_offset = pba_reg & !0x07u32;
-
-                // Mask all MSI-X interrupts at boot (`IOMMU-IO-SPEC §2.3`).
-                let masked_ctrl = (msg_ctrl | MSIX_CTRL_FUNCTION_MASK) & !MSIX_CTRL_ENABLE;
-                cfg.write_u16(locked, cp + 2, masked_ctrl);
-
-                let table_bytes = (table_size as usize).saturating_mul(16);
-                let kernel_table_va = bars
-                    .get(table_bar as usize)
-                    .and_then(|b| *b)
-                    .and_then(|bar| {
-                        map_supervisor_cap_window(
-                            phys_alloc,
-                            bar,
-                            table_offset,
-                            table_bytes as u32,
-                            64 * 1024,
-                        )
-                    })
-                    .unwrap_or(0);
-
-                // Mask every individual MSI-X Table vector entry at boot.
-                if kernel_table_va != 0 {
-                    for entry in 0..table_size {
-                        let ctrl_ptr =
-                            (kernel_table_va + (entry as u64) * 16 + 12) as usize as *mut u32;
-                        unsafe {
-                            let cur = ptr::read_volatile(ctrl_ptr);
-                            ptr::write_volatile(ctrl_ptr, cur | 1);
-                        }
-                    }
-                    fence(Ordering::SeqCst);
-                }
-
-                msix = Some(MsixCapInfo {
-                    cap_off: cap_ptr,
-                    table_bar,
-                    table_offset,
-                    pba_bar,
-                    pba_offset,
-                    table_size,
-                    kernel_table_va,
-                });
+                msix = Some(parse_msix_capability(locked, cfg, cap_ptr, bars, phys_alloc));
             }
             PCI_CAP_ID_PCIE if pcie_cap_off.is_none() => {
                 pcie_cap_off = Some(cap_ptr);
@@ -840,263 +948,175 @@ fn parse_function_capabilities(
         cap_ptr = next_ptr;
     }
 
-    let virtio = if v_common.found && v_notify.found && v_isr.found {
-        // Validate up to 2 distinct Memory BARs (`IOMMU-IO-SPEC §2.4(4)`).
-        let mut distinct_bars = [u8::MAX; 4];
-        let mut distinct_count = 0usize;
-        let bar_list = [
-            Some(v_common.bar),
-            Some(v_notify.bar),
-            Some(v_isr.bar),
-            v_device.found.then_some(v_device.bar),
-        ];
-        for b in bar_list.into_iter().flatten() {
-            if !distinct_bars[..distinct_count].contains(&b) {
-                distinct_bars[distinct_count] = b;
-                distinct_count += 1;
-            }
-        }
-        let valid_bars = distinct_count <= 2
-            && bars.get(v_common.bar as usize).and_then(|b| *b).is_some()
-            && bars.get(v_notify.bar as usize).and_then(|b| *b).is_some()
-            && bars.get(v_isr.bar as usize).and_then(|b| *b).is_some()
-            && (!v_device.found || bars.get(v_device.bar as usize).and_then(|b| *b).is_some());
-
-        if valid_bars {
-            let common_bar_desc = bars[v_common.bar as usize].unwrap();
-            let notify_bar_desc = bars[v_notify.bar as usize].unwrap();
-            let isr_bar_desc = bars[v_isr.bar as usize].unwrap();
-
-            let common_ok = (v_common.offset as u64)
-                .checked_add(v_common.length as u64)
-                .is_some_and(|e| e <= common_bar_desc.size);
-            let notify_ok = (v_notify.offset as u64)
-                .checked_add(v_notify.length as u64)
-                .is_some_and(|e| e <= notify_bar_desc.size);
-            let isr_ok = (v_isr.offset as u64)
-                .checked_add(v_isr.length as u64)
-                .is_some_and(|e| e <= isr_bar_desc.size);
-            let dev_ok = !v_device.found
-                || bars[v_device.bar as usize].is_some_and(|db| {
-                    (v_device.offset as u64)
-                        .checked_add(v_device.length as u64)
-                        .is_some_and(|e| e <= db.size)
-                });
-
-            if common_ok && notify_ok && isr_ok && dev_ok {
-                let kernel_common_va = map_supervisor_cap_window(
-                    phys_alloc,
-                    common_bar_desc,
-                    v_common.offset,
-                    v_common.length,
-                    4096,
-                )
-                .unwrap_or(0);
-                let kernel_notify_va = map_supervisor_cap_window(
-                    phys_alloc,
-                    notify_bar_desc,
-                    v_notify.offset,
-                    v_notify.length,
-                    4096,
-                )
-                .unwrap_or(0);
-                let kernel_isr_va = map_supervisor_cap_window(
-                    phys_alloc,
-                    isr_bar_desc,
-                    v_isr.offset,
-                    v_isr.length,
-                    4096,
-                )
-                .unwrap_or(0);
-                let kernel_device_va = if v_device.found {
-                    map_supervisor_cap_window(
-                        phys_alloc,
-                        bars[v_device.bar as usize].unwrap(),
-                        v_device.offset,
-                        v_device.length,
-                        4096,
-                    )
-                    .unwrap_or(0)
-                } else {
-                    0
-                };
-
-                Some(VirtioPciCaps {
-                    common_bar: v_common.bar,
-                    common_off: v_common.offset,
-                    common_len: v_common.length,
-                    notify_bar: v_notify.bar,
-                    notify_off: v_notify.offset,
-                    notify_len: v_notify.length,
-                    notify_off_multiplier: v_notify.notify_mult,
-                    isr_bar: v_isr.bar,
-                    isr_off: v_isr.offset,
-                    isr_len: v_isr.length,
-                    has_device_cfg: v_device.found,
-                    device_bar: v_device.bar,
-                    device_off: v_device.offset,
-                    device_len: v_device.length,
-                    kernel_common_va,
-                    kernel_notify_va,
-                    kernel_isr_va,
-                    kernel_device_va,
-                })
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    let virtio = finalize_virtio_caps(v_common, v_notify, v_isr, v_device, bars, phys_alloc);
     (virtio, msix, pcie_cap_off, has_flr)
 }
 
-fn scan_bus_locked(
-    locked: &(),
+fn probe_pci_function(
+    locked: &IrqSpinGuard<'_, ()>,
+    bdf: PciBdf,
+    ctx: &PciDiscoverCtx<'_>,
+    reg: &mut PciDeviceRegistry,
+) -> Option<(u8, u8)> {
+    let ecam_phys = ctx.acpi.and_then(|a| a.ecam_config_phys(bdf));
+    let probe_cfg = match ecam_phys {
+        Some(pa) => CfgAccess::Ecam(paging::remap_ecam_probe_page(ctx.phys_alloc, pa)),
+        None if bdf.segment == 0 => CfgAccess::Legacy(bdf.bus, bdf.dev(), bdf.func()),
+        None => return None,
+    };
+    let vendor_id = probe_cfg.read_u16(locked, 0x00);
+    if vendor_id == 0xFFFF {
+        return None;
+    }
+    let device_id = probe_cfg.read_u16(locked, 0x02);
+    let class_rev = probe_cfg.read_u32(locked, 0x08);
+    let [revision_id, prog_if, subclass, class_code] = class_rev.to_le_bytes();
+    let header_type = probe_cfg.read_u8(locked, 0x0E) & 0x7F;
+    let interrupt_line = probe_cfg.read_u8(locked, 0x3C);
+    let interrupt_pin = probe_cfg.read_u8(locked, 0x3D);
+
+    // Permanently map the 4 KiB ECAM page ONLY for actually present functions!
+    let ecam_va = ecam_phys.map(|pa| paging::map_mmio_page(ctx.phys_alloc, pa));
+    let cfg = match ecam_va {
+        Some(va) => CfgAccess::Ecam(va),
+        None => CfgAccess::Legacy(bdf.bus, bdf.dev(), bdf.func()),
+    };
+
+    if header_type == 0x01 {
+        let secondary = cfg.read_u8(locked, 0x19);
+        let subordinate = cfg.read_u8(locked, 0x1A);
+        let desc = PciFunctionDesc {
+            bdf,
+            vendor_id,
+            device_id,
+            class_code,
+            subclass,
+            prog_if,
+            revision_id,
+            header_type,
+            bridge_secondary_bus: secondary,
+            bridge_subordinate_bus: subordinate,
+            interrupt_pin,
+            interrupt_line,
+            ecam_va,
+            bars: [None; 6],
+            virtio: None,
+            msix: None,
+            pcie_cap_off: None,
+            has_flr: false,
+            in_rmrr: ctx.acpi.is_some_and(|a| a.is_bdf_in_rmrr(bdf)),
+            #[cfg(test)]
+            is_mock: false,
+        };
+        reg.insert(&desc);
+        return (secondary != 0 && subordinate >= secondary).then_some((secondary, subordinate));
+    }
+
+    let bars = if header_type == 0x00 {
+        probe_all_memory_bars(locked, cfg, ctx)
+    } else {
+        [None; 6]
+    };
+    let (virtio, msix, pcie_cap_off, has_flr) = if header_type == 0x00 {
+        parse_function_capabilities(locked, cfg, vendor_id, device_id, &bars, ctx.phys_alloc)
+    } else {
+        (None, None, None, false)
+    };
+
+    let desc = PciFunctionDesc {
+        bdf,
+        vendor_id,
+        device_id,
+        class_code,
+        subclass,
+        prog_if,
+        revision_id,
+        header_type,
+        bridge_secondary_bus: 0,
+        bridge_subordinate_bus: 0,
+        interrupt_pin,
+        interrupt_line,
+        ecam_va,
+        bars,
+        virtio,
+        msix,
+        pcie_cap_off,
+        has_flr,
+        in_rmrr: ctx.acpi.is_some_and(|a| a.is_bdf_in_rmrr(bdf)),
+        #[cfg(test)]
+        is_mock: false,
+    };
+    reg.insert(&desc);
+    None
+}
+
+/// Strictly iterative (zero-recursion) PCI bus enumeration starting at `(segment, root_bus)`.
+fn scan_bus_iterative_locked(
+    locked: &IrqSpinGuard<'_, ()>,
     segment: u16,
-    bus: u8,
+    root_bus: u8,
     ctx: &PciDiscoverCtx<'_>,
     reg: &mut PciDeviceRegistry,
     visited_buses: &mut [bool; 256],
 ) {
-    if visited_buses[bus as usize] {
+    if visited_buses[root_bus as usize] {
         return;
     }
-    visited_buses[bus as usize] = true;
+    let mut queue = [0u8; 256];
+    let mut q_head = 0usize;
+    let mut q_tail = 0usize;
+    visited_buses[root_bus as usize] = true;
+    queue[q_tail] = root_bus;
+    q_tail += 1;
 
-    for dev in 0..32u8 {
-        let Some(bdf0) = PciBdf::new(segment, bus, dev, 0) else {
-            continue;
-        };
-        let ecam_phys0 = ctx.acpi.and_then(|a| a.ecam_config_phys(bdf0));
-        let probe_cfg0 = match ecam_phys0 {
-            Some(pa) => CfgAccess::Ecam(paging::remap_ecam_probe_page(ctx.phys_alloc, pa)),
-            None if segment == 0 => CfgAccess::Legacy(bus, dev, 0),
-            None => continue,
-        };
-        let vendor0 = probe_cfg0.read_u16(locked, 0x00);
-        if vendor0 == 0xFFFF {
-            continue;
-        }
-        let header0 = probe_cfg0.read_u8(locked, 0x0E);
-        let max_func = if (header0 & 0x80) != 0 { 8 } else { 1 };
+    while q_head < q_tail {
+        let bus = queue[q_head];
+        q_head += 1;
 
-        for func in 0..max_func {
-            let Some(bdf) = PciBdf::new(segment, bus, dev, func) else {
+        for dev in 0..32u8 {
+            let Some(bdf0) = PciBdf::new(segment, bus, dev, 0) else {
                 continue;
             };
-            let ecam_phys = ctx.acpi.and_then(|a| a.ecam_config_phys(bdf));
-            let probe_cfg = match ecam_phys {
+            let ecam_phys0 = ctx.acpi.and_then(|a| a.ecam_config_phys(bdf0));
+            let probe_cfg0 = match ecam_phys0 {
                 Some(pa) => CfgAccess::Ecam(paging::remap_ecam_probe_page(ctx.phys_alloc, pa)),
-                None if segment == 0 => CfgAccess::Legacy(bus, dev, func),
+                None if segment == 0 => CfgAccess::Legacy(bus, dev, 0),
                 None => continue,
             };
-            let vendor_id = probe_cfg.read_u16(locked, 0x00);
-            if vendor_id == 0xFFFF {
+            if probe_cfg0.read_u16(locked, 0x00) == 0xFFFF {
                 continue;
             }
-            let device_id = probe_cfg.read_u16(locked, 0x02);
-            let class_rev = probe_cfg.read_u32(locked, 0x08);
-            let revision_id = (class_rev & 0xFF) as u8;
-            let prog_if = ((class_rev >> 8) & 0xFF) as u8;
-            let subclass = ((class_rev >> 16) & 0xFF) as u8;
-            let class_code = ((class_rev >> 24) & 0xFF) as u8;
-            let header_type = probe_cfg.read_u8(locked, 0x0E) & 0x7F;
-            let interrupt_line = probe_cfg.read_u8(locked, 0x3C);
-            let interrupt_pin = probe_cfg.read_u8(locked, 0x3D);
-
-            // Permanently map the 4 KiB ECAM page ONLY for actually present functions!
-            let ecam_va = ecam_phys.map(|pa| paging::map_mmio_page(ctx.phys_alloc, pa));
-            let cfg = match ecam_va {
-                Some(va) => CfgAccess::Ecam(va),
-                None => CfgAccess::Legacy(bus, dev, func),
+            let max_func = if (probe_cfg0.read_u8(locked, 0x0E) & 0x80) != 0 {
+                8
+            } else {
+                1
             };
 
-            if header_type == 0x01 {
-                // PCI-to-PCI bridge: record and recursively traverse secondary..=subordinate.
-                let secondary = cfg.read_u8(locked, 0x19);
-                let subordinate = cfg.read_u8(locked, 0x1A);
-                let desc = PciFunctionDesc {
-                    bdf,
-                    vendor_id,
-                    device_id,
-                    class_code,
-                    subclass,
-                    prog_if,
-                    revision_id,
-                    header_type,
-                    bridge_secondary_bus: secondary,
-                    bridge_subordinate_bus: subordinate,
-                    interrupt_pin,
-                    interrupt_line,
-                    ecam_va,
-                    bars: [None; 6],
-                    virtio: None,
-                    msix: None,
-                    pcie_cap_off: None,
-                    has_flr: false,
-                    in_rmrr: ctx.acpi.is_some_and(|a| a.is_bdf_in_rmrr(bdf)),
-                    #[cfg(test)]
-                    is_mock: false,
+            for func in 0..max_func {
+                let Some(bdf) = PciBdf::new(segment, bus, dev, func) else {
+                    continue;
                 };
-                reg.insert(desc);
-                if secondary != 0 && subordinate >= secondary {
+                if let Some((secondary, subordinate)) = probe_pci_function(locked, bdf, ctx, reg) {
                     for sub_bus in secondary..=subordinate {
-                        scan_bus_locked(locked, segment, sub_bus, ctx, reg, visited_buses);
+                        if !visited_buses[sub_bus as usize] && q_tail < queue.len() {
+                            visited_buses[sub_bus as usize] = true;
+                            queue[q_tail] = sub_bus;
+                            q_tail += 1;
+                        }
                     }
                 }
-                continue;
             }
-
-            // Non-bridge endpoint (`header_type == 0x00`): probe 64-bit BARs,
-            // enforce fail-closed `BUS_MASTER = 0` & `INTX_DISABLE = 1`, and parse caps.
-            let bars = if header_type == 0x00 {
-                probe_all_memory_bars(locked, cfg, ctx)
-            } else {
-                [None; 6]
-            };
-            let (virtio, msix, pcie_cap_off, has_flr) = if header_type == 0x00 {
-                parse_function_capabilities(locked, cfg, vendor_id, device_id, &bars, ctx.phys_alloc)
-            } else {
-                (None, None, None, false)
-            };
-
-            let desc = PciFunctionDesc {
-                bdf,
-                vendor_id,
-                device_id,
-                class_code,
-                subclass,
-                prog_if,
-                revision_id,
-                header_type,
-                bridge_secondary_bus: 0,
-                bridge_subordinate_bus: 0,
-                interrupt_pin,
-                interrupt_line,
-                ecam_va,
-                bars,
-                virtio,
-                msix,
-                pcie_cap_off,
-                has_flr,
-                in_rmrr: ctx.acpi.is_some_and(|a| a.is_bdf_in_rmrr(bdf)),
-                #[cfg(test)]
-                is_mock: false,
-            };
-            reg.insert(desc);
         }
     }
 }
 
-/// Enumerate all PCIe functions across ACPI `MCFG` ECAM segments (falling back to
+/// Enumerate all `PCIe` functions across ACPI `MCFG` ECAM segments (falling back to
 /// legacy `0xCF8`/`0xCFC` bridge traversal on segment 0 if `MCFG` is absent),
-/// populating the bounded [`PciDeviceRegistry`] (`MAX_PCI_FUNCTIONS = 64`).
+/// populating the bounded [`PciDeviceRegistry`] (`MAX_PCI_FUNCTIONS = 64`) strictly
+/// in-place in `.bss` (`QA-035`).
 ///
 /// Returns `(discovered_function_count, used_ecam)`.
+#[inline(never)]
 pub fn discover_all(
     boot: &BootInfo,
     acpi: Option<&AcpiInfo>,
@@ -1111,7 +1131,8 @@ pub fn discover_all(
         phys_alloc,
     };
 
-    let mut reg = PciDeviceRegistry::new();
+    let mut reg = PCI_REGISTRY.lock();
+    reg.clear();
     {
         let locked = PCI_CFG_LOCK.lock();
         if let Some(a) = acpi
@@ -1120,7 +1141,14 @@ pub fn discover_all(
             reg.used_ecam = true;
             for ecam in a.ecam_regions() {
                 let mut visited = [false; 256];
-                scan_bus_locked(&locked, ecam.pci_segment, ecam.start_bus, &ctx, &mut reg, &mut visited);
+                scan_bus_iterative_locked(
+                    &locked,
+                    ecam.pci_segment,
+                    ecam.start_bus,
+                    &ctx,
+                    &mut reg,
+                    &mut visited,
+                );
                 // Check multi-function root host bridges at (start_bus, 0, 1..8) for additional root buses.
                 if let Some(hb0) = PciBdf::new(ecam.pci_segment, ecam.start_bus, 0, 0)
                     && let Some(pa0) = ecam.config_phys_addr(hb0)
@@ -1137,7 +1165,14 @@ pub fn discover_all(
                                     && func >= ecam.start_bus
                                     && func <= ecam.end_bus
                                 {
-                                    scan_bus_locked(&locked, ecam.pci_segment, func, &ctx, &mut reg, &mut visited);
+                                    scan_bus_iterative_locked(
+                                        &locked,
+                                        ecam.pci_segment,
+                                        func,
+                                        &ctx,
+                                        &mut reg,
+                                        &mut visited,
+                                    );
                                 }
                             }
                         }
@@ -1146,12 +1181,12 @@ pub fn discover_all(
             }
         } else {
             let mut visited = [false; 256];
-            scan_bus_locked(&locked, 0, 0, &ctx, &mut reg, &mut visited);
+            scan_bus_iterative_locked(&locked, 0, 0, &ctx, &mut reg, &mut visited);
             let hdr0 = CfgAccess::Legacy(0, 0, 0).read_u8(&locked, 0x0E);
             if (hdr0 & 0x80) != 0 {
                 for func in 1..8u8 {
                     if CfgAccess::Legacy(0, 0, func).read_u16(&locked, 0x00) != 0xFFFF {
-                        scan_bus_locked(&locked, 0, func, &ctx, &mut reg, &mut visited);
+                        scan_bus_iterative_locked(&locked, 0, func, &ctx, &mut reg, &mut visited);
                     }
                 }
             }
@@ -1163,9 +1198,9 @@ pub fn discover_all(
     for i in 1..n {
         let mut j = i;
         while j > 0 {
-            let prev = reg.entries[j - 1].unwrap().bdf;
-            let cur = reg.entries[j].unwrap().bdf;
-            if prev > cur {
+            if let (Some(prev), Some(cur)) = (reg.entries[j - 1], reg.entries[j])
+                && prev.bdf > cur.bdf
+            {
                 reg.entries.swap(j - 1, j);
                 j -= 1;
             } else {
@@ -1174,12 +1209,10 @@ pub fn discover_all(
         }
     }
 
-    let summary = (reg.count, reg.used_ecam);
-    *PCI_REGISTRY.lock() = reg;
-    summary
+    (reg.count, reg.used_ecam)
 }
 
-/// Number of PCIe functions registered in [`PciDeviceRegistry`].
+/// Number of `PCIe` functions registered in [`PciDeviceRegistry`].
 pub fn function_count() -> usize {
     PCI_REGISTRY.lock().count
 }
@@ -1189,7 +1222,7 @@ pub fn used_ecam() -> bool {
     PCI_REGISTRY.lock().used_ecam
 }
 
-/// Look up a discovered PCIe function by canonical [`PciBdf`].
+/// Look up a discovered `PCIe` function by canonical [`PciBdf`].
 pub fn find_by_bdf(bdf: PciBdf) -> Option<PciFunctionDesc> {
     PCI_REGISTRY.lock().get_by_bdf(bdf)
 }
@@ -1225,7 +1258,7 @@ pub fn read_bridge_bus_range(bdf: PciBdf) -> Option<(u8, u8)> {
     None
 }
 
-/// Return the maximum discovered 16-bit PCIe Requester ID (`(bus << 8) | dev_func`)
+/// Return the maximum discovered 16-bit `PCIe` Requester ID (`(bus << 8) | dev_func`)
 /// on `segment` (including subordinate buses reachable behind any PCI-to-PCI bridge).
 pub fn max_requester_id_for_segment(segment: u16) -> Option<u16> {
     let reg = PCI_REGISTRY.lock();
@@ -1236,7 +1269,7 @@ pub fn max_requester_id_for_segment(segment: u16) -> Option<u16> {
         }
         let mut rid = desc.bdf.requester_id();
         if desc.is_bridge() && desc.bridge_subordinate_bus > 0 {
-            let sub_max = ((desc.bridge_subordinate_bus as u16) << 8) | 0xFF;
+            let sub_max = (u16::from(desc.bridge_subordinate_bus) << 8) | 0xFF;
             if sub_max > rid {
                 rid = sub_max;
             }
@@ -1259,7 +1292,7 @@ pub fn list_functions(out: &mut [Option<PciFunctionDesc>]) -> usize {
     count
 }
 
-/// Match a discovered PCIe function by `(vendor_id, device_id, instance_ordinal, class_code_mask)`
+/// Match a discovered `PCIe` function by `(vendor_id, device_id, instance_ordinal, class_code_mask)`
 /// in deterministic ascending `PciBdf` order (`cap_invoke::FIND_PCI_DEVICE = 0x07`, `QA-008`).
 pub fn find_device(
     vendor_id: u16,
@@ -1279,13 +1312,19 @@ pub fn find_device(
         if class_code_mask != 0 {
             // Match non-zero bytes of 24-bit `(class << 16) | (subclass << 8) | prog_if`.
             let cc = desc.class_code_24();
-            if (class_code_mask & 0xFF0000) != 0 && (cc & 0xFF0000) != (class_code_mask & 0xFF0000) {
+            if (class_code_mask & 0x00FF_0000) != 0
+                && (cc & 0x00FF_0000) != (class_code_mask & 0x00FF_0000)
+            {
                 continue;
             }
-            if (class_code_mask & 0x00FF00) != 0 && (cc & 0x00FF00) != (class_code_mask & 0x00FF00) {
+            if (class_code_mask & 0x0000_FF00) != 0
+                && (cc & 0x0000_FF00) != (class_code_mask & 0x0000_FF00)
+            {
                 continue;
             }
-            if (class_code_mask & 0x0000FF) != 0 && (cc & 0x0000FF) != (class_code_mask & 0x0000FF) {
+            if (class_code_mask & 0x0000_00FF) != 0
+                && (cc & 0x0000_00FF) != (class_code_mask & 0x0000_00FF)
+            {
                 continue;
             }
         }
@@ -1297,13 +1336,13 @@ pub fn find_device(
     None
 }
 
-/// Find the first VirtIO 1.2 Modern or Transitional Block Device in [`PciDeviceRegistry`].
+/// Find the first `VirtIO` 1.2 Modern or Transitional Block Device in [`PciDeviceRegistry`].
 pub fn first_virtio_blk() -> Option<PciFunctionDesc> {
     find_device(VIRTIO_PCI_VENDOR_ID, VIRTIO_PCI_DEV_BLK_MODERN, 0, 0)
         .or_else(|| find_device(VIRTIO_PCI_VENDOR_ID, VIRTIO_BLK_DEVICE_ID_TRANSITIONAL, 0, 0))
 }
 
-/// Find a paravirtual `virtio-iommu` PCIe function (`0x1AF4:0x1057`).
+/// Find a paravirtual `virtio-iommu` `PCIe` function (`0x1AF4:0x1057`).
 pub fn find_virtio_iommu() -> Option<PciFunctionDesc> {
     find_device(VIRTIO_PCI_VENDOR_ID, VIRTIO_PCI_DEV_IOMMU_MODERN, 0, 0)
 }
@@ -1376,7 +1415,7 @@ pub fn quiesce_interrupts(bdf: PciBdf) {
     let locked = PCI_CFG_LOCK.lock();
     let _ = cfg.update_cmd(&locked, PCI_CMD_INTX_DISABLE, 0);
     if let Some(msix) = desc.msix {
-        let cp = msix.cap_off as u16;
+        let cp = u16::from(msix.cap_off);
         let ctrl = cfg.read_u16(&locked, cp + 2);
         cfg.write_u16(
             &locked,
@@ -1385,12 +1424,7 @@ pub fn quiesce_interrupts(bdf: PciBdf) {
         );
         if msix.kernel_table_va != 0 {
             for entry in 0..msix.table_size {
-                let ctrl_ptr =
-                    (msix.kernel_table_va + (entry as u64) * 16 + 12) as usize as *mut u32;
-                unsafe {
-                    let cur = ptr::read_volatile(ctrl_ptr);
-                    ptr::write_volatile(ctrl_ptr, cur | 1);
-                }
+                mask_msix_table_entry(msix.kernel_table_va, entry);
             }
             fence(Ordering::SeqCst);
         }
@@ -1428,27 +1462,45 @@ pub fn program_msix_entry(
     };
 
     let locked = PCI_CFG_LOCK.lock();
-    let entry_base = (msix.kernel_table_va + (entry_idx as u64) * 16) as usize;
+    let entry_base = va_usize(msix.kernel_table_va + u64::from(entry_idx) * 16);
+    let ctrl_ptr = (entry_base + 12) as *mut u32;
+    let addr_bytes = msg_addr.to_le_bytes();
+    let addr_lo = u32::from_le_bytes([addr_bytes[0], addr_bytes[1], addr_bytes[2], addr_bytes[3]]);
+    let addr_hi = u32::from_le_bytes([addr_bytes[4], addr_bytes[5], addr_bytes[6], addr_bytes[7]]);
+
+    // Mask entry while updating addr/data so partial writes never fire a bogus MSI.
+    // SAFETY: `ctrl_ptr` is within the mapped UC MSI-X Table for `entry_idx < table_size`.
+    let cur_ctrl = unsafe { ptr::read_volatile(ctrl_ptr) };
+    // SAFETY: Setting bit 0 masks this MSI-X vector prior to updating its message registers.
     unsafe {
-        // Mask entry while updating addr/data so partial writes never fire a bogus MSI.
-        let ctrl_ptr = (entry_base + 12) as *mut u32;
-        let cur_ctrl = ptr::read_volatile(ctrl_ptr);
         ptr::write_volatile(ctrl_ptr, cur_ctrl | 1);
-        fence(Ordering::SeqCst);
-
-        ptr::write_volatile(entry_base as *mut u32, msg_addr as u32);
-        ptr::write_volatile((entry_base + 4) as *mut u32, (msg_addr >> 32) as u32);
-        ptr::write_volatile((entry_base + 8) as *mut u32, msg_data);
-        fence(Ordering::SeqCst);
-
-        let new_ctrl = if masked { cur_ctrl | 1 } else { cur_ctrl & !1 };
-        ptr::write_volatile(ctrl_ptr, new_ctrl);
-        fence(Ordering::SeqCst);
     }
+    fence(Ordering::SeqCst);
+
+    // SAFETY: `entry_base + 0` is MSI-X Message Address Lower for `entry_idx`.
+    unsafe {
+        ptr::write_volatile(entry_base as *mut u32, addr_lo);
+    }
+    // SAFETY: `entry_base + 4` is MSI-X Message Address Upper for `entry_idx`.
+    unsafe {
+        ptr::write_volatile((entry_base + 4) as *mut u32, addr_hi);
+    }
+    // SAFETY: `entry_base + 8` is MSI-X Message Data for `entry_idx`.
+    unsafe {
+        ptr::write_volatile((entry_base + 8) as *mut u32, msg_data);
+    }
+    fence(Ordering::SeqCst);
+
+    let new_ctrl = if masked { cur_ctrl | 1 } else { cur_ctrl & !1 };
+    // SAFETY: Commits final mask state after addr/data writes are fenced.
+    unsafe {
+        ptr::write_volatile(ctrl_ptr, new_ctrl);
+    }
+    fence(Ordering::SeqCst);
 
     // Ensure INTx is disabled and MSI-X is enabled & globally unmasked.
     let _ = cfg.update_cmd(&locked, PCI_CMD_MEMORY_SPACE | PCI_CMD_INTX_DISABLE, 0);
-    let cp = msix.cap_off as u16;
+    let cp = u16::from(msix.cap_off);
     let ctrl = cfg.read_u16(&locked, cp + 2);
     let next = (ctrl | MSIX_CTRL_ENABLE) & !MSIX_CTRL_FUNCTION_MASK;
     cfg.write_u16(&locked, cp + 2, next);
@@ -1470,17 +1522,13 @@ pub fn mask_msix_entry(bdf: PciBdf, entry_idx: u16) {
     if entry_idx >= msix.table_size || msix.kernel_table_va == 0 {
         return;
     }
-    let ctrl_ptr = (msix.kernel_table_va + (entry_idx as u64) * 16 + 12) as usize as *mut u32;
-    unsafe {
-        let cur = ptr::read_volatile(ctrl_ptr);
-        ptr::write_volatile(ctrl_ptr, cur | 1);
-    }
+    mask_msix_table_entry(msix.kernel_table_va, entry_idx);
     fence(Ordering::SeqCst);
 }
 
 /// Synchronously clear `PCI_CMD_BUS_MASTER = 0`, mask interrupts, and reset `bdf`
-/// (VirtIO `COMMON_CFG.device_status = 0` with bounded 2 ms `RDTSC` poll — zero
-/// 5 ms IRQ-disabled PIT spin! — or PCIe FLR if `has_flr`).
+/// (`VirtIO` `COMMON_CFG.device_status = 0` with bounded 2 ms `RDTSC` poll — zero
+/// 5 ms IRQ-disabled PIT spin! — or `PCIe` FLR if `has_flr`).
 ///
 /// Re-enables `PCI_CMD_BUS_MASTER` ONLY if `enable_bus_master_after && reset_ok`.
 pub fn reset_device(bdf: PciBdf, enable_bus_master_after: bool) -> bool {
@@ -1503,8 +1551,9 @@ pub fn reset_device(bdf: PciBdf, enable_bus_master_after: bool) -> bool {
     if let Some(vc) = desc.virtio
         && vc.kernel_common_va != 0
     {
-        let status_ptr = (vc.kernel_common_va as usize + COMMON_CFG_DEVICE_STATUS_OFF) as *mut u8;
+        let status_ptr = (va_usize(vc.kernel_common_va) + COMMON_CFG_DEVICE_STATUS_OFF) as *mut u8;
         fence(Ordering::SeqCst);
+        // SAFETY: `vc.kernel_common_va` is the mapped UC VirtIO `common_cfg` MMIO page.
         unsafe {
             ptr::write_volatile(status_ptr, 0u8);
         }
@@ -1512,7 +1561,8 @@ pub fn reset_device(bdf: PciBdf, enable_bus_master_after: bool) -> bool {
 
         let deadline = idt::read_tsc().saturating_add(arch::us_to_tsc(2_000));
         reset_ok = false;
-        loop {
+        for _ in 0..10_000_000u32 {
+            // SAFETY: Polling `device_status` inside the mapped UC VirtIO `common_cfg` page.
             if unsafe { ptr::read_volatile(status_ptr) } == 0 {
                 reset_ok = true;
                 break;
@@ -1527,7 +1577,7 @@ pub fn reset_device(bdf: PciBdf, enable_bus_master_after: bool) -> bool {
         && let Some(cfg) = cfg_for_desc(&desc)
     {
         let locked = PCI_CFG_LOCK.lock();
-        let cp = pcie_off as u16;
+        let cp = u16::from(pcie_off);
         let ctl = cfg.read_u16(&locked, cp + 8);
         cfg.write_u16(&locked, cp + 8, ctl | PCIE_DEVCTL_BCR_FLR);
     }
@@ -1538,7 +1588,7 @@ pub fn reset_device(bdf: PciBdf, enable_bus_master_after: bool) -> bool {
     reset_ok
 }
 
-/// Bounds-checked, `COMMON_CONFIG_GENERATION`-consistent read of read-only VirtIO
+/// Bounds-checked, `COMMON_CONFIG_GENERATION`-consistent read of read-only `VirtIO`
 /// `DEVICE_CFG[cfg_offset..cfg_offset + dst.len()]` (`cap_invoke::IO_READ_DEVICE_CFG = 0x19`).
 pub fn read_virtio_device_cfg(
     bdf: PciBdf,
@@ -1565,15 +1615,18 @@ pub fn read_virtio_device_cfg(
         return Err(SyscallStatus::InvalidArgument);
     }
 
-    let gen_ptr = (vc.kernel_common_va as usize + COMMON_CFG_CONFIG_GENERATION_OFF) as *const u8;
-    let dev_base = vc.kernel_device_va as usize + cfg_offset as usize;
+    let gen_ptr = (va_usize(vc.kernel_common_va) + COMMON_CFG_CONFIG_GENERATION_OFF) as *const u8;
+    let dev_base = va_usize(vc.kernel_device_va) + cfg_offset as usize;
     for _ in 0..16 {
+        // SAFETY: `gen_ptr` points to `config_generation` in the mapped UC VirtIO `common_cfg`.
         let g1 = unsafe { ptr::read_volatile(gen_ptr) };
         fence(Ordering::Acquire);
         for (i, b) in dst.iter_mut().enumerate() {
+            // SAFETY: `cfg_offset + i < vc.device_len.min(4096)` inside mapped UC `device_cfg`.
             *b = unsafe { ptr::read_volatile((dev_base + i) as *const u8) };
         }
         fence(Ordering::Acquire);
+        // SAFETY: Re-reading `config_generation` to verify torn-read freedom.
         let g2 = unsafe { ptr::read_volatile(gen_ptr) };
         if g1 == g2 {
             return Ok(dst.len());
@@ -1592,7 +1645,7 @@ pub(crate) struct MockPciFunctionGuard {
 
 #[cfg(test)]
 impl MockPciFunctionGuard {
-    pub(crate) fn install(desc: PciFunctionDesc) -> Self {
+    pub(crate) fn install(desc: &PciFunctionDesc) -> Self {
         let mut reg = PCI_REGISTRY.lock();
         let mut replaced = None;
         let count = reg.count;
@@ -1601,7 +1654,7 @@ impl MockPciFunctionGuard {
                 && existing.bdf == desc.bdf
             {
                 replaced = Some(*existing);
-                *existing = desc;
+                *existing = *desc;
                 return Self {
                     bdf: desc.bdf,
                     replaced,

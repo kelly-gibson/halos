@@ -113,7 +113,7 @@ pub enum ValidationError {
     InvalidAbi(ProgramAbi),
     /// `manifest.abi` is dormant under the active [`CorePolicyBounds`].
     DormantAbiRejected(ProgramAbi),
-    /// Manifest CSpace schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
+    /// Manifest `CSpace` schema note is missing (for `HalosNative`/`HalosRune`) or malformed.
     InvalidCSpaceLayout,
     /// Stackless `frame_bytes` is zero, not 8-byte aligned, or exceeds [`MAX_FRAME_BYTES`].
     InvalidRootFrameSize { frame_bytes: u32 },
@@ -170,76 +170,10 @@ const fn page_ceil(addr: u64) -> Option<u64> {
     }
 }
 
-/// Independently validate a Berth-emitted [`ManifestBuf`] against `budget` and `bounds`
-/// before Sentinel-Core authorizes `ConstructAddressSpace` (`SENTINEL-SPEC §5.4`).
-pub fn validate_manifest(
+fn validate_manifest_segments(
     manifest: &ManifestBuf,
-    budget: &ResourceBudget,
-    bounds: &CorePolicyBounds,
+    segments: &[halos_abi::privileged::Segment],
 ) -> Result<(), ValidationError> {
-    // 1. Validate resource budget bounds.
-    if (budget.max_regions as usize) > MAX_REGIONS {
-        return Err(ValidationError::BudgetMaxRegionsExceedsSystem {
-            requested: budget.max_regions,
-            system_max: MAX_REGIONS as u32,
-        });
-    }
-    if budget.arena_bytes == 0 || budget.arena_bytes > bounds.max_arena_bytes {
-        return Err(ValidationError::ArenaBudgetOutOfBounds {
-            requested: budget.arena_bytes,
-            max: bounds.max_arena_bytes,
-        });
-    }
-    if !manifest.load_bias.is_multiple_of(PAGE_SIZE) {
-        return Err(ValidationError::UnalignedLoadBias {
-            load_bias: manifest.load_bias,
-        });
-    }
-
-    // 2. Validate inline slice counts without silently clamping.
-    let segments = manifest
-        .try_segments()
-        .ok_or(ValidationError::SegmentCountOverflow)?;
-    let relocations = manifest
-        .try_relocations()
-        .ok_or(ValidationError::RelocationCountOverflow)?;
-
-    if segments.is_empty() {
-        return Err(ValidationError::EmptyManifestSegments);
-    }
-
-    // 3. Structural orthogonal ABI & CSpace layout checks (`EXEC-MODEL-SPEC §2`, `QA-018`).
-    if !manifest.abi.is_well_formed() {
-        return Err(ValidationError::InvalidAbi(manifest.abi));
-    }
-    if manifest.abi.substrate == RuntimeSubstrate::SystemVAmd64 && !bounds.allow_systemv_amd64 {
-        return Err(ValidationError::DormantAbiRejected(manifest.abi));
-    }
-    if manifest.cspace_slot_count == 0 {
-        if manifest.abi.substrate != RuntimeSubstrate::SystemVAmd64 {
-            return Err(ValidationError::InvalidCSpaceLayout);
-        }
-    } else if manifest.validated_cspace_layout().is_none() {
-        return Err(ValidationError::InvalidCSpaceLayout);
-    }
-
-    // 4. Reject PT_TLS on stackless images fail-closed (`SENTINEL-SPEC §5.4`, `QA-005`).
-    if manifest.abi.is_stackless() && manifest.tls.is_some() {
-        return Err(ValidationError::TlsForbiddenInStackless);
-    }
-
-    // 5. Region-table capacity check (mapped segments + constructor-synthesized regions).
-    let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
-    let region_limit = MAX_REGIONS.min(budget.max_regions as usize);
-    let required_regions = segments.len().saturating_add(synthesized);
-    if required_regions > region_limit {
-        return Err(ValidationError::RegionLimitExceeded {
-            required: required_regions,
-            limit: region_limit,
-        });
-    }
-
-    // 6. Per-segment validation + page-aligned overlap detection (overflow-proof).
     let mut page_ranges = [(0u64, 0u64); MAX_SEGMENTS];
     for (idx, seg) in segments.iter().enumerate() {
         if seg.mem_size == 0 {
@@ -259,7 +193,6 @@ pub fn validate_manifest(
         let eff_end = eff_start
             .checked_add(seg.mem_size)
             .ok_or(ValidationError::SegmentAddressOverflow { index: idx })?;
-        // Also ensure unbiased `seg.virt_addr + seg.mem_size` does not overflow.
         if seg.virt_addr.checked_add(seg.mem_size).is_none() {
             return Err(ValidationError::SegmentAddressOverflow { index: idx });
         }
@@ -285,8 +218,6 @@ pub fn validate_manifest(
         page_ranges[idx] = (page_start, page_end);
     }
 
-    // 7. Entry point must be non-zero, not overflow with `load_bias`, and lie
-    //    within a ReadExecute segment's initialized `file_size` range (1:1 parity with Ring 0).
     if manifest.entry_point == 0 {
         return Err(ValidationError::ZeroEntryPoint);
     }
@@ -308,8 +239,14 @@ pub fn validate_manifest(
             entry_point: manifest.entry_point,
         });
     }
+    Ok(())
+}
 
-    // 8. ABI-specific validation rules (`EXEC-MODEL-SPEC §2`, `QA-018`).
+fn validate_manifest_flavour(
+    manifest: &ManifestBuf,
+    budget: &ResourceBudget,
+    bounds: &CorePolicyBounds,
+) -> Result<(), ValidationError> {
     match manifest.abi.flavour {
         ExecFlavour::Stackless { frame_bytes, .. } => {
             if frame_bytes == 0
@@ -389,11 +326,75 @@ pub fn validate_manifest(
             }
         }
     }
+    Ok(())
+}
 
-    // 9. Normative `NO-TEXT-RELOC-EVER` (`SENTINEL-SPEC §5.4`):
-    //    Every relocation's full biased 8-byte span `[biased_at, biased_at + 8)`
-    //    MUST lie wholly within a SINGLE `ReadWrite` or `RelRo` segment, AND
-    //    its wide `i128` `base + addend` value must fit in `u64` (1:1 parity with Ring 0).
+/// Independently validate a Berth-emitted [`ManifestBuf`] against `budget` and `bounds`
+/// before Sentinel-Core authorizes `ConstructAddressSpace` (`SENTINEL-SPEC §5.4`).
+pub fn validate_manifest(
+    manifest: &ManifestBuf,
+    budget: &ResourceBudget,
+    bounds: &CorePolicyBounds,
+) -> Result<(), ValidationError> {
+    if (budget.max_regions as usize) > MAX_REGIONS {
+        return Err(ValidationError::BudgetMaxRegionsExceedsSystem {
+            requested: budget.max_regions,
+            system_max: u32::try_from(MAX_REGIONS).unwrap_or(u32::MAX),
+        });
+    }
+    if budget.arena_bytes == 0 || budget.arena_bytes > bounds.max_arena_bytes {
+        return Err(ValidationError::ArenaBudgetOutOfBounds {
+            requested: budget.arena_bytes,
+            max: bounds.max_arena_bytes,
+        });
+    }
+    if !manifest.load_bias.is_multiple_of(PAGE_SIZE) {
+        return Err(ValidationError::UnalignedLoadBias {
+            load_bias: manifest.load_bias,
+        });
+    }
+
+    let segments = manifest
+        .try_segments()
+        .ok_or(ValidationError::SegmentCountOverflow)?;
+    let relocations = manifest
+        .try_relocations()
+        .ok_or(ValidationError::RelocationCountOverflow)?;
+
+    if segments.is_empty() {
+        return Err(ValidationError::EmptyManifestSegments);
+    }
+    if !manifest.abi.is_well_formed() {
+        return Err(ValidationError::InvalidAbi(manifest.abi));
+    }
+    if manifest.abi.substrate == RuntimeSubstrate::SystemVAmd64 && !bounds.allow_systemv_amd64 {
+        return Err(ValidationError::DormantAbiRejected(manifest.abi));
+    }
+    if manifest.cspace_slot_count == 0 {
+        if manifest.abi.substrate != RuntimeSubstrate::SystemVAmd64 {
+            return Err(ValidationError::InvalidCSpaceLayout);
+        }
+    } else if manifest.validated_cspace_layout().is_none() {
+        return Err(ValidationError::InvalidCSpaceLayout);
+    }
+    if manifest.abi.is_stackless() && manifest.tls.is_some() {
+        return Err(ValidationError::TlsForbiddenInStackless);
+    }
+
+    let synthesized = manifest.abi.synthesized_region_count(manifest.tls.is_some());
+    let region_limit = MAX_REGIONS.min(budget.max_regions as usize);
+    let required_regions = segments.len().saturating_add(synthesized);
+    if required_regions > region_limit {
+        return Err(ValidationError::RegionLimitExceeded {
+            required: required_regions,
+            limit: region_limit,
+        });
+    }
+
+    validate_manifest_segments(manifest, segments)?;
+    validate_manifest_flavour(manifest, budget, bounds)?;
+
+    // Normative `NO-TEXT-RELOC-EVER` (`SENTINEL-SPEC §5.4`).
     for (idx, reloc) in relocations.iter().enumerate() {
         let biased_at = reloc
             .at_virt_addr

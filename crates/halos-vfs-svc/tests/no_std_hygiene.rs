@@ -179,13 +179,20 @@ fn no_std_miri_clean_engine_multiblock_snapshot_proof_and_recovery() {
         .create_volume(&mut disk, vol, dom, Epoch::INITIAL)
         .unwrap();
 
-    // Write a 24 KiB (6-extent -> depth-1 ExtentIndexBlock!) file!
-    let mut payload = [0u8; 24_576];
-    for (i, b) in payload.iter_mut().enumerate() {
-        *b = ((i * 31 + 7) & 0xFF) as u8;
+    // Write a 24 KiB (6-extent -> depth-1 ExtentIndexBlock!) file in two 12 KiB chunks!
+    let payload_byte = |idx: usize| -> u8 { u8::try_from((idx * 31 + 7) & 0xFF).unwrap_or(0) };
+    let mut chunk = [0u8; 12_288];
+    for (i, b) in chunk.iter_mut().enumerate() {
+        *b = payload_byte(i);
+    }
+    engine
+        .write_file_range(&mut disk, vol, FileId(10), 0, VFS_WRITE_TRUNCATE, &chunk)
+        .unwrap();
+    for (i, b) in chunk.iter_mut().enumerate() {
+        *b = payload_byte(12_288 + i);
     }
     let (_, root1) = engine
-        .write_file_range(&mut disk, vol, FileId(10), 0, VFS_WRITE_TRUNCATE, &payload)
+        .write_file_range(&mut disk, vol, FileId(10), 12_288, VFS_WRITE_TRUNCATE, &chunk)
         .unwrap();
 
     // Create snapshot, overwrite middle bytes, verify both live & snapshot + Merkle proof!
@@ -218,7 +225,7 @@ fn no_std_miri_clean_engine_multiblock_snapshot_proof_and_recovery() {
         )
         .unwrap();
     assert_eq!(sn, 1024);
-    assert_eq!(&read_snap[..], &payload[4096 * 4 + 100..4096 * 4 + 1124]);
+    assert_eq!(&read_snap[..], &chunk[4096 + 100..4096 + 1124]);
 
     // ProveFile Merkle inclusion proof!
     let (inode, dom_root, proof) = engine.prove_file(vol, FileId(10)).unwrap();
@@ -233,10 +240,10 @@ fn no_std_miri_clean_engine_multiblock_snapshot_proof_and_recovery() {
 
     // Cold-boot recovery from disk into a brand-new VfsEngine!
     let mut recovered = VfsEngine::<192, 8>::new();
-    let rrep = recovered
+    let recovered_report = recovered
         .mount_or_format(&mut disk, false, [0u8; 16])
         .unwrap();
-    assert_eq!(rrep.boot_mode, VfsBootMode::Recovered);
+    assert_eq!(recovered_report.boot_mode, VfsBootMode::Recovered);
     assert_eq!(recovered.merkle_root(vol).unwrap().1, root2);
     assert!(recovered.scrub_volume(&mut disk, vol).unwrap().is_clean());
 }

@@ -54,7 +54,7 @@ fn validate_aligned_ptr<T>(
     Ok(ptr.cast::<T>())
 }
 
-/// Linear, non-`Copy`, bounds-checked, alignment-checked Ring-3 PCIe MMIO BAR
+/// Linear, non-`Copy`, bounds-checked, alignment-checked Ring-3 `PCIe` MMIO BAR
 /// accessor (`QA-027 §3`).
 ///
 /// Every register access uses `core::ptr::{read_volatile, write_volatile}` after
@@ -205,7 +205,7 @@ impl MmioRegion {
         Ok(())
     }
 
-    /// Split low/high 32-bit volatile MMIO read for VirtIO 1.2 64-bit registers.
+    /// Split low/high 32-bit volatile MMIO read for `VirtIO` 1.2 64-bit registers.
     #[inline]
     pub fn read_u64_lo_hi(&self, offset: usize) -> Result<u64, IoMemError> {
         let hi_off = offset.checked_add(4).ok_or(IoMemError::OutOfBounds)?;
@@ -214,12 +214,15 @@ impl MmioRegion {
         Ok((u64::from(hi) << 32) | u64::from(lo))
     }
 
-    /// Split low/high 32-bit volatile MMIO write for VirtIO 1.2 64-bit registers.
+    /// Split low/high 32-bit volatile MMIO write for `VirtIO` 1.2 64-bit registers.
     #[inline]
     pub fn write_u64_lo_hi(&self, offset: usize, val: u64) -> Result<(), IoMemError> {
         let hi_off = offset.checked_add(4).ok_or(IoMemError::OutOfBounds)?;
-        self.write_u32(offset, val as u32)?;
-        self.write_u32(hi_off, (val >> 32) as u32)
+        let le = val.to_le_bytes();
+        let lo = u32::from_le_bytes([le[0], le[1], le[2], le[3]]);
+        let hi = u32::from_le_bytes([le[4], le[5], le[6], le[7]]);
+        self.write_u32(offset, lo)?;
+        self.write_u32(hi_off, hi)
     }
 }
 
@@ -373,6 +376,13 @@ impl DmaRegion {
         self.region_id
     }
 
+    /// Linearly consume this [`DmaRegion`] and extract its kernel `RegionId`.
+    #[cfg(all(feature = "user-syscall", target_arch = "x86_64"))]
+    #[inline]
+    pub(crate) const fn into_region_id(self) -> Option<u64> {
+        self.region_id
+    }
+
     /// Hardware IOMMU directional permission ([`DmaPerm`]).
     #[inline]
     pub const fn perm(&self) -> DmaPerm {
@@ -452,7 +462,9 @@ impl DmaRegion {
         let base = validate_span(self.base, self.len, offset, dst.len())?;
         for (i, byte) in dst.iter_mut().enumerate() {
             // SAFETY: `offset + i < self.len` verified by `validate_span`.
-            *byte = unsafe { base.add(i).read_volatile() };
+            let ptr = unsafe { base.add(i) };
+            // SAFETY: `ptr` points within the live DMA buffer.
+            *byte = unsafe { ptr.read_volatile() };
         }
         Ok(())
     }
@@ -462,7 +474,9 @@ impl DmaRegion {
         let base = validate_span(self.base, self.len, offset, src.len())?;
         for (i, &byte) in src.iter().enumerate() {
             // SAFETY: `offset + i < self.len` verified by `validate_span`.
-            unsafe { base.add(i).write_volatile(byte) };
+            let ptr = unsafe { base.add(i) };
+            // SAFETY: `ptr` points within the live DMA buffer.
+            unsafe { ptr.write_volatile(byte) };
         }
         Ok(())
     }
@@ -472,7 +486,9 @@ impl DmaRegion {
         let base = validate_span(self.base, self.len, offset, len)?;
         for i in 0..len {
             // SAFETY: `offset + i < self.len` verified by `validate_span`.
-            unsafe { base.add(i).write_volatile(0) };
+            let ptr = unsafe { base.add(i) };
+            // SAFETY: `ptr` points within the live DMA buffer.
+            unsafe { ptr.write_volatile(0) };
         }
         Ok(())
     }

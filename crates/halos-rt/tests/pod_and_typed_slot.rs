@@ -81,30 +81,31 @@ fn pod_continuation_schema_hash_is_deterministic_and_layout_sensitive() {
     assert_ne!(<bool as PodContinuation>::SCHEMA_HASH, <u8 as PodContinuation>::SCHEMA_HASH);
 
     // Independently recompute `NestedHeader::SCHEMA_HASH` per QA-018 §1 normative formula.
+    let u32_le = |v: usize| u32::try_from(v).unwrap().to_le_bytes();
     let mut h = halos_rt::__private::Hasher::new_derive_key(POD_SCHEMA_HASH_CONTEXT);
     h.update(b"struct:");
     h.update(&(12u32).to_le_bytes());
     h.update(b"NestedHeader");
-    h.update(&(size_of::<NestedHeader>() as u32).to_le_bytes());
-    h.update(&(align_of::<NestedHeader>() as u32).to_le_bytes());
+    h.update(&u32_le(size_of::<NestedHeader>()));
+    h.update(&u32_le(align_of::<NestedHeader>()));
     h.update(&(3u32).to_le_bytes());
     // field 0: counter: u32
     h.update(&(7u32).to_le_bytes());
     h.update(b"counter");
-    h.update(&(offset_of!(NestedHeader, counter) as u32).to_le_bytes());
-    h.update(&(size_of::<u32>() as u32).to_le_bytes());
+    h.update(&u32_le(offset_of!(NestedHeader, counter)));
+    h.update(&u32_le(size_of::<u32>()));
     h.update(&<u32 as PodContinuation>::SCHEMA_HASH);
     // field 1: flags: [bool; 2]
     h.update(&(5u32).to_le_bytes());
     h.update(b"flags");
-    h.update(&(offset_of!(NestedHeader, flags) as u32).to_le_bytes());
-    h.update(&(size_of::<[bool; 2]>() as u32).to_le_bytes());
+    h.update(&u32_le(offset_of!(NestedHeader, flags)));
+    h.update(&u32_le(size_of::<[bool; 2]>()));
     h.update(&<[bool; 2] as PodContinuation>::SCHEMA_HASH);
     // field 2: _pad: [u8; 2]
     h.update(&(4u32).to_le_bytes());
     h.update(b"_pad");
-    h.update(&(offset_of!(NestedHeader, _pad) as u32).to_le_bytes());
-    h.update(&(size_of::<[u8; 2]>() as u32).to_le_bytes());
+    h.update(&u32_le(offset_of!(NestedHeader, _pad)));
+    h.update(&u32_le(size_of::<[u8; 2]>()));
     h.update(&<[u8; 2] as PodContinuation>::SCHEMA_HASH);
     assert_eq!(NestedHeader::SCHEMA_HASH, h.finalize());
 }
@@ -132,110 +133,92 @@ fn pod_continuation_validate_bytes_rejects_uninhabited_bool_in_struct_nested_and
     assert!(!EchoFrame::validate_bytes(&raw));
 }
 
-#[test]
-fn epoch_runtime_persists_intra_epoch_arena_and_resets_cleanly_on_rehydration() {
-    fn step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -> PollDisposition {
-        match input {
-            PollInput::Initial => {
-                assert_eq!(ctx.first_endpoint(), Some(CapSlot(1)));
-                assert_eq!(ctx.rehydrated_from_epoch(), None);
-                state.seq = 1;
-                state.hdr.counter = 10;
-                state.active = true;
+#[repr(align(8))]
+struct AlignedEchoFrame([u8; size_of::<EchoFrame>()]);
+
+fn echo_lifecycle_step(ctx: &StartContext, state: &mut EchoFrame, input: PollInput) -> PollDisposition {
+    match input {
+        PollInput::Initial => {
+            assert_eq!(ctx.first_endpoint(), Some(CapSlot(1)));
+            assert_eq!(ctx.rehydrated_from_epoch(), None);
+            state.seq = 1;
+            state.hdr.counter = 10;
+            state.active = true;
+            PollDisposition::WaitEndpoints {
+                mask: 1u64 << 1,
+                next_state: 1,
+            }
+        }
+        PollInput::Ready {
+            resume_state,
+            ready_ep_mask,
+        } => {
+            assert_eq!(resume_state, 1);
+            assert_eq!(ready_ep_mask, 1u64 << 1);
+            state.seq += 1;
+            state.hdr.counter += 5;
+            if state.seq >= 3 {
+                PollDisposition::Exit(0)
+            } else {
                 PollDisposition::WaitEndpoints {
                     mask: 1u64 << 1,
                     next_state: 1,
                 }
             }
-            PollInput::Ready {
-                resume_state,
-                ready_ep_mask,
-            } => {
-                assert_eq!(resume_state, 1);
-                assert_eq!(ready_ep_mask, 1u64 << 1);
-                state.seq += 1;
-                state.hdr.counter += 5;
-                if state.seq >= 3 {
-                    PollDisposition::Exit(0)
-                } else {
-                    PollDisposition::WaitEndpoints {
-                        mask: 1u64 << 1,
-                        next_state: 1,
-                    }
-                }
-            }
-            PollInput::Rehydrated {
-                resume_state,
-                prior_epoch,
-                ready_ep_mask,
-            } => {
-                assert_eq!(resume_state, 1);
-                assert_eq!(prior_epoch, Epoch::new(7).unwrap());
-                assert_eq!(ready_ep_mask, 0);
-                assert_eq!(ctx.rehydrated_from_epoch(), Epoch::new(7));
-                state.seq += 100;
-                PollDisposition::WaitEndpoints {
-                    mask: 1u64 << 1,
-                    next_state: 2,
-                }
+        }
+        PollInput::Rehydrated {
+            resume_state,
+            prior_epoch,
+            ready_ep_mask,
+        } => {
+            let Some(ep7) = Epoch::new(7) else {
+                panic!("epoch 7");
+            };
+            assert_eq!(resume_state, 1);
+            assert_eq!(prior_epoch, ep7);
+            assert_eq!(ready_ep_mask, 0);
+            assert_eq!(ctx.rehydrated_from_epoch(), Some(ep7));
+            state.seq += 100;
+            PollDisposition::WaitEndpoints {
+                mask: 1u64 << 1,
+                next_state: 2,
             }
         }
     }
+}
 
-    // Epoch 7 (cold start): allocate intra-epoch scratch in ProcessArena between polls.
+#[test]
+fn epoch_runtime_persists_intra_epoch_arena_and_resets_cleanly_on_rehydration() {
     let mut rec = StartRecord::new(0x0000_2000_0000, 1024);
-    rec.push_handle(StartHandle {
-        slot: 0,
-        kind: HandleKind::RegionGrant,
-    })
-    .unwrap();
-    rec.push_handle(StartHandle {
-        slot: 1,
-        kind: HandleKind::Endpoint,
-    })
-    .unwrap();
+    rec.push_handle(StartHandle { slot: 0, kind: HandleKind::RegionGrant }).unwrap();
+    rec.push_handle(StartHandle { slot: 1, kind: HandleKind::Endpoint }).unwrap();
 
     let mut arena_backing = vec![0u8; 1024];
     let mut frame_storage = [0u8; size_of::<EchoFrame>()];
-    // Align frame storage explicitly to 8 bytes via a typed aligned buffer.
-    #[repr(align(8))]
-    struct AlignedFrame([u8; size_of::<EchoFrame>()]);
-    let mut frame_buf = AlignedFrame(frame_storage);
-
+    let mut frame_buf = AlignedEchoFrame(frame_storage);
     let rt = EpochRuntime::new();
 
-    // Poll 1: Initial (parses StartRecord once, initializes ProcessArena).
+    // SAFETY: `rec`, `arena_backing`, and 8-byte aligned `frame_buf` satisfy `dispatch_with_arena_ptr`.
     let (disp1, bump1) = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
-            &rec,
+            core::ptr::from_ref(&rec),
             arena_backing.as_mut_ptr(),
             frame_buf.0.as_mut_ptr(),
             PollKind::pack_rdx(PollKind::Initial, 0),
             0,
-            step,
+            echo_lifecycle_step,
         )
     }
     .expect("initial poll succeeds");
-    assert_eq!(
-        disp1,
-        PollDisposition::WaitEndpoints {
-            mask: 1u64 << 1,
-            next_state: 1,
-        }
-    );
+    assert_eq!(disp1, PollDisposition::WaitEndpoints { mask: 1u64 << 1, next_state: 1 });
     assert_eq!(bump1, 0);
 
-    // Simulate intra-epoch arena allocation (e.g., lookup table cached in ProcessArena).
-    let p = rt
-        .arena()
-        .expect("arena initialized")
-        .alloc_raw(Layout::from_size_align(64, 16).unwrap());
+    let p = rt.arena().expect("arena initialized").alloc_raw(Layout::from_size_align(64, 16).unwrap());
     assert!(!p.is_null());
     let expected_bump = rt.arena_bump_off();
     assert!(expected_bump >= 64);
 
-    // Poll 2: Ready within SAME epoch — pass NULL start_record and NULL arena_base
-    // to prove StartRecord is NEVER re-read and ProcessArena is NEVER reset!
+    // SAFETY: Subsequent intra-epoch poll passes null start_record/arena_base; `frame_buf` is valid.
     let (disp2, bump2) = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
             core::ptr::null(),
@@ -243,23 +226,16 @@ fn epoch_runtime_persists_intra_epoch_arena_and_resets_cleanly_on_rehydration() 
             frame_buf.0.as_mut_ptr(),
             PollKind::pack_rdx(PollKind::Ready, 1),
             1u64 << 1,
-            step,
+            echo_lifecycle_step,
         )
     }
     .expect("ready poll 2 succeeds");
-    assert_eq!(
-        disp2,
-        PollDisposition::WaitEndpoints {
-            mask: 1u64 << 1,
-            next_state: 1,
-        }
-    );
+    assert_eq!(disp2, PollDisposition::WaitEndpoints { mask: 1u64 << 1, next_state: 1 });
     assert_eq!(bump2, expected_bump);
 
-    // Copy flat continuation bytes as if captured by Ring 0 in QuiescentAwait.
     frame_storage.copy_from_slice(&frame_buf.0);
 
-    // Poll 3: Ready -> Exit(0) in epoch 7.
+    // SAFETY: Subsequent intra-epoch poll with valid aligned `frame_buf`.
     let (disp3, bump3) = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
             core::ptr::null(),
@@ -267,48 +243,37 @@ fn epoch_runtime_persists_intra_epoch_arena_and_resets_cleanly_on_rehydration() 
             frame_buf.0.as_mut_ptr(),
             PollKind::pack_rdx(PollKind::Ready, 1),
             1u64 << 1,
-            step,
+            echo_lifecycle_step,
         )
     }
     .expect("ready poll 3 succeeds");
     assert_eq!(disp3, PollDisposition::Exit(0));
     assert_eq!(bump3, expected_bump);
 
-    // Epoch 8 (rehydrated): fresh EpochRuntime + fresh arena (bump_off == 0) + captured flat bytes.
     let mut rec_rehyd = StartRecord::new(0x0000_3000_0000, 1024);
     rec_rehyd.rehydrated_from_epoch = 7;
-    rec_rehyd
-        .push_handle(StartHandle {
-            slot: 1,
-            kind: HandleKind::Endpoint,
-        })
-        .unwrap();
+    rec_rehyd.push_handle(StartHandle { slot: 1, kind: HandleKind::Endpoint }).unwrap();
     let mut arena_backing_e8 = vec![0u8; 1024];
-    let mut frame_buf_e8 = AlignedFrame(frame_storage);
+    let mut frame_buf_e8 = AlignedEchoFrame(frame_storage);
     let rt_e8 = EpochRuntime::new();
 
+    // SAFETY: Fresh epoch with valid `rec_rehyd`, `arena_backing_e8`, and aligned `frame_buf_e8`.
     let (disp_r, bump_r) = unsafe {
         rt_e8.dispatch_with_arena_ptr::<EchoFrame>(
-            &rec_rehyd,
+            core::ptr::from_ref(&rec_rehyd),
             arena_backing_e8.as_mut_ptr(),
             frame_buf_e8.0.as_mut_ptr(),
             PollKind::pack_rdx(PollKind::Rehydrated, 1),
             0,
-            step,
+            echo_lifecycle_step,
         )
     }
     .expect("rehydrated poll succeeds");
-    assert_eq!(
-        disp_r,
-        PollDisposition::WaitEndpoints {
-            mask: 1u64 << 1,
-            next_state: 2,
-        }
-    );
+    assert_eq!(disp_r, PollDisposition::WaitEndpoints { mask: 1u64 << 1, next_state: 2 });
     assert_eq!(bump_r, 0, "fresh rehydrated epoch starts at arena_bump_off == 0");
 
-    // Verify flat state carried `seq == 2` from epoch 7 and incremented to `102`.
     assert!(EchoFrame::validate_bytes(&frame_buf_e8.0));
+    // SAFETY: `frame_buf_e8` is 8-byte aligned and validated by `EchoFrame::validate_bytes`.
     let final_state: EchoFrame = unsafe { core::ptr::read(frame_buf_e8.0.as_ptr().cast()) };
     assert_eq!(final_state.seq, 102);
     assert_eq!(final_state.hdr.counter, 15);
@@ -321,19 +286,16 @@ fn epoch_runtime_rejects_corrupt_bool_bytes_and_invalid_poll_kind_without_ub() {
         panic!("poll_step must never be entered on invalid frame bytes or PollKind")
     }
 
-    #[repr(align(8))]
-    struct AlignedFrame([u8; size_of::<EchoFrame>()]);
-
     let rec = StartRecord::new(0x0000_2000_0000, 512);
     let mut arena_backing = vec![0u8; 512];
     let rt = EpochRuntime::new();
 
-    // 1. Corrupt bool byte == 2 MUST fail with InvalidFrameBytes BEFORE `&mut EchoFrame` is formed!
-    let mut bad_frame = AlignedFrame([0u8; size_of::<EchoFrame>()]);
+    let mut bad_frame = AlignedEchoFrame([0u8; size_of::<EchoFrame>()]);
     bad_frame.0[offset_of!(EchoFrame, active)] = 2;
+    // SAFETY: Valid pointers; `dispatch_with_arena_ptr` validates bytes before forming `&mut EchoFrame`.
     let err = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
-            &rec,
+            core::ptr::from_ref(&rec),
             arena_backing.as_mut_ptr(),
             bad_frame.0.as_mut_ptr(),
             PollKind::pack_rdx(PollKind::Initial, 0),
@@ -343,8 +305,8 @@ fn epoch_runtime_rejects_corrupt_bool_bytes_and_invalid_poll_kind_without_ub() {
     };
     assert_eq!(err, Err(PollDispatchError::InvalidFrameBytes));
 
-    // 2. Corrupt PollKind (3 in high 32 bits of RDX) MUST fail with InvalidPollKind.
-    let mut good_frame = AlignedFrame([0u8; size_of::<EchoFrame>()]);
+    let mut good_frame = AlignedEchoFrame([0u8; size_of::<EchoFrame>()]);
+    // SAFETY: `rt` already initialized; invalid PollKind rejected before dereferencing `good_frame`.
     let err_kind = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
             core::ptr::null(),
@@ -357,7 +319,7 @@ fn epoch_runtime_rejects_corrupt_bool_bytes_and_invalid_poll_kind_without_ub() {
     };
     assert_eq!(err_kind, Err(PollDispatchError::InvalidPollKind));
 
-    // 3. PollKind::Rehydrated on cold-start StartRecord (rehydrated_from_epoch == 0) fails closed.
+    // SAFETY: `rt` already initialized; missing rehydrated epoch rejected before dereferencing `good_frame`.
     let err_rehyd = unsafe {
         rt.dispatch_with_arena_ptr::<EchoFrame>(
             core::ptr::null(),
@@ -370,34 +332,32 @@ fn epoch_runtime_rejects_corrupt_bool_bytes_and_invalid_poll_kind_without_ub() {
     };
     assert_eq!(err_rehyd, Err(PollDispatchError::MissingRehydratedEpoch));
 
-    // 4. Null and misaligned frame pointers fail closed.
-    assert_eq!(
-        unsafe {
-            rt.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                never_called,
-            )
-        },
-        Err(PollDispatchError::InvalidFramePointer)
-    );
+    // SAFETY: Null frame pointer is explicitly checked and rejected with `InvalidFramePointer`.
+    let err_null = unsafe {
+        rt.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            never_called,
+        )
+    };
+    assert_eq!(err_null, Err(PollDispatchError::InvalidFramePointer));
+    // SAFETY: Offset 1 lies inside `good_frame.0`.
     let misaligned = unsafe { good_frame.0.as_mut_ptr().add(1) };
-    assert_eq!(
-        unsafe {
-            rt.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                misaligned,
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                never_called,
-            )
-        },
-        Err(PollDispatchError::InvalidFramePointer)
-    );
+    // SAFETY: Misaligned frame pointer is explicitly checked and rejected with `InvalidFramePointer`.
+    let err_misaligned = unsafe {
+        rt.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            misaligned,
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            never_called,
+        )
+    };
+    assert_eq!(err_misaligned, Err(PollDispatchError::InvalidFramePointer));
 }
 
 #[test]
@@ -476,10 +436,10 @@ fn typed_slot_and_halos_note_v2_enforce_roles_and_layouts() {
     // Verify HalosAbiNoteV2::stackless_pod::<EchoFrame>() matches spec byte layout.
     let abi_note = HalosAbiNoteV2::stackless_pod::<EchoFrame>();
     assert_eq!(abi_note.note_type, HALOS_NOTE_TYPE_ABI_V2);
-    assert_eq!(abi_note.descsz, HALOS_ABI_DESC_V2_SIZE as u32);
+    assert_eq!(abi_note.descsz, u32::try_from(HALOS_ABI_DESC_V2_SIZE).unwrap());
     assert_eq!(abi_note.desc.substrate, RuntimeSubstrate::HalosNative as u8);
     assert_eq!(abi_note.desc.flavour, HalosAbiDescV2::FLAVOUR_STACKLESS);
-    assert_eq!(abi_note.desc.size_param, size_of::<EchoFrame>() as u32);
+    assert_eq!(abi_note.desc.size_param, u32::try_from(size_of::<EchoFrame>()).unwrap());
     assert_eq!(abi_note.desc.initial_state, 0);
     assert_eq!(abi_note.desc.schema_hash, EchoFrame::SCHEMA_HASH);
     assert_eq!(
@@ -536,201 +496,185 @@ fn pod_continuation_supports_joint_path_types_and_nested_module_structs() {
     assert!(QualifiedPathPod::validate_bytes(&raw));
 }
 
-#[test]
-fn epoch_runtime_enforces_first_poll_vs_subsequent_poll_kind_sequencing() {
-    fn ok_step(_ctx: &StartContext, state: &mut EchoFrame, _input: PollInput) -> PollDisposition {
-        state.seq += 1;
-        PollDisposition::WaitEndpoints {
-            mask: 1u64 << 1,
-            next_state: 1,
-        }
+fn seq_ok_step(_ctx: &StartContext, state: &mut EchoFrame, _input: PollInput) -> PollDisposition {
+    state.seq += 1;
+    PollDisposition::WaitEndpoints {
+        mask: 1u64 << 1,
+        next_state: 1,
     }
+}
 
-    #[repr(align(8))]
-    struct AlignedFrame([u8; size_of::<EchoFrame>()]);
-
-    // 1. Cold-start epoch (`rehydrated_from_epoch == None`):
+#[test]
+fn epoch_runtime_enforces_cold_start_poll_kind_sequencing() {
     let rec_cold = StartRecord::new(0x0000_2000_0000, 512);
     let mut arena_cold = vec![0u8; 512];
-    let mut frame_cold = AlignedFrame([0u8; size_of::<EchoFrame>()]);
+    let mut frame_cold = AlignedEchoFrame([0u8; size_of::<EchoFrame>()]);
     let rt_cold = EpochRuntime::new();
 
-    // Poll 1: Ready MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                &rec_cold,
-                arena_cold.as_mut_ptr(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Ready, 0),
-                1u64 << 1,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 1: Rehydrated MUST be rejected with MissingRehydratedEpoch.
-    assert_eq!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Rehydrated, 0),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::MissingRehydratedEpoch)
-    );
-    // Poll 1: Initial succeeds and flips `first_poll_completed`.
-    assert!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                ok_step,
-            )
-        }
-        .is_ok()
-    );
-    // Poll 2+: Initial MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 2+: Rehydrated MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Rehydrated, 1),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 2+: Ready succeeds.
-    assert!(
-        unsafe {
-            rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_cold.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Ready, 1),
-                1u64 << 1,
-                ok_step,
-            )
-        }
-        .is_ok()
-    );
+    // SAFETY: Valid pointers for first poll on cold-start epoch.
+    let r1 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::from_ref(&rec_cold),
+            arena_cold.as_mut_ptr(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Ready, 0),
+            1u64 << 1,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r1, Err(PollDispatchError::InvalidPollKind));
 
-    // 2. Rehydrated epoch (`rehydrated_from_epoch == Some(Epoch(7))`):
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r2 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Rehydrated, 0),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r2, Err(PollDispatchError::MissingRehydratedEpoch));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r3 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert!(r3.is_ok());
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r4 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r4, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r5 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Rehydrated, 1),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r5, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r6 = unsafe {
+        rt_cold.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_cold.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Ready, 1),
+            1u64 << 1,
+            seq_ok_step,
+        )
+    };
+    assert!(r6.is_ok());
+}
+
+#[test]
+fn epoch_runtime_enforces_rehydrated_poll_kind_sequencing() {
     let mut rec_rehyd = StartRecord::new(0x0000_3000_0000, 512);
     rec_rehyd.rehydrated_from_epoch = 7;
     let mut arena_rehyd = vec![0u8; 512];
-    let mut frame_rehyd = AlignedFrame([0u8; size_of::<EchoFrame>()]);
+    let mut frame_rehyd = AlignedEchoFrame([0u8; size_of::<EchoFrame>()]);
     let rt_rehyd = EpochRuntime::new();
 
-    // Poll 1: Initial MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                &rec_rehyd,
-                arena_rehyd.as_mut_ptr(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 1: Ready MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Ready, 1),
-                1u64 << 1,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 1: Rehydrated succeeds and flips `first_poll_completed`.
-    assert!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Rehydrated, 1),
-                0,
-                ok_step,
-            )
-        }
-        .is_ok()
-    );
-    // Poll 2+: Rehydrated MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Rehydrated, 1),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 2+: Initial MUST be rejected with InvalidPollKind.
-    assert_eq!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Initial, 0),
-                0,
-                ok_step,
-            )
-        },
-        Err(PollDispatchError::InvalidPollKind)
-    );
-    // Poll 2+: Ready succeeds.
-    assert!(
-        unsafe {
-            rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
-                core::ptr::null(),
-                core::ptr::null_mut(),
-                frame_rehyd.0.as_mut_ptr(),
-                PollKind::pack_rdx(PollKind::Ready, 1),
-                1u64 << 1,
-                ok_step,
-            )
-        }
-        .is_ok()
-    );
+    // SAFETY: Valid pointers for first poll on rehydrated epoch.
+    let r1 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::from_ref(&rec_rehyd),
+            arena_rehyd.as_mut_ptr(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r1, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r2 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Ready, 1),
+            1u64 << 1,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r2, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r3 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Rehydrated, 1),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert!(r3.is_ok());
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r4 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Rehydrated, 1),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r4, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r5 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Initial, 0),
+            0,
+            seq_ok_step,
+        )
+    };
+    assert_eq!(r5, Err(PollDispatchError::InvalidPollKind));
+
+    // SAFETY: Already initialized epoch with valid aligned frame.
+    let r6 = unsafe {
+        rt_rehyd.dispatch_with_arena_ptr::<EchoFrame>(
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            frame_rehyd.0.as_mut_ptr(),
+            PollKind::pack_rdx(PollKind::Ready, 1),
+            1u64 << 1,
+            seq_ok_step,
+        )
+    };
+    assert!(r6.is_ok());
 }
 
 #[test]

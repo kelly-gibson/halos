@@ -17,6 +17,7 @@ pub const OUT_LEN: usize = 32;
 pub const KEY_LEN: usize = 32;
 
 const BLOCK_LEN: usize = 64;
+const BLOCK_LEN_U32: u32 = 64;
 const CHUNK_LEN: usize = 1024;
 
 const CHUNK_START: u32 = 1 << 0;
@@ -34,28 +35,36 @@ const IV: [u32; 8] = [
 
 const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
-#[inline(always)]
-const fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
-    s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
-    s[d] = (s[d] ^ s[a]).rotate_right(16);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_right(12);
-    s[a] = s[a].wrapping_add(s[b]).wrapping_add(my);
-    s[d] = (s[d] ^ s[a]).rotate_right(8);
-    s[c] = s[c].wrapping_add(s[d]);
-    s[b] = (s[b] ^ s[c]).rotate_right(7);
+#[inline]
+const fn g(
+    state: &mut [u32; 16],
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    i3: usize,
+    mx: u32,
+    my: u32,
+) {
+    state[i0] = state[i0].wrapping_add(state[i1]).wrapping_add(mx);
+    state[i3] = (state[i3] ^ state[i0]).rotate_right(16);
+    state[i2] = state[i2].wrapping_add(state[i3]);
+    state[i1] = (state[i1] ^ state[i2]).rotate_right(12);
+    state[i0] = state[i0].wrapping_add(state[i1]).wrapping_add(my);
+    state[i3] = (state[i3] ^ state[i0]).rotate_right(8);
+    state[i2] = state[i2].wrapping_add(state[i3]);
+    state[i1] = (state[i1] ^ state[i2]).rotate_right(7);
 }
 
-#[inline(always)]
-const fn round(s: &mut [u32; 16], m: &[u32; 16]) {
-    g(s, 0, 4, 8, 12, m[0], m[1]);
-    g(s, 1, 5, 9, 13, m[2], m[3]);
-    g(s, 2, 6, 10, 14, m[4], m[5]);
-    g(s, 3, 7, 11, 15, m[6], m[7]);
-    g(s, 0, 5, 10, 15, m[8], m[9]);
-    g(s, 1, 6, 11, 12, m[10], m[11]);
-    g(s, 2, 7, 8, 13, m[12], m[13]);
-    g(s, 3, 4, 9, 14, m[14], m[15]);
+#[inline]
+const fn round(state: &mut [u32; 16], msg: &[u32; 16]) {
+    g(state, 0, 4, 8, 12, msg[0], msg[1]);
+    g(state, 1, 5, 9, 13, msg[2], msg[3]);
+    g(state, 2, 6, 10, 14, msg[4], msg[5]);
+    g(state, 3, 7, 11, 15, msg[6], msg[7]);
+    g(state, 0, 5, 10, 15, msg[8], msg[9]);
+    g(state, 1, 6, 11, 12, msg[10], msg[11]);
+    g(state, 2, 7, 8, 13, msg[12], msg[13]);
+    g(state, 3, 4, 9, 14, msg[14], msg[15]);
 }
 
 const fn compress_cv(
@@ -65,9 +74,12 @@ const fn compress_cv(
     block_len: u32,
     flags: u32,
 ) -> [u32; 8] {
+    let bytes = counter.to_le_bytes();
+    let ctr_lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let ctr_hi = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     let mut s = [
         cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
-        IV[0], IV[1], IV[2], IV[3], counter as u32, (counter >> 32) as u32, block_len, flags,
+        IV[0], IV[1], IV[2], IV[3], ctr_lo, ctr_hi, block_len, flags,
     ];
     let mut m = *block_words;
     let mut r = 0;
@@ -124,7 +136,7 @@ const fn parent_cv(left: &[u32; 8], right: &[u32; 8], key: &[u32; 8], flags: u32
         block_words[i + 8] = right[i];
         i += 1;
     }
-    compress_cv(key, &block_words, 0, BLOCK_LEN as u32, flags | PARENT)
+    compress_cv(key, &block_words, 0, BLOCK_LEN_U32, flags | PARENT)
 }
 
 #[derive(Clone)]
@@ -165,7 +177,7 @@ impl ChunkState {
                     &self.cv,
                     &words,
                     self.chunk_counter,
-                    BLOCK_LEN as u32,
+                    BLOCK_LEN_U32,
                     self.flags | self.start_flag(),
                 );
                 self.blocks_compressed += 1;
@@ -179,7 +191,8 @@ impl ChunkState {
                 self.block[(self.block_len as usize) + i] = input[offset + i];
                 i += 1;
             }
-            self.block_len += take as u8;
+            assert!(take <= BLOCK_LEN);
+            self.block_len += take.to_le_bytes()[0];
             offset += take;
             remaining -= take;
         }
@@ -224,7 +237,7 @@ impl fmt::Debug for Hasher {
 }
 
 impl Hasher {
-    #[inline(always)]
+    #[inline]
     const fn new_internal(key_words: [u32; 8], flags: u32) -> Self {
         Self {
             chunk: ChunkState::new(key_words, 0, flags),

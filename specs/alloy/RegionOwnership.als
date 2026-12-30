@@ -1,81 +1,175 @@
-// HALOS v0.5.0 Formal Alloy 6 Model: Virtual Region Non-Overlap, Exclusive
-// Physical Frame Ownership, Structural W^X, and Unmapped GUARD Invariants
-// (HALOS-MEMORY-SPEC v0.5.0 §4.1-§4.8, §7-§8; crates/halos-mem).
-//
-// Uses explicit state predicates `Inv[s]` and first-order relational transitions
-// `Step[s, s']` (`CreateSpace`, `MapRegion`, `DestroyProcess`) to prove
-// inductive preservation of disjoint physical ownership, W^X, and unmapped guards.
+// HALOS v0.6.0 Formal Alloy 6 Model: Disjoint Physical Frame Ownership Across
+// All FrameStates, 6-Variant RegionBacking, Strict W^X + Protection::None Guard
+// + TextRelocationForbidden, MSI-X Table/PBA BAR Exclusion, and Per-CPU
+// CorePollStack PML4[255] Isolation
+// (`HALOS-MEMORY-SPEC-v0_6_0.md §4.2-§4.8, §8`, `IOMMU-IO-SPEC-v0_6_0.md §2, §6.1`).
 
 module RegionOwnership
 
 sig VirtPage {}
 sig PhysFrame {}
 
-// Structural W^X protection enum (RWX is structurally unrepresentable).
-abstract sig Protection {}
-one sig ProtNone, ProtRO, ProtRW, ProtRX extends Protection {}
+// Each CPU owns a distinct permanent KernelStatic Option B CorePollStack frame.
+sig Cpu {
+    pollFrame: one PhysFrame
+}
 
-// Region kinds synthesized or loaded by the kernel constructor.
+// Disjoint MMIO hardware BAR physical pages (distinct from RAM PhysFrames):
+// MSI-X Table & PBA pages are strictly excluded from Ring-3 MmioBar mappings!
+sig MmioBarPage {}
+sig MsixBarPage in MmioBarPage {}
+
+// All HALOS v0.6.0 physical frame lifecycle states (`halos_kmem::FrameState`).
+abstract sig FrameState {}
+one sig
+    FsFree,
+    FsKernel,
+    FsPageTable,
+    FsUserRam,
+    FsDmaPinned,
+    FsIoQueuePool,
+    FsTopologyState,
+    FsTraceRing
+    extends FrameState {}
+
+// Explicit permission bits proving strict W^X (`no r | PermWrite + PermExec in r.perms`).
+abstract sig PermBit {}
+one sig PermRead, PermWrite, PermExec extends PermBit {}
+
+// Complete 6-variant HALOS v0.6.0 `RegionBacking`.
+abstract sig RegionBacking {}
+one sig
+    BackRam,
+    BackGuard,
+    BackMmioBar,
+    BackDmaPinned,
+    BackIoQueuePool,
+    BackTopologyState
+    extends RegionBacking {}
+
+// Region attribute classification.
 abstract sig RegionAttr {}
-one sig AttrCode, AttrRodata, AttrData, AttrHeap, AttrStack, AttrTls, AttrGuard extends RegionAttr {}
+one sig AttrCode, AttrRodata, AttrRelRo, AttrData, AttrGuard, AttrMmio, AttrDma, AttrIoQueue, AttrTopo extends RegionAttr {}
 
 sig Region {
     attr: one RegionAttr,
-    prot: one Protection,
-    pages: set VirtPage
+    backing: one RegionBacking,
+    perms: set PermBit,          // empty set == `Protection::None` (Guard)
+    pages: set VirtPage,
+    hasRelocation: one Bool
 }
 
-sig AddressSpace {}
+abstract sig Bool {}
+one sig True, False extends Bool {}
 
-// Explicit kernel memory-subsystem snapshot state.
+sig AddressSpace {}
+one sig SupervisorCoreSpace extends AddressSpace {}
+
+// Option B per-CPU CorePollStack virtual slot (`PML4[255]`) strictly disjoint from
+// persistent per-process `PML4[0..255]` virtual pages!
+one sig CorePollStackVa extends VirtPage {}
+
+// Explicit kernel memory + frame-state + per-CPU CorePollStack snapshot state.
 sig State {
     liveSpaces: set AddressSpace,
+    frameState: PhysFrame -> one FrameState,
     spaceRegions: AddressSpace -> set Region,
-    ptMap: AddressSpace -> VirtPage -> lone PhysFrame
+    ptRamMap: AddressSpace -> VirtPage -> lone PhysFrame,
+    ptMmioMap: AddressSpace -> VirtPage -> lone MmioBarPage,
+    cpuPollingSpace: Cpu -> lone AddressSpace
 }
 
 // --- Minimal Structural Typing ---
 
-fact RegionsNonEmpty {
+fact StructuralTyping {
     all r: Region | some r.pages
+    // Persistent regions live strictly in PML4[0..255] (never overlapping PML4[255] CorePollStackVa).
+    all r: Region | CorePollStackVa not in r.pages
+    // Each CPU owns a distinct permanent CorePollStack physical frame.
+    all f: PhysFrame | lone pollFrame.f
 }
 
 // --- Helper Predicates ---
 
-pred regionWxValid[r: Region] {
-    r.attr = AttrGuard  => r.prot = ProtNone
-    r.attr = AttrCode   => r.prot = ProtRX
-    r.attr = AttrRodata => r.prot = ProtRO
-    r.attr in (AttrData + AttrHeap + AttrStack + AttrTls) => r.prot = ProtRW
+pred regionWellTyped[r: Region] {
+    // Structural W^X: writable and executable NEVER coexist.
+    not ((PermWrite + PermExec) in r.perms)
+
+    // NO-TEXT-RELOC-EVER: relocations permitted strictly on Data or RelRo (sealed RO before PTE).
+    r.hasRelocation = True => r.attr in (AttrData + AttrRelRo)
+
+    // Exact RegionAttr <-> RegionBacking <-> Protection correspondence:
+    (r.attr = AttrGuard)   => (r.backing = BackGuard and no r.perms)
+    (r.attr = AttrCode)    => (r.backing = BackRam and r.perms = (PermRead + PermExec))
+    (r.attr = AttrRodata)  => (r.backing = BackRam and r.perms = PermRead)
+    (r.attr = AttrRelRo)   => (r.backing = BackRam and r.perms = PermRead)
+    (r.attr = AttrData)    => (r.backing = BackRam and r.perms = (PermRead + PermWrite))
+    (r.attr = AttrMmio)    => (r.backing = BackMmioBar and r.perms = (PermRead + PermWrite))
+    (r.attr = AttrDma)     => (r.backing = BackDmaPinned and r.perms = (PermRead + PermWrite))
+    (r.attr = AttrIoQueue) => (r.backing = BackIoQueuePool and r.perms = (PermRead + PermWrite))
+    (r.attr = AttrTopo)    => (r.backing = BackTopologyState and r.perms in (PermRead + PermWrite) and PermRead in r.perms)
 }
 
-// --- Explicit Memory Safety Invariant ---
+fun expectedFrameStateFor[b: RegionBacking]: lone FrameState {
+    b = BackRam           => FsUserRam
+    else b = BackDmaPinned   => FsDmaPinned
+    else b = BackIoQueuePool => FsIoQueuePool
+    else b = BackTopologyState => FsTopologyState
+    else none
+}
+
+// --- Explicit HALOS v0.6.0 Memory Safety Invariant ---
 
 pred Inv[s: State] {
-    // 1. Dead/destroyed address spaces hold zero regions and zero page-table mappings.
-    all sp: AddressSpace - s.liveSpaces {
-        no sp.(s.spaceRegions)
-        no sp.(s.ptMap)
-    }
+    // 1. Dead/destroyed spaces hold zero regions, zero mappings, and never poll on any CPU.
+    (s.spaceRegions).Region in s.liveSpaces
+    (s.ptRamMap).PhysFrame.VirtPage in s.liveSpaces
+    (s.ptMmioMap).MmioBarPage.VirtPage in s.liveSpaces
+    Cpu.(s.cpuPollingSpace) in s.liveSpaces
 
-    // 2. Every active Region descriptor belongs to at most one live AddressSpace.
-    all disj sp1, sp2: s.liveSpaces | no (sp1.(s.spaceRegions) & sp2.(s.spaceRegions))
+    // 2. Exclusive Region ownership & non-overlapping virtual pages inside each AddressSpace.
+    all r: Region | lone (s.spaceRegions).r
+    all sp: s.liveSpaces, v: VirtPage | lone (sp.(s.spaceRegions) & pages.v)
 
-    // 3. Pairwise disjoint virtual pages across regions inside each AddressSpace.
-    all sp: s.liveSpaces, disj r1, r2: sp.(s.spaceRegions) | no (r1.pages & r2.pages)
-
-    // 4. Structural W^X & exact GUARD unmapped invariant.
+    // 3. Every active Region satisfies W^X, NO-TEXT-RELOC-EVER, and exact backing/PTE rules.
     all sp: s.liveSpaces, r: sp.(s.spaceRegions) {
-        regionWxValid[r]
-        r.attr = AttrGuard  => no (r.pages & (sp.(s.ptMap)).PhysFrame)
-        r.attr != AttrGuard => r.pages in (sp.(s.ptMap)).PhysFrame
+        regionWellTyped[r]
+        // TopologyStateRegion is mapped exclusively inside SupervisorCoreSpace.
+        r.backing = BackTopologyState => sp = SupervisorCoreSpace
+        // Guard (`Protection::None`) has ZERO RAM or MMIO PTEs.
+        r.backing = BackGuard => {
+            no (r.pages & (sp.(s.ptRamMap)).PhysFrame)
+            no (r.pages & (sp.(s.ptMmioMap)).MmioBarPage)
+        }
+        // MmioBar maps strictly non-MSI-X BAR pages (never RAM, never MSI-X Table/PBA!).
+        r.backing = BackMmioBar => {
+            no (r.pages & (sp.(s.ptRamMap)).PhysFrame)
+            r.pages in (sp.(s.ptMmioMap)).MmioBarPage
+            no ((r.pages).(sp.(s.ptMmioMap)) & MsixBarPage)
+        }
+        // RAM/DmaPinned/IoQueuePool/TopologyState map strictly RAM frames of matching FrameState.
+        r.backing in (BackRam + BackDmaPinned + BackIoQueuePool + BackTopologyState) => {
+            no (r.pages & (sp.(s.ptMmioMap)).MmioBarPage)
+            r.pages in (sp.(s.ptRamMap)).PhysFrame
+            all f: (r.pages).(sp.(s.ptRamMap)) | s.frameState[f] = expectedFrameStateFor[r.backing]
+        }
     }
-    all sp: s.liveSpaces | (sp.(s.ptMap)).PhysFrame in (sp.(s.spaceRegions)).pages
 
-    // 5. Exclusive physical frame ownership (zero cross-process aliasing & zero double-mapping).
-    all f: PhysFrame, sp1, sp2: AddressSpace, v1, v2: VirtPage |
-        ((sp1 -> v1 -> f) in s.ptMap and (sp2 -> v2 -> f) in s.ptMap) =>
-            (sp1 = sp2 and v1 = v2)
+    // 4. Complete PTE accounting: no orphan RAM or MMIO PTEs exist outside `spaceRegions`.
+    all sp: s.liveSpaces {
+        (sp.(s.ptRamMap)).PhysFrame in (sp.(s.spaceRegions)).pages
+        (sp.(s.ptMmioMap)).MmioBarPage in (sp.(s.spaceRegions)).pages
+    }
+
+    // 5. Exclusive physical frame ownership across all RAM/DMA/IoQueue/Topology mappings & CPUs:
+    //    at most one (AddressSpace, VirtPage) maps any PhysFrame, and no user PTE ever aliases
+    //    a Kernel, PageTable, TraceRing, Free, or per-CPU CorePollStack frame!
+    all f: PhysFrame | lone (s.ptRamMap).f
+    all c: Cpu | s.frameState[c.pollFrame] = FsKernel
+    no (Cpu.pollFrame & VirtPage.(AddressSpace.(s.ptRamMap)))
+
+    // 6. Per-CPU CorePollStack PML4[255] exclusivity: each process polls on at most 1 CPU.
+    all sp: AddressSpace | lone (s.cpuPollingSpace).sp
 }
 
 // --- Initial State & First-Order Relational Transitions ---
@@ -83,68 +177,196 @@ pred Inv[s: State] {
 pred Init[s: State] {
     no s.liveSpaces
     no s.spaceRegions
-    no s.ptMap
+    no s.ptRamMap
+    no s.ptMmioMap
+    no s.cpuPollingSpace
+    all c: Cpu | s.frameState[c.pollFrame] = FsKernel
+    all f: PhysFrame - Cpu.pollFrame |
+        s.frameState[f] in (FsFree + FsKernel + FsPageTable + FsTraceRing)
 }
 
-pred CreateSpace[s, s': State, sp: AddressSpace] {
+pred CreateSpace[s, sNext: State, sp: AddressSpace] {
     sp not in s.liveSpaces
-    s'.liveSpaces = s.liveSpaces + sp
-    s'.spaceRegions = s.spaceRegions
-    s'.ptMap = s.ptMap
+    sNext.liveSpaces = s.liveSpaces + sp
+    sNext.frameState = s.frameState
+    sNext.spaceRegions = s.spaceRegions
+    sNext.ptRamMap = s.ptRamMap
+    sNext.ptMmioMap = s.ptMmioMap
+    sNext.cpuPollingSpace = s.cpuPollingSpace
 }
 
-pred MapRegion[s, s': State, sp: AddressSpace, r: Region] {
+// Map a Guard (`Protection::None`) or MmioBar (excluding MSI-X Table/PBA!) region.
+pred MapNonRamRegion[s, sNext: State, sp: AddressSpace, r: Region] {
     sp in s.liveSpaces
     r not in AddressSpace.(s.spaceRegions)
     no (r.pages & (sp.(s.spaceRegions)).pages)
-    regionWxValid[r]
-    s'.liveSpaces = s.liveSpaces
-    s'.spaceRegions = s.spaceRegions + (sp -> r)
-    all other: AddressSpace - sp | other.(s'.ptMap) = other.(s.ptMap)
-    all v: (sp.(s.ptMap)).PhysFrame | v.(sp.(s'.ptMap)) = v.(sp.(s.ptMap))
-    (r.attr = AttrGuard) => {
-        sp.(s'.ptMap) = sp.(s.ptMap)
+    regionWellTyped[r]
+    r.backing in (BackGuard + BackMmioBar)
+    sNext.liveSpaces = s.liveSpaces
+    sNext.frameState = s.frameState
+    sNext.spaceRegions = s.spaceRegions + (sp -> r)
+    sNext.ptRamMap = s.ptRamMap
+    sNext.cpuPollingSpace = s.cpuPollingSpace
+    (r.backing = BackGuard) => {
+        sNext.ptMmioMap = s.ptMmioMap
     } else {
-        (sp.(s'.ptMap)).PhysFrame = (sp.(s.ptMap)).PhysFrame + r.pages
-        all v: r.pages | one v.(sp.(s'.ptMap))
-        all disj v1, v2: r.pages | v1.(sp.(s'.ptMap)) != v2.(sp.(s'.ptMap))
-        no ((r.pages).(sp.(s'.ptMap)) & VirtPage.(AddressSpace.(s.ptMap)))
+        s.ptMmioMap in sNext.ptMmioMap
+        let added = sNext.ptMmioMap - s.ptMmioMap {
+            added.MmioBarPage = sp -> r.pages
+            all v: r.pages | one v.(sp.added)
+            no (r.pages.(sp.added) & MsixBarPage)
+        }
     }
 }
 
-pred DestroyProcess[s, s': State, sp: AddressSpace] {
+// Map a RAM / DmaPinned / IoQueuePool / TopologyState region claiming disjoint Free frames.
+pred MapRamBackedRegion[s, sNext: State, sp: AddressSpace, r: Region] {
     sp in s.liveSpaces
-    s'.liveSpaces = s.liveSpaces - sp
-    s'.spaceRegions = s.spaceRegions - (sp -> Region)
-    all other: AddressSpace - sp | other.(s'.ptMap) = other.(s.ptMap)
-    no sp.(s'.ptMap)
+    r not in AddressSpace.(s.spaceRegions)
+    no (r.pages & (sp.(s.spaceRegions)).pages)
+    regionWellTyped[r]
+    r.backing in (BackRam + BackDmaPinned + BackIoQueuePool + BackTopologyState)
+    r.backing = BackTopologyState => sp = SupervisorCoreSpace
+    sNext.liveSpaces = s.liveSpaces
+    sNext.spaceRegions = s.spaceRegions + (sp -> r)
+    sNext.ptMmioMap = s.ptMmioMap
+    sNext.cpuPollingSpace = s.cpuPollingSpace
+    // Functional & injective allocation strictly from FsFree frames (no difference relation).
+    sNext.ptRamMap - (sp -> r.pages -> PhysFrame) = s.ptRamMap
+    all v: r.pages | one v.(sp.(sNext.ptRamMap))
+    all f: (r.pages).(sp.(sNext.ptRamMap)) {
+        lone (sp.(sNext.ptRamMap)).f
+        s.frameState[f] = FsFree
+    }
+    sNext.frameState = s.frameState ++ ((r.pages).(sp.(sNext.ptRamMap)) -> expectedFrameStateFor[r.backing])
 }
 
-pred Step[s, s': State] {
-    (some sp: AddressSpace | CreateSpace[s, s', sp])
-    or (some sp: AddressSpace, r: Region | MapRegion[s, s', sp, r])
-    or (some sp: AddressSpace | DestroyProcess[s, s', sp])
+// Enter / exit Option B per-CPU CorePollStack at PML4[255].
+pred EnterCorePollStack[s, sNext: State, c: Cpu, sp: AddressSpace] {
+    sp in s.liveSpaces
+    no s.cpuPollingSpace[c]
+    no (s.cpuPollingSpace).sp
+    sNext.liveSpaces = s.liveSpaces
+    sNext.frameState = s.frameState
+    sNext.spaceRegions = s.spaceRegions
+    sNext.ptRamMap = s.ptRamMap
+    sNext.ptMmioMap = s.ptMmioMap
+    sNext.cpuPollingSpace = s.cpuPollingSpace + (c -> sp)
 }
 
-// --- Non-Vacuity Witness & Inductive Preservation Checks ---
+pred ExitCorePollStack[s, sNext: State, c: Cpu] {
+    some s.cpuPollingSpace[c]
+    sNext.liveSpaces = s.liveSpaces
+    sNext.frameState = s.frameState
+    sNext.spaceRegions = s.spaceRegions
+    sNext.ptRamMap = s.ptRamMap
+    sNext.ptMmioMap = s.ptMmioMap
+    sNext.cpuPollingSpace = s.cpuPollingSpace - (c -> AddressSpace)
+}
 
-run Witness {
-    some s0, s1, s2, s3: State, sp: AddressSpace, rCode, rGuard: Region |
+// Destroy AddressSpace: unmaps all regions and returns Ram/DmaPinned/IoQueuePool frames to FsFree
+// while preserving KernelStatic TopologyState frames (never freed to FrameAllocator!).
+pred DestroySpace[s, sNext: State, sp: AddressSpace] {
+    sp in s.liveSpaces
+    no (s.cpuPollingSpace).sp
+    sNext.liveSpaces = s.liveSpaces - sp
+    sNext.spaceRegions = s.spaceRegions - (sp -> Region)
+    sNext.ptRamMap = s.ptRamMap - (sp -> VirtPage -> PhysFrame)
+    sNext.ptMmioMap = s.ptMmioMap - (sp -> VirtPage -> MmioBarPage)
+    sNext.cpuPollingSpace = s.cpuPollingSpace
+    let freed = { f: VirtPage.(sp.(s.ptRamMap)) | s.frameState[f] in (FsUserRam + FsDmaPinned + FsIoQueuePool) } {
+        sNext.frameState = s.frameState ++ (freed -> FsFree)
+    }
+}
+
+pred Step[s, sNext: State] {
+    (some sp: AddressSpace | CreateSpace[s, sNext, sp])
+    or (some sp: AddressSpace, r: Region | MapNonRamRegion[s, sNext, sp, r])
+    or (some sp: AddressSpace, r: Region | MapRamBackedRegion[s, sNext, sp, r])
+    or (some c: Cpu, sp: AddressSpace | EnterCorePollStack[s, sNext, c, sp])
+    or (some c: Cpu | ExitCorePollStack[s, sNext, c])
+    or (some sp: AddressSpace | DestroySpace[s, sNext, sp])
+}
+
+// --- Non-Vacuity Witnesses (ALL MUST BE SAT!) ---
+
+run WitnessFullMappingsAndPollStack {
+    some s0, s1, s2, s3, s4, s5: State, sp: AddressSpace, rCode, rGuard, rMmio: Region, c: Cpu |
         Init[s0]
         and CreateSpace[s0, s1, sp]
-        and MapRegion[s1, s2, sp, rCode]
-        and MapRegion[s2, s3, sp, rGuard]
+        and MapRamBackedRegion[s1, s2, sp, rCode]
         and rCode.attr = AttrCode
+        and MapNonRamRegion[s2, s3, sp, rGuard]
         and rGuard.attr = AttrGuard
+        and MapNonRamRegion[s3, s4, sp, rMmio]
+        and rMmio.attr = AttrMmio
+        and EnterCorePollStack[s4, s5, c, sp]
+        and some MsixBarPage
+} for 6
+
+run WitnessDmaAndTraceDisjoint {
+    some s0, s1, s2: State, sp: AddressSpace, rDma: Region, fTrace: PhysFrame |
+        Init[s0]
+        and s0.frameState[fTrace] = FsTraceRing
+        and CreateSpace[s0, s1, sp]
+        and MapRamBackedRegion[s1, s2, sp, rDma]
+        and rDma.attr = AttrDma
+        and fTrace not in VirtPage.(sp.(s2.ptRamMap))
 } for 5
+
+// --- Exhaustive Soundness Assertions (ALL MUST BE UNSAT / 0 Counterexamples!) ---
 
 assert InitEstablishesInv {
     all s: State | Init[s] implies Inv[s]
 }
 
-assert InductivePreservation {
-    all s, s': State | Inv[s] and Step[s, s'] implies Inv[s']
+assert PreservesCreateSpace {
+    all s, sNext: State, sp: AddressSpace |
+        (Inv[s] and CreateSpace[s, sNext, sp]) implies Inv[sNext]
 }
 
-check InitEstablishesInv for 12
-check InductivePreservation for 12
+assert PreservesMapNonRamRegion {
+    all s, sNext: State, sp: AddressSpace, r: Region |
+        (Inv[s] and MapNonRamRegion[s, sNext, sp, r]) implies Inv[sNext]
+}
+
+assert PreservesMapRamBackedRegion {
+    all s, sNext: State, sp: AddressSpace, r: Region |
+        (Inv[s] and MapRamBackedRegion[s, sNext, sp, r]) implies Inv[sNext]
+}
+
+assert PreservesCorePollStack {
+    all s, sNext: State, c: Cpu |
+        (Inv[s] and ((some sp: AddressSpace | EnterCorePollStack[s, sNext, c, sp]) or ExitCorePollStack[s, sNext, c]))
+            implies Inv[sNext]
+}
+
+assert PreservesDestroySpace {
+    all s, sNext: State, sp: AddressSpace |
+        (Inv[s] and DestroySpace[s, sNext, sp]) implies Inv[sNext]
+}
+
+assert StrictWXNoWritableExecutable {
+    all s: State | Inv[s] implies
+        no r: AddressSpace.(s.spaceRegions) | (PermWrite + PermExec) in r.perms
+}
+
+assert MsixExcludedFromRing3Mmio {
+    all s: State | Inv[s] implies
+        no (VirtPage.(AddressSpace.(s.ptMmioMap)) & MsixBarPage)
+}
+
+assert CorePollStackIsolatedFromUserSpaces {
+    all s: State | Inv[s] implies
+        no (Cpu.pollFrame & VirtPage.(AddressSpace.(s.ptRamMap)))
+}
+
+check InitEstablishesInv for 6 but 1 State
+check PreservesCreateSpace for 5 but 2 State
+check PreservesMapNonRamRegion for 5 but 2 State
+check PreservesMapRamBackedRegion for 5 but 2 State
+check PreservesCorePollStack for 5 but 2 State
+check PreservesDestroySpace for 5 but 2 State
+check StrictWXNoWritableExecutable for 6 but 1 State
+check MsixExcludedFromRing3Mmio for 6 but 1 State
+check CorePollStackIsolatedFromUserSpaces for 6 but 1 State

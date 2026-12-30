@@ -23,6 +23,145 @@ use crate::toml_parser::{TomlDoc, TomlTable, TomlValue, parse_toml};
 /// Maximum wire buffer allocated for encoding one [`SystemBootManifest`].
 const MAX_TOPOLOGY_WIRE_BYTES: usize = 65_536;
 
+fn parse_service_entry(
+    idx: usize,
+    tbl: &TomlTable,
+    entries: &[PreparedEntry],
+    binding_by_name: &BTreeMap<String, u16>,
+    manifest: &mut SystemBootManifest,
+    service_by_name: &mut BTreeMap<String, u16>,
+    service_elf_names: &mut Vec<String>,
+) -> Result<(), String> {
+    let ctx = format!("[[services]][{idx}]");
+    reject_unknown_keys(
+        tbl,
+        &[
+            "name",
+            "elf",
+            "domain",
+            "group",
+            "entry_endpoint",
+            "boot_wave",
+            "priority",
+            "preferred_core",
+            "arena_bytes",
+            "stack_bytes",
+            "max_regions",
+            "poll_quota_tsc",
+            "slots",
+        ],
+        &ctx,
+    )?;
+
+    let name_str = req_str(tbl, "name", &ctx)?;
+    if service_by_name.contains_key(name_str) {
+        return Err(format!("duplicate service name '{name_str}'"));
+    }
+    let name = encode_name(name_str)
+        .map_err(|e| format!("{ctx}: invalid service name '{name_str}': {e:?}"))?;
+
+    let elf_name = req_str(tbl, "elf", &ctx)?;
+    let elf_module = resolve_elf_module(entries, elf_name, &ctx)?;
+
+    let domain = DomainId::new(req_u64(tbl, "domain", &ctx)?)
+        .ok_or_else(|| format!("{ctx}: domain must be non-zero"))?;
+    let group = match opt_u64(tbl, "group", &ctx)? {
+        Some(raw) => {
+            Some(GroupId::new(raw).ok_or_else(|| format!("{ctx}: group must be non-zero"))?)
+        }
+        None => None,
+    };
+    let entry_endpoint = EndpointId::new(req_u64(tbl, "entry_endpoint", &ctx)?)
+        .ok_or_else(|| format!("{ctx}: entry_endpoint must be non-zero"))?;
+    let boot_wave = u8::try_from(req_u64(tbl, "boot_wave", &ctx)?)
+        .map_err(|_| format!("{ctx}: boot_wave exceeds u8"))?;
+    let priority = u8::try_from(opt_u64(tbl, "priority", &ctx)?.unwrap_or(32))
+        .map_err(|_| format!("{ctx}: priority exceeds u8"))?;
+    let preferred_core = match opt_u64(tbl, "preferred_core", &ctx)? {
+        Some(c) => {
+            Some(u32::try_from(c).map_err(|_| format!("{ctx}: preferred_core exceeds u32"))?)
+        }
+        None => None,
+    };
+    let arena_bytes = req_u64(tbl, "arena_bytes", &ctx)?;
+    let stack_bytes = opt_u64(tbl, "stack_bytes", &ctx)?.unwrap_or(0);
+    let max_regions = u32::try_from(opt_u64(tbl, "max_regions", &ctx)?.unwrap_or(16))
+        .map_err(|_| format!("{ctx}: max_regions exceeds u32"))?;
+    let poll_quota_tsc = u32::try_from(opt_u64(tbl, "poll_quota_tsc", &ctx)?.unwrap_or(1_000_000))
+        .map_err(|_| format!("{ctx}: poll_quota_tsc exceeds u32"))?;
+
+    let svc_idx = manifest
+        .push_service(ServiceBootSpec {
+            name,
+            elf_module,
+            domain,
+            group,
+            budget: ResourceBudget {
+                arena_bytes,
+                stack_bytes,
+                max_regions,
+                poll_quota_tsc,
+            },
+            priority,
+            placement: PlacementHint { preferred_core },
+            entry_endpoint,
+            boot_wave,
+        })
+        .map_err(|_| "service count exceeds MAX_BOOT_SERVICES".to_owned())?;
+
+    service_by_name.insert(name_str.to_owned(), svc_idx);
+    service_elf_names.push(elf_name.to_owned());
+
+    if let Some(slots_val) = tbl.get("slots") {
+        let arr = slots_val
+            .as_array()
+            .ok_or_else(|| format!("{ctx}: 'slots' must be an array"))?;
+        for (s_idx, item) in arr.iter().enumerate() {
+            let stbl = item
+                .as_table()
+                .ok_or_else(|| format!("{ctx}.slots[{s_idx}]: expected inline table"))?;
+            let grant_spec = parse_slot_grant(
+                svc_idx,
+                stbl,
+                entries,
+                binding_by_name,
+                &format!("{ctx}.slots[{s_idx}]"),
+            )?;
+            manifest
+                .push_slot_grant(grant_spec)
+                .map_err(|_| "slot grant count exceeds MAX_BOOT_SLOT_GRANTS".to_owned())?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_bootstrap_manifest_module(
+    manifest: &SystemBootManifest,
+    service_elf_names: &[String],
+    explicit_bootstrap_manifest: Option<&str>,
+    entries: &[PreparedEntry],
+) -> Result<ModuleId, String> {
+    let wave0_indices: Vec<usize> = manifest
+        .services()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| if s.boot_wave == 0 { Some(i) } else { None })
+        .collect();
+    if wave0_indices.len() != 1 {
+        return Err(format!(
+            "SystemBootManifest must declare exactly one boot_wave == 0 bootstrap parser (found {})",
+            wave0_indices.len()
+        ));
+    }
+    let default_boot_manifest_name = {
+        let elf_name = &service_elf_names[wave0_indices[0]];
+        let stem = elf_name.strip_suffix(".elf").unwrap_or(elf_name.as_str());
+        format!("{stem}.manifest")
+    };
+    let boot_manifest_name = explicit_bootstrap_manifest.unwrap_or(&default_boot_manifest_name);
+    resolve_boot_manifest_module(entries, boot_manifest_name)
+}
+
 /// Compile a declarative HALOS topology TOML source against the prepared bundle
 /// entries and Berth-parsed ELF manifests, returning canonical wire-encoded
 /// `SystemBootManifest` (`*b"HTOPOMAN"`) bytes.
@@ -56,18 +195,16 @@ pub fn compile_topology_toml(
         .get("domains")
         .ok_or_else(|| "topology TOML missing required [[domains]] entries".to_owned())?;
     for (idx, tbl) in domain_tables.iter().enumerate() {
-        let spec = parse_domain(tbl, idx)?;
         manifest
-            .push_domain(spec)
+            .push_domain(parse_domain(tbl, idx)?)
             .map_err(|_| "domain count exceeds MAX_BOOT_DOMAINS".to_owned())?;
     }
 
     // 2. Endpoints.
     if let Some(ep_tables) = doc.arrays.get("endpoints") {
         for (idx, tbl) in ep_tables.iter().enumerate() {
-            let spec = parse_endpoint(tbl, idx)?;
             manifest
-                .push_endpoint(spec)
+                .push_endpoint(parse_endpoint(tbl, idx)?)
                 .map_err(|_| "endpoint count exceeds MAX_BOOT_ENDPOINTS".to_owned())?;
         }
     }
@@ -92,164 +229,62 @@ pub fn compile_topology_toml(
     let mut service_elf_names: Vec<String> = Vec::new();
     if let Some(svc_tables) = doc.arrays.get("services") {
         for (idx, tbl) in svc_tables.iter().enumerate() {
-            let ctx = format!("[[services]][{idx}]");
-            reject_unknown_keys(
+            parse_service_entry(
+                idx,
                 tbl,
-                &[
-                    "name",
-                    "elf",
-                    "domain",
-                    "group",
-                    "entry_endpoint",
-                    "boot_wave",
-                    "priority",
-                    "preferred_core",
-                    "arena_bytes",
-                    "stack_bytes",
-                    "max_regions",
-                    "poll_quota_tsc",
-                    "slots",
-                ],
-                &ctx,
+                entries,
+                &binding_by_name,
+                &mut manifest,
+                &mut service_by_name,
+                &mut service_elf_names,
             )?;
-
-            let name_str = req_str(tbl, "name", &ctx)?;
-            if service_by_name.contains_key(name_str) {
-                return Err(format!("duplicate service name '{name_str}'"));
-            }
-            let name = encode_name(name_str)
-                .map_err(|e| format!("{ctx}: invalid service name '{name_str}': {e:?}"))?;
-
-            let elf_name = req_str(tbl, "elf", &ctx)?;
-            let elf_module = resolve_elf_module(entries, elf_name, &ctx)?;
-
-            let domain = DomainId::new(req_u64(tbl, "domain", &ctx)?)
-                .ok_or_else(|| format!("{ctx}: domain must be non-zero"))?;
-            let group = match opt_u64(tbl, "group", &ctx)? {
-                Some(raw) => Some(
-                    GroupId::new(raw)
-                        .ok_or_else(|| format!("{ctx}: group must be non-zero"))?,
-                ),
-                None => None,
-            };
-            let entry_endpoint = EndpointId::new(req_u64(tbl, "entry_endpoint", &ctx)?)
-                .ok_or_else(|| format!("{ctx}: entry_endpoint must be non-zero"))?;
-            let boot_wave = u8::try_from(req_u64(tbl, "boot_wave", &ctx)?)
-                .map_err(|_| format!("{ctx}: boot_wave exceeds u8"))?;
-            let priority = u8::try_from(opt_u64(tbl, "priority", &ctx)?.unwrap_or(32))
-                .map_err(|_| format!("{ctx}: priority exceeds u8"))?;
-            let preferred_core = match opt_u64(tbl, "preferred_core", &ctx)? {
-                Some(c) => Some(
-                    u32::try_from(c)
-                        .map_err(|_| format!("{ctx}: preferred_core exceeds u32"))?,
-                ),
-                None => None,
-            };
-            let arena_bytes = req_u64(tbl, "arena_bytes", &ctx)?;
-            let stack_bytes = opt_u64(tbl, "stack_bytes", &ctx)?.unwrap_or(0);
-            let max_regions = u32::try_from(opt_u64(tbl, "max_regions", &ctx)?.unwrap_or(16))
-                .map_err(|_| format!("{ctx}: max_regions exceeds u32"))?;
-            let poll_quota_tsc =
-                u32::try_from(opt_u64(tbl, "poll_quota_tsc", &ctx)?.unwrap_or(1_000_000))
-                    .map_err(|_| format!("{ctx}: poll_quota_tsc exceeds u32"))?;
-
-            let svc_idx = manifest
-                .push_service(ServiceBootSpec {
-                    name,
-                    elf_module,
-                    domain,
-                    group,
-                    budget: ResourceBudget {
-                        arena_bytes,
-                        stack_bytes,
-                        max_regions,
-                        poll_quota_tsc,
-                    },
-                    priority,
-                    placement: PlacementHint { preferred_core },
-                    entry_endpoint,
-                    boot_wave,
-                })
-                .map_err(|_| "service count exceeds MAX_BOOT_SERVICES".to_owned())?;
-
-            service_by_name.insert(name_str.to_owned(), svc_idx);
-            service_elf_names.push(elf_name.to_owned());
-
-            if let Some(slots_val) = tbl.get("slots") {
-                let arr = slots_val
-                    .as_array()
-                    .ok_or_else(|| format!("{ctx}: 'slots' must be an array"))?;
-                for (s_idx, item) in arr.iter().enumerate() {
-                    let stbl = item
-                        .as_table()
-                        .ok_or_else(|| format!("{ctx}.slots[{s_idx}]: expected inline table"))?;
-                    let grant_spec = parse_slot_grant(
-                        svc_idx,
-                        stbl,
-                        entries,
-                        &binding_by_name,
-                        &format!("{ctx}.slots[{s_idx}]"),
-                    )?;
-                    manifest
-                        .push_slot_grant(grant_spec)
-                        .map_err(|_| "slot grant count exceeds MAX_BOOT_SLOT_GRANTS".to_owned())?;
-                }
-            }
         }
     }
 
-    // 5. Groups (resolving member service names -> service indices).
+    // 5. Groups & edges.
     if let Some(grp_tables) = doc.arrays.get("groups") {
         for (idx, tbl) in grp_tables.iter().enumerate() {
-            let spec = parse_group(tbl, idx, &service_by_name)?;
             manifest
-                .push_group(spec)
+                .push_group(parse_group(tbl, idx, &service_by_name)?)
                 .map_err(|_| "group count exceeds MAX_BOOT_GROUPS".to_owned())?;
         }
     }
-
-    // 6. Edges (resolving from/to service names -> service indices).
     if let Some(edge_tables) = doc.arrays.get("edges") {
         for (idx, tbl) in edge_tables.iter().enumerate() {
-            let spec = parse_edge(tbl, idx, &service_by_name)?;
             manifest
-                .push_edge(spec)
+                .push_edge(parse_edge(tbl, idx, &service_by_name)?)
                 .map_err(|_| "edge count exceeds MAX_BOOT_EDGES".to_owned())?;
         }
     }
 
-    // Resolve `bootstrap_manifest_module` (`QA-025 §1`): explicit `[topology].bootstrap_manifest`
-    // or `<wave0_elf_stem>.manifest` (`BundleKind::BootManifest`).
-    let wave0_indices: Vec<usize> = manifest
-        .services()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, s)| if s.boot_wave == 0 { Some(i) } else { None })
-        .collect();
-    if wave0_indices.len() != 1 {
-        return Err(format!(
-            "SystemBootManifest must declare exactly one boot_wave == 0 bootstrap parser (found {})",
-            wave0_indices.len()
-        ));
-    }
-    let default_boot_manifest_name = {
-        let elf_name = &service_elf_names[wave0_indices[0]];
-        let stem = elf_name.strip_suffix(".elf").unwrap_or(elf_name.as_str());
-        format!("{stem}.manifest")
-    };
-    let boot_manifest_name = explicit_bootstrap_manifest.unwrap_or(&default_boot_manifest_name);
-    manifest.bootstrap_manifest_module =
-        resolve_boot_manifest_module(entries, boot_manifest_name)?;
+    finalize_manifest(
+        manifest,
+        &service_elf_names,
+        explicit_bootstrap_manifest,
+        entries,
+        parsed_manifests,
+    )
+}
 
-    // 7. Full `SystemBootManifest::validate()` structural, hierarchy, ceiling, and DAG check.
+fn finalize_manifest(
+    mut manifest: SystemBootManifest,
+    service_elf_names: &[String],
+    explicit_bootstrap_manifest: Option<&str>,
+    entries: &[PreparedEntry],
+    parsed_manifests: &[(String, ManifestBuf)],
+) -> Result<(SystemBootManifest, Vec<u8>), String> {
+    manifest.bootstrap_manifest_module = resolve_bootstrap_manifest_module(
+        &manifest,
+        service_elf_names,
+        explicit_bootstrap_manifest,
+        entries,
+    )?;
+
     manifest
         .validate()
         .map_err(|e| format!("SystemBootManifest validation failed: {e:?}"))?;
+    crosscheck_service_cspace_layouts(&manifest, service_elf_names, parsed_manifests)?;
 
-    // 8. Build-time `.note.halos` `CSpaceLayout` (`0x4841_0003`) cross-check for every service.
-    crosscheck_service_cspace_layouts(&manifest, &service_elf_names, parsed_manifests)?;
-
-    // 9. Canonical LE wire encode + roundtrip sanity check.
     let mut wire = vec![0u8; MAX_TOPOLOGY_WIRE_BYTES];
     let mut writer = WireWriter::new(&mut wire);
     manifest
@@ -259,7 +294,7 @@ pub fn compile_topology_toml(
     wire.truncate(used);
 
     let mut verify_buf = Box::new(SystemBootManifest::empty(
-        supervision_policy_unit,
+        manifest.supervision_policy_unit,
         manifest.bootstrap_manifest_module,
     ));
     verify_buf
@@ -415,7 +450,7 @@ fn parse_domain(tbl: &TomlTable, idx: usize) -> Result<DomainBootSpec, String> {
             max_trace_scope: TraceScopeCeiling::None,
             allow_vfs_mount: false,
             allow_shutdown: false,
-            _pad: 0,
+            pad: 0,
             max_processes: 8,
             max_memory_frames: 2048,
         },
@@ -428,7 +463,7 @@ fn parse_domain(tbl: &TomlTable, idx: usize) -> Result<DomainBootSpec, String> {
             max_trace_scope: TraceScopeCeiling::None,
             allow_vfs_mount: false,
             allow_shutdown: false,
-            _pad: 0,
+            pad: 0,
             max_processes: 4,
             max_memory_frames: 1024,
         },
@@ -595,6 +630,78 @@ fn parse_device_binding(
     ))
 }
 
+fn parse_trace_session_grant(tbl: &TomlTable, ctx: &str) -> Result<BootGrantKind, String> {
+    let scope = match req_str(tbl, "scope", ctx)? {
+        "System" => {
+            reject_unknown_keys(
+                tbl,
+                &[
+                    "slot",
+                    "kind",
+                    "scope",
+                    "rights",
+                    "ring_pages_per_cpu",
+                    "exclude_owner_domain",
+                ],
+                ctx,
+            )?;
+            TraceScope::System
+        }
+        "Domain" => {
+            reject_unknown_keys(
+                tbl,
+                &[
+                    "slot",
+                    "kind",
+                    "scope",
+                    "domain",
+                    "rights",
+                    "ring_pages_per_cpu",
+                    "exclude_owner_domain",
+                ],
+                ctx,
+            )?;
+            let raw = req_u64(tbl, "domain", ctx)?;
+            let dom = DomainId::new(raw)
+                .ok_or_else(|| format!("{ctx}: TraceScope::Domain domain must be non-zero"))?;
+            TraceScope::Domain(dom)
+        }
+        "Process" => {
+            reject_unknown_keys(
+                tbl,
+                &[
+                    "slot",
+                    "kind",
+                    "scope",
+                    "pid",
+                    "rights",
+                    "ring_pages_per_cpu",
+                    "exclude_owner_domain",
+                ],
+                ctx,
+            )?;
+            let raw = req_u64(tbl, "pid", ctx)?;
+            let pid = ProcessId::new(raw)
+                .ok_or_else(|| format!("{ctx}: TraceScope::Process pid must be non-zero"))?;
+            TraceScope::Process(pid)
+        }
+        other => return Err(format!("{ctx}: unknown TraceScope '{other}'")),
+    };
+    let rights_val = tbl
+        .get("rights")
+        .ok_or_else(|| format!("{ctx}: TraceSession requires 'rights'"))?;
+    let rights = parse_trace_class_list(rights_val, ctx)?;
+    let ring_pages_per_cpu = u16::try_from(opt_u64(tbl, "ring_pages_per_cpu", ctx)?.unwrap_or(16))
+        .map_err(|_| format!("{ctx}: ring_pages_per_cpu exceeds u16"))?;
+    let exclude_owner_domain = opt_bool(tbl, "exclude_owner_domain", ctx)?.unwrap_or(false);
+    Ok(BootGrantKind::TraceSession {
+        scope,
+        rights,
+        ring_pages_per_cpu,
+        exclude_owner_domain,
+    })
+}
+
 fn parse_slot_grant(
     service_idx: u16,
     tbl: &TomlTable,
@@ -635,79 +742,7 @@ fn parse_slot_grant(
                 .ok_or_else(|| format!("{ctx}: unknown device binding '{b_name}'"))?;
             BootGrantKind::DeviceBinding { binding_idx }
         }
-        "TraceSession" => {
-            let scope = match req_str(tbl, "scope", ctx)? {
-                "System" => {
-                    reject_unknown_keys(
-                        tbl,
-                        &[
-                            "slot",
-                            "kind",
-                            "scope",
-                            "rights",
-                            "ring_pages_per_cpu",
-                            "exclude_owner_domain",
-                        ],
-                        ctx,
-                    )?;
-                    TraceScope::System
-                }
-                "Domain" => {
-                    reject_unknown_keys(
-                        tbl,
-                        &[
-                            "slot",
-                            "kind",
-                            "scope",
-                            "domain",
-                            "rights",
-                            "ring_pages_per_cpu",
-                            "exclude_owner_domain",
-                        ],
-                        ctx,
-                    )?;
-                    let raw = req_u64(tbl, "domain", ctx)?;
-                    let dom = DomainId::new(raw)
-                        .ok_or_else(|| format!("{ctx}: TraceScope::Domain domain must be non-zero"))?;
-                    TraceScope::Domain(dom)
-                }
-                "Process" => {
-                    reject_unknown_keys(
-                        tbl,
-                        &[
-                            "slot",
-                            "kind",
-                            "scope",
-                            "pid",
-                            "rights",
-                            "ring_pages_per_cpu",
-                            "exclude_owner_domain",
-                        ],
-                        ctx,
-                    )?;
-                    let raw = req_u64(tbl, "pid", ctx)?;
-                    let pid = ProcessId::new(raw)
-                        .ok_or_else(|| format!("{ctx}: TraceScope::Process pid must be non-zero"))?;
-                    TraceScope::Process(pid)
-                }
-                other => return Err(format!("{ctx}: unknown TraceScope '{other}'")),
-            };
-            let rights_val = tbl
-                .get("rights")
-                .ok_or_else(|| format!("{ctx}: TraceSession requires 'rights'"))?;
-            let rights = parse_trace_class_list(rights_val, ctx)?;
-            let ring_pages_per_cpu =
-                u16::try_from(opt_u64(tbl, "ring_pages_per_cpu", ctx)?.unwrap_or(16))
-                    .map_err(|_| format!("{ctx}: ring_pages_per_cpu exceeds u16"))?;
-            let exclude_owner_domain =
-                opt_bool(tbl, "exclude_owner_domain", ctx)?.unwrap_or(false);
-            BootGrantKind::TraceSession {
-                scope,
-                rights,
-                ring_pages_per_cpu,
-                exclude_owner_domain,
-            }
-        }
+        "TraceSession" => parse_trace_session_grant(tbl, ctx)?,
         "VfsMount" => {
             reject_unknown_keys(
                 tbl,
@@ -772,10 +807,12 @@ fn parse_group(
             .ok_or_else(|| format!("{ctx}: unknown member service '{svc_name}'"))?;
         ordered_service_indices[i] = svc_idx;
     }
+    let member_count = u32::try_from(arr.len())
+        .map_err(|_| format!("{ctx}: member_count exceeds u32"))?;
     Ok(GroupBootSpec {
         id,
         domain,
-        member_count: arr.len() as u32,
+        member_count,
         ordered_service_indices,
     })
 }
@@ -810,6 +847,64 @@ fn parse_edge(
     })
 }
 
+fn crosscheck_service_budget(
+    svc_name: &str,
+    elf_name: &str,
+    svc: &ServiceBootSpec,
+    elf_manifest: &ManifestBuf,
+) -> Result<(), String> {
+    let synthesized = elf_manifest
+        .abi
+        .synthesized_region_count(elf_manifest.tls.is_some());
+    let required_regions = (elf_manifest.segment_count as usize).saturating_add(synthesized);
+    if (svc.budget.max_regions as usize) < required_regions {
+        return Err(format!(
+            "service '{svc_name}' max_regions ({}) is below required segment_count ({}) + synthesized ({synthesized}) for '{elf_name}'",
+            svc.budget.max_regions, elf_manifest.segment_count
+        ));
+    }
+    match elf_manifest.abi.flavour {
+        ExecFlavour::Stackless { frame_bytes, .. } => {
+            if svc.budget.stack_bytes != 0 {
+                return Err(format!(
+                    "service '{svc_name}' uses stackless ELF '{elf_name}' and must set stack_bytes = 0 (got {})",
+                    svc.budget.stack_bytes
+                ));
+            }
+            let start_rec_aligned =
+                align_up_u64(core::mem::size_of::<StartRecord>() as u64, 16)
+                    .ok_or_else(|| format!("service '{svc_name}': StartRecord alignment overflow"))?;
+            let frame_aligned = align_up_u64(u64::from(frame_bytes), 16)
+                .ok_or_else(|| format!("service '{svc_name}': frame_bytes alignment overflow"))?;
+            let min_arena = start_rec_aligned
+                .checked_add(frame_aligned)
+                .ok_or_else(|| format!("service '{svc_name}': minimum arena size overflow"))?;
+            if svc.budget.arena_bytes < min_arena {
+                return Err(format!(
+                    "service '{svc_name}' arena_bytes ({}) is below stackless minimum ({min_arena}) for '{elf_name}' (frame_bytes={frame_bytes})",
+                    svc.budget.arena_bytes
+                ));
+            }
+        }
+        ExecFlavour::Stackful { stack_pages } => {
+            let min_stack = u64::from(stack_pages)
+                .checked_mul(FRAME_SIZE as u64)
+                .ok_or_else(|| format!("service '{svc_name}': stack_pages size overflow"))?;
+            if stack_pages == 0
+                || svc.budget.stack_bytes == 0
+                || !svc.budget.stack_bytes.is_multiple_of(FRAME_SIZE as u64)
+                || svc.budget.stack_bytes < min_stack
+            {
+                return Err(format!(
+                    "service '{svc_name}' stack_bytes ({}) must be a positive 4 KiB multiple >= {} ({stack_pages} pages) for stackful ELF '{elf_name}'",
+                    svc.budget.stack_bytes, min_stack
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Build-time `.note.halos` `CSpaceLayout` (`0x4841_0003`) cross-checker
 /// (`BOOT-SUPPLY-CHAIN-SPEC §1.2`, `ARCH-QA-LOG QA-022 §4`).
 fn crosscheck_service_cspace_layouts(
@@ -841,56 +936,7 @@ fn crosscheck_service_cspace_layouts(
             )
         })?;
 
-        // Cross-check service `ResourceBudget` against ELF `.note.halos` ABI & segments.
-        let synthesized = elf_manifest
-            .abi
-            .synthesized_region_count(elf_manifest.tls.is_some());
-        let required_regions = (elf_manifest.segment_count as usize).saturating_add(synthesized);
-        if (svc.budget.max_regions as usize) < required_regions {
-            return Err(format!(
-                "service '{svc_name}' max_regions ({}) is below required segment_count ({}) + synthesized ({synthesized}) for '{elf_name}'",
-                svc.budget.max_regions, elf_manifest.segment_count
-            ));
-        }
-        match elf_manifest.abi.flavour {
-            ExecFlavour::Stackless { frame_bytes, .. } => {
-                if svc.budget.stack_bytes != 0 {
-                    return Err(format!(
-                        "service '{svc_name}' uses stackless ELF '{elf_name}' and must set stack_bytes = 0 (got {})",
-                        svc.budget.stack_bytes
-                    ));
-                }
-                let start_rec_aligned =
-                    align_up_u64(core::mem::size_of::<StartRecord>() as u64, 16)
-                        .ok_or_else(|| format!("service '{svc_name}': StartRecord alignment overflow"))?;
-                let frame_aligned = align_up_u64(u64::from(frame_bytes), 16)
-                    .ok_or_else(|| format!("service '{svc_name}': frame_bytes alignment overflow"))?;
-                let min_arena = start_rec_aligned
-                    .checked_add(frame_aligned)
-                    .ok_or_else(|| format!("service '{svc_name}': minimum arena size overflow"))?;
-                if svc.budget.arena_bytes < min_arena {
-                    return Err(format!(
-                        "service '{svc_name}' arena_bytes ({}) is below stackless minimum ({min_arena}) for '{elf_name}' (frame_bytes={frame_bytes})",
-                        svc.budget.arena_bytes
-                    ));
-                }
-            }
-            ExecFlavour::Stackful { stack_pages } => {
-                let min_stack = u64::from(stack_pages)
-                    .checked_mul(FRAME_SIZE as u64)
-                    .ok_or_else(|| format!("service '{svc_name}': stack_pages size overflow"))?;
-                if stack_pages == 0
-                    || svc.budget.stack_bytes == 0
-                    || !svc.budget.stack_bytes.is_multiple_of(FRAME_SIZE as u64)
-                    || svc.budget.stack_bytes < min_stack
-                {
-                    return Err(format!(
-                        "service '{svc_name}' stack_bytes ({}) must be a positive 4 KiB multiple >= {} ({stack_pages} pages) for stackful ELF '{elf_name}'",
-                        svc.budget.stack_bytes, min_stack
-                    ));
-                }
-            }
-        }
+        crosscheck_service_budget(svc_name, elf_name, svc, elf_manifest)?;
 
         let mut granted_mask = 0u64;
         for g in grants.iter().filter(|g| g.service_idx as usize == svc_idx) {
@@ -978,7 +1024,7 @@ fn crosscheck_service_cspace_layouts(
 
 #[inline]
 fn align_up_u64(val: u64, align: u64) -> Option<u64> {
-    debug_assert!(align.is_power_of_two());
+    assert!(align.is_power_of_two(), "alignment must be a power of two");
     val.checked_add(align - 1).map(|v| v & !(align - 1))
 }
 

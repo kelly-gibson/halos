@@ -4,7 +4,7 @@
 //! - Strict pointer provenance via `base: *mut u8` and `ptr.addr()` (Decision 3.3)
 //! - `Relaxed` monotonic CAS loop that never rewinds
 //! - Overflow-checked [`align_up`] re-exported from `halos-kmem`
-//! - `debug_assert!(layout.size() > 0)` in raw allocation paths
+//! - `assert!(layout.size() > 0)` in raw allocation paths (active in debug and release)
 
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +29,8 @@ pub struct ProcessArena {
 // so no two threads ever obtain aliasing pointers. The raw pointer field is the
 // only reason auto-traits `Send`/`Sync` are withheld.
 unsafe impl Sync for ProcessArena {}
+// SAFETY: `ProcessArena` owns its `[base, end)` slice exclusively and synchronizes
+// bump progress atomically, so transferring ownership across threads is sound.
 unsafe impl Send for ProcessArena {}
 
 impl ProcessArena {
@@ -37,9 +39,9 @@ impl ProcessArena {
     /// Panics if `base.addr() + len` overflows `usize`.
     pub fn new(base: *mut u8, len: usize) -> Self {
         let base_addr = base.addr();
-        let end = base_addr
-            .checked_add(len)
-            .expect("arena range must not wrap the address space");
+        let Some(end) = base_addr.checked_add(len) else {
+            panic!("arena range must not wrap the address space");
+        };
         Self {
             base,
             bump: AtomicUsize::new(base_addr),
@@ -86,15 +88,14 @@ impl ProcessArena {
     /// an aligned dangling pointer without touching `bump`).
     #[inline]
     pub fn alloc_raw(&self, layout: Layout) -> *mut u8 {
-        debug_assert!(layout.size() > 0, "zero-size allocation is a caller error");
+        assert!(layout.size() > 0, "zero-size allocation is a caller error");
         let size = layout.size();
         let align = layout.align();
         let base_addr = self.base_addr();
         let mut current = self.bump.load(Ordering::Relaxed);
         loop {
-            let aligned = match align_up(current, align) {
-                Some(a) => a,
-                None => return core::ptr::null_mut(),
+            let Some(aligned) = align_up(current, align) else {
+                return core::ptr::null_mut();
             };
             let next = match aligned.checked_add(size) {
                 Some(n) if n <= self.end => n,
@@ -119,7 +120,7 @@ impl ProcessArena {
     /// `layout.size() > 0`.
     #[inline]
     pub fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        debug_assert!(layout.size() > 0, "zero-size allocation is a caller error");
+        assert!(layout.size() > 0, "zero-size allocation is a caller error");
         let ptr = self.alloc_raw(layout);
         if !ptr.is_null() {
             // SAFETY: `alloc_raw` returned a non-null, exclusively claimed,
@@ -210,23 +211,25 @@ mod tests {
         assert!(!p.is_null());
         assert_eq!(p.addr() % 16, 0);
         for off in 0..64 {
-            assert_eq!(unsafe { *p.add(off) }, 0, "byte {off} must be zeroed");
+            // SAFETY: `off < 64` lies inside `p`.
+            let byte_ptr = unsafe { p.add(off) };
+            // SAFETY: `byte_ptr` was zero-initialized by `alloc_zeroed`.
+            let byte = unsafe { *byte_ptr };
+            assert_eq!(byte, 0, "byte {off} must be zeroed");
         }
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "zero-size allocation is a caller error")]
-    fn arena_alloc_raw_rejects_zero_size_in_debug() {
+    fn arena_alloc_raw_rejects_zero_size() {
         let mut backing = vec![0u8; 64];
         let arena = ProcessArena::new(backing.as_mut_ptr(), backing.len());
         let _ = arena.alloc_raw(Layout::from_size_align(0, 8).unwrap());
     }
 
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "zero-size allocation is a caller error")]
-    fn arena_alloc_zeroed_rejects_zero_size_in_debug() {
+    fn arena_alloc_zeroed_rejects_zero_size() {
         let mut backing = vec![0u8; 64];
         let arena = ProcessArena::new(backing.as_mut_ptr(), backing.len());
         let _ = arena.alloc_zeroed(Layout::from_size_align(0, 8).unwrap());
@@ -276,12 +279,13 @@ mod tests {
         let mut ranges: Vec<(usize, u8)> = thread::scope(|s| {
             let workers: Vec<_> = (0..WORKERS)
                 .map(|w| {
-                    let id = w as u8 + 1;
+                    let id = u8::try_from(w).unwrap() + 1;
                     s.spawn(move || {
                         let mut mine = Vec::new();
                         for _ in 0..PER_WORKER {
                             let p = arena.alloc_raw(Layout::from_size_align(SLOT, 8).unwrap());
                             assert!(!p.is_null(), "sized to never exhaust");
+                            // SAFETY: `p` points to `SLOT` exclusively claimed writable bytes.
                             unsafe { core::ptr::write_bytes(p, id, SLOT) };
                             mine.push((p.addr(), id));
                         }
@@ -304,7 +308,10 @@ mod tests {
         for &(addr, id) in &ranges {
             let p = arena.base.wrapping_add(addr - base);
             for off in 0..SLOT {
-                assert_eq!(unsafe { *p.add(off) }, id, "no aliasing in memory");
+                // SAFETY: `off < SLOT` lies inside the claimed range `[addr, addr + SLOT)`.
+                let byte_ptr = unsafe { p.add(off) };
+                // SAFETY: Worker thread initialized all `SLOT` bytes before joining.
+                assert_eq!(unsafe { *byte_ptr }, id, "no aliasing in memory");
             }
         }
     }

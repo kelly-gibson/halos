@@ -145,7 +145,6 @@ pub enum CoreAction {
 /// (`DestroyProcess`, `CreateProcessCmd`, `RebindCapabilitiesCmd`) without
 /// embedding `MAX_TOPOLOGY_ACTIONS` copies of 5 KiB `ConstructAddressSpaceCmd`
 /// variants on the stack.
-#[allow(clippy::large_enum_variant)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum AppliedAction {
     RestartProcess {
@@ -224,7 +223,7 @@ impl AppliedAction {
                 let mut cmd = RebindCapabilitiesCmd::new(pid, epoch);
                 let n = (mutation_count as usize).min(MAX_REBIND_MUTATIONS);
                 for &m in &mutations[..n] {
-                    let _ = cmd.push_mutation(m);
+                    let _pushed = cmd.push_mutation(m);
                 }
                 Some(cmd)
             }
@@ -864,6 +863,141 @@ impl CoreController {
     /// - If ANY action in `reply.batch` violates topology, lifecycle, or
     ///   `RebindSlots` invariants, rolls back all prior actions in reverse order
     ///   with zero net mutation to `self.topology` or `self.next_pid`, and clears `out`.
+    fn apply_single_action(
+        &mut self,
+        action: &TopologyAction,
+        undo: &mut [BatchUndoEntry; MAX_TOPOLOGY_ACTIONS],
+        undo_len: &mut usize,
+        lifecycle_targets: &mut [Option<ProcessId>; MAX_TOPOLOGY_ACTIONS],
+        lifecycle_target_count: &mut usize,
+    ) -> Result<AppliedAction, CoreError> {
+        match *action {
+            TopologyAction::RestartProcess { target, mode, reason_hint } => {
+                if lifecycle_targets[..*lifecycle_target_count].contains(&Some(target)) {
+                    return Err(CoreError::InvalidActionBatch);
+                }
+                lifecycle_targets[*lifecycle_target_count] = Some(target);
+                *lifecycle_target_count += 1;
+                let node = *self.topology.get_node(target).ok_or(TopologyError::NodeNotFound(target))?;
+                let old_epoch = node.epoch;
+                let prev_state = node.state;
+                undo[*undo_len] = BatchUndoEntry::RestoreNode {
+                    pid: target,
+                    prev_state,
+                    prev_epoch: old_epoch,
+                };
+                *undo_len += 1;
+                if matches!(prev_state, LifecycleState::Running | LifecycleState::Active) {
+                    self.topology.transition_state(target, LifecycleState::Crashed)?;
+                }
+                let new_epoch = self.topology.transition_state(target, LifecycleState::Restarting)?;
+                Ok(AppliedAction::RestartProcess {
+                    pid: target,
+                    old_epoch,
+                    new_epoch,
+                    domain: node.domain,
+                    priority: node.priority,
+                    mode,
+                    reason_hint,
+                })
+            }
+            TopologyAction::TeardownProcess { target, reason_hint } => {
+                if lifecycle_targets[..*lifecycle_target_count].contains(&Some(target)) {
+                    return Err(CoreError::InvalidActionBatch);
+                }
+                lifecycle_targets[*lifecycle_target_count] = Some(target);
+                *lifecycle_target_count += 1;
+                let node = *self.topology.get_node(target).ok_or(TopologyError::NodeNotFound(target))?;
+                let epoch = node.epoch;
+                let prev_state = node.state;
+                self.topology.transition_state(target, LifecycleState::Dead)?;
+                undo[*undo_len] = BatchUndoEntry::RestoreNode {
+                    pid: target,
+                    prev_state,
+                    prev_epoch: epoch,
+                };
+                *undo_len += 1;
+                Ok(AppliedAction::TeardownProcess { pid: target, epoch, reason_hint })
+            }
+            TopologyAction::StartProgram { module_id, domain_id, group_id, budget, placement } => {
+                let next_after = self.next_pid.checked_add(1).ok_or(CoreError::PidSpaceExhausted)?;
+                let pid = ProcessId::new(self.next_pid).ok_or(CoreError::PidSpaceExhausted)?;
+                let epoch = Epoch::INITIAL;
+                self.topology.create_node_with_priority(pid, epoch, domain_id, budget, None, 0)?;
+                undo[*undo_len] = BatchUndoEntry::RemoveCreatedNode { pid };
+                *undo_len += 1;
+                if let Some(gid) = group_id {
+                    self.topology.add_to_group(pid, gid)?;
+                }
+                self.next_pid = next_after;
+                Ok(AppliedAction::StartProgram {
+                    pid,
+                    epoch,
+                    module_id,
+                    domain_id,
+                    group_id,
+                    budget,
+                    placement,
+                })
+            }
+            TopologyAction::RebindSlots { target, mutation_count, mutations } => {
+                self.validate_rebind_action(target, mutation_count, &mutations)
+            }
+        }
+    }
+
+    fn validate_rebind_action(
+        &self,
+        target: ProcessId,
+        mutation_count: u32,
+        mutations: &[SlotMutation; MAX_REBIND_MUTATIONS],
+    ) -> Result<AppliedAction, CoreError> {
+        let node = *self
+            .topology
+            .get_node(target)
+            .ok_or(TopologyError::NodeNotFound(target))?;
+        if !matches!(
+            node.state,
+            LifecycleState::Constructed | LifecycleState::Active | LifecycleState::Running
+        ) {
+            return Err(CoreError::Topology(TopologyError::InvalidTransition {
+                from: node.state,
+                to: node.state,
+            }));
+        }
+        let mcount = mutation_count as usize;
+        if mcount == 0 {
+            return Err(CoreError::InvalidActionBatch);
+        }
+        if mcount > MAX_REBIND_MUTATIONS {
+            return Err(CoreError::TooManyMutations {
+                count: mcount,
+                max: MAX_REBIND_MUTATIONS,
+            });
+        }
+        let max_slots = u32::try_from(MAX_CSPACE_SLOTS).unwrap_or(u32::MAX);
+        let mut seen_slots = 0u64;
+        for &m in &mutations[..mcount] {
+            if m.target_slot == CAP_SLOT_HEAP {
+                return Err(CoreError::ImmutableHeapSlot);
+            }
+            if m.target_slot.0 >= max_slots || matches!(m.op, SlotOp::Keep) {
+                return Err(CoreError::InvalidActionBatch);
+            }
+            let bit = 1u64 << m.target_slot.0;
+            if (seen_slots & bit) != 0 {
+                return Err(CoreError::InvalidActionBatch);
+            }
+            seen_slots |= bit;
+        }
+        Ok(AppliedAction::RebindSlots {
+            pid: target,
+            epoch: node.epoch,
+            mutation_count,
+            mutations: *mutations,
+        })
+    }
+
     #[inline(never)]
     pub fn validate_and_apply_action_batch(
         &mut self,
@@ -887,171 +1021,16 @@ impl CoreController {
 
         let apply_res: Result<(), CoreError> = (|| {
             for idx in 0..action_count {
-                let action = reply.batch.actions[idx].ok_or(CoreError::InvalidActionBatch)?;
-                let applied_action = match action {
-                    TopologyAction::RestartProcess {
-                        target,
-                        mode,
-                        reason_hint,
-                    } => {
-                        if lifecycle_targets[..lifecycle_target_count].contains(&Some(target)) {
-                            return Err(CoreError::InvalidActionBatch);
-                        }
-                        lifecycle_targets[lifecycle_target_count] = Some(target);
-                        lifecycle_target_count += 1;
-                        let node = *self
-                            .topology
-                            .get_node(target)
-                            .ok_or(TopologyError::NodeNotFound(target))?;
-                        let old_epoch = node.epoch;
-                        let prev_state = node.state;
-                        // Record undo BEFORE mutating so even a failure on the
-                        // second transition (`Crashed -> Restarting`) restores
-                        // the exact prior `(state, epoch)`.
-                        undo[undo_len] = BatchUndoEntry::RestoreNode {
-                            pid: target,
-                            prev_state,
-                            prev_epoch: old_epoch,
-                        };
-                        undo_len += 1;
-                        // For `one_for_all` / `rest_for_one` sibling restarts, a live `Running` or
-                        // `Active` peer transitions cleanly `Running|Active -> Crashed -> Restarting`
-                        // before its `DestroyProcess(old_epoch)` + `CreateProcess(new_epoch)` commands.
-                        if matches!(prev_state, LifecycleState::Running | LifecycleState::Active) {
-                            self.topology
-                                .transition_state(target, LifecycleState::Crashed)?;
-                        }
-                        let new_epoch = self
-                            .topology
-                            .transition_state(target, LifecycleState::Restarting)?;
-                        AppliedAction::RestartProcess {
-                            pid: target,
-                            old_epoch,
-                            new_epoch,
-                            domain: node.domain,
-                            priority: node.priority,
-                            mode,
-                            reason_hint,
-                        }
-                    }
-                    TopologyAction::TeardownProcess {
-                        target,
-                        reason_hint,
-                    } => {
-                        if lifecycle_targets[..lifecycle_target_count].contains(&Some(target)) {
-                            return Err(CoreError::InvalidActionBatch);
-                        }
-                        lifecycle_targets[lifecycle_target_count] = Some(target);
-                        lifecycle_target_count += 1;
-                        let node = *self
-                            .topology
-                            .get_node(target)
-                            .ok_or(TopologyError::NodeNotFound(target))?;
-                        let epoch = node.epoch;
-                        let prev_state = node.state;
-                        self.topology
-                            .transition_state(target, LifecycleState::Dead)?;
-                        undo[undo_len] = BatchUndoEntry::RestoreNode {
-                            pid: target,
-                            prev_state,
-                            prev_epoch: epoch,
-                        };
-                        undo_len += 1;
-                        AppliedAction::TeardownProcess {
-                            pid: target,
-                            epoch,
-                            reason_hint,
-                        }
-                    }
-                    TopologyAction::StartProgram {
-                        module_id,
-                        domain_id,
-                        group_id,
-                        budget,
-                        placement,
-                    } => {
-                        let next_after = self
-                            .next_pid
-                            .checked_add(1)
-                            .ok_or(CoreError::PidSpaceExhausted)?;
-                        let pid =
-                            ProcessId::new(self.next_pid).ok_or(CoreError::PidSpaceExhausted)?;
-                        let epoch = Epoch::INITIAL;
-                        self.topology
-                            .create_node_with_priority(pid, epoch, domain_id, budget, None, 0)?;
-                        // Record undo immediately after node creation so a
-                        // failing `add_to_group` removes the created node cleanly.
-                        undo[undo_len] = BatchUndoEntry::RemoveCreatedNode { pid };
-                        undo_len += 1;
-                        if let Some(gid) = group_id {
-                            self.topology.add_to_group(pid, gid)?;
-                        }
-                        self.next_pid = next_after;
-                        AppliedAction::StartProgram {
-                            pid,
-                            epoch,
-                            module_id,
-                            domain_id,
-                            group_id,
-                            budget,
-                            placement,
-                        }
-                    }
-                    TopologyAction::RebindSlots {
-                        target,
-                        mutation_count,
-                        mutations,
-                    } => {
-                        let node = *self
-                            .topology
-                            .get_node(target)
-                            .ok_or(TopologyError::NodeNotFound(target))?;
-                        if !matches!(
-                            node.state,
-                            LifecycleState::Constructed
-                                | LifecycleState::Active
-                                | LifecycleState::Running
-                        ) {
-                            return Err(CoreError::Topology(TopologyError::InvalidTransition {
-                                from: node.state,
-                                to: node.state,
-                            }));
-                        }
-                        let mcount = mutation_count as usize;
-                        if mcount == 0 {
-                            return Err(CoreError::InvalidActionBatch);
-                        }
-                        if mcount > MAX_REBIND_MUTATIONS {
-                            return Err(CoreError::TooManyMutations {
-                                count: mcount,
-                                max: MAX_REBIND_MUTATIONS,
-                            });
-                        }
-                        let mut seen_slots = 0u64;
-                        for &m in &mutations[..mcount] {
-                            if m.target_slot == CAP_SLOT_HEAP {
-                                return Err(CoreError::ImmutableHeapSlot);
-                            }
-                            if m.target_slot.0 >= MAX_CSPACE_SLOTS as u32 {
-                                return Err(CoreError::InvalidActionBatch);
-                            }
-                            if matches!(m.op, SlotOp::Keep) {
-                                return Err(CoreError::InvalidActionBatch);
-                            }
-                            let bit = 1u64 << m.target_slot.0;
-                            if (seen_slots & bit) != 0 {
-                                return Err(CoreError::InvalidActionBatch);
-                            }
-                            seen_slots |= bit;
-                        }
-                        AppliedAction::RebindSlots {
-                            pid: target,
-                            epoch: node.epoch,
-                            mutation_count,
-                            mutations,
-                        }
-                    }
-                };
+                let action = reply.batch.actions[idx]
+                    .as_ref()
+                    .ok_or(CoreError::InvalidActionBatch)?;
+                let applied_action = self.apply_single_action(
+                    action,
+                    &mut undo,
+                    &mut undo_len,
+                    &mut lifecycle_targets,
+                    &mut lifecycle_target_count,
+                )?;
                 out.actions[idx] = Some(applied_action);
                 out.count += 1;
             }
@@ -1071,7 +1050,7 @@ impl CoreController {
                             .restore_node_state_and_epoch(pid, prev_state, prev_epoch);
                     }
                     BatchUndoEntry::RemoveCreatedNode { pid } => {
-                        let _ = self.topology.destroy_node(pid);
+                        let _removed = self.topology.destroy_node(pid);
                     }
                 }
             }
@@ -1143,7 +1122,7 @@ fn populate_construct_cmd(
     out.budget = budget;
     out.install_mutations[..install_mutations.len()].copy_from_slice(install_mutations);
     out.install_mutations[install_mutations.len()..].fill(SlotMutation::EMPTY);
-    out.mutation_count = install_mutations.len() as u32;
+    out.mutation_count = u32::try_from(install_mutations.len()).unwrap_or(u32::MAX);
     out.rehydrate_frame = None;
 }
 
@@ -1161,6 +1140,6 @@ fn build_construct_cmd(
         budget,
     );
     cmd.install_mutations[..install_mutations.len()].copy_from_slice(install_mutations);
-    cmd.mutation_count = install_mutations.len() as u32;
+    cmd.mutation_count = u32::try_from(install_mutations.len()).unwrap_or(u32::MAX);
     cmd
 }

@@ -345,7 +345,7 @@ impl Vm {
                 msg_consumed,
             }),
             StepStop::Halted(val) => Ok(SentinelProcOutcome::Exit {
-                code: val as i32,
+                code: low_i32(val),
                 msg_consumed,
             }),
             StepStop::Continue => Err(VmError::FuelExhausted),
@@ -391,7 +391,7 @@ impl Vm {
         let mut effects = StepEffects::init_from(&self.globals);
         let mut mode = ExecMode::Stackful;
         match self.run_loop(unit, host, &mut mode, &mut effects, fuel)? {
-            StepStop::Halted(val) => Ok((val as i32, effects)),
+            StepStop::Halted(val) => Ok((low_i32(val), effects)),
             StepStop::Parked { .. } => Err(VmError::UnexpectedYield),
             StepStop::Continue => Err(VmError::FuelExhausted),
         }
@@ -473,7 +473,7 @@ impl Vm {
     ) -> Result<StepStop, VmError> {
         self.reset_execution_frame();
         let mut pc = unit.entry_pc();
-        let insn_count = unit.insn_count() as u32;
+        let insn_count = u32::try_from(unit.insn_count()).map_err(|_| VmError::InvalidInstruction)?;
 
         loop {
             if fuel == 0 {
@@ -522,15 +522,14 @@ impl Vm {
         effects: &mut StepEffects,
         next_pc: &mut u32,
     ) -> Result<StepStop, VmError> {
-        let insn_count = unit.insn_count() as u32;
+        let insn_count =
+            u32::try_from(unit.insn_count()).map_err(|_| VmError::InvalidInstruction)?;
         match op {
             Opcode::PushConst(idx) => {
                 let val = unit.get_const(idx).ok_or(VmError::ConstOutOfBounds)?;
                 self.push(val)?;
             }
-            Opcode::PushInt(v) => {
-                self.push(v as i64)?;
-            }
+            Opcode::PushInt(v) => self.push(i64::from(v))?,
             Opcode::Pop => {
                 let _ = self.pop()?;
             }
@@ -538,13 +537,87 @@ impl Vm {
                 let v = self.peek()?;
                 self.push(v)?;
             }
+            Opcode::LoadLocal(_)
+            | Opcode::StoreLocal(_)
+            | Opcode::LoadGlobal(_)
+            | Opcode::StoreGlobal(_)
+            | Opcode::LoadFrameSlot(_)
+            | Opcode::StoreFrameSlot(_)
+            | Opcode::GetResumeState => self.exec_slot_op(op, unit, mode, effects)?,
 
+            Opcode::Add
+            | Opcode::Sub
+            | Opcode::Mul
+            | Opcode::Div
+            | Opcode::Mod
+            | Opcode::Neg
+            | Opcode::BitAnd
+            | Opcode::BitOr
+            | Opcode::BitXor
+            | Opcode::Shl
+            | Opcode::Shr
+            | Opcode::Eq
+            | Opcode::Ne
+            | Opcode::Lt
+            | Opcode::Le
+            | Opcode::Gt
+            | Opcode::Ge
+            | Opcode::And
+            | Opcode::Or
+            | Opcode::Not => self.exec_alu_op(op)?,
+
+            Opcode::Jump(_)
+            | Opcode::JumpIfFalse(_)
+            | Opcode::Call { .. }
+            | Opcode::Ret
+            | Opcode::YieldCoop(_)
+            | Opcode::Halt
+            | Opcode::TryRecvEndpoint(_)
+            | Opcode::ParkAwait { .. } => {
+                return self.exec_control_op(op, insn_count, host, mode, next_pc);
+            }
+
+            Opcode::NativeCapInvoke { .. } | Opcode::NativeTrace => {
+                self.exec_native_op(op, host, mode, effects)?;
+            }
+
+            Opcode::LoadPolicyField(_)
+            | Opcode::LoadPolicyGroupMember
+            | Opcode::EmitPolicyRestart(_)
+            | Opcode::EmitPolicyTeardown
+            | Opcode::EmitPolicyStart
+            | Opcode::EmitPolicyRebind(_) => {
+                self.exec_policy_op(op, mode, effects)?;
+            }
+
+            Opcode::LoadProbeField(_)
+            | Opcode::ScratchSet(_)
+            | Opcode::ScratchGet { .. }
+            | Opcode::ScratchDelete(_)
+            | Opcode::EmitProbeCount(_)
+            | Opcode::EmitProbeQuantize(_)
+            | Opcode::EmitProbeLQuantize { .. }
+            | Opcode::EmitProbeScalar { .. } => {
+                self.exec_probe_op(op, mode, effects)?;
+            }
+        }
+        Ok(StepStop::Continue)
+    }
+
+    fn exec_slot_op(
+        &mut self,
+        op: Opcode,
+        unit: &UnitView<'_>,
+        mode: &ExecMode<'_>,
+        effects: &mut StepEffects,
+    ) -> Result<(), VmError> {
+        match op {
             Opcode::LoadLocal(slot) => {
                 let val = *self
                     .locals
                     .get(slot as usize)
                     .ok_or(VmError::LocalOutOfBounds)?;
-                self.push(val)?;
+                self.push(val)
             }
             Opcode::StoreLocal(slot) => {
                 let val = self.pop()?;
@@ -553,6 +626,7 @@ impl Vm {
                     .get_mut(slot as usize)
                     .ok_or(VmError::LocalOutOfBounds)?;
                 *dst = val;
+                Ok(())
             }
             Opcode::LoadGlobal(slot) => {
                 if slot >= unit.global_slots() {
@@ -562,7 +636,7 @@ impl Vm {
                     .globals_staging
                     .get(slot as usize)
                     .ok_or(VmError::GlobalOutOfBounds)?;
-                self.push(val)?;
+                self.push(val)
             }
             Opcode::StoreGlobal(slot) => {
                 if slot >= unit.global_slots() {
@@ -574,8 +648,8 @@ impl Vm {
                     .get_mut(slot as usize)
                     .ok_or(VmError::GlobalOutOfBounds)?;
                 *dst = val;
+                Ok(())
             }
-
             Opcode::LoadFrameSlot(slot) => {
                 let frame = match mode {
                     ExecMode::SentinelProc { frame, .. } => *frame,
@@ -584,7 +658,6 @@ impl Vm {
                 if slot >= unit.frame_slots() || (slot as usize) >= MAX_FRAME_SLOTS {
                     return Err(VmError::FrameSlotOutOfBounds);
                 }
-                // Read-your-own-writes layered over immutable committed frame bytes.
                 let val = if let Some(staged) = effects.frame_slot_writes[slot as usize] {
                     staged
                 } else {
@@ -592,7 +665,7 @@ impl Vm {
                     let s = frame.get(off..off + 8).ok_or(VmError::FrameTooSmall)?;
                     i64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
                 };
-                self.push(val)?;
+                self.push(val)
             }
             Opcode::StoreFrameSlot(slot) => {
                 if !matches!(mode, ExecMode::SentinelProc { .. }) {
@@ -603,55 +676,72 @@ impl Vm {
                 }
                 let val = self.pop()?;
                 effects.frame_slot_writes[slot as usize] = Some(val);
+                Ok(())
             }
             Opcode::GetResumeState => {
                 let resume_state = match mode {
                     ExecMode::SentinelProc { resume_state, .. } => *resume_state,
                     _ => return Err(VmError::ModeIllegalOpcode),
                 };
-                self.push(resume_state as i64)?;
+                self.push(i64::from(resume_state))
             }
+            _ => Err(VmError::InvalidInstruction),
+        }
+    }
 
-            Opcode::Add => self.binop(|a, b| Ok(a.wrapping_add(b)))?,
-            Opcode::Sub => self.binop(|a, b| Ok(a.wrapping_sub(b)))?,
-            Opcode::Mul => self.binop(|a, b| Ok(a.wrapping_mul(b)))?,
+    fn exec_alu_op(&mut self, op: Opcode) -> Result<(), VmError> {
+        match op {
+            Opcode::Add => self.binop(|a, b| Ok(a.wrapping_add(b))),
+            Opcode::Sub => self.binop(|a, b| Ok(a.wrapping_sub(b))),
+            Opcode::Mul => self.binop(|a, b| Ok(a.wrapping_mul(b))),
             Opcode::Div => self.binop(|a, b| {
                 if b == 0 {
                     Err(VmError::DivisionByZero)
                 } else {
                     Ok(a.wrapping_div(b))
                 }
-            })?,
+            }),
             Opcode::Mod => self.binop(|a, b| {
                 if b == 0 {
                     Err(VmError::DivisionByZero)
                 } else {
                     Ok(a.wrapping_rem(b))
                 }
-            })?,
+            }),
             Opcode::Neg => {
                 let a = self.pop()?;
-                self.push(a.wrapping_neg())?;
+                self.push(a.wrapping_neg())
             }
-            Opcode::BitAnd => self.binop(|a, b| Ok(a & b))?,
-            Opcode::BitOr => self.binop(|a, b| Ok(a | b))?,
-            Opcode::BitXor => self.binop(|a, b| Ok(a ^ b))?,
-            Opcode::Shl => self.binop(|a, b| Ok(a.wrapping_shl((b as u32) & 63)))?,
-            Opcode::Shr => self.binop(|a, b| Ok(a.wrapping_shr((b as u32) & 63)))?,
-
-            Opcode::Eq => self.binop(|a, b| Ok(i64::from(a == b)))?,
-            Opcode::Ne => self.binop(|a, b| Ok(i64::from(a != b)))?,
-            Opcode::Lt => self.binop(|a, b| Ok(i64::from(a < b)))?,
-            Opcode::Le => self.binop(|a, b| Ok(i64::from(a <= b)))?,
-            Opcode::Gt => self.binop(|a, b| Ok(i64::from(a > b)))?,
-            Opcode::Ge => self.binop(|a, b| Ok(i64::from(a >= b)))?,
-            Opcode::And => self.binop(|a, b| Ok(i64::from(a != 0 && b != 0)))?,
-            Opcode::Or => self.binop(|a, b| Ok(i64::from(a != 0 || b != 0)))?,
+            Opcode::BitAnd => self.binop(|a, b| Ok(a & b)),
+            Opcode::BitOr => self.binop(|a, b| Ok(a | b)),
+            Opcode::BitXor => self.binop(|a, b| Ok(a ^ b)),
+            Opcode::Shl => self.binop(|a, b| Ok(a.wrapping_shl(low_u32(b) & 63))),
+            Opcode::Shr => self.binop(|a, b| Ok(a.wrapping_shr(low_u32(b) & 63))),
+            Opcode::Eq => self.binop(|a, b| Ok(i64::from(a == b))),
+            Opcode::Ne => self.binop(|a, b| Ok(i64::from(a != b))),
+            Opcode::Lt => self.binop(|a, b| Ok(i64::from(a < b))),
+            Opcode::Le => self.binop(|a, b| Ok(i64::from(a <= b))),
+            Opcode::Gt => self.binop(|a, b| Ok(i64::from(a > b))),
+            Opcode::Ge => self.binop(|a, b| Ok(i64::from(a >= b))),
+            Opcode::And => self.binop(|a, b| Ok(i64::from(a != 0 && b != 0))),
+            Opcode::Or => self.binop(|a, b| Ok(i64::from(a != 0 || b != 0))),
             Opcode::Not => {
                 let a = self.pop()?;
-                self.push(i64::from(a == 0))?;
+                self.push(i64::from(a == 0))
             }
+            _ => Err(VmError::InvalidInstruction),
+        }
+    }
 
+    fn exec_control_op<H: CapInvokeHost>(
+        &mut self,
+        op: Opcode,
+        insn_count: u32,
+        host: &mut H,
+        mode: &mut ExecMode<'_>,
+        next_pc: &mut u32,
+    ) -> Result<StepStop, VmError> {
+        match op {
             Opcode::Jump(target) => {
                 if target >= insn_count {
                     return Err(VmError::InvalidJumpTarget);
@@ -728,50 +818,7 @@ impl Vm {
                 };
                 return Ok(StepStop::Halted(ret));
             }
-            Opcode::TryRecvEndpoint(ep_slot) => {
-                let delivered = match mode {
-                    ExecMode::SentinelProc {
-                        staged_msg,
-                        msg_consumed,
-                        ..
-                    } => {
-                        if !*msg_consumed {
-                            if let Some(msg) = *staged_msg {
-                                if msg.ep_slot == ep_slot {
-                                    *msg_consumed = true;
-                                    Some(msg)
-                                } else {
-                                    None
-                                }
-                            } else if let Some(msg) = host.try_recv_endpoint(ep_slot) {
-                                if msg.ep_slot == ep_slot {
-                                    *staged_msg = Some(msg);
-                                    *msg_consumed = true;
-                                    Some(msg)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
-                if let Some(msg) = delivered {
-                    self.push(msg.sender_pid as i64)?;
-                    self.push(msg.msg_tag as i64)?;
-                    self.push(msg.words[0] as i64)?;
-                    self.push(msg.words[1] as i64)?;
-                    self.push(msg.words[2] as i64)?;
-                    self.push(msg.words[3] as i64)?;
-                    self.push(1)?;
-                } else {
-                    self.push(0)?;
-                }
-            }
+            Opcode::TryRecvEndpoint(ep_slot) => self.exec_try_recv_endpoint(ep_slot, host, mode)?,
             Opcode::ParkAwait {
                 ep_slot,
                 next_state,
@@ -787,7 +834,68 @@ impl Vm {
                     wait_ep_mask: 1u64 << ep_slot,
                 });
             }
+            _ => return Err(VmError::InvalidInstruction),
+        }
+        Ok(StepStop::Continue)
+    }
 
+    fn exec_try_recv_endpoint<H: CapInvokeHost>(
+        &mut self,
+        ep_slot: u16,
+        host: &mut H,
+        mode: &mut ExecMode<'_>,
+    ) -> Result<(), VmError> {
+        let delivered = match mode {
+            ExecMode::SentinelProc {
+                staged_msg,
+                msg_consumed,
+                ..
+            } => {
+                if *msg_consumed {
+                    None
+                } else if let Some(msg) = *staged_msg {
+                    if msg.ep_slot == ep_slot {
+                        *msg_consumed = true;
+                        Some(msg)
+                    } else {
+                        None
+                    }
+                } else if let Some(msg) = host.try_recv_endpoint(ep_slot) {
+                    if msg.ep_slot == ep_slot {
+                        *staged_msg = Some(msg);
+                        *msg_consumed = true;
+                        Some(msg)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => return Err(VmError::ModeIllegalOpcode),
+        };
+        if let Some(msg) = delivered {
+            self.push(msg.sender_pid.cast_signed())?;
+            self.push(msg.msg_tag.cast_signed())?;
+            self.push(msg.words[0].cast_signed())?;
+            self.push(msg.words[1].cast_signed())?;
+            self.push(msg.words[2].cast_signed())?;
+            self.push(msg.words[3].cast_signed())?;
+            self.push(1)?;
+        } else {
+            self.push(0)?;
+        }
+        Ok(())
+    }
+
+    fn exec_native_op<H: CapInvokeHost>(
+        &mut self,
+        op: Opcode,
+        host: &mut H,
+        mode: &ExecMode<'_>,
+        effects: &mut StepEffects,
+    ) -> Result<(), VmError> {
+        match op {
             Opcode::NativeCapInvoke { argc, cap_slot } => {
                 if !matches!(mode, ExecMode::SentinelProc { .. } | ExecMode::Stackful) {
                     return Err(VmError::ModeIllegalOpcode);
@@ -800,20 +908,20 @@ impl Vm {
                 let mut i = n;
                 while i > 0 {
                     i -= 1;
-                    args[i] = self.pop()? as u64;
+                    args[i] = self.pop()?.cast_unsigned();
                 }
-                let selector = self.pop()? as u32;
+                let selector = low_u32(self.pop()?);
                 let (ret_val, status) = host.cap_invoke(cap_slot, selector, &args[..n]);
                 self.push(ret_val)?;
-                self.push(status as i64)?;
+                self.push(i64::from(status))
             }
             Opcode::NativeTrace => {
-                let a3 = self.pop()? as u64;
-                let a2 = self.pop()? as u64;
-                let a1 = self.pop()? as u64;
-                let a0 = self.pop()? as u64;
-                let level_raw = self.pop()? as u32;
-                let event_id = self.pop()? as u32;
+                let a3 = self.pop()?.cast_unsigned();
+                let a2 = self.pop()?.cast_unsigned();
+                let a1 = self.pop()?.cast_unsigned();
+                let a0 = self.pop()?.cast_unsigned();
+                let level_raw = low_u32(self.pop()?);
+                let event_id = low_u32(self.pop()?);
                 let level = TraceLevel::from_u32(level_raw).unwrap_or(TraceLevel::Info);
                 let ts = match mode {
                     ExecMode::Policy { event } => event.timestamp_tsc,
@@ -821,45 +929,48 @@ impl Vm {
                     _ => 0,
                 };
                 let rec = TraceRecord::new(event_id, level, ts, &[a0, a1, a2, a3]);
-                effects.push_trace(rec)?;
+                effects.push_trace(rec)
             }
+            _ => Err(VmError::InvalidInstruction),
+        }
+    }
 
-            // ── `UnitKind::Policy` opcodes (`0x60..=0x65`) ──
+    fn exec_policy_op(
+        &mut self,
+        op: Opcode,
+        mode: &ExecMode<'_>,
+        effects: &mut StepEffects,
+    ) -> Result<(), VmError> {
+        let ev = match mode {
+            ExecMode::Policy { event } => *event,
+            _ => return Err(VmError::ModeIllegalOpcode),
+        };
+        match op {
             Opcode::LoadPolicyField(field) => {
-                let ev = match mode {
-                    ExecMode::Policy { event } => *event,
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
                 let val = match field {
-                    POLICY_FIELD_KIND => ev.kind as u32 as i64,
-                    POLICY_FIELD_PID => ev.pid.get() as i64,
-                    POLICY_FIELD_EPOCH => ev.epoch.get() as i64,
-                    POLICY_FIELD_DOMAIN_ID => ev.domain_id.get() as i64,
-                    POLICY_FIELD_GROUP_ID => ev.group_id.map_or(0, GroupId::get) as i64,
-                    POLICY_FIELD_REASON_CODE => ev.reason_code as i64,
-                    POLICY_FIELD_TIMESTAMP_TSC => ev.timestamp_tsc as i64,
-                    POLICY_FIELD_GROUP_LEN => ev.group_member_count as i64,
+                    POLICY_FIELD_KIND => i64::from(ev.kind as u32),
+                    POLICY_FIELD_PID => ev.pid.get().cast_signed(),
+                    POLICY_FIELD_EPOCH => ev.epoch.get().cast_signed(),
+                    POLICY_FIELD_DOMAIN_ID => ev.domain_id.get().cast_signed(),
+                    POLICY_FIELD_GROUP_ID => ev.group_id.map_or(0, GroupId::get).cast_signed(),
+                    POLICY_FIELD_REASON_CODE => i64::from(ev.reason_code),
+                    POLICY_FIELD_TIMESTAMP_TSC => ev.timestamp_tsc.cast_signed(),
+                    POLICY_FIELD_GROUP_LEN => i64::from(ev.group_member_count),
                     _ => return Err(VmError::InvalidInstruction),
                 };
-                self.push(val)?;
+                self.push(val)
             }
             Opcode::LoadPolicyGroupMember => {
-                let ev = match mode {
-                    ExecMode::Policy { event } => *event,
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
                 let idx = self.pop()?;
                 let members = ev.group_members();
-                if idx < 0 || (idx as usize) >= members.len() {
-                    return Err(VmError::GroupIndexOutOfBounds);
-                }
-                let pid = members[idx as usize].ok_or(VmError::GroupIndexOutOfBounds)?;
-                self.push(pid.get() as i64)?;
+                let idx_usize = usize::try_from(idx).map_err(|_| VmError::GroupIndexOutOfBounds)?;
+                let pid = *members
+                    .get(idx_usize)
+                    .and_then(Option::as_ref)
+                    .ok_or(VmError::GroupIndexOutOfBounds)?;
+                self.push(pid.get().cast_signed())
             }
             Opcode::EmitPolicyRestart(mode_raw) => {
-                if !matches!(mode, ExecMode::Policy { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
                 let restart_mode = match mode_raw {
                     RESTART_MODE_COLD => RestartMode::Cold,
                     RESTART_MODE_REHYDRATE => RestartMode::RehydrateIfAvailable,
@@ -868,181 +979,179 @@ impl Vm {
                 let reason_raw = self.pop()?;
                 let target_raw = self.pop()?;
                 let reason_hint = u32::try_from(reason_raw).map_err(|_| VmError::InvalidPolicyArg)?;
-                let target = ProcessId::new(target_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
                 if target_raw <= 0 {
                     return Err(VmError::InvalidPolicyArg);
                 }
+                let target =
+                    ProcessId::new(target_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
                 effects.push_action(TopologyAction::RestartProcess {
                     target,
                     mode: restart_mode,
                     reason_hint,
-                })?;
+                })
             }
             Opcode::EmitPolicyTeardown => {
-                if !matches!(mode, ExecMode::Policy { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
                 let reason_raw = self.pop()?;
                 let target_raw = self.pop()?;
                 let reason_hint = u32::try_from(reason_raw).map_err(|_| VmError::InvalidPolicyArg)?;
                 if target_raw <= 0 {
                     return Err(VmError::InvalidPolicyArg);
                 }
-                let target = ProcessId::new(target_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
+                let target =
+                    ProcessId::new(target_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
                 effects.push_action(TopologyAction::TeardownProcess {
                     target,
                     reason_hint,
-                })?;
+                })
             }
-            Opcode::EmitPolicyStart => {
-                if !matches!(mode, ExecMode::Policy { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
-                let poll_quota_raw = self.pop()?;
-                let max_regions_raw = self.pop()?;
-                let stack_raw = self.pop()?;
-                let arena_raw = self.pop()?;
-                let group_raw = self.pop()?;
-                let dom_raw = self.pop()?;
-                let mod_raw = self.pop()?;
+            Opcode::EmitPolicyStart => self.exec_emit_policy_start(effects),
+            Opcode::EmitPolicyRebind(sub_kind) => self.exec_emit_policy_rebind(sub_kind, effects),
+            _ => Err(VmError::InvalidInstruction),
+        }
+    }
 
-                let mod_u32 = u32::try_from(mod_raw).map_err(|_| VmError::InvalidPolicyArg)?;
-                let module_id = ModuleId::new(mod_u32).ok_or(VmError::InvalidPolicyArg)?;
-                if dom_raw <= 0 || group_raw < 0 || arena_raw < 0 || stack_raw < 0 {
+    fn exec_emit_policy_start(&mut self, effects: &mut StepEffects) -> Result<(), VmError> {
+        let poll_quota_raw = self.pop()?;
+        let max_regions_raw = self.pop()?;
+        let stack_raw = self.pop()?;
+        let arena_raw = self.pop()?;
+        let group_raw = self.pop()?;
+        let dom_raw = self.pop()?;
+        let mod_raw = self.pop()?;
+
+        let mod_u32 = u32::try_from(mod_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+        let module_id = ModuleId::new(mod_u32).ok_or(VmError::InvalidPolicyArg)?;
+        if dom_raw <= 0 || group_raw < 0 || arena_raw < 0 || stack_raw < 0 {
+            return Err(VmError::InvalidPolicyArg);
+        }
+        let domain_id = DomainId::new(dom_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
+        let group_id = if group_raw == 0 {
+            None
+        } else {
+            Some(GroupId::new(group_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?)
+        };
+        let max_regions = u32::try_from(max_regions_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+        let poll_quota_tsc =
+            u32::try_from(poll_quota_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+
+        effects.push_action(TopologyAction::StartProgram {
+            module_id,
+            domain_id,
+            group_id,
+            budget: ResourceBudget {
+                arena_bytes: arena_raw.cast_unsigned(),
+                stack_bytes: stack_raw.cast_unsigned(),
+                max_regions,
+                poll_quota_tsc,
+            },
+            placement: PlacementHint::default(),
+        })
+    }
+
+    fn exec_emit_policy_rebind(
+        &mut self,
+        sub_kind: u8,
+        effects: &mut StepEffects,
+    ) -> Result<(), VmError> {
+        let mut mutations = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
+        let target = match sub_kind {
+            REBIND_SUB_REVOKE_SLOT => {
+                let slot_raw = self.pop()?;
+                let target_raw = self.pop()?;
+                if target_raw <= 0 || !(1..64).contains(&slot_raw) {
                     return Err(VmError::InvalidPolicyArg);
                 }
-                let domain_id = DomainId::new(dom_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
-                let group_id = if group_raw == 0 {
-                    None
-                } else {
-                    Some(GroupId::new(group_raw as u64).ok_or(VmError::InvalidPolicyArg)?)
+                let target =
+                    ProcessId::new(target_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
+                let slot_u32 = u32::try_from(slot_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+                mutations[0] = SlotMutation {
+                    target_slot: CapSlot(slot_u32),
+                    op: SlotOp::Revoke,
                 };
-                let max_regions =
-                    u32::try_from(max_regions_raw).map_err(|_| VmError::InvalidPolicyArg)?;
-                let poll_quota_tsc =
-                    u32::try_from(poll_quota_raw).map_err(|_| VmError::InvalidPolicyArg)?;
-
-                effects.push_action(TopologyAction::StartProgram {
-                    module_id,
-                    domain_id,
-                    group_id,
-                    budget: ResourceBudget {
-                        arena_bytes: arena_raw as u64,
-                        stack_bytes: stack_raw as u64,
-                        max_regions,
-                        poll_quota_tsc,
-                    },
-                    placement: PlacementHint::default(),
-                })?;
+                target
             }
-            Opcode::EmitPolicyRebind(sub_kind) => {
-                if !matches!(mode, ExecMode::Policy { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
+            REBIND_SUB_ENDPOINT => {
+                let rights_raw = self.pop()?;
+                let ep_raw = self.pop()?;
+                let slot_raw = self.pop()?;
+                let target_raw = self.pop()?;
+                if target_raw <= 0 || ep_raw <= 0 || !(1..64).contains(&slot_raw) {
+                    return Err(VmError::InvalidPolicyArg);
                 }
-                let mut mutations = [SlotMutation::EMPTY; MAX_REBIND_MUTATIONS];
-                let target = match sub_kind {
-                    REBIND_SUB_REVOKE_SLOT => {
-                        let slot_raw = self.pop()?;
-                        let target_raw = self.pop()?;
-                        if target_raw <= 0 || !(1..64).contains(&slot_raw) {
-                            return Err(VmError::InvalidPolicyArg);
-                        }
-                        let target =
-                            ProcessId::new(target_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
-                        mutations[0] = SlotMutation {
-                            target_slot: CapSlot(slot_raw as u32),
-                            op: SlotOp::Revoke,
-                        };
-                        target
-                    }
-                    REBIND_SUB_ENDPOINT => {
-                        let rights_raw = self.pop()?;
-                        let ep_raw = self.pop()?;
-                        let slot_raw = self.pop()?;
-                        let target_raw = self.pop()?;
-                        if target_raw <= 0 || ep_raw <= 0 || !(1..64).contains(&slot_raw) {
-                            return Err(VmError::InvalidPolicyArg);
-                        }
-                        let target =
-                            ProcessId::new(target_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
-                        let endpoint =
-                            EndpointId::new(ep_raw as u64).ok_or(VmError::InvalidPolicyArg)?;
-                        let rights_u8 =
-                            u8::try_from(rights_raw).map_err(|_| VmError::InvalidPolicyArg)?;
-                        let rights =
-                            EpRights::from_u8(rights_u8).ok_or(VmError::InvalidPolicyArg)?;
-                        mutations[0] = SlotMutation {
-                            target_slot: CapSlot(slot_raw as u32),
-                            op: SlotOp::Replace(CapGrantSpec::MintEndpoint { endpoint, rights }),
-                        };
-                        target
-                    }
-                    _ => return Err(VmError::InvalidPolicyArg),
+                let target =
+                    ProcessId::new(target_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
+                let endpoint =
+                    EndpointId::new(ep_raw.cast_unsigned()).ok_or(VmError::InvalidPolicyArg)?;
+                let rights_u8 = u8::try_from(rights_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+                let rights = EpRights::from_u8(rights_u8).ok_or(VmError::InvalidPolicyArg)?;
+                let slot_u32 = u32::try_from(slot_raw).map_err(|_| VmError::InvalidPolicyArg)?;
+                mutations[0] = SlotMutation {
+                    target_slot: CapSlot(slot_u32),
+                    op: SlotOp::Replace(CapGrantSpec::MintEndpoint { endpoint, rights }),
                 };
-                effects.push_action(TopologyAction::RebindSlots {
-                    target,
-                    mutation_count: 1,
-                    mutations,
-                })?;
+                target
             }
+            _ => return Err(VmError::InvalidPolicyArg),
+        };
+        effects.push_action(TopologyAction::RebindSlots {
+            target,
+            mutation_count: 1,
+            mutations,
+        })
+    }
 
-            // ── `UnitKind::TraceProbe` opcodes (`0x70..=0x77`) ──
+    fn exec_probe_op(
+        &mut self,
+        op: Opcode,
+        mode: &ExecMode<'_>,
+        effects: &mut StepEffects,
+    ) -> Result<(), VmError> {
+        let (ev, scratch) = match mode {
+            ExecMode::TraceProbe { event, scratch } => (*event, *scratch),
+            _ => return Err(VmError::ModeIllegalOpcode),
+        };
+        match op {
             Opcode::LoadProbeField(field) => {
-                let ev = match mode {
-                    ExecMode::TraceProbe { event, .. } => *event,
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
                 let val = match field {
-                    PROBE_FIELD_TSC => ev.timestamp_tsc as i64,
-                    PROBE_FIELD_PID => ev.pid as i64,
-                    PROBE_FIELD_DOMAIN => ev.domain as i64,
-                    PROBE_FIELD_PROBE_ID => ev.probe_id as i64,
-                    PROBE_FIELD_PROVIDER => ev.provider as i64,
-                    PROBE_FIELD_CPU_ID => ev.cpu_id as i64,
-                    PROBE_FIELD_FLAGS => ev.flags as i64,
-                    PROBE_FIELD_ARG0 => ev.arg0 as i64,
-                    PROBE_FIELD_ARG1 => ev.arg1 as i64,
-                    PROBE_FIELD_ARG2 => ev.arg2 as i64,
-                    PROBE_FIELD_ARG3 => ev.arg3 as i64,
+                    PROBE_FIELD_TSC => ev.timestamp_tsc.cast_signed(),
+                    PROBE_FIELD_PID => ev.pid.cast_signed(),
+                    PROBE_FIELD_DOMAIN => ev.domain.cast_signed(),
+                    PROBE_FIELD_PROBE_ID => i64::from(ev.probe_id),
+                    PROBE_FIELD_PROVIDER => i64::from(ev.provider),
+                    PROBE_FIELD_CPU_ID => i64::from(ev.cpu_id),
+                    PROBE_FIELD_FLAGS => i64::from(ev.flags),
+                    PROBE_FIELD_ARG0 => ev.arg0.cast_signed(),
+                    PROBE_FIELD_ARG1 => ev.arg1.cast_signed(),
+                    PROBE_FIELD_ARG2 => ev.arg2.cast_signed(),
+                    PROBE_FIELD_ARG3 => ev.arg3.cast_signed(),
                     _ => return Err(VmError::InvalidInstruction),
                 };
-                self.push(val)?;
+                self.push(val)
             }
             Opcode::ScratchSet(map_id) => {
-                let scratch = match mode {
-                    ExecMode::TraceProbe { scratch, .. } => *scratch,
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
                 if (map_id as usize) >= NUM_SCRATCH_MAPS {
                     return Err(VmError::InvalidProbeArg);
                 }
-                let val = self.pop()? as u64;
-                let key = self.pop()? as u64;
+                let val = self.pop()?.cast_unsigned();
+                let key = self.pop()?.cast_unsigned();
                 let fits = effective_scratch_can_set(
                     &scratch[map_id as usize],
                     effects.scratch_ops(),
                     map_id,
                     key,
                 );
-                // Stage `Set` ONLY when `fits == true`; otherwise stage `RecordDrop` so
-                // subsequent `ScratchGet` / `ScratchDelete` in the same step never observe
-                // a phantom write and `commit_scratch_ops` accounts `drops` transactionally.
                 if fits {
                     effects.push_scratch_op(ScratchOp::Set { map_id, key, val })?;
                 } else {
                     effects.push_scratch_op(ScratchOp::RecordDrop { map_id })?;
                 }
-                self.push(i64::from(fits))?;
+                self.push(i64::from(fits))
             }
             Opcode::ScratchGet { map_id, take } => {
-                let scratch = match mode {
-                    ExecMode::TraceProbe { scratch, .. } => *scratch,
-                    _ => return Err(VmError::ModeIllegalOpcode),
-                };
                 if (map_id as usize) >= NUM_SCRATCH_MAPS {
                     return Err(VmError::InvalidProbeArg);
                 }
-                let key = self.pop()? as u64;
+                let key = self.pop()?.cast_unsigned();
                 if let Some(val) = effective_scratch_lookup(
                     &scratch[map_id as usize],
                     effects.scratch_ops(),
@@ -1052,89 +1161,84 @@ impl Vm {
                     if take {
                         effects.push_scratch_op(ScratchOp::Delete { map_id, key })?;
                     }
-                    self.push(val as i64)?;
-                    self.push(1)?;
+                    self.push(val.cast_signed())?;
+                    self.push(1)
                 } else {
                     self.push(0)?;
-                    self.push(0)?;
+                    self.push(0)
                 }
             }
             Opcode::ScratchDelete(map_id) => {
-                if !matches!(mode, ExecMode::TraceProbe { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
                 if (map_id as usize) >= NUM_SCRATCH_MAPS {
                     return Err(VmError::InvalidProbeArg);
                 }
-                let key = self.pop()? as u64;
-                effects.push_scratch_op(ScratchOp::Delete { map_id, key })?;
+                let key = self.pop()?.cast_unsigned();
+                effects.push_scratch_op(ScratchOp::Delete { map_id, key })
             }
+            Opcode::EmitProbeCount(_)
+            | Opcode::EmitProbeQuantize(_)
+            | Opcode::EmitProbeLQuantize { .. }
+            | Opcode::EmitProbeScalar { .. } => self.exec_probe_emit_op(op, effects),
+            _ => Err(VmError::InvalidInstruction),
+        }
+    }
+
+    fn exec_probe_emit_op(&mut self, op: Opcode, effects: &mut StepEffects) -> Result<(), VmError> {
+        match op {
             Opcode::EmitProbeCount(agg_id) => {
-                if !matches!(mode, ExecMode::TraceProbe { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
-                let delta = self.pop()?.max(0) as u64;
-                let k1 = self.pop()? as u64;
-                let k0 = self.pop()? as u64;
+                let delta = self.pop()?.max(0).cast_unsigned();
+                let k1 = self.pop()?.cast_unsigned();
+                let k0 = self.pop()?.cast_unsigned();
                 effects.push_probe_emission(ProbeSampleEmission::Count {
                     agg_id,
                     key: AggKey { k0, k1 },
                     delta,
-                })?;
+                })
             }
             Opcode::EmitProbeQuantize(agg_id) => {
-                if !matches!(mode, ExecMode::TraceProbe { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
-                let sample = self.pop()?.max(0) as u64;
-                let k1 = self.pop()? as u64;
-                let k0 = self.pop()? as u64;
+                let sample = self.pop()?.max(0).cast_unsigned();
+                let k1 = self.pop()?.cast_unsigned();
+                let k0 = self.pop()?.cast_unsigned();
                 effects.push_probe_emission(ProbeSampleEmission::Quantize {
                     agg_id,
                     key: AggKey { k0, k1 },
                     value: sample,
-                })?;
+                })
             }
             Opcode::EmitProbeLQuantize {
                 steps,
                 agg_id,
                 step,
             } => {
-                if !matches!(mode, ExecMode::TraceProbe { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
                 let base_raw = self.pop()?;
                 if base_raw < 0 || step == 0 || steps == 0 || steps > 62 {
                     return Err(VmError::InvalidProbeArg);
                 }
-                let sample = self.pop()?.max(0) as u64;
-                let k1 = self.pop()? as u64;
-                let k0 = self.pop()? as u64;
+                let sample = self.pop()?.max(0).cast_unsigned();
+                let k1 = self.pop()?.cast_unsigned();
+                let k0 = self.pop()?.cast_unsigned();
                 effects.push_probe_emission(ProbeSampleEmission::LQuantize {
                     agg_id,
                     key: AggKey { k0, k1 },
                     value: sample,
-                    base: base_raw as u64,
+                    base: base_raw.cast_unsigned(),
                     step,
                     steps,
-                })?;
+                })
             }
             Opcode::EmitProbeScalar { scalar_op, agg_id } => {
-                if !matches!(mode, ExecMode::TraceProbe { .. }) {
-                    return Err(VmError::ModeIllegalOpcode);
-                }
-                let sample = self.pop()?.max(0) as u64;
-                let k1 = self.pop()? as u64;
-                let k0 = self.pop()? as u64;
+                let sample = self.pop()?.max(0).cast_unsigned();
+                let k1 = self.pop()?.cast_unsigned();
+                let k0 = self.pop()?.cast_unsigned();
                 effects.push_probe_emission(ProbeSampleEmission::Scalar {
                     agg_id,
                     scalar_op,
                     key: AggKey { k0, k1 },
                     value: sample,
-                })?;
+                })
             }
+            _ => Err(VmError::InvalidInstruction),
         }
-        Ok(StepStop::Continue)
     }
 
     #[inline]
@@ -1144,6 +1248,18 @@ impl Vm {
         let out = f(lhs, rhs)?;
         self.push(out)
     }
+}
+
+#[inline]
+const fn low_i32(v: i64) -> i32 {
+    let b = v.to_le_bytes();
+    i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+const fn low_u32(v: i64) -> u32 {
+    let b = v.to_le_bytes();
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
 }
 
 /// Read-your-own-writes lookup through `ops` layered over immutable `committed`.
